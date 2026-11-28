@@ -1,0 +1,100 @@
+-- LM Studio Web — Supabase schema + Row Level Security
+-- Paste this whole file into the Supabase SQL editor and click "Run":
+-- https://supabase.com/dashboard/project/dqdktavmuhvntftrjqgi/sql/new
+-- Safe to re-run.
+
+create extension if not exists pgcrypto;
+
+-- Conversations -------------------------------------------------------------
+create table if not exists public.conversations (
+  id          uuid primary key default gen_random_uuid(),
+  user_id     uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  title       text not null default 'New chat',
+  model       text,
+  created_at  timestamptz not null default now(),
+  updated_at  timestamptz not null default now()
+);
+create index if not exists conversations_user_updated_idx
+  on public.conversations (user_id, updated_at desc);
+
+-- Messages ------------------------------------------------------------------
+create table if not exists public.messages (
+  id               uuid primary key default gen_random_uuid(),
+  conversation_id  uuid not null references public.conversations(id) on delete cascade,
+  user_id          uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  role             text not null check (role in ('system','user','assistant')),
+  content          text not null default '',
+  model            text,
+  created_at       timestamptz not null default now()
+);
+create index if not exists messages_conversation_created_idx
+  on public.messages (conversation_id, created_at);
+
+-- Per-user settings (rig URL, optional token, preferences) -------------------
+create table if not exists public.user_settings (
+  user_id        uuid primary key default auth.uid() references auth.users(id) on delete cascade,
+  server_url     text,
+  api_token      text,
+  system_prompt  text,
+  default_model  text,
+  temperature    real default 0.7,
+  updated_at     timestamptz not null default now()
+);
+
+-- Keep conversations.updated_at fresh ---------------------------------------
+create or replace function public.touch_updated_at()
+returns trigger language plpgsql as $$
+begin
+  new.updated_at = now();
+  return new;
+end $$;
+
+drop trigger if exists conversations_touch on public.conversations;
+create trigger conversations_touch before update on public.conversations
+  for each row execute function public.touch_updated_at();
+
+drop trigger if exists user_settings_touch on public.user_settings;
+create trigger user_settings_touch before update on public.user_settings
+  for each row execute function public.touch_updated_at();
+
+create or replace function public.bump_conversation()
+returns trigger language plpgsql security definer set search_path = public as $$
+begin
+  update public.conversations set updated_at = now() where id = new.conversation_id;
+  return new;
+end $$;
+
+drop trigger if exists messages_bump_conversation on public.messages;
+create trigger messages_bump_conversation after insert on public.messages
+  for each row execute function public.bump_conversation();
+
+-- Row Level Security --------------------------------------------------------
+alter table public.conversations enable row level security;
+alter table public.messages      enable row level security;
+alter table public.user_settings enable row level security;
+
+drop policy if exists "own conversations" on public.conversations;
+create policy "own conversations" on public.conversations
+  for all to authenticated
+  using (user_id = (select auth.uid()))
+  with check (user_id = (select auth.uid()));
+
+drop policy if exists "own messages" on public.messages;
+create policy "own messages" on public.messages
+  for all to authenticated
+  using (user_id = (select auth.uid()))
+  with check (
+    user_id = (select auth.uid())
+    and exists (select 1 from public.conversations c
+                where c.id = conversation_id and c.user_id = (select auth.uid()))
+  );
+
+drop policy if exists "own settings" on public.user_settings;
+create policy "own settings" on public.user_settings
+  for all to authenticated
+  using (user_id = (select auth.uid()))
+  with check (user_id = (select auth.uid()));
+
+-- Only signed-in users get table access; anonymous gets nothing.
+revoke all on public.conversations, public.messages, public.user_settings from anon;
+grant select, insert, update, delete on public.conversations, public.messages, public.user_settings to authenticated;

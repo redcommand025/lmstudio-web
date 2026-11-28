@@ -1,0 +1,4 @@
+.env
+*.env
+lmstudio-site-secrets/
+node_modules/

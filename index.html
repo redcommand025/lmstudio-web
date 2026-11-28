@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>LM Studio Web</title>
+  <meta name="theme-color" content="#0f1013" />
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' rx='14' fill='%236d5efc'/><text x='50%25' y='56%25' font-size='30' text-anchor='middle' fill='white' font-family='Arial' font-weight='700' dominant-baseline='middle'>LM</text></svg>" />
+  <link rel="stylesheet" href="styles.css" />
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.119.2/dist/umd/supabase.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/marked@18.3.0/lib/marked.umd.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/dompurify@3.5.0/dist/purify.min.js"></script>
+  <script src="config.js"></script>
+</head>
+<body>
+  <!-- Loading -->
+  <div id="boot" class="boot"><div class="spinner"></div></div>
+
+  <!-- Auth -->
+  <main id="auth-view" class="auth hidden">
+    <div class="auth-card">
+      <div class="brand"><span class="logo">LM</span><span>LM Studio Web</span></div>
+      <p class="muted">Chat with the models on your own rig. Your chats sync to your account.</p>
+      <div class="tabs" role="tablist">
+        <button class="tab active" data-mode="signin" type="button">Sign in</button>
+        <button class="tab" data-mode="signup" type="button">Create account</button>
+      </div>
+      <form id="auth-form" autocomplete="on">
+        <label>Email<input id="auth-email" type="email" required autocomplete="email" /></label>
+        <label id="pw-label">Password<input id="auth-password" type="password" required minlength="6" autocomplete="current-password" /></label>
+        <button id="auth-submit" class="btn primary wide" type="submit">Sign in</button>
+        <button id="forgot-btn" class="link" type="button">Forgot password?</button>
+      </form>
+      <div id="auth-msg" class="msg hidden"></div>
+    </div>
+  </main>
+
+  <!-- App -->
+  <div id="app-view" class="app hidden">
+    <aside id="sidebar" class="sidebar">
+      <div class="side-top">
+        <div class="brand small"><span class="logo">LM</span><span>LM Studio Web</span></div>
+        <button id="close-sidebar" class="icon-btn mobile-only" title="Close">✕</button>
+      </div>
+      <button id="new-chat" class="btn new-chat" type="button"><span>＋</span> New chat</button>
+      <input id="chat-search" class="search" type="search" placeholder="Search chats" />
+      <nav id="conv-list" class="conv-list"></nav>
+      <div class="side-bottom">
+        <button id="open-settings" class="side-link" type="button">⚙ Settings &amp; rig connection</button>
+        <div class="user-row">
+          <span id="user-email" class="user-email"></span>
+          <button id="sign-out" class="link" type="button">Sign out</button>
+        </div>
+      </div>
+    </aside>
+    <div id="scrim" class="scrim hidden"></div>
+
+    <section class="main">
+      <header class="topbar">
+        <button id="open-sidebar" class="icon-btn mobile-only" title="Chats">☰</button>
+        <div class="model-picker">
+          <button id="model-btn" class="model-btn" type="button">
+            <span id="model-dot" class="dot"></span>
+            <span id="model-name">Select a model</span>
+            <span class="chev">▾</span>
+          </button>
+          <div id="model-menu" class="model-menu hidden">
+            <div class="menu-head">
+              <span>Models on your rig</span>
+              <button id="refresh-models" class="link" type="button">↻ Refresh</button>
+            </div>
+            <div id="model-list" class="model-list"></div>
+            <div id="model-foot" class="menu-foot muted"></div>
+          </div>
+        </div>
+        <div id="conn-status" class="conn-status" title="Rig connection"></div>
+      </header>
+
+      <div id="banner" class="banner hidden"></div>
+
+      <div id="messages" class="messages">
+        <div id="empty" class="empty">
+          <div class="logo big">LM</div>
+          <h1>What can I help with?</h1>
+          <p class="muted" id="empty-hint">Pick a model above and start chatting.</p>
+        </div>
+      </div>
+
+      <footer class="composer-wrap">
+        <form id="composer" class="composer">
+          <textarea id="input" rows="1" placeholder="Message your model…" autocomplete="off"></textarea>
+          <button id="send" class="send" type="submit" title="Send">↑</button>
+        </form>
+        <div class="fine muted">Runs on your own hardware via LM Studio. Enter to send, Shift+Enter for a new line.</div>
+      </footer>
+    </section>
+  </div>
+
+  <!-- Settings modal -->
+  <div id="settings" class="modal hidden" role="dialog" aria-modal="true">
+    <form id="settings-form" class="modal-card">
+      <h2>Settings</h2>
+      <label>Rig server URL
+        <input id="set-url" type="url" placeholder="https://your-tunnel.trycloudflare.com" />
+        <small class="muted">Public URL of LM Studio's server (port 1234) via Cloudflare Tunnel or Tailscale Funnel. Must be https.</small>
+      </label>
+      <label>API token <span class="muted">(optional)</span>
+        <input id="set-token" type="password" placeholder="LM Studio API token or proxy token" autocomplete="off" />
+        <small class="muted">Sent as <code>Authorization: Bearer …</code>. Use LM Studio's "Require Authentication" token or your proxy's token.</small>
+      </label>
+      <label>System prompt <span class="muted">(optional)</span>
+        <textarea id="set-system" rows="3" placeholder="You are a helpful assistant."></textarea>
+      </label>
+      <label>Temperature <span id="temp-val" class="muted"></span>
+        <input id="set-temp" type="range" min="0" max="2" step="0.05" />
+      </label>
+      <div id="test-result" class="msg hidden"></div>
+      <div class="modal-actions">
+        <button id="test-conn" class="btn" type="button">Test connection</button>
+        <span class="spacer"></span>
+        <button id="settings-cancel" class="btn" type="button">Cancel</button>
+        <button class="btn primary" type="submit">Save</button>
+      </div>
+    </form>
+  </div>
+
+  <!-- New password (recovery) modal -->
+  <div id="recovery" class="modal hidden" role="dialog" aria-modal="true">
+    <form id="recovery-form" class="modal-card">
+      <h2>Set a new password</h2>
+      <label>New password<input id="new-password" type="password" minlength="6" required autocomplete="new-password" /></label>
+      <div class="modal-actions"><span class="spacer"></span><button class="btn primary" type="submit">Update password</button></div>
+    </form>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="app.js"></script>
+</body>
+</html>
