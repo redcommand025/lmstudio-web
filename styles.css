@@ -301,3 +301,5 @@ details summary { cursor: pointer; font-size: 14px; font-weight: 550; }
 .boot { display: flex; align-items: center; justify-content: center; }
 .boot-help { max-width: 440px; text-align: center; padding: 0 20px; font-size: 14px; }
 .boot-help p { margin: 0 0 10px; }
+.storage-notice { position: fixed; left: 50%; transform: translateX(-50%); bottom: 16px; z-index: 70; display: flex; align-items: center; gap: 8px; max-width: min(560px, 92vw); padding: 8px 8px 8px 14px; border-radius: 10px; background: #2a2210; border: 1px solid #f5a52466; color: #ffe2b0; font-size: 13px; box-shadow: 0 10px 30px #0008; }
+.storage-notice .icon-btn { font-size: 14px; color: #ffe2b0; }

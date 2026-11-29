@@ -44,6 +44,50 @@ function bootFailed(msg) {
   if (!boot || boot.classList.contains("hidden")) return;
   window.__showBootHelp?.(msg);
 }
+// ---------- Safe storage ----------
+// A full disk (QuotaExceededError), private mode, or a blocked localStorage must never break
+// the app. Writes go to memory first; if the browser can't persist them, the login simply
+// lasts until the tab closes.
+const memStore = new Map();
+let storageWarned = false;
+function storageProblem(err) {
+  if (storageWarned) return;
+  storageWarned = true;
+  console.warn("Browser storage unavailable:", err);
+  const show = () => {
+    const n = document.getElementById("storage-notice");
+    if (n) n.classList.remove("hidden");
+  };
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", show, { once: true }); else show();
+}
+function ls() {
+  try {
+    const s = window.localStorage;
+    if (!s || typeof s.getItem !== "function") { storageProblem(new Error("localStorage is not available")); return null; }
+    return s;
+  } catch (e) { storageProblem(e); return null; }
+}
+const safeStorage = {
+  getItem(k) {
+    if (memStore.has(k)) return memStore.get(k);
+    try { const v = ls()?.getItem(k); return v === undefined ? null : v; } catch (e) { storageProblem(e); return null; }
+  },
+  setItem(k, v) {
+    memStore.set(k, String(v));
+    try { ls()?.setItem(k, String(v)); } catch (e) { storageProblem(e); }
+  },
+  removeItem(k) {
+    memStore.delete(k);
+    try { ls()?.removeItem(k); } catch (e) {}
+  },
+};
+window.safeStorage = safeStorage;
+// Probe once so the user is told up front (non-blocking) if logins can't be remembered.
+(function probeStorage() {
+  try { const s = ls(); if (!s) return; s.setItem("lmw-probe", "1"); s.removeItem("lmw-probe"); }
+  catch (e) { storageProblem(e); }
+})();
+
 function whenReady(fn) { if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", fn, { once: true }); else fn(); }
 whenReady(() => ensureLibs().then(startApp).catch((e) => { console.error(e); bootFailed(e.message || String(e)); }));
 
@@ -54,6 +98,7 @@ function startApp() {
   const sb = window.supabase.createClient(cfg.SUPABASE_URL, cfg.SUPABASE_PUBLISHABLE_KEY, {
     auth: {
       persistSession: true, autoRefreshToken: true, detectSessionInUrl: true,
+      storage: safeStorage,
       // Don't use navigator.locks: a stuck tab (e.g. an old version left open) could hold it forever.
       lock: async (_name, _timeout, fn) => fn(),
     },
@@ -74,7 +119,7 @@ function startApp() {
     streaming: null, // AbortController
     authMode: "signin",
     search: "",
-    mode: localStorage.getItem("lmw-mode") === "agent" ? "agent" : "chat",
+    mode: safeStorage.getItem("lmw-mode") === "agent" ? "agent" : "chat",
   };
 
   // ---------- Utilities ----------
@@ -786,7 +831,7 @@ function startApp() {
   function setMode(mode) {
     if (state.streaming || window.Agent?.busy) { toast("Stop the current reply first", true); return; }
     state.mode = mode;
-    localStorage.setItem("lmw-mode", mode);
+    safeStorage.setItem("lmw-mode", mode);
     document.body.classList.toggle("agent-mode", mode === "agent");
     document.querySelectorAll(".mode-tab").forEach((b) => b.classList.toggle("active", b.dataset.mode === mode));
     $("#new-chat").innerHTML = `<span>＋</span> ${mode === "agent" ? "New task" : "New chat"}`;
