@@ -6,15 +6,42 @@
   <title>LM Studio Web</title>
   <meta name="theme-color" content="#0f1013" />
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' rx='14' fill='%236d5efc'/><text x='50%25' y='56%25' font-size='30' text-anchor='middle' fill='white' font-family='Arial' font-weight='700' dominant-baseline='middle'>LM</text></svg>" />
-  <link rel="stylesheet" href="styles.css" />
-  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.119.2/dist/umd/supabase.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/marked@18.3.0/lib/marked.umd.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/dompurify@3.5.0/dist/purify.min.js"></script>
-  <script src="config.js"></script>
+  <link rel="stylesheet" href="styles.css?v=20261129b" />
+  <script src="vendor/supabase.min.js?v=2.119.2"></script>
+  <script src="vendor/marked.umd.min.js?v=18.3.0"></script>
+  <script src="vendor/purify.min.js?v=3.5.0"></script>
+  <script src="config.js?v=20261129b"></script>
 </head>
 <body>
   <!-- Loading -->
-  <div id="boot" class="boot"><div class="spinner"></div></div>
+  <div id="boot" class="boot">
+    <div class="spinner"></div>
+    <div id="boot-help" class="boot-help hidden">
+      <p><b>The app is taking longer than usual to start.</b></p>
+      <p id="boot-err" class="muted"></p>
+      <div class="row-btns" style="justify-content:center">
+        <button class="btn primary" type="button" onclick="location.reload()">Reload</button>
+        <button class="btn" type="button" onclick="__resetApp()">Reset saved login &amp; reload</button>
+      </div>
+    </div>
+  </div>
+  <script>
+    // Startup watchdog: never leave the user on an endless spinner.
+    window.__bootErrors = [];
+    window.addEventListener("error", function (e) { window.__bootErrors.push((e.message || "Script error") + (e.filename ? " (" + e.filename.split("/").pop() + ")" : "")); });
+    window.__showBootHelp = function (msg) {
+      var b = document.getElementById("boot");
+      if (!b || b.classList.contains("hidden")) return;
+      document.getElementById("boot-help").classList.remove("hidden");
+      var errs = (msg ? [msg] : []).concat(window.__bootErrors);
+      document.getElementById("boot-err").textContent = errs.length ? errs.join(" · ") : "If this keeps happening, try Reset.";
+    };
+    window.__resetApp = function () {
+      try { Object.keys(localStorage).forEach(function (k) { if (/^sb-|^lmw-/.test(k)) localStorage.removeItem(k); }); } catch (e) {}
+      location.replace(location.pathname + "?r=" + Date.now());
+    };
+    setTimeout(function () { window.__showBootHelp(window.__bootError); }, 12000);
+  </script>
 
   <!-- Auth -->
   <main id="auth-view" class="auth hidden">
@@ -251,7 +278,7 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="app.js"></script>
-  <script src="agent.js"></script>
+  <script src="app.js?v=20261129b"></script>
+  <script src="agent.js?v=20261129b"></script>
 </body>
 </html>

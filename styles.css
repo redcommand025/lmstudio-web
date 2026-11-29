@@ -297,3 +297,7 @@ details summary { cursor: pointer; font-size: 14px; font-weight: 550; }
   .topbar { gap: 6px; padding: 0 8px; }
   .model-btn { max-width: 34vw; padding: 7px 6px; }
 }
+.boot { flex-direction: column; gap: 18px; }
+.boot { display: flex; align-items: center; justify-content: center; }
+.boot-help { max-width: 440px; text-align: center; padding: 0 20px; font-size: 14px; }
+.boot-help p { margin: 0 0 10px; }

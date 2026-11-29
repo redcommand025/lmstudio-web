@@ -2,9 +2,11 @@
  * A Cline-style agent loop in the browser: the model (LM Studio, OpenAI-compatible
  * tool calling or a text-tag fallback) plans and calls tools; tools execute on the
  * user's rig through the rig helper (agent-server/), including MCP servers. */
-(() => {
+// Started by app.js (window.__startAgent) once the core app and window.LMW are ready.
+window.__startAgent = () => {
   "use strict";
   const L = window.LMW;
+  if (!L) return;
   const { $, esc, toast, show, setMsg, state } = L;
 
   const DEFAULT_PREFS = {
@@ -36,14 +38,18 @@
   const helperBase = () => (state.settings.agent_url || "").trim().replace(/\/+$/, "");
   class HelperError extends Error {}
   async function helperFetch(path, opts = {}, override) {
+    const { timeout, ...rest } = opts;
+    opts = rest;
     const base = override?.url ?? helperBase();
     const token = override?.token ?? state.settings.agent_token ?? "";
     if (!base) throw new HelperError("No rig helper connected. Open Agent settings → Connection.");
     let res;
     try {
-      res = await fetch(base + path, { ...opts, headers: { "Content-Type": "application/json", Authorization: "Bearer " + token.trim(), ...(opts.headers || {}) } });
+      const init = { ...opts, headers: { "Content-Type": "application/json", Authorization: "Bearer " + token.trim(), ...(opts.headers || {}) } };
+      res = timeout ? await window.fetchWithTimeout(base + path, init, timeout) : await fetch(base + path, init);
     } catch (e) {
       if (e.name === "AbortError") throw e;
+      if (e.name === "TimeoutError") throw new HelperError(`The rig helper at ${base} didn't answer within ${Math.round(timeout / 1000)}s. Is it running, and is its tunnel up?`);
       if (location.protocol === "https:" && /^http:\/\//i.test(base)) throw new HelperError("The helper URL is http://, which browsers block from this https site. Use the https tunnel URL (cloudflared).");
       throw new HelperError(`Couldn't reach the rig helper at ${base}.\nCheck that:\n• the helper is running on your rig (npx github:redcommand025/lmstudio-web)\n• its tunnel is running (cloudflared tunnel --url http://localhost:8765) and the URL is current\n• this site's address is in the helper's allowed origins (default: ${location.origin})`);
     }
@@ -52,8 +58,9 @@
     if (res.status === 429) throw new HelperError("Too many failed token attempts; wait a minute.");
     return res;
   }
-  async function helperJson(path, opts, override) {
-    const res = await helperFetch(path, opts, override);
+  async function helperJson(path, opts = {}, override) {
+    // JSON API calls get a timeout (tool execution streams use helperFetch directly, without one).
+    const res = await helperFetch(path, { timeout: path.startsWith("/api/mcp") ? 180000 : 15000, ...opts }, override);
     const j = await res.json().catch(() => ({}));
     if (!res.ok) throw new HelperError(j.error || `Helper error ${res.status}`);
     return j;
@@ -940,4 +947,4 @@
     openSettings: openAgentSettings,
     _state: A,
   };
-})();
+};

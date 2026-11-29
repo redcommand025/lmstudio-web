@@ -3,12 +3,61 @@
  * Inference: LM Studio's OpenAI-compatible /v1/chat/completions (streaming).
  * Model management: LM Studio REST API v1 (/api/v1/models, /load, /unload),
  * falling back to v0 (/api/v0/models) + JIT loading on older versions. */
-(() => {
+
+// ---------- Startup safety ----------
+// fetch() with a timeout, so a dead tunnel or a stuck network call can never hang the app.
+function fetchWithTimeout(url, opts = {}, ms = 20000) {
+  const ctrl = new AbortController();
+  const outer = opts.signal;
+  let timedOut = false;
+  const t = setTimeout(() => { timedOut = true; ctrl.abort(); }, ms);
+  if (outer) { if (outer.aborted) ctrl.abort(); else outer.addEventListener("abort", () => ctrl.abort(), { once: true }); }
+  return fetch(url, { ...opts, signal: ctrl.signal })
+    .catch((e) => { if (timedOut) { const err = new Error(`Request timed out after ${Math.round(ms / 1000)}s`); err.name = "TimeoutError"; throw err; } throw e; })
+    .finally(() => clearTimeout(t));
+}
+window.fetchWithTimeout = fetchWithTimeout;
+
+// Load a script (fallback to the jsdelivr CDN if a bundled vendor/ file failed to load).
+function loadScript(src, ms = 15000) {
+  return new Promise((resolve, reject) => {
+    const s = document.createElement("script");
+    const t = setTimeout(() => reject(new Error("Timed out loading " + src)), ms);
+    s.src = src; s.async = true;
+    s.onload = () => { clearTimeout(t); resolve(); };
+    s.onerror = () => { clearTimeout(t); reject(new Error("Failed to load " + src)); };
+    document.head.appendChild(s);
+  });
+}
+async function ensureLibs() {
+  const libs = [
+    ["supabase", "https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.119.2/dist/umd/supabase.min.js"],
+    ["marked", "https://cdn.jsdelivr.net/npm/marked@18.3.0/lib/marked.umd.min.js"],
+    ["DOMPurify", "https://cdn.jsdelivr.net/npm/dompurify@3.5.0/dist/purify.min.js"],
+  ];
+  for (const [g, url] of libs) if (!window[g]) await loadScript(url);
+  if (!window.supabase?.createClient || !window.marked || !window.DOMPurify) throw new Error("Couldn't load the site's libraries. Check your connection or ad-blocker and reload.");
+}
+function bootFailed(msg) {
+  window.__bootError = msg;
+  const boot = document.getElementById("boot");
+  if (!boot || boot.classList.contains("hidden")) return;
+  window.__showBootHelp?.(msg);
+}
+function whenReady(fn) { if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", fn, { once: true }); else fn(); }
+whenReady(() => ensureLibs().then(startApp).catch((e) => { console.error(e); bootFailed(e.message || String(e)); }));
+
+function startApp() {
   "use strict";
   const $ = (s) => document.querySelector(s);
   const cfg = window.APP_CONFIG || {};
   const sb = window.supabase.createClient(cfg.SUPABASE_URL, cfg.SUPABASE_PUBLISHABLE_KEY, {
-    auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true },
+    auth: {
+      persistSession: true, autoRefreshToken: true, detectSessionInUrl: true,
+      // Don't use navigator.locks: a stuck tab (e.g. an old version left open) could hold it forever.
+      lock: async (_name, _timeout, fn) => fn(),
+    },
+    global: { fetch: (url, opts) => fetchWithTimeout(url, opts, 20000) },
   });
   const SITE_URL = location.origin + location.pathname.replace(/index\.html$/, "");
 
@@ -84,10 +133,13 @@
     const base = baseUrl();
     if (!base) throw new RigError("No rig URL set. Open Settings and enter your LM Studio server URL.", "config");
     let res;
+    const { timeout, ...rest } = opts;
     try {
-      res = await fetch(base + path, { ...opts, headers: { ...rigHeaders(opts.body !== undefined), ...(opts.headers || {}) } });
+      const init = { ...rest, headers: { ...rigHeaders(rest.body !== undefined), ...(rest.headers || {}) } };
+      res = timeout ? await fetchWithTimeout(base + path, init, timeout) : await fetch(base + path, init);
     } catch (e) {
       if (e.name === "AbortError") throw e;
+      if (e.name === "TimeoutError") throw new RigError(`Your rig at ${base} didn't answer within ${Math.round(timeout / 1000)}s. Is LM Studio's server and your tunnel running?`, "network");
       throw new RigError(networkHelp(base), "network");
     }
     if (res.status === 401 || res.status === 403) {
@@ -102,7 +154,7 @@
 
   async function listModels() {
     // Prefer native v1 API (LM Studio 0.4+): includes loaded_instances.
-    let res = await rigFetch("/api/v1/models");
+    let res = await rigFetch("/api/v1/models", { timeout: 10000 });
     if (res.ok) {
       const j = await res.json();
       state.apiVersion = "v1";
@@ -116,7 +168,7 @@
       }));
     }
     // v0 (LM Studio 0.3.6+): state = loaded / not-loaded.
-    res = await rigFetch("/api/v0/models");
+    res = await rigFetch("/api/v0/models", { timeout: 10000 });
     if (res.ok) {
       const j = await res.json();
       state.apiVersion = "v0";
@@ -127,7 +179,7 @@
       }));
     }
     // OpenAI-compatible fallback (no load state).
-    res = await rigFetch("/v1/models");
+    res = await rigFetch("/v1/models", { timeout: 10000 });
     if (!res.ok) throw new RigError(`Model list failed: ${await readError(res)}`, "http");
     const j = await res.json();
     state.apiVersion = "openai";
@@ -758,7 +810,7 @@
   };
 
   // ---------- Boot ----------
-  async function enterApp(user) {
+  let enterApp = async function (user) {
     state.user = user;
     $("#user-email").textContent = user.email;
     show("#boot", false); show("#auth-view", false); show("#app-view", true);
@@ -771,12 +823,26 @@
     refreshModels();
     window.Agent?.init();
   }
-  function enterAuth() {
+  let enterAuth = function () {
     state.user = null; state.conversations = []; state.messages = []; state.currentId = null; state.models = []; state.model = "";
     show("#boot", false); show("#app-view", false); show("#auth-view", true);
   }
 
+  // Start agent mode (agent.js) now that window.LMW exists.
+  try { window.__startAgent?.(); } catch (e) { console.error("Agent mode failed to start:", e); }
+
   let currentUserId = null;
+  let booted = false;
+  const _enterApp = enterApp, _enterAuth = enterAuth;
+  enterApp = (u) => { booted = true; return _enterApp(u).catch((e) => { console.error(e); toast(e.message || String(e), true); }); };
+  enterAuth = () => { booted = true; _enterAuth(); };
+  // If Supabase never reports the saved session (network/stuck refresh), show the sign-in page instead of spinning forever.
+  setTimeout(() => {
+    if (booted) return;
+    console.warn("Auth init timed out; showing sign-in");
+    enterAuth();
+    setMsg($("#auth-msg"), "Couldn't restore your saved login in time (Supabase didn't answer). Please sign in again, or reload the page.", "error");
+  }, 8000);
   sb.auth.onAuthStateChange((event, session) => {
     if (event === "PASSWORD_RECOVERY") show("#recovery", true);
     const uid = session?.user?.id || null;
@@ -786,4 +852,4 @@
     setTimeout(() => (session?.user ? enterApp(session.user) : enterAuth()), 0);
   });
   setAuthMode("signin");
-})();
+}
