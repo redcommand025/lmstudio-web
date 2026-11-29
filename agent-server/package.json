@@ -1,0 +1,15 @@
+{
+  "name": "lmstudio-web-agent",
+  "version": "1.0.0",
+  "description": "Rig helper for LM Studio Web agent mode: sandboxed file/terminal/web/browser tools, MCP client, and optional LM Studio proxy.",
+  "type": "module",
+  "bin": { "lmstudio-web-agent": "server.js" },
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=20" },
+  "license": "MIT",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "diff": "^9.0.0"
+  }
+}

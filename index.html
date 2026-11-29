@@ -47,6 +47,7 @@
       <nav id="conv-list" class="conv-list"></nav>
       <div class="side-bottom">
         <button id="open-settings" class="side-link" type="button">⚙ Settings &amp; rig connection</button>
+        <button id="open-agent-settings" class="side-link" type="button">⚡ Agent settings &amp; tools</button>
         <div class="user-row">
           <span id="user-email" class="user-email"></span>
           <button id="sign-out" class="link" type="button">Sign out</button>
@@ -58,6 +59,10 @@
     <section class="main">
       <header class="topbar">
         <button id="open-sidebar" class="icon-btn mobile-only" title="Chats">☰</button>
+        <div class="mode-switch" role="tablist" aria-label="Mode">
+          <button class="mode-tab active" data-mode="chat" type="button" title="Chat">💬<span class="mt-label"> Chat</span></button>
+          <button class="mode-tab" data-mode="agent" type="button" title="Agent">⚡<span class="mt-label"> Agent</span></button>
+        </div>
         <div class="model-picker">
           <button id="model-btn" class="model-btn" type="button">
             <span id="model-dot" class="dot"></span>
@@ -72,6 +77,13 @@
             <div id="model-list" class="model-list"></div>
             <div id="model-foot" class="menu-foot muted"></div>
           </div>
+        </div>
+        <div id="ctx-meter" class="ctx-meter hidden" title="Context window used by this conversation">
+          <span class="ctx-bar"><span id="ctx-fill"></span></span>
+          <span id="ctx-text"></span>
+        </div>
+        <div id="agent-status" class="agent-status agent-only">
+          <button id="helper-status" class="helper-status" type="button" title="Agent settings"><span class="dot"></span><span class="label">Helper</span></button>
         </div>
         <div id="conn-status" class="conn-status" title="Rig connection"></div>
       </header>
@@ -88,6 +100,10 @@
 
       <footer class="composer-wrap">
         <form id="composer" class="composer">
+          <div class="plan-act agent-only" role="tablist" title="Plan: read-only exploration and a plan. Act: the agent can change things.">
+            <button type="button" class="pa-btn" data-pa="plan">Plan</button>
+            <button type="button" class="pa-btn active" data-pa="act">Act</button>
+          </div>
           <textarea id="input" rows="1" placeholder="Message your model…" autocomplete="off"></textarea>
           <button id="send" class="send" type="submit" title="Send">↑</button>
         </form>
@@ -133,7 +149,109 @@
     </form>
   </div>
 
+  <!-- Agent settings modal -->
+  <div id="agent-settings" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card wide">
+      <div class="modal-head">
+        <h2>Agent settings</h2>
+        <button id="agent-settings-close" class="icon-btn" type="button" title="Close">✕</button>
+      </div>
+      <div class="as-tabs" role="tablist">
+        <button class="as-tab active" data-tab="connection" type="button">Connection</button>
+        <button class="as-tab" data-tab="approvals" type="button">Approvals</button>
+        <button class="as-tab" data-tab="tools" type="button">Tools</button>
+        <button class="as-tab" data-tab="mcp" type="button">MCP servers</button>
+        <button class="as-tab" data-tab="instructions" type="button">Instructions</button>
+      </div>
+
+      <section class="as-pane" data-pane="connection">
+        <p class="muted small">The agent's tools run through the <b>rig helper</b>, a small program on your rig (see README → Agent mode). Start it, expose it with a tunnel, then paste its URL and token here.</p>
+        <label>Rig helper URL<input id="ag-url" type="url" placeholder="https://your-helper.trycloudflare.com" /></label>
+        <label>Helper token<input id="ag-token" type="password" autocomplete="off" placeholder="Printed by the helper on start" /></label>
+        <div class="row-btns">
+          <button id="ag-test" class="btn" type="button">Test connection</button>
+          <button id="ag-save-conn" class="btn primary" type="button">Save</button>
+          <span class="spacer"></span>
+          <button id="ag-use-proxy" class="btn" type="button" title="Point the chat's LM Studio connection at this helper so you only need one tunnel">Use helper for LM Studio too</button>
+        </div>
+        <div id="ag-conn-msg" class="msg hidden"></div>
+        <div id="ag-info" class="info-grid hidden"></div>
+        <label class="mt">Workspace folders <span class="muted">(one per line; the first is the default working folder)</span>
+          <textarea id="ag-roots" rows="2" placeholder="C:\Users\you\agent-workspace"></textarea>
+        </label>
+        <button id="ag-save-roots" class="btn sm" type="button">Update workspace folders</button>
+      </section>
+
+      <section class="as-pane hidden" data-pane="approvals">
+        <p class="muted small">Choose what the agent may do without asking. Commands that look dangerous (rm -rf, sudo, format, force-push…) <b>always</b> ask.</p>
+        <label class="check"><input type="checkbox" id="ap-read" /> Auto-approve read-only tools (list, read, search, fetch, read-only MCP tools)</label>
+        <label class="check"><input type="checkbox" id="ap-edit" /> Auto-approve file writes and edits</label>
+        <label class="check"><input type="checkbox" id="ap-cmd" /> Auto-approve terminal commands</label>
+        <label class="check"><input type="checkbox" id="ap-browser" /> Auto-approve browser actions</label>
+        <label class="check"><input type="checkbox" id="ap-mcp" /> Auto-approve all MCP tools</label>
+        <label class="check danger-check"><input type="checkbox" id="ap-all" /> Auto-approve <b>everything</b> (YOLO; not recommended)</label>
+        <label class="inline">Max steps per run <input type="number" id="ap-steps" min="1" max="500" /></label>
+        <p class="muted small">Per-tool "always allow" toggles are in the Tools tab.</p>
+      </section>
+
+      <section class="as-pane hidden" data-pane="tools">
+        <div class="row-btns"><span class="muted small" id="tools-summary"></span><span class="spacer"></span><button id="tools-refresh" class="btn sm" type="button">↻ Refresh</button></div>
+        <div id="tools-table" class="tools-table"></div>
+      </section>
+
+      <section class="as-pane hidden" data-pane="mcp">
+        <p class="muted small">Connect any <a href="https://modelcontextprotocol.io" target="_blank" rel="noopener">MCP server</a> (the same plug-ins Cline and Claude use). Servers run on your rig through the helper. Config is saved in the helper's config file.</p>
+        <div id="mcp-list" class="mcp-list"></div>
+        <details class="mcp-add" open>
+          <summary>Add a server</summary>
+          <div class="presets" id="mcp-presets"></div>
+          <div class="grid2">
+            <label>Name<input id="mcp-name" type="text" placeholder="github" /></label>
+            <label>Type
+              <select id="mcp-type"><option value="stdio">Local command (stdio)</option><option value="http">Remote URL (Streamable HTTP)</option><option value="sse">Remote URL (SSE, legacy)</option></select>
+            </label>
+          </div>
+          <div class="mcp-stdio">
+            <label>Command<input id="mcp-command" type="text" placeholder="npx" /></label>
+            <label>Arguments <span class="muted">(one per line)</span><textarea id="mcp-args" rows="3" placeholder="-y&#10;@modelcontextprotocol/server-filesystem&#10;C:\Users\you\projects"></textarea></label>
+            <label>Environment variables <span class="muted">(KEY=value per line)</span><textarea id="mcp-env" rows="2" placeholder="GITHUB_PERSONAL_ACCESS_TOKEN=ghp_…"></textarea></label>
+          </div>
+          <div class="mcp-remote hidden">
+            <label>URL<input id="mcp-url" type="url" placeholder="https://example.com/mcp" /></label>
+            <label>Headers <span class="muted">(Header: value per line)</span><textarea id="mcp-headers" rows="2" placeholder="Authorization: Bearer …"></textarea></label>
+          </div>
+          <div class="row-btns"><button id="mcp-add-btn" class="btn primary" type="button">Add &amp; connect</button><span id="mcp-add-msg" class="muted small"></span></div>
+        </details>
+        <details class="mcp-json">
+          <summary>Edit raw JSON (mcpServers, same format as Cline / Claude Desktop)</summary>
+          <textarea id="mcp-json" rows="10" spellcheck="false"></textarea>
+          <div class="row-btns"><button id="mcp-json-save" class="btn" type="button">Save JSON &amp; reconnect</button><span id="mcp-json-msg" class="muted small"></span></div>
+        </details>
+      </section>
+
+      <section class="as-pane hidden" data-pane="instructions">
+        <label>Custom instructions <span class="muted">(like .clinerules; added to every agent task)</span>
+          <textarea id="in-rules" rows="6" placeholder="e.g. Use TypeScript. Run npm test after changes. Never touch the .env file."></textarea>
+        </label>
+        <div id="in-project-rules" class="muted small"></div>
+        <div class="grid2">
+          <label>Tool-calling format
+            <select id="in-protocol">
+              <option value="auto">Auto (native, with text-tag fallback)</option>
+              <option value="native">Native OpenAI tool calls only</option>
+              <option value="xml">Text tags (for models without tool support)</option>
+            </select>
+          </label>
+          <label>Max tool output sent to the model (characters)<input id="in-outlimit" type="number" min="1000" step="1000" /></label>
+        </div>
+      </section>
+
+      <div class="modal-actions"><span id="as-saved" class="muted small"></span><span class="spacer"></span><button id="as-save" class="btn primary" type="button">Save settings</button></div>
+    </div>
+  </div>
+
   <div id="toast" class="toast hidden"></div>
   <script src="app.js"></script>
+  <script src="agent.js"></script>
 </body>
 </html>

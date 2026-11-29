@@ -25,6 +25,7 @@
     streaming: null, // AbortController
     authMode: "signin",
     search: "",
+    mode: localStorage.getItem("lmw-mode") === "agent" ? "agent" : "chat",
   };
 
   // ---------- Utilities ----------
@@ -109,6 +110,8 @@
         key: m.key, name: m.display_name || m.key, type: m.type,
         loaded: (m.loaded_instances || []).length > 0,
         instances: (m.loaded_instances || []).map((i) => i.id),
+        contextLength: m.loaded_instances?.[0]?.config?.context_length || m.max_context_length || null,
+        toolUse: !!m.capabilities?.trained_for_tool_use,
         meta: [m.params_string, m.quantization?.name, fmtBytes(m.size_bytes), m.format].filter(Boolean).join(" · "),
       }));
     }
@@ -119,6 +122,7 @@
       state.apiVersion = "v0";
       return (j.data || []).map((m) => ({
         key: m.id, name: m.id, type: m.type, loaded: m.state === "loaded", instances: m.state === "loaded" ? [m.id] : [],
+        contextLength: m.loaded_context_length || m.max_context_length || null,
         meta: [m.arch, m.quantization, m.max_context_length ? `${m.max_context_length} ctx` : ""].filter(Boolean).join(" · "),
       }));
     }
@@ -153,15 +157,15 @@
   }
 
   async function streamChat(messages, model, signal, onDelta) {
-    const body = { model, messages, stream: true, temperature: Number(state.settings.temperature ?? 0.7) };
+    const body = { model, messages, stream: true, stream_options: { include_usage: true }, temperature: Number(state.settings.temperature ?? 0.7) };
     const res = await rigFetch("/v1/chat/completions", { method: "POST", body: JSON.stringify(body), signal });
     if (!res.ok) throw new RigError(`The model returned an error: ${await readError(res)}`, "http");
     const reader = res.body.getReader();
     const dec = new TextDecoder();
-    let buf = "";
+    let buf = "", usage = null;
     for (;;) {
       const { value, done } = await reader.read();
-      if (done) break;
+      if (done) return usage;
       buf += dec.decode(value, { stream: true });
       let idx;
       while ((idx = buf.indexOf("\n")) >= 0) {
@@ -169,10 +173,11 @@
         buf = buf.slice(idx + 1);
         if (!line.startsWith("data:")) continue;
         const data = line.slice(5).trim();
-        if (data === "[DONE]") return;
+        if (data === "[DONE]") continue;
         try {
           const j = JSON.parse(data);
           if (j.error) throw new RigError(j.error.message || String(j.error), "http");
+          if (j.usage) usage = j.usage;
           const d = j.choices?.[0]?.delta || {};
           onDelta({ content: d.content || "", reasoning: d.reasoning_content || d.reasoning || "" });
         } catch (e) { if (e instanceof RigError) throw e; }
@@ -201,23 +206,23 @@
     state.settings = { ...state.settings, ...data };
   }
   async function loadConversations() {
-    const { data, error } = await sb.from("conversations").select("id,title,model,created_at,updated_at").order("updated_at", { ascending: false });
+    const { data, error } = await sb.from("conversations").select("id,title,model,mode,created_at,updated_at").order("updated_at", { ascending: false });
     dbErr(error);
     state.conversations = data || [];
   }
   async function loadMessages(id) {
-    const { data, error } = await sb.from("messages").select("id,role,content,model,created_at").eq("conversation_id", id).order("created_at");
+    const { data, error } = await sb.from("messages").select("*").eq("conversation_id", id).order("created_at");
     dbErr(error);
     return data || [];
   }
-  async function createConversation(title, model) {
-    const { data, error } = await sb.from("conversations").insert({ title, model, user_id: state.user.id }).select().single();
+  async function createConversation(title, model, mode = state.mode) {
+    const { data, error } = await sb.from("conversations").insert({ title, model, mode, user_id: state.user.id }).select().single();
     dbErr(error);
     state.conversations.unshift(data);
     return data;
   }
-  async function insertMessage(conversation_id, role, content, model) {
-    const { data, error } = await sb.from("messages").insert({ conversation_id, role, content, model, user_id: state.user.id }).select("id").single();
+  async function insertMessage(conversation_id, role, content, model, extra = {}) {
+    const { data, error } = await sb.from("messages").insert({ conversation_id, role, content, model, user_id: state.user.id, ...extra }).select("id").single();
     dbErr(error);
     return data;
   }
@@ -293,9 +298,9 @@
     const list = $("#conv-list");
     list.innerHTML = "";
     const q = state.search.toLowerCase();
-    const convs = state.conversations.filter((c) => !q || (c.title || "").toLowerCase().includes(q));
+    const convs = state.conversations.filter((c) => (c.mode || "chat") === state.mode && (!q || (c.title || "").toLowerCase().includes(q)));
     if (!convs.length) {
-      list.innerHTML = `<div class="conv-empty">${q ? "No matching chats." : "No chats yet. Start one!"}</div>`;
+      list.innerHTML = `<div class="conv-empty">${q ? "No matches." : state.mode === "agent" ? "No agent tasks yet. Start one!" : "No chats yet. Start one!"}</div>`;
       return;
     }
     let lastGroup = "";
@@ -304,7 +309,7 @@
       if (g !== lastGroup) { list.insertAdjacentHTML("beforeend", `<div class="conv-group">${g}</div>`); lastGroup = g; }
       const el = document.createElement("div");
       el.className = "conv" + (c.id === state.currentId ? " active" : "");
-      el.innerHTML = `<span class="title">${esc(c.title || "Untitled")}</span>
+      el.innerHTML = `${c.mode === "agent" ? '<span class="conv-ico" title="Agent task">⚡</span>' : ""}<span class="title">${esc(c.title || "Untitled")}</span>
         <span class="actions"><button data-act="rename" title="Rename">✎</button><button data-act="delete" title="Delete">🗑</button></span>`;
       el.addEventListener("click", (e) => {
         const act = e.target.closest("button")?.dataset.act;
@@ -355,14 +360,17 @@
   // ---------- Conversation view ----------
   function newChat() {
     state.streaming?.abort();
+    window.Agent?.stop?.();
     state.currentId = null;
     state.messages = [];
-    renderMessages();
+    if (state.mode === "agent") window.Agent?.reset(); else renderMessages();
+    setUsage(0, false);
     renderSidebar();
     $("#input").focus();
   }
   async function openConversation(id) {
     state.streaming?.abort();
+    window.Agent?.stop?.();
     state.currentId = id;
     renderSidebar();
     closeSidebar();
@@ -370,7 +378,8 @@
       state.messages = await loadMessages(id);
       const c = state.conversations.find((x) => x.id === id);
       if (c?.model && state.models.some((m) => m.key === c.model)) setModel(c.model, false);
-      renderMessages();
+      if ((c?.mode || "chat") === "agent") window.Agent.open(c, state.messages);
+      else { renderMessages(); setUsage(estimateTokens(state.messages, state.settings.system_prompt), true); }
     } catch (err) { toast(err.message, true); }
   }
 
@@ -402,7 +411,8 @@
   }
   function renderMessages() {
     const box = $("#messages");
-    box.querySelectorAll(".row").forEach((r) => r.remove());
+    box.querySelectorAll(".row, .agent-row").forEach((r) => r.remove());
+    if (state.mode === "agent") return window.Agent?.reset();
     show("#empty", state.messages.length === 0);
     for (const m of state.messages) if (m.role !== "system") box.appendChild(messageRow(m));
     box.scrollTop = box.scrollHeight;
@@ -418,14 +428,20 @@
   });
   function updateSend() {
     const btn = $("#send");
-    if (state.streaming) { btn.textContent = "■"; btn.classList.add("stop"); btn.disabled = false; btn.title = "Stop"; }
+    if (state.streaming || window.Agent?.busy) { btn.textContent = "■"; btn.classList.add("stop"); btn.disabled = false; btn.title = "Stop"; }
     else { btn.textContent = "↑"; btn.classList.remove("stop"); btn.disabled = !input.value.trim(); btn.title = "Send"; }
   }
   $("#composer").addEventListener("submit", async (e) => {
     e.preventDefault();
     if (state.streaming) { state.streaming.abort(); return; }
+    if (window.Agent?.busy) { window.Agent.stop(); return; }
     const text = input.value.trim();
     if (!text) return;
+    if (state.mode === "agent") {
+      if (!state.model) { toast("Pick a model first", true); openModelMenu(); return; }
+      input.value = ""; autosize();
+      return window.Agent.submit(text);
+    }
     if (!baseUrl()) { openSettings(); toast("Add your rig URL first", true); return; }
     if (!state.model) { toast("Pick a model first", true); openModelMenu(); return; }
     input.value = ""; autosize();
@@ -469,7 +485,7 @@
     const ctrl = new AbortController();
     state.streaming = ctrl;
     updateSend();
-    let reasoning = "", content = "", thinkOpen = false, raf = 0;
+    let reasoning = "", content = "", thinkOpen = false, raf = 0, usage = null;
     const compose = () => (reasoning ? `<think>${reasoning}${thinkOpen ? "" : "</think>"}\n\n` : "") + content;
     const paint = () => {
       raf = 0;
@@ -478,7 +494,7 @@
       if (stick) box.scrollTop = box.scrollHeight;
     };
     try {
-      await streamChat(history, model, ctrl.signal, ({ content: c, reasoning: r }) => {
+      usage = await streamChat(history, model, ctrl.signal, ({ content: c, reasoning: r }) => {
         if (r) { reasoning += r; thinkOpen = true; }
         if (c) { if (thinkOpen) thinkOpen = false; content += c; }
         if (!raf) raf = requestAnimationFrame(paint);
@@ -507,6 +523,8 @@
     decorateCode(row);
     state.streaming = null;
     updateSend();
+    if (usage && (usage.prompt_tokens || usage.total_tokens)) setUsage((usage.prompt_tokens || 0) + (usage.completion_tokens || 0) || usage.total_tokens, false);
+    else setUsage(estimateTokens([...history, { content: asst.content }]), true);
     if (asst.content.trim()) {
       insertMessage(convId, "assistant", asst.content, model).catch((err) => toast("Couldn't save reply: " + err.message, true));
       bumpConversation(convId);
@@ -528,6 +546,7 @@
     const dot = $("#model-dot");
     dot.className = "dot " + (!key ? "" : state.busyModels.has(key) ? "amber" : m?.loaded ? "green" : m?.loaded === false ? "" : "green");
     $("#empty-hint").textContent = key ? `Chatting with ${m ? m.name : key}.` : "Pick a model above and start chatting.";
+    renderCtx();
     if (persist && key && key !== state.settings.default_model) saveSettings({ default_model: key }).catch(() => {});
   }
   function setConn(kind, text) {
@@ -679,6 +698,65 @@
     } catch (err) { setMsg($("#test-result"), err.message, "error"); }
   });
 
+  // ---------- Context usage bar (next to the model name) ----------
+  state.usage = { used: 0, estimated: false };
+  function estimateTokens(messages, extra = "") {
+    let chars = String(extra || "").length;
+    for (const m of messages || []) chars += String(m.content || "").length + (m.tool_calls ? JSON.stringify(m.tool_calls).length : 0) + 12;
+    return Math.round(chars / 4);
+  }
+  function setUsage(used, estimated) {
+    state.usage = { used: Math.max(0, Math.round(used || 0)), estimated: !!estimated };
+    renderCtx();
+  }
+  function renderCtx() {
+    const meter = $("#ctx-meter");
+    const m = state.models.find((x) => x.key === state.model);
+    if (!state.model || !m) return show(meter, false);
+    const max = m.contextLength || 0;
+    const used = state.usage.used;
+    const fmt = (n) => n.toLocaleString();
+    const pct = max ? Math.min(100, (used / max) * 100) : 0;
+    const fill = $("#ctx-fill");
+    fill.style.width = pct + "%";
+    fill.className = pct >= 90 ? "red" : pct >= 75 ? "amber" : "";
+    $("#ctx-text").textContent = max
+      ? `${state.usage.estimated ? "~" : ""}${fmt(used)} tokens out of ${fmt(max)} tokens used`
+      : `${state.usage.estimated ? "~" : ""}${fmt(used)} tokens used`;
+    meter.title = `${pct.toFixed(1)}% of the ${m.loaded ? "loaded" : "maximum"} context window (${max ? fmt(max) : "unknown"} tokens) is used by this conversation` +
+      (state.usage.estimated ? ". Estimated (about 4 characters per token) until the next reply reports exact usage." : ", as reported by LM Studio for the last reply.") +
+      (pct >= 75 ? " Consider starting a new chat or loading the model with a larger context." : "");
+    meter.classList.toggle("warn", pct >= 75);
+    show(meter, true);
+  }
+
+  // ---------- Chat / Agent mode ----------
+  function setMode(mode) {
+    if (state.streaming || window.Agent?.busy) { toast("Stop the current reply first", true); return; }
+    state.mode = mode;
+    localStorage.setItem("lmw-mode", mode);
+    document.body.classList.toggle("agent-mode", mode === "agent");
+    document.querySelectorAll(".mode-tab").forEach((b) => b.classList.toggle("active", b.dataset.mode === mode));
+    $("#new-chat").innerHTML = `<span>＋</span> ${mode === "agent" ? "New task" : "New chat"}`;
+    $("#chat-search").placeholder = mode === "agent" ? "Search tasks" : "Search chats";
+    input.placeholder = mode === "agent" ? "Describe a task for the agent…" : "Message your model…";
+    state.currentId = null;
+    state.messages = [];
+    renderSidebar();
+    renderMessages();
+    if (mode === "agent") window.Agent?.activate();
+    else { $("#empty h1").textContent = "What can I help with?"; setModel(state.model, false); }
+    setUsage(0, false);
+  }
+  document.querySelectorAll(".mode-tab").forEach((b) => b.addEventListener("click", () => b.dataset.mode !== state.mode && setMode(b.dataset.mode)));
+
+  window.LMW = {
+    sb, state, $, esc, toast, show, setMsg, renderMarkdown, stripThink, decorateCode, nearBottom,
+    rigFetch, baseUrl, readError, setUsage, estimateTokens, renderCtx, RigError, refreshModels, saveSettings, createConversation, insertMessage,
+    updateConversation, bumpConversation, renderSidebar, updateSend, openSettings, openModelMenu, closeSidebar,
+    get currentModel() { return state.models.find((m) => m.key === state.model) || null; },
+  };
+
   // ---------- Boot ----------
   async function enterApp(user) {
     state.user = user;
@@ -688,10 +766,10 @@
       await loadSettings();
       await loadConversations();
     } catch (err) { setBanner(err.message, true); }
-    renderSidebar();
-    renderMessages();
+    setMode(state.mode);
     updateSend();
     refreshModels();
+    window.Agent?.init();
   }
   function enterAuth() {
     state.user = null; state.conversations = []; state.messages = []; state.currentId = null; state.models = []; state.model = "";
