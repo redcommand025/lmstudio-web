@@ -362,3 +362,14 @@ details summary { cursor: pointer; font-size: 14px; font-weight: 550; }
 .btn.ghost { background: transparent; }
 a.btn { text-decoration: none; color: inherit; display: inline-block; }
 @media (max-width: 640px) { .mcp-catalog { grid-template-columns: 1fr; max-height: none; } }
+
+/* ---------- Background runs: sidebar / mode-tab status dots ---------- */
+.run-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; display: inline-block; background: var(--muted); }
+.run-dot.sm { width: 6px; height: 6px; margin-left: 5px; vertical-align: middle; position: relative; top: -1px; }
+.run-dot.green { background: var(--green); }
+.run-dot.blue { background: #4ea1ff; }
+.run-dot.amber { background: var(--amber); }
+.run-dot.red { background: var(--red); }
+.run-dot.pulse { animation: run-pulse 1.6s ease-in-out infinite; }
+@keyframes run-pulse { 0%, 100% { box-shadow: 0 0 0 0 #3ecf8e66; opacity: 1; } 50% { box-shadow: 0 0 0 4px #3ecf8e00; opacity: .55; } }
+@media (prefers-reduced-motion: reduce) { .run-dot.pulse { animation: none; } }

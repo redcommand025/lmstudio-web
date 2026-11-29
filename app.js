@@ -116,7 +116,8 @@ function startApp() {
     apiVersion: null, // "v1" | "v0" | "openai"
     model: "",
     busyModels: new Set(),
-    streaming: null, // AbortController
+    chatRun: null, // the chat run shown in the current view (if any)
+    pane: null, // DOM container for the current view's messages
     authMode: "signin",
     search: "",
     mode: safeStorage.getItem("lmw-mode") === "agent" ? "agent" : "chat",
@@ -377,9 +378,89 @@ function startApp() {
     toast("Password updated");
   });
   $("#sign-out").addEventListener("click", async () => {
-    state.streaming?.abort();
+    stopAllRuns();
     await sb.auth.signOut();
   });
+
+  // ---------- Run manager ----------
+  // Every chat reply / agent task that is generating lives in a "run" keyed by conversation id. A run owns its
+  // own DOM pane and message list, so it keeps streaming and saving while the user looks at other chats,
+  // opens settings or flips Chat/Agent mode. Only Stop (or closing the tab) ends it.
+  //   status: running | waiting (agent needs approval) | done | error | stopped
+  const runs = new Map();
+  const isActive = (r) => !!r && (r.status === "running" || r.status === "waiting");
+  const RUN_DOT = {
+    running: ["green pulse", "Working…"],
+    waiting: ["amber", "Waiting for your approval"],
+    done: ["blue", "Finished: new result"],
+    error: ["red", "Stopped with an error"],
+  };
+  function runDot(r) {
+    if (!r) return null;
+    if (isActive(r)) return RUN_DOT[r.status];
+    if (r.unseen && (r.status === "done" || r.status === "error")) return RUN_DOT[r.status];
+    return null;
+  }
+  function setRunStatus(r, status) {
+    r.status = status;
+    // Blue "new result" only if it finished out of sight (another chat, or the browser tab hidden); errors always flag red.
+    if (status === "error") r.unseen = true;
+    if (status === "done") r.unseen = document.hidden || !isShown(r.pane);
+    if (r.id) runs.set(r.id, r);
+    updateRunIndicators();
+  }
+  function registerRun(r) { if (r.id) runs.set(r.id, r); updateRunIndicators(); }
+  function updateRunIndicators() {
+    // Patch sidebar dots in place (doesn't disturb a rename in progress).
+    document.querySelectorAll("#conv-list .conv[data-id]").forEach((el) => {
+      const d = runDot(runs.get(el.dataset.id));
+      let dot = el.querySelector(".run-dot");
+      if (!d) { dot?.remove(); return; }
+      if (!dot) { dot = document.createElement("span"); (el.querySelector(".title") || el.querySelector("input"))?.before(dot); }
+      dot.className = "run-dot " + d[0];
+      dot.title = d[1];
+      dot.setAttribute("aria-label", d[1]);
+    });
+    // Mode tabs: show activity in either mode.
+    document.querySelectorAll(".mode-tab").forEach((b) => {
+      const list = [...runs.values()].filter((r) => (r.kind === "agent" ? "agent" : "chat") === b.dataset.mode);
+      const waiting = list.some((r) => r.status === "waiting"), active = list.some(isActive), unseen = list.some((r) => runDot(r) && !isActive(r));
+      let dot = b.querySelector(".run-dot");
+      const cls = waiting ? "amber" : active ? "green pulse" : unseen ? "blue" : "";
+      if (!cls) { dot?.remove(); return; }
+      if (!dot) { dot = document.createElement("span"); b.appendChild(dot); }
+      dot.className = "run-dot sm " + cls;
+      dot.title = waiting ? "A task is waiting for your approval" : active ? "Something is running" : "New results";
+    });
+    // Browser tab title: count of running items.
+    const act = [...runs.values()].filter(isActive);
+    const waitN = act.filter((r) => r.status === "waiting").length;
+    document.title = (act.length ? `(${act.length}${waitN ? " ⚠" : ""}) ` : "") + BASE_TITLE;
+    updateSend();
+  }
+  const BASE_TITLE = document.title;
+  function stopAllRuns() { for (const r of runs.values()) if (isActive(r)) try { r.stop?.(); } catch {} runs.clear(); updateRunIndicators(); }
+  window.addEventListener("beforeunload", (e) => { if ([...runs.values()].some(isActive)) { e.preventDefault(); e.returnValue = ""; } });
+
+  // Panes: each view (and each run) renders into its own container inside #messages.
+  function newPane() { const d = document.createElement("div"); d.className = "conv-pane"; return d; }
+  function mountPane(pane) {
+    const box = $("#messages");
+    box.querySelectorAll(":scope > .conv-pane, :scope > .row, :scope > .agent-row").forEach((p) => p !== pane && p.remove());
+    if (pane.parentNode !== box) box.appendChild(pane);
+    state.pane = pane;
+    box.scrollTop = box.scrollHeight;
+    return pane;
+  }
+  const isShown = (pane) => state.pane === pane && pane.isConnected;
+  // Called before the view switches away from the current conversation.
+  function leaveCurrent() {
+    const r = state.currentId && runs.get(state.currentId);
+    if (r && !isActive(r)) runs.delete(r.id); // finished and seen: clear its dot
+    else if (r) r.unseen = false;
+    state.chatRun = null;
+  }
+  function currentRun() { return state.mode === "agent" ? window.Agent?.current : state.chatRun; }
 
   // ---------- Sidebar ----------
   function groupLabel(d) {
@@ -391,7 +472,9 @@ function startApp() {
     if (days < 30) return "Previous 30 days";
     return "Older";
   }
+  let renaming = false;
   function renderSidebar() {
+    if (renaming) return updateRunIndicators(); // don't wipe a rename in progress; re-rendered when it ends
     const list = $("#conv-list");
     list.innerHTML = "";
     const q = state.search.toLowerCase();
@@ -406,6 +489,7 @@ function startApp() {
       if (g !== lastGroup) { list.insertAdjacentHTML("beforeend", `<div class="conv-group">${g}</div>`); lastGroup = g; }
       const el = document.createElement("div");
       el.className = "conv" + (c.id === state.currentId ? " active" : "");
+      el.dataset.id = c.id;
       el.innerHTML = `${c.mode === "agent" ? '<span class="conv-ico" title="Agent task">⚡</span>' : ""}<span class="title">${esc(c.title || "Untitled")}</span>
         <span class="actions"><button data-act="rename" title="Rename">✎</button><button data-act="delete" title="Delete">🗑</button></span>`;
       el.addEventListener("click", (e) => {
@@ -416,6 +500,7 @@ function startApp() {
       });
       list.appendChild(el);
     }
+    updateRunIndicators();
   }
   function startRename(el, c) {
     const titleEl = el.querySelector(".title");
@@ -426,8 +511,10 @@ function startApp() {
     el.querySelector(".actions").style.display = "none";
     input.focus(); input.select();
     let done = false;
+    renaming = true;
     const finish = async (save) => {
       if (done) return; done = true;
+      renaming = false;
       const v = input.value.trim();
       if (save && v && v !== c.title) {
         try { await updateConversation(c.id, { title: v }); } catch (err) { toast(err.message, true); }
@@ -441,6 +528,9 @@ function startApp() {
   async function confirmDelete(c) {
     if (!confirm(`Delete "${c.title}"? This can't be undone.`)) return;
     try {
+      const r = runs.get(c.id);
+      if (isActive(r)) r.stop?.();
+      runs.delete(c.id);
       await deleteConversation(c.id);
       if (state.currentId === c.id) newChat();
       renderSidebar();
@@ -456,28 +546,49 @@ function startApp() {
 
   // ---------- Conversation view ----------
   function newChat() {
-    state.streaming?.abort();
-    window.Agent?.stop?.();
+    leaveCurrent();
     state.currentId = null;
     state.messages = [];
-    if (state.mode === "agent") window.Agent?.reset(); else renderMessages();
+    const pane = mountPane(newPane());
+    if (state.mode === "agent") window.Agent?.reset(pane); else renderMessages();
     setUsage(0, false);
     renderSidebar();
+    updateSend();
     $("#input").focus();
   }
   async function openConversation(id) {
-    state.streaming?.abort();
-    window.Agent?.stop?.();
+    if (id === state.currentId && state.pane?.isConnected) { closeSidebar(); return; }
+    leaveCurrent();
     state.currentId = id;
+    const c = state.conversations.find((x) => x.id === id);
+    const r = runs.get(id);
     renderSidebar();
     closeSidebar();
+    if (r && r.pane) {
+      // A live (or finished-but-unopened) run: show its pane exactly as it is.
+      r.unseen = false;
+      mountPane(r.pane);
+      if (r.kind === "agent") window.Agent.attach(r);
+      else {
+        state.chatRun = r; state.messages = r.messages;
+        show("#empty", false);
+        if (r.usage) setUsage(r.usage.used, r.usage.estimated); else setUsage(estimateTokens(r.messages, state.settings.system_prompt), true);
+      }
+      updateRunIndicators();
+      return;
+    }
+    const pane = mountPane(newPane());
+    state.messages = [];
+    show("#empty", false);
     try {
-      state.messages = await loadMessages(id);
-      const c = state.conversations.find((x) => x.id === id);
+      const msgs = await loadMessages(id);
+      if (state.currentId !== id || state.pane !== pane) return; // user moved on while loading
+      state.messages = msgs;
       if (c?.model && state.models.some((m) => m.key === c.model)) setModel(c.model, false);
-      if ((c?.mode || "chat") === "agent") window.Agent.open(c, state.messages);
+      if ((c?.mode || "chat") === "agent") window.Agent.open(c, state.messages, pane);
       else { renderMessages(); setUsage(estimateTokens(state.messages, state.settings.system_prompt), true); }
     } catch (err) { toast(err.message, true); }
+    updateSend();
   }
 
   function messageRow(m) {
@@ -508,10 +619,11 @@ function startApp() {
   }
   function renderMessages() {
     const box = $("#messages");
-    box.querySelectorAll(".row, .agent-row").forEach((r) => r.remove());
-    if (state.mode === "agent") return window.Agent?.reset();
+    const pane = state.pane && state.pane.isConnected ? state.pane : mountPane(newPane());
+    pane.replaceChildren();
+    if (state.mode === "agent") return window.Agent?.reset(pane);
     show("#empty", state.messages.length === 0);
-    for (const m of state.messages) if (m.role !== "system") box.appendChild(messageRow(m));
+    for (const m of state.messages) if (m.role !== "system") pane.appendChild(messageRow(m));
     box.scrollTop = box.scrollHeight;
   }
   const nearBottom = (el) => el.scrollHeight - el.scrollTop - el.clientHeight < 120;
@@ -525,13 +637,13 @@ function startApp() {
   });
   function updateSend() {
     const btn = $("#send");
-    if (state.streaming || window.Agent?.busy) { btn.textContent = "■"; btn.classList.add("stop"); btn.disabled = false; btn.title = "Stop"; }
+    if (isActive(currentRun())) { btn.textContent = "■"; btn.classList.add("stop"); btn.disabled = false; btn.title = "Stop"; }
     else { btn.textContent = "↑"; btn.classList.remove("stop"); btn.disabled = !input.value.trim(); btn.title = "Send"; }
   }
   $("#composer").addEventListener("submit", async (e) => {
     e.preventDefault();
-    if (state.streaming) { state.streaming.abort(); return; }
-    if (window.Agent?.busy) { window.Agent.stop(); return; }
+    const cur = currentRun();
+    if (isActive(cur)) { cur.stop(); return; }
     const text = input.value.trim();
     if (!text) return;
     if (state.mode === "agent") {
@@ -547,85 +659,100 @@ function startApp() {
 
   async function send(text) {
     const model = state.model;
+    const pane = state.pane && state.pane.isConnected ? state.pane : mountPane(newPane());
+    const messages = state.messages;
     let convId = state.currentId;
+    const run = { id: convId, kind: "chat", status: "running", pane, messages, model, usage: null, stop: () => run.ctrl?.abort() };
+    state.chatRun = run;
+    updateSend();
     try {
       if (!convId) {
         const title = text.replace(/\s+/g, " ").slice(0, 60) + (text.length > 60 ? "…" : "");
         const c = await createConversation(title, model);
-        convId = state.currentId = c.id;
+        convId = run.id = c.id;
+        if (state.pane === pane) { state.currentId = c.id; renderSidebar(); } // still looking at this chat
       } else {
         const c = state.conversations.find((x) => x.id === convId);
         if (c && c.model !== model) updateConversation(convId, { model }).catch(() => {});
       }
-    } catch (err) { toast(err.message, true); input.value = text; autosize(); return; }
+    } catch (err) { toast(err.message, true); if (state.chatRun === run) state.chatRun = null; updateSend(); if (state.pane === pane) { input.value = text; autosize(); } return; }
+    run.ctrl = new AbortController();
+    setRunStatus(run, "running");
 
     const userMsg = { role: "user", content: text };
-    state.messages.push(userMsg);
-    renderMessages();
+    messages.push(userMsg);
+    if (isShown(pane)) show("#empty", false);
+    pane.appendChild(messageRow(userMsg));
     insertMessage(convId, "user", text, model).catch((err) => toast("Couldn't save message: " + err.message, true));
     bumpConversation(convId);
 
     const history = [];
     if (state.settings.system_prompt?.trim()) history.push({ role: "system", content: state.settings.system_prompt.trim() });
-    for (const m of state.messages) history.push({ role: m.role, content: m.role === "assistant" ? stripThink(m.content) : m.content });
+    for (const m of messages) history.push({ role: m.role, content: m.role === "assistant" ? stripThink(m.content) : m.content });
 
     const asst = { role: "assistant", content: "", model };
-    state.messages.push(asst);
-    show("#empty", false);
+    messages.push(asst);
     const row = messageRow(asst);
     const mdEl = row.querySelector(".md");
     mdEl.classList.add("cursor");
     const box = $("#messages");
-    box.appendChild(row);
-    box.scrollTop = box.scrollHeight;
+    pane.appendChild(row);
+    if (isShown(pane)) box.scrollTop = box.scrollHeight;
 
-    const ctrl = new AbortController();
-    state.streaming = ctrl;
-    updateSend();
-    let reasoning = "", content = "", thinkOpen = false, raf = 0, usage = null;
+    const ctrl = run.ctrl;
+    let reasoning = "", content = "", thinkOpen = false, timer = 0, usage = null, failed = false;
     const compose = () => (reasoning ? `<think>${reasoning}${thinkOpen ? "" : "</think>"}\n\n` : "") + content;
     const paint = () => {
-      raf = 0;
-      const stick = nearBottom(box);
-      mdEl.innerHTML = renderMarkdown(compose());
+      timer = 0;
+      asst.content = compose();
+      const stick = isShown(pane) && nearBottom(box);
+      mdEl.innerHTML = renderMarkdown(asst.content);
       if (stick) box.scrollTop = box.scrollHeight;
     };
     try {
       usage = await streamChat(history, model, ctrl.signal, ({ content: c, reasoning: r }) => {
         if (r) { reasoning += r; thinkOpen = true; }
         if (c) { if (thinkOpen) thinkOpen = false; content += c; }
-        if (!raf) raf = requestAnimationFrame(paint);
+        // Timer-based throttle keeps painting even when this chat (or the browser tab) is in the background.
+        if (!timer) timer = setTimeout(paint, 50);
       });
     } catch (err) {
       if (err.name !== "AbortError") {
         thinkOpen = false;
         const msg = err.message || String(err);
         if (!content && !reasoning) {
+          clearTimeout(timer);
           mdEl.classList.remove("cursor");
           mdEl.innerHTML = `<div class="err-text">${esc(msg)}</div>`;
-          state.messages.pop();
-          state.streaming = null; updateSend();
+          messages.pop();
+          setRunStatus(run, "error");
           if (err.kind === "network") setBanner(msg, true);
           return;
         }
+        failed = true;
         toast(msg, true);
       }
     } finally {
-      if (raf) cancelAnimationFrame(raf);
+      clearTimeout(timer);
     }
     thinkOpen = false;
     asst.content = compose();
     mdEl.classList.remove("cursor");
     mdEl.innerHTML = renderMarkdown(asst.content);
     decorateCode(row);
-    state.streaming = null;
-    updateSend();
-    if (usage && (usage.prompt_tokens || usage.total_tokens)) setUsage((usage.prompt_tokens || 0) + (usage.completion_tokens || 0) || usage.total_tokens, false);
-    else setUsage(estimateTokens([...history, { content: asst.content }]), true);
+    run.usage = usage && (usage.prompt_tokens || usage.total_tokens)
+      ? { used: (usage.prompt_tokens || 0) + (usage.completion_tokens || 0) || usage.total_tokens, estimated: false }
+      : { used: estimateTokens([...history, { content: asst.content }]), estimated: true };
+    if (isShown(pane)) setUsage(run.usage.used, run.usage.estimated);
     if (asst.content.trim()) {
-      insertMessage(convId, "assistant", asst.content, model).catch((err) => toast("Couldn't save reply: " + err.message, true));
+      try { await insertMessage(convId, "assistant", asst.content, model); }
+      catch (err) { toast("Couldn't save reply: " + err.message, true); }
       bumpConversation(convId);
     }
+    if (!asst.content.trim()) { const i = messages.indexOf(asst); if (i >= 0) messages.splice(i, 1); row.remove(); }
+    setRunStatus(run, ctrl.signal.aborted ? "stopped" : failed ? "error" : "done");
+    // A stopped run that nobody is looking at has nothing new to show.
+    if (run.status === "stopped" && !isShown(pane)) { runs.delete(run.id); updateRunIndicators(); }
     // Loading state may have changed (JIT).
     refreshModels(true);
   }
@@ -765,6 +892,7 @@ function startApp() {
   }
   $("#open-settings").addEventListener("click", openSettings);
   $("#settings-cancel").addEventListener("click", () => show("#settings", false));
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("#settings").classList.contains("hidden")) show("#settings", false); });
   $("#settings").addEventListener("click", (e) => { if (e.target.id === "settings") show("#settings", false); });
   $("#set-temp").addEventListener("input", (e) => ($("#temp-val").textContent = Number(e.target.value).toFixed(2)));
   $("#test-conn").addEventListener("click", async () => {
@@ -829,7 +957,7 @@ function startApp() {
 
   // ---------- Chat / Agent mode ----------
   function setMode(mode) {
-    if (state.streaming || window.Agent?.busy) { toast("Stop the current reply first", true); return; }
+    leaveCurrent();
     state.mode = mode;
     safeStorage.setItem("lmw-mode", mode);
     document.body.classList.toggle("agent-mode", mode === "agent");
@@ -839,6 +967,7 @@ function startApp() {
     input.placeholder = mode === "agent" ? "Describe a task for the agent…" : "Message your model…";
     state.currentId = null;
     state.messages = [];
+    mountPane(newPane());
     renderSidebar();
     renderMessages();
     if (mode === "agent") window.Agent?.activate();
@@ -851,6 +980,7 @@ function startApp() {
     sb, state, $, esc, toast, show, setMsg, renderMarkdown, stripThink, decorateCode, nearBottom,
     rigFetch, baseUrl, readError, setUsage, estimateTokens, renderCtx, RigError, refreshModels, saveSettings, createConversation, insertMessage,
     updateConversation, bumpConversation, renderSidebar, updateSend, openSettings, openModelMenu, closeSidebar,
+    runs, isActive, setRunStatus, registerRun, updateRunIndicators, mountPane, newPane, isShown,
     get currentModel() { return state.models.find((m) => m.key === state.model) || null; },
   };
 
@@ -869,6 +999,7 @@ function startApp() {
     window.Agent?.init();
   }
   let enterAuth = function () {
+    stopAllRuns();
     state.user = null; state.conversations = []; state.messages = []; state.currentId = null; state.models = []; state.model = "";
     show("#boot", false); show("#app-view", false); show("#auth-view", true);
   }

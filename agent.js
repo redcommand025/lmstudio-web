@@ -18,17 +18,30 @@ window.__startAgent = () => {
     toolOutputLimit: 12000,
   };
   const A = {
-    busy: false,
     tools: [],          // from helper
     info: null,         // helper /api/info
     helperOk: false,
     planAct: "act",
-    history: [],        // DB-shaped messages for the current task
-    abort: null,        // AbortController for the current model stream / tool
-    pendingApproval: null,
-    stopRequested: false,
-    lastUsage: null,
+    cur: null,          // the task context shown in the view (see newCtx)
   };
+  // One context per agent task. A running task keeps its context (and DOM pane) alive in L.runs while the user
+  // looks at other chats, so the loop, tool cards and approval buttons keep working in the background.
+  function newCtx(id = null, history = [], pane = null) {
+    const ctx = {
+      id, kind: "agent", status: null, unseen: false,
+      history,            // DB-shaped messages for this task
+      pane: pane || L.newPane(),
+      busy: false,
+      abort: null,        // AbortController for the current model stream / tool
+      pendingApproval: null,
+      stopRequested: false,
+      lastUsage: null,
+      model: state.model,
+    };
+    ctx.stop = () => stop(ctx);
+    return ctx;
+  }
+  A.cur = newCtx();
   const prefs = () => {
     const p = state.settings.agent_prefs || {};
     return { ...DEFAULT_PREFS, ...p, autoApprove: { ...DEFAULT_PREFS.autoApprove, ...(p.autoApprove || {}) } };
@@ -175,11 +188,11 @@ window.__startAgent = () => {
   }
 
   // Build the OpenAI messages array from stored history.
-  function buildMessages(protocol) {
+  function buildMessages(ctx, protocol) {
     const out = [{ role: "system", content: systemPrompt(protocol) }];
     const limit = prefs().toolOutputLimit || 12000;
     const clip = (s) => (s && s.length > limit ? s.slice(0, limit / 2) + `\n…[${s.length - limit} chars truncated]…\n` + s.slice(-limit / 2) : s || "");
-    const h = A.history;
+    const h = ctx.history;
     for (let i = 0; i < h.length; i++) {
       const m = h[i];
       if (m.role === "user") out.push({ role: "user", content: m.content });
@@ -226,12 +239,12 @@ window.__startAgent = () => {
   }
 
   // ---------- Model call (streaming) ----------
-  async function callModel(onUpdate) {
+  async function callModel(ctx, onUpdate) {
     const p = prefs();
     const protocol = p.protocol === "xml" ? "xml" : "native";
     const body = {
-      model: state.model,
-      messages: buildMessages(protocol),
+      model: ctx.model,
+      messages: buildMessages(ctx, protocol),
       stream: true,
       stream_options: { include_usage: true },
       temperature: Number(state.settings.temperature ?? 0.7),
@@ -239,7 +252,8 @@ window.__startAgent = () => {
     const tools = openAiTools();
     if (protocol === "native" && tools.length) { body.tools = tools; body.tool_choice = "auto"; }
     const ctrl = new AbortController();
-    A.abort = ctrl;
+    ctx.abort = ctrl;
+    if (ctx.stopRequested) ctrl.abort();
     const res = await L.rigFetch("/v1/chat/completions", { method: "POST", body: JSON.stringify(body), signal: ctrl.signal });
     if (!res.ok) throw new Error(`The model returned an error: ${await L.readError(res)}`);
     const reader = res.body.getReader();
@@ -275,20 +289,20 @@ window.__startAgent = () => {
         onUpdate({ content, reasoning, calls });
       }
     }
-    A.abort = null;
+    ctx.abort = null;
     let toolCalls = calls.filter(Boolean);
     if (!toolCalls.length && p.protocol !== "native" && /<tool_call>/.test(content)) toolCalls = parseXmlCalls(content);
     if (!usage) usage = { prompt_tokens: Math.round(promptChars / 4), completion_tokens: Math.round((content.length + reasoning.length) / 4), estimated: true };
-    A.lastUsage = usage;
-    renderUsage();
+    ctx.lastUsage = usage;
+    renderUsage(ctx);
     const full = (reasoning ? `<think>${reasoning}</think>\n\n` : "") + content;
     return { content: full, toolCalls };
   }
 
-  function renderUsage() {
-    const u = A.lastUsage;
-    if (state.mode !== "agent") return;
-    if (!u) return L.setUsage(A.history.length ? L.estimateTokens(A.history, systemPrompt(prefs().protocol)) : 0, A.history.length > 0);
+  function renderUsage(ctx = A.cur) {
+    if (state.mode !== "agent" || ctx !== A.cur) return;
+    const u = ctx.lastUsage;
+    if (!u) return L.setUsage(ctx.history.length ? L.estimateTokens(ctx.history, systemPrompt(prefs().protocol)) : 0, ctx.history.length > 0);
     L.setUsage((u.prompt_tokens || 0) + (u.completion_tokens || 0), !!u.estimated);
   }
 
@@ -299,11 +313,11 @@ window.__startAgent = () => {
     try { return await helperJson("/api/tools/preview", { method: "POST", body: JSON.stringify({ name, arguments: args }) }); }
     catch (e) { return { ok: false, error: e.message, danger: [] }; }
   }
-  async function executeTool(name, args, onOutput) {
+  async function executeTool(ctx, name, args, onOutput) {
     const id = crypto.randomUUID();
     const ctrl = new AbortController();
-    A.abort = ctrl;
-    A.runningToolId = id;
+    ctx.abort = ctrl;
+    if (ctx.stopRequested) ctrl.abort();
     try {
       const res = await helperFetch("/api/tools/call", { method: "POST", body: JSON.stringify({ name, arguments: args, id }), signal: ctrl.signal });
       if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || `Helper error ${res.status}`);
@@ -330,16 +344,15 @@ window.__startAgent = () => {
         return { ok: false, content: "Stopped by the user.", stopped: true };
       }
       return { ok: false, content: `Error: ${e.message}` };
-    } finally { A.abort = null; A.runningToolId = null; }
+    } finally { ctx.abort = null; }
   }
 
   // ---------- Rendering ----------
-  const box = () => $("#messages");
-  function clearView() { box().querySelectorAll(".row, .agent-row").forEach((r) => r.remove()); }
+  function clearView() { A.cur.pane.replaceChildren(); }
   function setEmpty() {
     const empty = $("#empty");
-    show(empty, A.history.length === 0);
     if (state.mode !== "agent") return;
+    show(empty, A.cur.history.length === 0 && !A.cur.pane.childElementCount);
     empty.querySelector("h1").textContent = "What should the agent do?";
     const hint = $("#empty-hint");
     if (!helperBase()) hint.innerHTML = `Agent mode needs the rig helper running on your computer. <button class="link inline-link" id="empty-connect">Set it up →</button>`;
@@ -347,7 +360,8 @@ window.__startAgent = () => {
     else hint.textContent = `${activeTools().length} tools ready · workspace ${A.info?.workspaceRoots?.[0] || ""} · ${A.planAct === "plan" ? "Plan mode (read-only)" : "Act mode"}`;
     $("#empty-connect")?.addEventListener("click", () => openAgentSettings("connection"));
   }
-  function scrollDown(force) { const b = box(); if (force || L.nearBottom(b)) b.scrollTop = b.scrollHeight; }
+  // Only scroll when this task is the one on screen.
+  function scrollDown(ctx, force) { if (!L.isShown(ctx.pane)) return; const b = $("#messages"); if (force || L.nearBottom(b)) b.scrollTop = b.scrollHeight; }
 
   function userRow(text) {
     const row = document.createElement("div");
@@ -467,13 +481,13 @@ window.__startAgent = () => {
     el.querySelector(".tc-out-wrap").before(box);
   }
 
-  function renderHistory() {
-    clearView();
+  function renderHistory(ctx) {
+    ctx.pane.replaceChildren();
     setEmpty();
-    const b = box();
+    const b = ctx.pane;
     let curRow = null;
     const cards = {};
-    for (const m of A.history) {
+    for (const m of ctx.history) {
       if (m.role === "user") { b.appendChild(userRow(m.content)); curRow = null; }
       else if (m.role === "assistant") {
         curRow = assistantRow();
@@ -493,10 +507,10 @@ window.__startAgent = () => {
         setCardOutput(el, m.content || "", m.meta?.display, st === "error");
       }
     }
-    b.scrollTop = b.scrollHeight;
+    scrollDown(ctx, true);
   }
 
-  function noticeRow(html, actions = []) {
+  function noticeRow(ctx, html, actions = []) {
     const row = document.createElement("div");
     row.className = "agent-row notice-row";
     row.innerHTML = `<div class="notice">${html}<div class="notice-btns"></div></div>`;
@@ -507,22 +521,22 @@ window.__startAgent = () => {
       btn.addEventListener("click", () => { row.remove(); fn(); });
       row.querySelector(".notice-btns").appendChild(btn);
     }
-    box().appendChild(row);
-    scrollDown(true);
+    ctx.pane.appendChild(row);
+    scrollDown(ctx, true);
     return row;
   }
 
   // ---------- Persistence ----------
-  async function persist(msg) {
-    if (!state.currentId) return;
+  async function persist(ctx, msg) {
+    if (!ctx.id) return;
     try {
-      await L.insertMessage(state.currentId, msg.role, msg.content || "", state.model, {
+      await L.insertMessage(ctx.id, msg.role, msg.content || "", ctx.model, {
         tool_calls: msg.tool_calls?.length ? msg.tool_calls : null,
         tool_call_id: msg.tool_call_id || null,
         name: msg.name || null,
         meta: msg.meta || null,
       });
-      L.bumpConversation(state.currentId);
+      L.bumpConversation(ctx.id);
     } catch (e) { toast("Couldn't save to history: " + e.message, true); }
   }
   function slimDisplay(d) {
@@ -535,17 +549,23 @@ window.__startAgent = () => {
   }
 
   // ---------- Approval ----------
-  function askApproval(el, name) {
+  function askApproval(ctx, el, name) {
     return new Promise((resolve) => {
       const ap = el.querySelector(".tc-approve");
       show(ap, true);
       setCardStatus(el, "waiting", "needs approval");
       el.classList.add("attention");
-      scrollDown(true);
+      scrollDown(ctx, true);
+      L.setRunStatus(ctx, "waiting");
+      if (!L.isShown(ctx.pane)) {
+        const title = state.conversations.find((c) => c.id === ctx.id)?.title || "An agent task";
+        toast(`⏸ “${title}” is waiting for your approval`);
+      }
       const done = (ok) => {
         show(ap, false);
         el.classList.remove("attention");
-        A.pendingApproval = null;
+        ctx.pendingApproval = null;
+        if (ctx.busy) L.setRunStatus(ctx, "running");
         if (ok && el.querySelector(".tc-always").checked) {
           const p = prefs();
           if (!p.autoApprove.tools.includes(name)) p.autoApprove.tools.push(name);
@@ -555,81 +575,89 @@ window.__startAgent = () => {
       };
       el.querySelector(".tc-ok").onclick = () => done(true);
       el.querySelector(".tc-reject").onclick = () => done(false);
-      A.pendingApproval = () => done(false);
-      L.updateSend();
+      ctx.pendingApproval = () => done(false);
     });
   }
 
   // ---------- Agent loop ----------
-  function setBusy(b) { A.busy = b; L.updateSend(); }
+  function setBusy(ctx, b) { ctx.busy = b; L.updateSend(); }
 
   async function submit(text) {
+    const ctx = A.cur;
     if (!A.helperOk) {
       const ok = await connectHelper(true);
       if (!ok) { openAgentSettings("connection"); toast(helperBase() ? "Can't reach the rig helper" : "Connect the rig helper first", true); L.$("#input").value = text; return; }
     }
-    if (!state.currentId) {
+    ctx.model = state.model;
+    if (!ctx.id) {
       try {
         const title = text.replace(/\s+/g, " ").slice(0, 60) + (text.length > 60 ? "…" : "");
-        const c = await L.createConversation(title, state.model, "agent");
-        state.currentId = c.id;
+        const c = await L.createConversation(title, ctx.model, "agent");
+        ctx.id = c.id;
+        if (A.cur === ctx) state.currentId = c.id; // still looking at it
         L.renderSidebar();
       } catch (e) { toast(e.message, true); return; }
     }
     const msg = { role: "user", content: text };
-    A.history.push(msg);
-    show("#empty", false);
-    box().appendChild(userRow(text));
-    scrollDown(true);
-    await persist(msg);
-    await runLoop();
+    ctx.history.push(msg);
+    if (L.isShown(ctx.pane)) show("#empty", false);
+    ctx.pane.appendChild(userRow(text));
+    scrollDown(ctx, true);
+    await persist(ctx, msg);
+    await runLoop(ctx);
   }
 
-  async function runLoop() {
-    setBusy(true);
-    A.stopRequested = false;
+  async function runLoop(ctx) {
+    if (ctx.busy) return;
+    setBusy(ctx, true);
+    ctx.stopRequested = false;
+    ctx.model = ctx.model || state.model;
+    L.setRunStatus(ctx, "running");
+    let errored = false;
     const maxSteps = Math.max(1, Number(prefs().maxSteps) || 25);
     let step = 0;
     try {
-      while (!A.stopRequested) {
+      while (!ctx.stopRequested) {
         if (step >= maxSteps) {
-          noticeRow(`Reached the limit of <b>${maxSteps}</b> steps for this run.`, [["Continue", () => runLoop(), true]]);
+          noticeRow(ctx, `Reached the limit of <b>${maxSteps}</b> steps for this run.`, [["Continue", () => runLoop(ctx), true]]);
           break;
         }
         step++;
         // 1) Ask the model.
         const row = assistantRow();
-        box().appendChild(row);
+        ctx.pane.appendChild(row);
         setAssistantText(row, "", true);
-        scrollDown(true);
-        let raf = 0, latest = null;
+        scrollDown(ctx, true);
+        let timer = 0, latest = null;
         let resp;
         try {
-          resp = await callModel((u) => {
+          resp = await callModel(ctx, (u) => {
             latest = u;
-            if (!raf) raf = requestAnimationFrame(() => {
-              raf = 0;
+            // Timer-based throttle: keeps painting while this task is in the background.
+            if (!timer) timer = setTimeout(() => {
+              timer = 0;
               const t = (latest.reasoning ? `<think>${latest.reasoning}${latest.content ? "</think>" : ""}\n\n` : "") + latest.content;
               setAssistantText(row, t, true);
               const pending = latest.calls.filter(Boolean).map((c) => c.function.name).filter(Boolean);
               row.querySelector(".calls").innerHTML = pending.length ? `<div class="muted small">Preparing ${esc(pending.join(", "))}…</div>` : "";
-              scrollDown();
-            });
+              scrollDown(ctx);
+            }, 50);
           });
         } catch (e) {
-          if (raf) cancelAnimationFrame(raf);
+          clearTimeout(timer);
           if (e.name === "AbortError") { setAssistantText(row, latest?.content || "", false); row.querySelector(".calls").innerHTML = ""; if (!latest?.content) row.remove(); break; }
           setAssistantText(row, "", false);
           row.querySelector(".md").innerHTML = `<div class="err-text">${esc(e.message)}</div>`;
           if (/tool/i.test(e.message) && prefs().protocol !== "xml") row.querySelector(".md").insertAdjacentHTML("beforeend", `<div class="muted small">Tip: this model may not support native tool calling. Switch "Tool-calling format" to Text tags in Agent settings → Instructions.</div>`);
+          errored = true;
           break;
         }
-        if (raf) cancelAnimationFrame(raf);
+        clearTimeout(timer);
         setAssistantText(row, resp.content, false);
         row.querySelector(".calls").innerHTML = "";
         const amsg = { role: "assistant", content: resp.content, tool_calls: resp.toolCalls.length ? resp.toolCalls : null };
-        A.history.push(amsg);
-        await persist(amsg);
+        ctx.history.push(amsg);
+        await persist(ctx, amsg);
         if (!resp.toolCalls.length) {
           if (!resp.content.trim()) setAssistantText(row, "_(The model returned an empty reply.)_", false);
           break; // Task finished or the model is asking the user something.
@@ -642,15 +670,15 @@ window.__startAgent = () => {
           const args = safeParse(call.function.arguments);
           const el = toolCard(call, args);
           row.querySelector(".calls").appendChild(el);
-          scrollDown(true);
+          scrollDown(ctx, true);
           const finish = async (status, content, display, extraMeta = {}) => {
             setCardStatus(el, status, status === "done" ? "done" : status);
             setCardOutput(el, content, display, status === "error");
             const tmsg = { role: "tool", tool_call_id: call.id, name, content, meta: { status, args, display: slimDisplay(display), ...extraMeta } };
-            A.history.push(tmsg);
-            await persist(tmsg);
+            ctx.history.push(tmsg);
+            await persist(ctx, tmsg);
           };
-          if (halt || A.stopRequested) { await finish("skipped", "Skipped: an earlier action was rejected or the run was stopped."); continue; }
+          if (halt || ctx.stopRequested) { await finish("skipped", "Skipped: an earlier action was rejected or the run was stopped."); continue; }
           const t = toolDef(name);
           if (name === "__invalid__" || args === undefined) { await finish("error", `Error: the tool call could not be parsed as JSON. Send arguments as a valid JSON object.\nReceived: ${call.function.arguments}`); continue; }
           if (!t) { await finish("error", `Error: unknown tool "${name}". Available tools: ${toolsForMode().map((x) => x.name).join(", ")}`); continue; }
@@ -667,41 +695,45 @@ window.__startAgent = () => {
             show(w, true);
           }
           if (!isAutoApproved(t, pv.danger)) {
-            const ok = await askApproval(el, name);
+            const ok = await askApproval(ctx, el, name);
             if (!ok) {
-              await finish("rejected", "The user rejected this action. Do not retry it; ask the user how they would like to proceed.");
+              await finish(ctx.stopRequested ? "skipped" : "rejected", ctx.stopRequested ? "Skipped: the run was stopped." : "The user rejected this action. Do not retry it; ask the user how they would like to proceed.");
               halt = true;
               continue;
             }
           }
-          if (A.stopRequested) { await finish("skipped", "Skipped: the run was stopped."); continue; }
+          if (ctx.stopRequested) { await finish("skipped", "Skipped: the run was stopped."); continue; }
           setCardStatus(el, "running", "running…");
           let live = "";
           const outWrap = el.querySelector(".tc-out-wrap"), out = el.querySelector(".tc-out");
-          const r = await executeTool(name, args, (chunk) => {
+          const r = await executeTool(ctx, name, args, (chunk) => {
             live += chunk;
             show(outWrap, true);
             out.textContent = live.length > 20000 ? "…" + live.slice(-20000) : live;
             out.scrollTop = out.scrollHeight;
-            scrollDown();
+            scrollDown(ctx);
           });
           await finish(r.stopped ? "stopped" : r.ok ? "done" : "error", r.content || "", r.display, { ms: r.ms });
         }
-        if (halt) { noticeRow("Action rejected. Tell the agent what to do instead, or start a new task."); break; }
+        if (halt && !ctx.stopRequested) { noticeRow(ctx, "Action rejected. Tell the agent what to do instead, or start a new task."); break; }
       }
     } finally {
-      A.abort = null;
-      setBusy(false);
-      if (A.stopRequested) noticeRow("Stopped.", [["Resume", () => runLoop(), true]]);
-      A.stopRequested = false;
+      ctx.abort = null;
+      const stopped = ctx.stopRequested;
+      setBusy(ctx, false);
+      if (stopped) noticeRow(ctx, "Stopped.", [["Resume", () => runLoop(ctx), true]]);
+      ctx.stopRequested = false;
+      L.setRunStatus(ctx, stopped ? "stopped" : errored ? "error" : "done");
+      // Stopped while nobody was looking: nothing new to flag.
+      if (stopped && !L.isShown(ctx.pane) && ctx.id) { L.runs.delete(ctx.id); L.updateRunIndicators(); }
     }
   }
 
-  function stop() {
-    if (!A.busy) return;
-    A.stopRequested = true;
-    A.pendingApproval?.();
-    A.abort?.abort();
+  function stop(ctx = A.cur) {
+    if (!ctx?.busy) return;
+    ctx.stopRequested = true;
+    ctx.pendingApproval?.();
+    ctx.abort?.abort();
   }
 
   // ---------- Plan / Act ----------
@@ -710,7 +742,7 @@ window.__startAgent = () => {
     A.planAct = m;
     document.querySelectorAll(".pa-btn").forEach((b) => b.classList.toggle("active", b.dataset.pa === m));
     document.body.classList.toggle("plan-mode", m === "plan");
-    if (!A.history.length) setEmpty();
+    if (!A.cur.history.length) setEmpty();
   }
 
   // ---------- Settings persistence ----------
@@ -1150,13 +1182,18 @@ window.__startAgent = () => {
 
   // ---------- Public API ----------
   window.Agent = {
-    get busy() { return A.busy; },
-    init() { connectHelper(true).then(() => { if (state.mode === "agent" && !A.history.length) setEmpty(); }); },
+    get busy() { return A.cur.busy; },
+    get current() { return A.cur; },
+    init() { connectHelper(true).then(() => { if (state.mode === "agent" && !A.cur.history.length) setEmpty(); }); },
     activate() { renderHelperStatus(); renderUsage(); if (helperBase() && !A.helperOk) connectHelper(true).then(setEmpty); },
-    reset() { A.history = []; A.lastUsage = null; renderUsage(); clearView(); setEmpty(); },
-    open(conv, messages) { A.history = messages.map((m) => ({ ...m })); A.lastUsage = null; renderUsage(); renderHistory(); },
+    // Show a fresh, empty task in the given pane (a running task elsewhere is left alone).
+    reset(pane) { A.cur = newCtx(null, [], pane || L.mountPane(L.newPane())); renderUsage(); setEmpty(); },
+    // Show a saved task that isn't running.
+    open(conv, messages, pane) { A.cur = newCtx(conv.id, messages.map((m) => ({ ...m })), pane || L.mountPane(L.newPane())); renderUsage(); renderHistory(A.cur); },
+    // Show a task that is running (or finished in the background); its pane is already mounted.
+    attach(ctx) { A.cur = ctx; renderUsage(); setEmpty(); L.updateSend(); },
     submit,
-    stop,
+    stop: () => stop(A.cur),
     openSettings: openAgentSettings,
     _state: A,
   };
