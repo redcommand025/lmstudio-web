@@ -4,7 +4,9 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
 import { ToolListChangedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
+import { UnauthorizedError } from "@modelcontextprotocol/sdk/client/auth.js";
 import { expandHome } from "./config.js";
+import { FileOAuthProvider } from "./oauth.js";
 
 const clean = (s) => String(s).replace(/[^a-zA-Z0-9_-]/g, "_");
 export function mcpToolName(server, tool) {
@@ -14,9 +16,23 @@ export function mcpToolName(server, tool) {
 }
 
 export class McpManager {
-  constructor(log = console) {
-    this.servers = new Map(); // name -> { config, client, transport, status, error, tools, stderr }
+  constructor(log = console, opts = {}) {
+    this.servers = new Map(); // name -> { config, client, transport, status, error, tools, stderr, authUrl }
     this.log = log;
+    this.oauthDir = opts.oauthDir;
+    this.defaultRedirect = opts.defaultRedirect || (() => "http://localhost:8765/oauth/callback");
+  }
+
+  wantsOAuth(config) {
+    return !!config.url && (config.auth === "oauth" || config.oauth === true);
+  }
+  provider(name, config) {
+    return new FileOAuthProvider({
+      dir: this.oauthDir,
+      server: name,
+      redirectUrl: config.oauthRedirectUrl || this.defaultRedirect(),
+      onAuthUrl: (u) => { const s = this.servers.get(name); if (s) s.authUrl = u; },
+    });
   }
 
   status() {
@@ -27,6 +43,8 @@ export class McpManager {
       error: s.error || null,
       stderr: (s.stderr || "").slice(-2000),
       tools: (s.tools || []).map((t) => ({ name: t.name, description: t.description || "", readOnly: !!t.annotations?.readOnlyHint })),
+      authUrl: s.status === "needs_auth" ? s.authUrl || null : null,
+      oauth: this.wantsOAuth(s.config),
     }));
   }
 
@@ -49,6 +67,35 @@ export class McpManager {
     this.servers.set(name, s);
     if (config.disabled) { s.status = "disabled"; return; }
     try {
+      const { client, transport } = await this._connect(name, config, s);
+      s.client = client;
+      s.transport = transport;
+      transport.onclose = () => { if (s.client === client) { s.status = "disconnected"; s.tools = []; } };
+      await this.refreshTools(name);
+      try {
+        client.setNotificationHandler(ToolListChangedNotificationSchema, () => this.refreshTools(name).catch(() => {}));
+      } catch {}
+      s.status = "connected";
+      this.log.info?.(`[mcp] ${name}: connected, ${s.tools.length} tools`);
+    } catch (e) {
+      if (e instanceof UnauthorizedError || e?.name === "UnauthorizedError" || /unauthorized|401/i.test(e?.message || "")) {
+        if (this.wantsOAuth(config)) {
+          s.status = "needs_auth";
+          s.error = s.authUrl ? "Sign-in required: click Sign in to authorize this server." : `Sign-in required, but no sign-in link was produced: ${e.message}`;
+        } else {
+          s.status = "error";
+          s.error = `Unauthorized (401). Check the token/API key. If this server uses OAuth sign-in instead, re-add it with "Sign in with OAuth". (${e.message})`;
+        }
+      } else {
+        s.status = "error";
+        s.error = e.message || String(e);
+      }
+      this.log.warn?.(`[mcp] ${name}: ${s.status}: ${s.error}`);
+    }
+  }
+
+  // Connect to a server without registering it (used by start() and by "Test").
+  async _connect(name, config, s = { stderr: "" }) {
       const client = new Client({ name: "lmstudio-web-agent", version: "1.0.0" }, { capabilities: {} });
       let transport;
       if (config.command) {
@@ -60,12 +107,21 @@ export class McpManager {
           stderr: "pipe",
         });
         transport.stderr?.on("data", (d) => { s.stderr = (s.stderr + d.toString()).slice(-8000); });
+        s.transport = transport;
         await client.connect(transport, { timeout: (config.startupTimeoutSeconds || 120) * 1000 });
       } else if (config.url) {
         const url = new URL(config.url);
         const requestInit = { headers: config.headers || {} };
         const type = (config.type || config.transport || "").toLowerCase();
-        if (type === "sse") {
+        if (this.wantsOAuth(config)) {
+          const authProvider = this.provider(name, config);
+          s.provider = authProvider;
+          transport = type === "sse"
+            ? new SSEClientTransport(url, { requestInit, authProvider })
+            : new StreamableHTTPClientTransport(url, { requestInit, authProvider });
+          s.transport = transport;
+          await client.connect(transport);
+        } else if (type === "sse") {
           transport = new SSEClientTransport(url, { requestInit, eventSourceInit: { fetch: (u, init) => fetch(u, { ...init, headers: { ...(init?.headers || {}), ...(config.headers || {}) } }) } });
           await client.connect(transport);
         } else {
@@ -80,21 +136,54 @@ export class McpManager {
           }
         }
       } else throw new Error('Server config needs either "command" (stdio) or "url" (remote).');
+      return { client, transport };
+  }
 
-      s.client = client;
-      s.transport = transport;
-      transport.onclose = () => { if (s.client === client) { s.status = "disconnected"; s.tools = []; } };
-      await this.refreshTools(name);
+  // Try a config without saving it: connect, list tools, disconnect.
+  async test(name, config, timeoutMs = 120000) {
+    const s = { stderr: "" };
+    let client;
+    if (this.wantsOAuth(config)) {
+      // Don't start a real sign-in from a test; just check the server is there and asks for OAuth.
       try {
-        client.setNotificationHandler(ToolListChangedNotificationSchema, () => this.refreshTools(name).catch(() => {}));
-      } catch {}
-      s.status = "connected";
-      this.log.info?.(`[mcp] ${name}: connected, ${s.tools.length} tools`);
-    } catch (e) {
-      s.status = "error";
-      s.error = e.message || String(e);
-      this.log.warn?.(`[mcp] ${name}: ${s.error}`);
+        const r = await fetch(config.url, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "lmstudio-web-agent", version: "1" } } }), signal: AbortSignal.timeout(15000) });
+        if (r.status === 401) return { ok: true, needsAuth: true, tools: [], note: "Server is reachable and uses OAuth sign-in. Add it, then click Sign in." };
+        if (r.ok) return { ok: true, tools: [], note: "Server is reachable and did not ask for sign-in." };
+        return { ok: false, error: `Server answered HTTP ${r.status}` };
+      } catch (e) { return { ok: false, error: e.message }; }
     }
+    const timer = new Promise((_, rej) => setTimeout(() => rej(new Error(`Timed out after ${timeoutMs / 1000}s (first run may still be downloading the server; try again).`)), timeoutMs));
+    try {
+      const r = await Promise.race([this._connect(`__test_${name}`, config, s), timer]);
+      client = r.client;
+      const tools = [];
+      let cursor;
+      do { const lt = await client.listTools(cursor ? { cursor } : undefined); tools.push(...(lt.tools || [])); cursor = lt.nextCursor; } while (cursor);
+      return { ok: true, tools: tools.map((t) => t.name) };
+    } catch (e) {
+      const needsAuth = e instanceof UnauthorizedError || /unauthorized|401/i.test(e?.message || "");
+      return { ok: false, needsAuth, error: needsAuth && this.wantsOAuth(config) ? "This server needs you to sign in. Click Add & connect, then Sign in." : e.message || String(e), stderr: (s.stderr || "").slice(-3000) };
+    } finally {
+      try { await client?.close(); } catch {}
+      try { await s.transport?.close?.(); } catch {}
+    }
+  }
+
+  // OAuth callback: exchange the code for tokens and reconnect.
+  async finishAuth(state, code) {
+    for (const [name, s] of this.servers) {
+      if (s.provider && s.provider.pendingState === state && s.transport?.finishAuth) {
+        await s.transport.finishAuth(code);
+        await this.start(name, s.config);
+        return { name, status: this.servers.get(name)?.status, error: this.servers.get(name)?.error };
+      }
+    }
+    throw new Error("This sign-in link is unknown or expired. Start the sign-in again from the site.");
+  }
+
+  signOut(name, config) {
+    const c = config || this.servers.get(name)?.config;
+    if (c && this.oauthDir) this.provider(name, c).clear();
   }
 
   async refreshTools(name) {

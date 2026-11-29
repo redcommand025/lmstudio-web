@@ -182,13 +182,52 @@ Sidebar → **⚡ Agent settings & tools** → **Connection**: paste the helper 
 In Agent settings → **Approvals** you can auto-approve read-only tools (on by default), file edits, commands, browser actions, MCP tools, or everything. The **Tools** tab has a per-tool on/off switch and "always allow" toggle. **Commands that look dangerous** (`rm -rf`, `sudo`, `format`, `dd`, `git push --force`, piping curl into a shell, …) **always ask**, even in auto-approve-all mode. *Max steps* limits how many model turns a run can take before it pauses.
 
 ### Connecting MCP servers (external tools)
-Agent settings → **MCP servers**: use a **Quick add** preset or fill in the form, then click **Add & connect**. Or edit the raw JSON, which uses the same format as Cline and Claude Desktop. It's stored in `~/.lmstudio-agent/config.json` under `mcpServers`, and you can edit that file directly (restart the helper afterwards).
+Agent settings → **MCP servers** → **Add a tool**. Search or pick a category, click a tool, follow the numbered steps (they link straight to the page where you create the token or credentials), click **Test** to check it works, then **Add & connect**. Each connected server shows its status and tool count, an on/off switch, **Reconnect**, **Sign in / Sign out** for OAuth servers, and **Tools…** to switch off individual tools.
+
+🔒 **Where secrets go:** tokens and keys you type are sent once to your helper and saved only on the rig in `~/.lmstudio-agent/config.json` (mode 600). OAuth logins are saved in `~/.lmstudio-agent/oauth/`. The helper never sends them back: the site only ever sees `••••••••`. Nothing secret is stored in your account (Supabase) or in the browser. Restart the helper after updating it (`npx github:redcommand025/lmstudio-web`) to get this.
+
+| Category | Tools in the catalog | Setup |
+|---|---|---|
+| Developer | **GitHub** (official, hosted by GitHub), GitHub via local Docker, Git, Filesystem, Context7 docs, Sentry, Supabase | token, or sign-in (Sentry, Supabase) |
+| Google & email | **Google Workspace**: Gmail, Calendar, Drive, Docs, Sheets, Slides, Tasks, Contacts, Forms ([workspace-mcp](https://github.com/taylorwilsdon/google_workspace_mcp)) | your own Google OAuth client |
+| Chat & teams | Slack, Discord | token |
+| Productivity | Notion (sign-in, or integration token), Linear, Jira & Confluence | sign-in |
+| Search & web | Brave Search, Tavily, Firecrawl, Playwright browser, Fetch | API key / none |
+| Databases | PostgreSQL (read-only), SQLite | connection string / file |
+| Home | Home Assistant | long-lived token |
+| Utilities | Memory, Sequential thinking, Time, Everything (test) | none |
+
+Launchers: `npx` presets need [Node.js](https://nodejs.org), `uvx` presets need [uv](https://docs.astral.sh/uv/getting-started/installation/), the Docker preset needs Docker. The Connection tab shows which ones the helper found.
+
+#### GitHub
+1. Create a [fine-grained token](https://github.com/settings/personal-access-tokens/new). Repository access: all, or only the repos you choose. Permissions: Contents, Issues, Pull requests (and Actions if you want them). Pick *Read-only* or *Read and write*.
+2. MCP servers → **GitHub** → paste the token → choose *Read-only* or *Read & write*, and *Default* or *Everything* → **Test** → **Add & connect**.
+This uses GitHub's official hosted server `https://api.githubcopilot.com/mcp/`, so there's nothing to install.
+
+#### Gmail / Calendar / Drive (Google Workspace)
+1. [Create a Google Cloud project](https://console.cloud.google.com/projectcreate) (free).
+2. Enable the APIs: [Gmail](https://console.cloud.google.com/apis/library/gmail.googleapis.com), [Calendar](https://console.cloud.google.com/apis/library/calendar-json.googleapis.com), [Drive](https://console.cloud.google.com/apis/library/drive.googleapis.com), and Docs/Sheets if you want them.
+3. Set up the [OAuth consent screen](https://console.cloud.google.com/auth/overview): Audience **External**, add your Gmail address as a **test user**, and leave it in *Testing*.
+4. [Create a client](https://console.cloud.google.com/auth/clients/create) with **Application type: Desktop app**. Copy the Client ID and Client secret.
+5. Install [uv](https://docs.astral.sh/uv/getting-started/installation/) on the rig if you don't have it.
+6. MCP servers → **Google Workspace** → paste the Client ID, Client secret and your email, then pick the services → **Test** → **Add & connect**.
+7. Ask the agent e.g. "list my 5 latest emails". The first time, the tool card shows **🔑 Open sign-in page**. Approve access. Google warns that the app is unverified because it's your own; click *Continue*.
+   - On the rig, the sign-in finishes by itself.
+   - On another device, the browser ends on a `http://localhost:8000/…` page that won't load. Copy that address into the **Finish sign-in** box on the tool card (or use **Finish Google sign-in…** on the server). The helper completes the sign-in on the rig.
+   - While the consent screen is in *Testing*, Google asks you to sign in again every 7 days.
+
+#### Sign-in (OAuth) servers: Notion, Linear, Sentry, Supabase, Jira/Confluence
+Add the server, then click **🔑 Sign in**. The service's login page opens. After you approve, it redirects to `<your helper URL>/oauth/callback`, and the helper saves the login on the rig and connects. If your tunnel URL changes (quick tunnels do), just click Sign in again. For your own remote server that uses OAuth, tick **Uses OAuth sign-in** under *Custom server*, or add `"auth": "oauth"` in JSON.
+
+#### Raw JSON
+You can also edit the raw JSON, which uses the same format as Cline and Claude Desktop. Secrets show as `••••••••` and are kept when you save. It's stored in `~/.lmstudio-agent/config.json` under `mcpServers`, and you can edit that file directly (restart the helper afterwards).
 
 ```json
 {
   "mcpServers": {
     "filesystem": { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "C:\\Users\\YOU\\projects"] },
-    "github":     { "url": "https://api.githubcopilot.com/mcp/", "headers": { "Authorization": "Bearer ghp_YOUR_TOKEN" } },
+    "github":     { "url": "https://api.githubcopilot.com/mcp/", "headers": { "Authorization": "Bearer github_pat_YOUR_TOKEN" } },
+    "notion":     { "url": "https://mcp.notion.com/mcp", "auth": "oauth" },
     "playwright": { "command": "npx", "args": ["-y", "@playwright/mcp@latest", "--headless"] },
     "fetch":      { "command": "uvx", "args": ["mcp-server-fetch"] },
     "memory":     { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-memory"] },
@@ -201,7 +240,7 @@ Agent settings → **MCP servers**: use a **Quick add** preset or fill in the fo
 ```
 - **Local (stdio) servers**: `command`, `args`, optional `env` and `cwd`. `uvx` servers need [uv](https://docs.astral.sh/uv/) installed.
 - **Remote servers**: `url`, optional `headers`, optional `type` (`http` = Streamable HTTP, `sse` = legacy SSE; if not set, the helper tries HTTP and then SSE).
-- Optional per server: `"disabled": true`, `"disabledTools": ["tool"]`, `"autoApprove": ["tool"]`, `"timeoutSeconds": 300`.
+- Optional per server: `"disabled": true`, `"disabledTools": ["tool"]`, `"autoApprove": ["tool"]`, `"timeoutSeconds": 300`, `"auth": "oauth"` (remote servers that use OAuth sign-in).
 - MCP tools appear as `mcp__<server>__<tool>`. Tools marked read-only by the server count as read-only for auto-approve.
 
 ### Browser tools (optional)
@@ -232,4 +271,4 @@ No build step. Serve the folder locally:
 ```bash
 python3 -m http.server 8080
 ```
-Files: `index.html`, `styles.css`, `app.js` (chat), `agent.js` (agent mode), `config.js` (Supabase URL + publishable key), `supabase/schema.sql` (full schema; `migrations_agent.sql` = the agent-mode additions), `agent-server/` (rig helper).
+Files: `index.html`, `styles.css`, `app.js` (chat), `agent.js` (agent mode), `mcp-catalog.js` (the MCP tool catalog + setup guides), `config.js` (Supabase URL + publishable key), `supabase/schema.sql` (full schema; `migrations_agent.sql` = the agent-mode additions), `agent-server/` (rig helper).

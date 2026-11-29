@@ -436,7 +436,35 @@ window.__startAgent = () => {
     const showOut = !display?.diff || isError;
     el.querySelector(".tc-out-wrap").classList.toggle("hidden", !showOut || !text);
     if (display?.diff) el.querySelector(".tc-diff").innerHTML = renderDiff(display.diff);
+    renderSignInHelp(el, text);
     if (display?.image?.data) el.querySelector(".tc-img").innerHTML = `<img alt="Tool screenshot" src="data:${esc(display.image.mime || "image/png")};base64,${display.image.data}" />`;
+  }
+
+  // When an MCP tool replies "sign in at this URL" (e.g. Google Workspace), show a button and a way to finish
+  // a localhost-callback sign-in from another device.
+  function renderSignInHelp(el, text) {
+    if (el.querySelector(".tc-auth")) return;
+    const m = String(text || "").match(/https:\/\/[^\s"'<>)*\]]*(?:oauth2?|authorize|\/auth\?)[^\s"'<>)*\]]*/i);
+    if (!m || !/(auth|sign[ -]?in|authoriz)/i.test(text)) return;
+    const url = m[0];
+    let localCb = false;
+    try { const ru = new URL(new URL(url).searchParams.get("redirect_uri") || ""); localCb = ["localhost", "127.0.0.1"].includes(ru.hostname); } catch {}
+    const onRig = ["localhost", "127.0.0.1"].includes(location.hostname);
+    const box = document.createElement("div");
+    box.className = "tc-auth";
+    box.innerHTML = `<div><b>🔑 This tool needs you to sign in.</b> <a class="btn sm primary" href="${esc(url)}" target="_blank" rel="noopener">Open sign-in page</a></div>
+      ${localCb ? `<div class="muted small">${onRig ? "If you sign in from another device: after" : "After"} approving, the browser goes to a <code>localhost</code> page that won't load ${onRig ? "there" : "on this device"}. That's expected: copy that page's full address and paste it here.</div>
+      <div class="tc-auth-row"><input type="url" placeholder="http://localhost:8000/oauth2callback?state=…&code=…" /><button class="btn sm" type="button">Finish sign-in</button></div>` : ""}
+      <div class="muted small">Then click Resume or ask again.</div>`;
+    const btn = box.querySelector("button");
+    btn?.addEventListener("click", async () => {
+      const v = box.querySelector("input").value.trim();
+      if (!v) return;
+      btn.disabled = true; btn.textContent = "…";
+      try { await relayCallback(v); box.querySelector(".tc-auth-row").innerHTML = `<span class="ok-text small">✓ Signed in on the rig. Click Resume or ask again.</span>`; }
+      catch (e) { toast(e.message, true); btn.disabled = false; btn.textContent = "Finish sign-in"; }
+    });
+    el.querySelector(".tc-out-wrap").before(box);
   }
 
   function renderHistory() {
@@ -689,16 +717,6 @@ window.__startAgent = () => {
   async function savePrefs(p) { await L.saveSettings({ agent_prefs: p }); }
 
   // ---------- Agent settings modal ----------
-  const PRESETS = [
-    { label: "Filesystem", name: "filesystem", type: "stdio", command: "npx", args: ["-y", "@modelcontextprotocol/server-filesystem", "{WORKSPACE}"] },
-    { label: "Fetch", name: "fetch", type: "stdio", command: "uvx", args: ["mcp-server-fetch"] },
-    { label: "Memory", name: "memory", type: "stdio", command: "npx", args: ["-y", "@modelcontextprotocol/server-memory"] },
-    { label: "Sequential thinking", name: "sequential-thinking", type: "stdio", command: "npx", args: ["-y", "@modelcontextprotocol/server-sequential-thinking"] },
-    { label: "Playwright browser", name: "playwright", type: "stdio", command: "npx", args: ["-y", "@playwright/mcp@latest", "--headless"] },
-    { label: "GitHub (remote)", name: "github", type: "http", url: "https://api.githubcopilot.com/mcp/", headers: "Authorization: Bearer YOUR_GITHUB_TOKEN" },
-    { label: "Git", name: "git", type: "stdio", command: "uvx", args: ["mcp-server-git", "--repository", "{WORKSPACE}"] },
-    { label: "Everything (test)", name: "everything", type: "stdio", command: "npx", args: ["-y", "@modelcontextprotocol/server-everything"] },
-  ];
   const modal = $("#agent-settings");
   function openAgentSettings(tab = "connection") {
     const p = prefs();
@@ -735,6 +753,7 @@ window.__startAgent = () => {
   $("#open-agent-settings").addEventListener("click", () => openAgentSettings());
   $("#helper-status").addEventListener("click", () => openAgentSettings(A.helperOk ? "tools" : "connection"));
 
+  const CAT_LINKS = { npx: "https://nodejs.org/en/download", uvx: "https://docs.astral.sh/uv/getting-started/installation/", docker: "https://www.docker.com/products/docker-desktop/" };
   function renderInfo() {
     const el = $("#ag-info");
     const i = A.info;
@@ -745,6 +764,7 @@ window.__startAgent = () => {
       ["Workspace", esc(i.workspaceRoots.join(", ")) + (i.allowOutsideWorkspace ? ' <span class="badge loading">outside access ON</span>' : ' <span class="badge loaded">sandboxed</span>')],
       ["Tools", `${A.tools.length} (${A.tools.filter((t) => t.source === "mcp").length} from MCP)`],
       ["Browser tools", i.browserAvailable ? "available" : "not installed (run with --install-browser)"],
+      ...(i.prereqs ? [["MCP launchers", ["npx", "uvx", "docker"].map((k) => `${k} ${i.prereqs[k] ? "✓" : `<a href="${esc(CAT_LINKS[k])}" target="_blank" rel="noopener">✗ install</a>`}`).join(" · ")]] : []),
       ["LM Studio proxy", i.lmstudioProxy ? `on → ${esc(i.lmstudioUrl)}` : "off"],
       ["Helper", `v${esc(i.version)} · config ${esc(i.configFile)}`],
     ].map(([k, v]) => `<div class="k">${k}</div><div class="v">${v}</div>`).join("");
@@ -842,23 +862,126 @@ window.__startAgent = () => {
     } catch (e) { $("#as-saved").textContent = ""; toast(e.message, true); }
   });
 
-  // MCP management
+  // ---------- MCP management (catalog, guided setup, per-server controls) ----------
+  const CAT = window.MCP_CATALOG || { CATEGORIES: [], PRESETS: [], PREREQS: {} };
+  const mcpState = { cat: "all", q: "", preset: null, data: null, openTools: new Set() };
+  const wsRoot = () => A.info?.workspaceRoots?.[0] || "~/agent-workspace";
+  const fillWs = (v) => (typeof v === "string" ? v.replaceAll("{WORKSPACE}", wsRoot()) : v);
+  const installedNames = () => new Set((mcpState.data?.servers || []).map((s) => s.name));
+  const AUTH_BADGE = { none: ["No setup", "ok"], optional: ["Key optional", "ok"], token: ["Needs a token", ""], oauth: ["Sign in", "info"], google: ["Google sign-in", "info"] };
+
   function renderPresets() {
-    const el = $("#mcp-presets");
-    el.innerHTML = `<span class="muted small">Quick add:</span> ` + PRESETS.map((p, i) => `<button class="btn sm" type="button" data-preset="${i}">${esc(p.label)}</button>`).join(" ");
-    el.querySelectorAll("[data-preset]").forEach((b) => b.addEventListener("click", () => {
-      const p = PRESETS[b.dataset.preset];
-      const ws = A.info?.workspaceRoots?.[0] || "~/agent-workspace";
-      $("#mcp-name").value = p.name;
-      $("#mcp-type").value = p.type;
-      $("#mcp-command").value = p.command || "";
-      $("#mcp-args").value = (p.args || []).map((a) => a.replace("{WORKSPACE}", ws)).join("\n");
-      $("#mcp-env").value = p.env || "";
-      $("#mcp-url").value = p.url || "";
-      $("#mcp-headers").value = p.headers || "";
-      syncMcpType();
-    }));
+    const cats = [["all", "All"], ...CAT.CATEGORIES];
+    $("#mcp-cats").innerHTML = cats.map(([k, n]) => `<button type="button" class="chip ${mcpState.cat === k ? "active" : ""}" data-cat="${esc(k)}">${esc(n)}</button>`).join("");
+    $("#mcp-cats").querySelectorAll("[data-cat]").forEach((b) => b.addEventListener("click", () => { mcpState.cat = b.dataset.cat; renderPresets(); }));
+    const q = mcpState.q.trim().toLowerCase();
+    const have = installedNames();
+    const list = CAT.PRESETS.filter((p) => (mcpState.cat === "all" || p.cat === mcpState.cat) && (!q || `${p.label} ${p.desc} ${p.id} ${p.cat}`.toLowerCase().includes(q)));
+    const pre = A.info?.prereqs;
+    $("#mcp-catalog").innerHTML = list.length ? list.map((p) => {
+      const [ab, ak] = AUTH_BADGE[p.auth] || ["", ""];
+      const missing = p.prereq && pre && pre[p.prereq] === false;
+      return `<button type="button" class="mcp-card ${mcpState.preset?.id === p.id ? "active" : ""}" data-preset="${esc(p.id)}">
+        <span class="mc-ico">${p.icon}</span>
+        <span class="mc-main"><b>${esc(p.label)}</b><span class="muted small">${esc(p.desc)}</span>
+          <span class="mc-badges">${have.has(p.name) ? `<span class="badge ok">✓ added</span>` : ""}<span class="badge ${ak}">${esc(ab)}</span>${missing ? `<span class="badge warn">needs ${esc(CAT.PREREQS[p.prereq]?.label || p.prereq)}</span>` : ""}</span>
+        </span></button>`;
+    }).join("") : `<div class="muted small">No tools match “${esc(mcpState.q)}”. You can still add any server under “Custom server”.</div>`;
+    $("#mcp-catalog").querySelectorAll("[data-preset]").forEach((b) => b.addEventListener("click", () => openSetup(CAT.PRESETS.find((p) => p.id === b.dataset.preset))));
   }
+  $("#mcp-search").addEventListener("input", (e) => { mcpState.q = e.target.value; renderPresets(); });
+
+  function fieldHtml(f) {
+    const id = `msf-${f.key}`;
+    const def = fillWs(f.default);
+    const req = f.required ? ` <span class="req">*</span>` : "";
+    if (f.type === "checkbox") return `<label class="check"><input id="${id}" type="checkbox" ${def ? "checked" : ""} /> ${esc(f.label)}</label>`;
+    if (f.type === "select") return `<label><span>${esc(f.label)}${req}</span><select id="${id}">${f.options.map(([v, n]) => `<option value="${esc(v)}" ${v === def ? "selected" : ""}>${esc(n)}</option>`).join("")}</select></label>`;
+    if (f.type === "multi") return `<div class="ms-multi"><span class="ms-lbl">${esc(f.label)}</span>${f.options.map(([v, n]) => `<label class="check"><input type="checkbox" data-multi="${esc(f.key)}" value="${esc(v)}" ${(def || []).includes(v) ? "checked" : ""} /> ${esc(n)}</label>`).join("")}</div>`;
+    if (f.type === "textarea") return `<label><span>${esc(f.label)}${req}</span><textarea id="${id}" rows="2" spellcheck="false">${esc(def || "")}</textarea></label>`;
+    if (f.type === "secret") return `<label><span>${esc(f.label)}${req}</span><span class="secret-wrap"><input id="${id}" type="password" autocomplete="off" spellcheck="false" placeholder="${esc(f.placeholder || "")}" /><button type="button" class="btn sm ghost" data-reveal="${id}">Show</button></span>${f.help ? `<span class="muted small">${esc(f.help)}</span>` : ""}</label>`;
+    return `<label><span>${esc(f.label)}${req}</span><input id="${id}" type="text" spellcheck="false" placeholder="${esc(f.placeholder || "")}" value="${esc(def || "")}" />${f.help ? `<span class="muted small">${esc(f.help)}</span>` : ""}</label>`;
+  }
+  function openSetup(p) {
+    mcpState.preset = p;
+    const box = $("#mcp-setup");
+    $("#ms-icon").textContent = p.icon;
+    $("#ms-title").textContent = p.label;
+    $("#ms-desc").innerHTML = `${esc(p.desc)} ${p.docs ? `<a href="${esc(p.docs)}" target="_blank" rel="noopener">Docs ↗</a>` : ""}`;
+    const pre = A.info?.prereqs;
+    const need = p.prereq && CAT.PREREQS[p.prereq];
+    $("#ms-prereq").innerHTML = need && pre && pre[p.prereq] === false
+      ? `<div class="msg error">This server needs <b>${esc(need.label)}</b> on your rig, and the helper couldn't find it. <a href="${esc(need.link)}" target="_blank" rel="noopener">Install it</a>, then restart the helper.</div>`
+      : need && !pre ? `<div class="muted small">Needs ${esc(need.label)} on the rig.</div>` : "";
+    const steps = [...(p.steps || [])];
+    if (p.auth === "oauth") steps.push(`Click <b>Add &amp; connect</b>, then <b>Sign in</b>. A ${esc(p.label)} sign-in page opens; approve access and you'll be sent back to your helper, which saves the login on the rig.`);
+    $("#ms-steps").innerHTML = steps.map((s) => `<li>${s}</li>`).join("");
+    show($("#ms-steps"), steps.length > 0);
+    $("#ms-fields").innerHTML = p.fields.map(fieldHtml).join("") || (p.auth === "oauth" ? "" : `<div class="muted small">No settings needed.</div>`);
+    $("#ms-fields").querySelectorAll("[data-reveal]").forEach((b) => b.addEventListener("click", () => {
+      const i = $("#" + b.dataset.reveal); i.type = i.type === "password" ? "text" : "password"; b.textContent = i.type === "password" ? "Show" : "Hide";
+    }));
+    let name = p.name;
+    if (installedNames().has(name)) $("#ms-msg").textContent = `"${name}" is already added. Adding again replaces its settings.`;
+    else $("#ms-msg").textContent = "";
+    $("#ms-name").value = name;
+    show($("#ms-result"), false);
+    show(box, true);
+    renderPresets();
+    box.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    box.querySelector("input:not([type=checkbox]), select")?.focus({ preventScroll: true });
+  }
+  $("#ms-close").addEventListener("click", () => { show($("#mcp-setup"), false); mcpState.preset = null; renderPresets(); });
+
+  function readSetup() {
+    const p = mcpState.preset;
+    const v = {};
+    for (const f of p.fields) {
+      if (f.type === "multi") v[f.key] = [...$("#ms-fields").querySelectorAll(`[data-multi="${f.key}"]:checked`)].map((i) => i.value);
+      else if (f.type === "checkbox") v[f.key] = $(`#msf-${f.key}`).checked;
+      else v[f.key] = ($(`#msf-${f.key}`).value || "").trim();
+      if (f.required && (!v[f.key] || (Array.isArray(v[f.key]) && !v[f.key].length))) throw new Error(`Fill in “${f.label}”.`);
+      if (f.type === "path" || f.type === "textarea") v[f.key] = fillWs(v[f.key]);
+    }
+    const name = ($("#ms-name").value.trim() || p.name).replace(/[^\w.-]/g, "-");
+    return { name, config: p.build(v) };
+  }
+  function showTestResult(el, r) {
+    show(el, true);
+    if (r.ok) {
+      el.className = "ms-result ok";
+      el.innerHTML = r.note ? `✓ ${esc(r.note)}` : `✓ Works: ${r.tools.length} tools<div class="muted small mcp-tools">${r.tools.map(esc).join(" · ")}</div>`;
+    } else {
+      el.className = "ms-result err";
+      el.innerHTML = `✗ ${esc(r.error || "Failed")}${r.stderr ? `<details><summary class="small muted">Server log</summary><pre class="tc-out">${esc(r.stderr)}</pre></details>` : ""}`;
+    }
+  }
+  async function runTest(name, config, btn, resultEl, msgEl) {
+    if (!A.helperOk && !helperBase()) return toast("Connect the rig helper first (Connection tab).", true);
+    btn.disabled = true; const label = btn.textContent; btn.textContent = "Testing…";
+    msgEl.textContent = config.command ? "Starting the server on your rig (first run downloads it, can take a minute)…" : "Contacting the server…";
+    try { showTestResult(resultEl, await helperJson("/api/mcp/test", { method: "POST", body: JSON.stringify({ name, config }), timeout: 200000 })); msgEl.textContent = ""; }
+    catch (e) { showTestResult(resultEl, { ok: false, error: e.message }); msgEl.textContent = ""; }
+    finally { btn.disabled = false; btn.textContent = label; }
+  }
+  $("#ms-test").addEventListener("click", () => {
+    $("#ms-msg").textContent = "";
+    let r; try { r = readSetup(); } catch (e) { return ($("#ms-msg").textContent = e.message); }
+    runTest(r.name, r.config, $("#ms-test"), $("#ms-result"), $("#ms-msg"));
+  });
+  $("#ms-add").addEventListener("click", async () => {
+    let r; try { r = readSetup(); } catch (e) { return ($("#ms-msg").textContent = e.message); }
+    const btn = $("#ms-add");
+    $("#ms-msg").textContent = r.config.command ? "Connecting… (first run downloads the server)" : "Connecting…";
+    const ok = await mcpAction(`/api/mcp/servers/${encodeURIComponent(r.name)}`, "PUT", r.config, btn, "Add & connect");
+    if (!ok) { $("#ms-msg").textContent = ""; return; }
+    const s = mcpState.data?.servers?.find((x) => x.name === r.name);
+    $("#ms-fields").querySelectorAll("input[type=password]").forEach((i) => (i.value = "")); // secrets now live only on the rig
+    if (s?.status === "connected") { toast(`✓ ${mcpState.preset?.label || r.name} connected: ${s.tools.length} tools`); $("#ms-msg").textContent = ""; show($("#mcp-setup"), false); mcpState.preset = null; renderPresets(); }
+    else if (s?.oauth) { $("#ms-msg").textContent = `Added. Now click “Sign in” on “${r.name}” above.`; show($("#mcp-setup"), false); mcpState.preset = null; renderPresets(); $(`[data-mcp-card="${CSS.escape(r.name)}"]`)?.scrollIntoView({ behavior: "smooth", block: "center" }); }
+    else $("#ms-msg").textContent = `Added, but it isn't connected yet: see its status above.`;
+  });
+
   function syncMcpType() {
     const remote = $("#mcp-type").value !== "stdio";
     show(modal.querySelector(".mcp-stdio"), !remote);
@@ -867,65 +990,155 @@ window.__startAgent = () => {
   $("#mcp-type").addEventListener("change", syncMcpType);
   const kv = (text, sep) => Object.fromEntries(text.split("\n").map((l) => l.trim()).filter(Boolean).map((l) => { const i = l.indexOf(sep); return i < 0 ? [l, ""] : [l.slice(0, i).trim(), l.slice(i + 1).trim()]; }));
 
+  const DOT = { connected: "green", connecting: "amber", needs_auth: "amber", disabled: "", stopped: "" };
+  const STATUS_TEXT = { connected: "connected", connecting: "connecting…", needs_auth: "needs sign-in", disabled: "off", error: "error", disconnected: "disconnected", stopped: "stopped" };
   function renderMcp(data) {
+    mcpState.data = data;
     const el = $("#mcp-list");
     const servers = data.servers || [];
     $("#mcp-json").value = JSON.stringify({ mcpServers: data.config || {} }, null, 2);
-    if (!servers.length) { el.innerHTML = `<div class="muted small">No MCP servers yet. Add one below.</div>`; return; }
-    el.innerHTML = servers.map((s) => `
-      <div class="mcp-item">
+    renderPresets();
+    if (!servers.length) { el.innerHTML = `<div class="muted small">Nothing connected yet. Pick a tool below.</div>`; return; }
+    el.innerHTML = servers.map((s) => {
+      const c = s.config || {};
+      const off = !!c.disabled;
+      const dis = new Set(c.disabledTools || []);
+      const enabledCount = s.tools.filter((t) => !dis.has(t.name)).length;
+      const preset = CAT.PRESETS.find((p) => p.name === s.name);
+      const isStdio = !!c.command;
+      const n = esc(s.name);
+      return `
+      <div class="mcp-item ${off ? "off" : ""}" data-mcp-card="${n}">
         <div class="mcp-top">
-          <span class="dot ${s.status === "connected" ? "green" : s.status === "connecting" ? "amber" : s.status === "disabled" ? "" : "red"}"></span>
-          <b>${esc(s.name)}</b>
-          <span class="muted small">${esc(s.config.command ? [s.config.command, ...(s.config.args || [])].join(" ") : s.config.url || "")}</span>
+          <span class="dot ${DOT[s.status] ?? "red"}"></span>
+          <span class="mc-ico sm">${preset?.icon || (isStdio ? "🧩" : "🌐")}</span>
+          <b>${n}</b>
+          <span class="badge ${s.status === "connected" ? "ok" : s.status === "needs_auth" ? "warn" : s.status === "error" ? "err" : ""}">${esc(STATUS_TEXT[s.status] || s.status)}${s.status === "connected" ? ` · ${enabledCount}${enabledCount !== s.tools.length ? `/${s.tools.length}` : ""} tools` : ""}</span>
           <span class="spacer"></span>
-          <span class="badge">${esc(s.status)}${s.status === "connected" ? ` · ${s.tools.length} tools` : ""}</span>
-          <button class="btn sm" data-mcp-restart="${esc(s.name)}" type="button">Restart</button>
-          <button class="btn sm danger" data-mcp-del="${esc(s.name)}" type="button">Remove</button>
+          <label class="switch" title="${off ? "Turn on" : "Turn off"}"><input type="checkbox" data-mcp-toggle="${n}" ${off ? "" : "checked"} /><span></span></label>
         </div>
+        <div class="muted small mcp-cmd">${esc(isStdio ? [c.command, ...(c.args || [])].join(" ") : c.url || "")}</div>
         ${s.error ? `<div class="err-text small">${esc(s.error)}</div>` : ""}
+        ${s.status === "needs_auth" ? `<div class="mcp-auth"><button class="btn sm primary" data-mcp-signin="${n}" type="button">🔑 Sign in to ${n}</button><span class="muted small">Opens the service's sign-in page. After you approve, it returns to your helper and connects.</span></div>` : ""}
+        <div class="mcp-actions">
+          ${s.tools.length ? `<button class="btn sm" data-mcp-tools="${n}" type="button">${mcpState.openTools.has(s.name) ? "Hide tools" : "Tools…"}</button>` : ""}
+          <button class="btn sm" data-mcp-restart="${n}" type="button">Reconnect</button>
+          ${s.oauth && s.status === "connected" ? `<button class="btn sm" data-mcp-signout="${n}" type="button">Sign out</button>` : ""}
+          ${isStdio && preset?.auth === "google" ? `<button class="btn sm" data-mcp-relay="${n}" type="button">Finish Google sign-in…</button>` : ""}
+          ${preset ? `<button class="btn sm" data-mcp-edit="${esc(preset.id)}" type="button">Change settings</button>` : ""}
+          <span class="spacer"></span>
+          <button class="btn sm danger" data-mcp-del="${n}" type="button">Remove</button>
+        </div>
         ${s.status !== "connected" && s.stderr ? `<details><summary class="small muted">Server log</summary><pre class="tc-out">${esc(s.stderr)}</pre></details>` : ""}
-        ${s.tools.length ? `<div class="muted small mcp-tools">${s.tools.map((t) => esc(t.name)).join(" · ")}</div>` : ""}
-      </div>`).join("");
-    el.querySelectorAll("[data-mcp-restart]").forEach((b) => b.addEventListener("click", () => mcpAction(`/api/mcp/servers/${encodeURIComponent(b.dataset.mcpRestart)}/restart`, "POST", null, b)));
-    el.querySelectorAll("[data-mcp-del]").forEach((b) => b.addEventListener("click", () => confirm(`Remove MCP server "${b.dataset.mcpDel}"?`) && mcpAction(`/api/mcp/servers/${encodeURIComponent(b.dataset.mcpDel)}`, "DELETE", null, b)));
+        ${mcpState.openTools.has(s.name) ? `<div class="mcp-toolsel">
+          <div class="row-btns"><span class="muted small">Untick tools the agent shouldn't see.</span><span class="spacer"></span><button class="link small" data-mcp-all="${n}" type="button">all</button><button class="link small" data-mcp-none="${n}" type="button">none</button><button class="link small" data-mcp-ro="${n}" type="button">read-only only</button></div>
+          ${s.tools.map((t) => `<label class="check tool-row" title="${esc(t.description)}"><input type="checkbox" data-mcp-tool="${n}" value="${esc(t.name)}" ${dis.has(t.name) ? "" : "checked"} /> <code>${esc(t.name)}</code>${t.readOnly ? ` <span class="badge ok">read</span>` : ""} <span class="muted small">${esc((t.description || "").split("\n")[0].slice(0, 110))}</span></label>`).join("")}
+        </div>` : ""}
+      </div>`;
+    }).join("");
+    const q = (sel, fn) => el.querySelectorAll(sel).forEach((b) => b.addEventListener(b.type === "checkbox" ? "change" : "click", () => fn(b)));
+    const enc = encodeURIComponent;
+    q("[data-mcp-restart]", (b) => mcpAction(`/api/mcp/servers/${enc(b.dataset.mcpRestart)}/restart`, "POST", null, b, "Reconnect"));
+    q("[data-mcp-del]", (b) => confirm(`Remove “${b.dataset.mcpDel}”? Its saved token/login on the rig is deleted too.`) && mcpAction(`/api/mcp/servers/${enc(b.dataset.mcpDel)}`, "DELETE", null, b, "Remove"));
+    q("[data-mcp-toggle]", (b) => mcpAction(`/api/mcp/servers/${enc(b.dataset.mcpToggle)}`, "PATCH", { disabled: !b.checked }));
+    q("[data-mcp-signout]", (b) => confirm(`Sign out of “${b.dataset.mcpSignout}”? The saved login on the rig is deleted.`) && mcpAction(`/api/mcp/servers/${enc(b.dataset.mcpSignout)}/oauth/signout`, "POST", null, b, "Sign out"));
+    q("[data-mcp-signin]", (b) => oauthSignIn(b.dataset.mcpSignin, b));
+    q("[data-mcp-relay]", (b) => relayPrompt());
+    q("[data-mcp-edit]", (b) => openSetup(CAT.PRESETS.find((p) => p.id === b.dataset.mcpEdit)));
+    q("[data-mcp-tools]", (b) => { const n = b.dataset.mcpTools; mcpState.openTools.has(n) ? mcpState.openTools.delete(n) : mcpState.openTools.add(n); renderMcp(mcpState.data); });
+    const saveTools = (name, disabled) => mcpAction(`/api/mcp/servers/${enc(name)}`, "PATCH", { disabledTools: disabled });
+    q("[data-mcp-tool]", (b) => {
+      const name = b.dataset.mcpTool;
+      saveTools(name, [...el.querySelectorAll(`[data-mcp-tool="${CSS.escape(name)}"]`)].filter((i) => !i.checked).map((i) => i.value));
+    });
+    const srv = (n) => servers.find((s) => s.name === n);
+    q("[data-mcp-all]", (b) => saveTools(b.dataset.mcpAll, []));
+    q("[data-mcp-none]", (b) => saveTools(b.dataset.mcpNone, srv(b.dataset.mcpNone).tools.map((t) => t.name)));
+    q("[data-mcp-ro]", (b) => saveTools(b.dataset.mcpRo, srv(b.dataset.mcpRo).tools.filter((t) => !t.readOnly).map((t) => t.name)));
   }
+
+  async function oauthSignIn(name, btn) {
+    // Open the window right away (popup blockers allow it only inside the click), then point it at the sign-in page.
+    const w = window.open("about:blank", "_blank");
+    try { if (w) w.document.write("<p style='font-family:system-ui'>Preparing sign-in…</p>"); } catch {}
+    try {
+      const data = await helperJson(`/api/mcp/servers/${encodeURIComponent(name)}/oauth/start`, { method: "POST", body: JSON.stringify({ redirectBase: helperBase() }) });
+      renderMcp(data);
+      const s = data.servers.find((x) => x.name === name);
+      if (s?.status === "connected") { w?.close(); toast(`${name} is already signed in`); return; }
+      if (!s?.authUrl) { w?.close(); return toast(s?.error || "The server didn't provide a sign-in link.", true); }
+      if (w) w.location.href = s.authUrl; else { window.open(s.authUrl, "_blank"); }
+      toast("Finish signing in in the new tab…");
+      const t0 = Date.now();
+      while (Date.now() - t0 < 300000) {
+        await new Promise((r) => setTimeout(r, 2500));
+        if (modal.classList.contains("hidden") && w?.closed) break;
+        const d = await helperJson("/api/mcp").catch(() => null);
+        const x = d?.servers?.find((y) => y.name === name);
+        if (x?.status === "connected") { renderMcp(d); await connectHelper(true); renderToolsTable(); renderInfo(); toast(`✓ ${name} connected (${x.tools.length} tools)`); return; }
+      }
+    } catch (e) { try { w?.close(); } catch {} toast(e.message, true); }
+  }
+
+  async function relayCallback(url) {
+    const r = await helperJson("/api/mcp/relay-callback", { method: "POST", body: JSON.stringify({ url }), timeout: 40000 });
+    if (!r.ok) throw new Error(r.error || `The sign-in page answered ${r.status}: ${r.message || ""}`);
+    return r;
+  }
+  function relayPrompt() {
+    const url = prompt("Paste the full address of the localhost page your browser landed on after approving Google sign-in (it starts with http://localhost:8000/oauth2callback?…):");
+    if (!url) return;
+    relayCallback(url.trim()).then((r) => toast("✓ Sign-in finished on the rig. Ask the agent again." + (r.message ? "" : ""))).catch((e) => toast(e.message, true));
+  }
+
   async function loadMcp() {
-    if (!helperBase()) { $("#mcp-list").innerHTML = `<div class="muted small">Connect the helper first (Connection tab).</div>`; return; }
-    try { renderMcp(await helperJson("/api/mcp")); } catch (e) { $("#mcp-list").innerHTML = `<div class="err-text small">${esc(e.message)}</div>`; }
+    if (!helperBase()) { $("#mcp-list").innerHTML = `<div class="muted small">Connect the helper first (Connection tab).</div>`; renderPresets(); return; }
+    try { renderMcp(await helperJson("/api/mcp")); } catch (e) { $("#mcp-list").innerHTML = `<div class="err-text small">${esc(e.message)}</div>`; renderPresets(); }
+    if (A.info && !A.info.features?.includes("mcp-test")) $("#mcp-list").insertAdjacentHTML("afterbegin", `<div class="msg error">Your rig helper is an older version. Restart it with <code>npx github:redcommand025/lmstudio-web</code> to get Test, Sign in and secret protection.</div>`);
   }
-  async function mcpAction(path, method, body, btn) {
-    if (btn) { btn.disabled = true; btn.textContent = "…"; }
+  async function mcpAction(path, method, body, btn, label) {
+    if (btn && btn.tagName === "BUTTON") { btn.disabled = true; btn.textContent = "…"; }
     try {
       renderMcp(await helperJson(path, { method, body: body ? JSON.stringify(body) : undefined }));
       await connectHelper(true); renderToolsTable(); renderInfo();
       return true;
-    } catch (e) { toast(e.message, true); if (btn) { btn.disabled = false; } return false; }
+    } catch (e) { toast(e.message, true); loadMcp(); return false; }
+    finally { if (btn && btn.tagName === "BUTTON" && btn.isConnected) { btn.disabled = false; if (label) btn.textContent = label; } }
   }
-  $("#mcp-add-btn").addEventListener("click", async () => {
+  function customConfig() {
     const name = $("#mcp-name").value.trim().replace(/[^\w.-]/g, "-");
-    if (!name) return ($("#mcp-add-msg").textContent = "Give it a name.");
+    if (!name) throw new Error("Give it a name.");
     const type = $("#mcp-type").value;
     let cfg;
     if (type === "stdio") {
       const command = $("#mcp-command").value.trim();
-      if (!command) return ($("#mcp-add-msg").textContent = "Enter a command (e.g. npx).");
+      if (!command) throw new Error("Enter a command (e.g. npx).");
       cfg = { command, args: $("#mcp-args").value.split("\n").map((s) => s.trim()).filter(Boolean) };
       const env = kv($("#mcp-env").value, "=");
       if (Object.keys(env).length) cfg.env = env;
     } else {
       const url = $("#mcp-url").value.trim();
-      if (!url) return ($("#mcp-add-msg").textContent = "Enter the server URL.");
+      if (!url) throw new Error("Enter the server URL.");
       cfg = { url, type };
       const headers = kv($("#mcp-headers").value, ":");
       if (Object.keys(headers).length) cfg.headers = headers;
+      if ($("#mcp-oauth").checked) cfg.auth = "oauth";
     }
+    return { name, cfg };
+  }
+  $("#mcp-test-btn").addEventListener("click", () => {
+    let r; try { r = customConfig(); } catch (e) { return ($("#mcp-add-msg").textContent = e.message); }
+    let res = $("#mcp-custom-result");
+    if (!res) { res = document.createElement("div"); res.id = "mcp-custom-result"; res.className = "ms-result hidden"; $("#mcp-add-btn").closest(".row-btns").after(res); }
+    runTest(r.name, r.cfg, $("#mcp-test-btn"), res, $("#mcp-add-msg"));
+  });
+  $("#mcp-add-btn").addEventListener("click", async () => {
+    let r; try { r = customConfig(); } catch (e) { return ($("#mcp-add-msg").textContent = e.message); }
     $("#mcp-add-msg").textContent = "Connecting… (first run may download the server)";
-    const btn = $("#mcp-add-btn");
-    btn.disabled = true;
-    const ok = await mcpAction(`/api/mcp/servers/${encodeURIComponent(name)}`, "PUT", cfg);
-    btn.disabled = false;
-    $("#mcp-add-msg").textContent = ok ? `Added "${name}". Check its status above.` : "";
+    const ok = await mcpAction(`/api/mcp/servers/${encodeURIComponent(r.name)}`, "PUT", r.cfg, $("#mcp-add-btn"), "Add & connect");
+    $("#mcp-add-btn").disabled = false; $("#mcp-add-btn").textContent = "Add & connect";
+    $("#mcp-add-msg").textContent = ok ? `Added "${r.name}". Check its status above.` : "";
+    if (ok) { $("#mcp-env").value = ""; $("#mcp-headers").value = ""; }
   });
   $("#mcp-json-save").addEventListener("click", async () => {
     let j;

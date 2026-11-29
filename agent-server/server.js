@@ -11,10 +11,11 @@ import { parseArgs, loadConfig, saveConfig, expandHome } from "./config.js";
 import { builtinTools, makeSandbox, readRules, classifyCommand } from "./tools.js";
 import { browserTools, browserAvailable, installBrowser } from "./browser.js";
 import { McpManager } from "./mcp.js";
+import { maskServers, unmaskServer, unmaskServers, stillMasked } from "./secrets.js";
 import fs from "node:fs";
 import path from "node:path";
 
-const VERSION = "1.0.0";
+const VERSION = "1.1.0";
 const args = parseArgs(process.argv.slice(2));
 
 if (args.help) {
@@ -48,7 +49,31 @@ const save = () => saveConfig(cfg, CONFIG_FILE);
 
 const sandbox = makeSandbox(cfg);
 const builtins = { ...builtinTools(cfg, sandbox), ...(cfg.browser?.enabled !== false ? browserTools(cfg) : {}) };
-const mcp = new McpManager({ info: (m) => console.log(m), warn: (m) => console.warn(m) });
+const mcp = new McpManager({ info: (m) => console.log(m), warn: (m) => console.warn(m) }, {
+  oauthDir: path.join(path.dirname(CONFIG_FILE), "oauth"),
+  defaultRedirect: () => `http://localhost:${cfg.port}/oauth/callback`,
+});
+// Never send secrets back to the browser.
+const mcpPublic = () => ({
+  servers: mcp.status().map((s) => ({ ...s, config: maskServers({ x: s.config }).x })),
+  config: maskServers(cfg.mcpServers),
+});
+
+// Which launchers exist on this rig (npx / uvx / docker), so the site can warn before adding a server.
+const prereqCache = {};
+function hasExe(name) {
+  if (name in prereqCache) return prereqCache[name];
+  const exts = process.platform === "win32" ? (process.env.PATHEXT || ".EXE;.CMD;.BAT").split(";") : [""];
+  const dirs = (process.env.PATH || "").split(path.delimiter);
+  let found = false;
+  for (const d of dirs) for (const e of exts) { try { fs.accessSync(path.join(d, name + e), fs.constants.X_OK); found = true; } catch {} }
+  return (prereqCache[name] = found);
+}
+const esc = (t) => String(t).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+function oauthPage(res, ok, msg) {
+  res.writeHead(ok ? 200 : 400, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+  res.end(`<!doctype html><meta name=viewport content="width=device-width"><title>LM Studio Web agent</title><body style="font-family:system-ui;background:#0f1115;color:#e6e6e6;display:grid;place-items:center;height:90vh"><div style="max-width:480px;text-align:center"><h2>${ok ? "✅ Connected" : "⚠️ Sign-in failed"}</h2><p>${esc(msg)}</p><p style="opacity:.7">You can close this tab and go back to the site.</p></div><script>setTimeout(()=>{try{window.close()}catch(e){}},${ok ? 2500 : 600000})</script>`);
+}
 const running = new Map(); // call id -> AbortController
 
 function toolList() {
@@ -65,7 +90,7 @@ function corsHeaders(req) {
     "Access-Control-Allow-Origin": origin,
     "Vary": "Origin",
     "Access-Control-Allow-Headers": "Authorization, Content-Type, Accept",
-    "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
+    "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
     "Access-Control-Allow-Private-Network": "true",
     "Access-Control-Max-Age": "600",
   };
@@ -161,6 +186,16 @@ const server = http.createServer(async (req, res) => {
   const p = url.pathname.replace(/\/+$/, "") || "/";
   try {
     if (p === "/health" || p === "/") return send(res, 200, { ok: true, name: "lmstudio-web-agent", version: VERSION }, cors);
+    if (p === "/oauth/callback" && req.method === "GET") {
+      // Browser redirect from an OAuth provider. Validated by the one-time "state" value, not the helper token.
+      const code = url.searchParams.get("code"), state = url.searchParams.get("state"), err = url.searchParams.get("error");
+      if (err) return oauthPage(res, false, `${err}: ${url.searchParams.get("error_description") || ""}`);
+      if (!code || !state) return oauthPage(res, false, "Missing code or state.");
+      try {
+        const r = await mcp.finishAuth(state, code);
+        return oauthPage(res, r.status === "connected", r.status === "connected" ? `"${r.name}" is connected. Its tools are now available in agent mode.` : `"${r.name}": ${r.error || r.status}`);
+      } catch (e) { return oauthPage(res, false, e.message); }
+    }
     const auth = authOk(req);
     if (auth === "ratelimited") return send(res, 429, { error: "Too many failed attempts. Try again in a minute." }, cors);
     if (!auth) return send(res, 401, { error: "Missing or invalid helper token." }, cors);
@@ -181,6 +216,8 @@ const server = http.createServer(async (req, res) => {
         rules: await readRules(cfg),
         mcp: mcp.status().map((s) => ({ name: s.name, status: s.status, error: s.error, toolCount: s.tools.length })),
         configFile: CONFIG_FILE,
+        prereqs: { node: process.version, npx: hasExe("npx"), uvx: hasExe("uvx"), docker: hasExe("docker") },
+        features: ["mcp-test", "mcp-oauth", "mcp-mask", "mcp-patch"],
       }, cors);
     }
     if (p === "/api/tools" && req.method === "GET") return send(res, 200, { tools: toolList() }, cors);
@@ -202,32 +239,78 @@ const server = http.createServer(async (req, res) => {
       save();
       return send(res, 200, { ok: true, workspaceRoots: cfg.workspaceRoots }, cors);
     }
-    if (p === "/api/mcp" && req.method === "GET") return send(res, 200, { servers: mcp.status(), config: cfg.mcpServers }, cors);
+    if (p === "/api/mcp" && req.method === "GET") return send(res, 200, mcpPublic(), cors);
+    if (p === "/api/mcp/relay-callback" && req.method === "POST") {
+      // For MCP servers whose OAuth sign-in redirects to http://localhost:<port>/... on the rig (e.g. Google
+      // Workspace). If you signed in from another device, its browser can't reach the rig's localhost; paste the
+      // URL it landed on and the helper opens it on the rig.
+      const { url: cb } = await readJson(req);
+      let u;
+      try { u = new URL(String(cb)); } catch { return send(res, 400, { error: "That isn't a URL." }, cors); }
+      if (!["localhost", "127.0.0.1", "[::1]"].includes(u.hostname) || u.protocol !== "http:") return send(res, 400, { error: "Only http://localhost/... sign-in callback URLs can be relayed." }, cors);
+      if (!u.searchParams.get("code") && !u.searchParams.get("error")) return send(res, 400, { error: "This URL has no ?code=… in it. Copy the full address of the page you landed on after approving." }, cors);
+      if (u.port === String(cfg.port)) return send(res, 400, { error: "That is the helper's own callback; open it directly." }, cors);
+      try {
+        const r = await fetch(u, { signal: AbortSignal.timeout(30000), redirect: "follow" });
+        const text = (await r.text()).replace(/<script[\s\S]*?<\/script>|<style[\s\S]*?<\/style>/gi, " ").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+        return send(res, 200, { ok: r.ok, status: r.status, message: text.slice(0, 600) }, cors);
+      } catch (e) { return send(res, 200, { ok: false, error: `Couldn't reach ${u.host} on the rig: ${e.cause?.code || e.message}. The sign-in listener only runs for a few minutes after the tool asked you to sign in; run the tool again for a fresh link.` }, cors); }
+    }
+    if (p === "/api/mcp/test" && req.method === "POST") {
+      const body = await readJson(req);
+      const name = String(body.name || "test");
+      const conf = unmaskServer(body.config || {}, cfg.mcpServers[name]);
+      if (!conf.command && !conf.url) return send(res, 400, { error: 'Server needs "command" or "url".' }, cors);
+      if (stillMasked(conf)) return send(res, 400, { error: "Enter the secret values again; the saved ones belong to a different server name." }, cors);
+      return send(res, 200, await mcp.test(name, conf, (body.timeoutSeconds || 150) * 1000), cors);
+    }
     if (p === "/api/mcp" && req.method === "PUT") {
       // Replace the whole mcpServers object (JSON editor).
       const body = await readJson(req);
       const servers = body.mcpServers ?? body;
       if (typeof servers !== "object" || Array.isArray(servers)) return send(res, 400, { error: "Expected {\"mcpServers\": {...}}" }, cors);
-      cfg.mcpServers = servers; save();
+      cfg.mcpServers = unmaskServers(servers, cfg.mcpServers); save();
       await mcp.syncAll(cfg.mcpServers);
-      return send(res, 200, { servers: mcp.status(), config: cfg.mcpServers }, cors);
+      return send(res, 200, mcpPublic(), cors);
     }
-    const m = p.match(/^\/api\/mcp\/servers\/([^/]+)(\/restart)?$/);
+    const m = p.match(/^\/api\/mcp\/servers\/([^/]+)(\/restart|\/oauth\/start|\/oauth\/signout)?$/);
     if (m) {
       const name = decodeURIComponent(m[1]);
       if (m[2] && req.method === "POST") {
         if (!cfg.mcpServers[name]) return send(res, 404, { error: "No such server" }, cors);
+        if (m[2] === "/oauth/start") {
+          const body = await readJson(req);
+          const base = String(body.redirectBase || "").replace(/\/+$/, "");
+          if (base && /^https?:\/\//.test(base)) cfg.mcpServers[name].oauthRedirectUrl = base + "/oauth/callback";
+          cfg.mcpServers[name].auth = "oauth"; save();
+        }
+        if (m[2] === "/oauth/signout") mcp.signOut(name, cfg.mcpServers[name]);
         await mcp.start(name, cfg.mcpServers[name]);
-      } else if (req.method === "PUT") {
+      } else if (req.method === "PATCH") {
+        // Small changes that don't need secrets: enable/disable, per-tool toggles, auto-approve.
+        if (!cfg.mcpServers[name]) return send(res, 404, { error: "No such server" }, cors);
         const body = await readJson(req);
+        const c = cfg.mcpServers[name];
+        const wasDisabled = !!c.disabled;
+        if (typeof body.disabled === "boolean") c.disabled = body.disabled;
+        if (Array.isArray(body.disabledTools)) c.disabledTools = body.disabledTools.map(String);
+        if (Array.isArray(body.autoApprove)) c.autoApprove = body.autoApprove.map(String);
+        save();
+        if (wasDisabled !== !!c.disabled) { if (c.disabled) await mcp.stop(name, true); await mcp.start(name, c); }
+        else { const s = mcp.servers.get(name); if (s) s.config = c; }
+      } else if (req.method === "PUT") {
+        const body = unmaskServer(await readJson(req), cfg.mcpServers[name]);
         if (!body || (!body.command && !body.url)) return send(res, 400, { error: 'Server needs "command" or "url".' }, cors);
+        if (stillMasked(body)) return send(res, 400, { error: "Some secret fields still show •••• but there's no saved value to keep. Enter them again." }, cors);
         cfg.mcpServers[name] = body; save();
         await mcp.start(name, body);
       } else if (req.method === "DELETE") {
+        const old = cfg.mcpServers[name];
         delete cfg.mcpServers[name]; save();
         await mcp.stop(name, true);
+        if (old) mcp.signOut(name, old);
       } else return send(res, 405, { error: "Method not allowed" }, cors);
-      return send(res, 200, { servers: mcp.status(), config: cfg.mcpServers }, cors);
+      return send(res, 200, mcpPublic(), cors);
     }
     return send(res, 404, { error: "Not found" }, cors);
   } catch (e) {

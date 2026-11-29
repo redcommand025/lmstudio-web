@@ -6,11 +6,11 @@
   <title>LM Studio Web</title>
   <meta name="theme-color" content="#0f1013" />
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' rx='14' fill='%236d5efc'/><text x='50%25' y='56%25' font-size='30' text-anchor='middle' fill='white' font-family='Arial' font-weight='700' dominant-baseline='middle'>LM</text></svg>" />
-  <link rel="stylesheet" href="styles.css?v=20261129c" />
+  <link rel="stylesheet" href="styles.css?v=20261129d" />
   <script src="vendor/supabase.min.js?v=2.119.2"></script>
   <script src="vendor/marked.umd.min.js?v=18.3.0"></script>
   <script src="vendor/purify.min.js?v=3.5.0"></script>
-  <script src="config.js?v=20261129c"></script>
+  <script src="config.js?v=20261129d"></script>
 </head>
 <body>
   <!-- Loading -->
@@ -227,13 +227,40 @@
       </section>
 
       <section class="as-pane hidden" data-pane="mcp">
-        <p class="muted small">Connect any <a href="https://modelcontextprotocol.io" target="_blank" rel="noopener">MCP server</a> (the same plug-ins Cline and Claude use). Servers run on your rig through the helper. Config is saved in the helper's config file.</p>
+        <p class="muted small">Connect apps and services as <a href="https://modelcontextprotocol.io" target="_blank" rel="noopener">MCP servers</a> (the same plug-ins Cline and Claude use). They run on your rig through the helper. 🔒 Tokens you enter go once to the helper and are saved only on the rig (<code>~/.lmstudio-agent/config.json</code>), never in your account or this browser.</p>
+        <h4 class="mcp-h">Connected</h4>
         <div id="mcp-list" class="mcp-list"></div>
-        <details class="mcp-add" open>
-          <summary>Add a server</summary>
-          <div class="presets" id="mcp-presets"></div>
+
+        <h4 class="mcp-h">Add a tool</h4>
+        <div class="mcp-cat-bar">
+          <input id="mcp-search" type="search" placeholder="Search tools (GitHub, Gmail, Slack, search…)" autocomplete="off" />
+        </div>
+        <div id="mcp-cats" class="mcp-cats"></div>
+        <div id="mcp-catalog" class="mcp-catalog"></div>
+
+        <div id="mcp-setup" class="mcp-setup hidden">
+          <div class="mcp-setup-head">
+            <span id="ms-icon" class="ms-icon"></span>
+            <div><b id="ms-title"></b><div id="ms-desc" class="muted small"></div></div>
+            <span class="spacer"></span>
+            <button id="ms-close" class="icon-btn" type="button" aria-label="Close">✕</button>
+          </div>
+          <div id="ms-prereq"></div>
+          <ol id="ms-steps" class="ms-steps"></ol>
+          <div id="ms-fields" class="ms-fields"></div>
+          <label class="ms-name">Server name <input id="ms-name" type="text" /></label>
+          <div class="row-btns">
+            <button id="ms-test" class="btn" type="button">Test</button>
+            <button id="ms-add" class="btn primary" type="button">Add &amp; connect</button>
+            <span id="ms-msg" class="muted small"></span>
+          </div>
+          <div id="ms-result" class="ms-result hidden"></div>
+        </div>
+
+        <details class="mcp-add">
+          <summary>Custom server (any command or URL)</summary>
           <div class="grid2">
-            <label>Name<input id="mcp-name" type="text" placeholder="github" /></label>
+            <label>Name<input id="mcp-name" type="text" placeholder="my-server" /></label>
             <label>Type
               <select id="mcp-type"><option value="stdio">Local command (stdio)</option><option value="http">Remote URL (Streamable HTTP)</option><option value="sse">Remote URL (SSE, legacy)</option></select>
             </label>
@@ -241,16 +268,18 @@
           <div class="mcp-stdio">
             <label>Command<input id="mcp-command" type="text" placeholder="npx" /></label>
             <label>Arguments <span class="muted">(one per line)</span><textarea id="mcp-args" rows="3" placeholder="-y&#10;@modelcontextprotocol/server-filesystem&#10;C:\Users\you\projects"></textarea></label>
-            <label>Environment variables <span class="muted">(KEY=value per line)</span><textarea id="mcp-env" rows="2" placeholder="GITHUB_PERSONAL_ACCESS_TOKEN=ghp_…"></textarea></label>
+            <label>Environment variables <span class="muted">(KEY=value per line)</span><textarea id="mcp-env" rows="2" placeholder="API_KEY=…"></textarea></label>
           </div>
           <div class="mcp-remote hidden">
             <label>URL<input id="mcp-url" type="url" placeholder="https://example.com/mcp" /></label>
             <label>Headers <span class="muted">(Header: value per line)</span><textarea id="mcp-headers" rows="2" placeholder="Authorization: Bearer …"></textarea></label>
+            <label class="check"><input id="mcp-oauth" type="checkbox" /> Uses OAuth sign-in (no token; you'll click Sign in)</label>
           </div>
-          <div class="row-btns"><button id="mcp-add-btn" class="btn primary" type="button">Add &amp; connect</button><span id="mcp-add-msg" class="muted small"></span></div>
+          <div class="row-btns"><button id="mcp-test-btn" class="btn" type="button">Test</button><button id="mcp-add-btn" class="btn primary" type="button">Add &amp; connect</button><span id="mcp-add-msg" class="muted small"></span></div>
         </details>
         <details class="mcp-json">
           <summary>Edit raw JSON (mcpServers, same format as Cline / Claude Desktop)</summary>
+          <p class="muted small">Secrets show as •••••••• and are kept as-is when you save.</p>
           <textarea id="mcp-json" rows="10" spellcheck="false"></textarea>
           <div class="row-btns"><button id="mcp-json-save" class="btn" type="button">Save JSON &amp; reconnect</button><span id="mcp-json-msg" class="muted small"></span></div>
         </details>
@@ -282,7 +311,8 @@
     <button type="button" class="icon-btn" aria-label="Dismiss" onclick="this.parentNode.classList.add('hidden')">✕</button>
   </div>
   <div id="toast" class="toast hidden"></div>
-  <script src="app.js?v=20261129c"></script>
-  <script src="agent.js?v=20261129c"></script>
+  <script src="app.js?v=20261129d"></script>
+  <script src="mcp-catalog.js?v=20261129d"></script>
+  <script src="agent.js?v=20261129d"></script>
 </body>
 </html>
