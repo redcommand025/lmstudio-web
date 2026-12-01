@@ -8,14 +8,14 @@ import os from "node:os";
 import crypto from "node:crypto";
 import { Readable } from "node:stream";
 import { parseArgs, loadConfig, saveConfig, expandHome } from "./config.js";
-import { builtinTools, makeSandbox, readRules, classifyCommand } from "./tools.js";
+import { builtinTools, makeSandbox, readRules, classifyCommand, scanWorkspace } from "./tools.js";
 import { browserTools, browserAvailable, installBrowser } from "./browser.js";
 import { McpManager } from "./mcp.js";
 import { maskServers, unmaskServer, unmaskServers, stillMasked } from "./secrets.js";
 import fs from "node:fs";
 import path from "node:path";
 
-const VERSION = "1.1.0";
+const VERSION = "1.1.1";
 const args = parseArgs(process.argv.slice(2));
 
 if (args.help) {
@@ -217,8 +217,12 @@ const server = http.createServer(async (req, res) => {
         mcp: mcp.status().map((s) => ({ name: s.name, status: s.status, error: s.error, toolCount: s.tools.length })),
         configFile: CONFIG_FILE,
         prereqs: { node: process.version, npx: hasExe("npx"), uvx: hasExe("uvx"), docker: hasExe("docker") },
-        features: ["mcp-test", "mcp-oauth", "mcp-mask", "mcp-patch"],
+        features: ["mcp-test", "mcp-oauth", "mcp-mask", "mcp-patch", "workspace-scan"],
       }, cors);
+    }
+    if (p === "/api/workspace-scan" && req.method === "GET") {
+      try { return send(res, 200, await scanWorkspace(cfg), cors); }
+      catch (e) { return send(res, 500, { error: e.message || String(e) }, cors); }
     }
     if (p === "/api/tools" && req.method === "GET") return send(res, 200, { tools: toolList() }, cors);
     if (p === "/api/tools/call" && req.method === "POST") return await handleToolCall(req, res, cors);

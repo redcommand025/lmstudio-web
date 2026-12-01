@@ -112,6 +112,9 @@ alter table public.user_settings add column if not exists agent_url text;
 alter table public.user_settings add column if not exists agent_token text;
 alter table public.user_settings add column if not exists agent_prefs jsonb not null default '{}'::jsonb;
 
+-- Per-conversation agent options (skill overrides, etc.)
+alter table public.conversations add column if not exists agent_settings jsonb not null default '{}'::jsonb;
+
 
 -- Only signed-in users get table access; anonymous gets nothing.
 revoke all on public.conversations, public.messages, public.user_settings from anon;

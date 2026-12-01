@@ -16,6 +16,8 @@ window.__startAgent = () => {
     instructions: "",
     disabledTools: [],
     toolOutputLimit: 12000,
+    skills: {},          // id -> "off" | "auto" | "on"
+    customSkills: [],    // { id, name, description, body, auto }
   };
   const A = {
     tools: [],          // from helper
@@ -37,6 +39,7 @@ window.__startAgent = () => {
       stopRequested: false,
       lastUsage: null,
       model: state.model,
+      skillOverrides: {},  // id -> "off"|"auto"|"on" for this task
     };
     ctx.stop = () => stop(ctx);
     return ctx;
@@ -84,8 +87,10 @@ window.__startAgent = () => {
     try {
       const [info, tools] = await Promise.all([helperJson("/api/info"), helperJson("/api/tools")]);
       A.info = info; A.tools = tools.tools || []; A.helperOk = true;
+      scanWorkspaceHints();
     } catch (e) {
       A.helperOk = false;
+      A.workspaceHints = { extensions: [], contains: [] };
       if (!quiet) toast(e.message, true);
     }
     renderHelperStatus();
@@ -142,7 +147,92 @@ window.__startAgent = () => {
   }
 
   // ---------- Prompt ----------
-  function systemPrompt(protocol) {
+  // ---------- Skills (guides injected into the system prompt) ----------
+  const SKILL_CACHE_V = "20261201a";
+  const builtinSkills = () => (window.SKILLS_CATALOG || []).map((s) => ({ ...s }));
+  let skillBodies = new Map(); // id -> { body, tokens }
+  function customSkillList() { return Array.isArray(prefs().customSkills) ? prefs().customSkills : []; }
+  function allSkills() {
+    const customs = customSkillList().map((s) => ({
+      ...s,
+      custom: true,
+      auto: s.auto || { keywords: s.keywords || [], extensions: [], contains: [] },
+    }));
+    return [...builtinSkills(), ...customs];
+  }
+  function skillById(id) { return allSkills().find((s) => s.id === id); }
+  function tokensOf(s) {
+    const cached = skillBodies.get(s.id);
+    if (cached?.tokens) return cached.tokens;
+    const body = cached?.body || s.body || "";
+    return body ? Math.round(body.length / 4) : (s.tokens || 0);
+  }
+  function skillBody(s) { return (skillBodies.get(s.id)?.body) || s.body || ""; }
+  async function ensureSkillBodies() {
+    const pending = [];
+    for (const s of allSkills()) {
+      if (skillBodies.has(s.id) || s.body) {
+        if (s.body && !skillBodies.has(s.id)) skillBodies.set(s.id, { body: s.body, tokens: Math.round(s.body.length / 4) });
+        continue;
+      }
+      if (!s.file) continue;
+      pending.push((async () => {
+        try {
+          const url = s.file + (s.file.includes("?") ? "" : "?v=" + SKILL_CACHE_V);
+          const res = await fetch(url);
+          if (!res.ok) return;
+          const body = await res.text();
+          skillBodies.set(s.id, { body, tokens: Math.round(body.length / 4) });
+        } catch { /* leave unloaded; prompt simply omits it */ }
+      })());
+    }
+    if (pending.length) await Promise.all(pending);
+  }
+  function skillMode(id, ctx = A.cur) {
+    const overrides = ctx?.skillOverrides || (ctx?.id && state.conversations.find((c) => c.id === ctx.id)?.agent_settings?.skills) || {};
+    const o = overrides[id];
+    if (o === "on" || o === "off" || o === "auto") return o;
+    const g = prefs().skills?.[id];
+    if (g === "on" || g === "off" || g === "auto") return g;
+    return skillById(id)?.custom ? "on" : "auto";
+  }
+  function skillMatchReason(skill, ctx = A.cur) {
+    const auto = skill.auto || {};
+    const keywords = (auto.keywords || []).map((k) => String(k).toLowerCase()).filter(Boolean);
+    const text = [
+      ...(ctx?.history || []).filter((m) => m.role === "user").map((m) => m.content || ""),
+      ctx?.pendingText || "",
+    ].join("\n").toLowerCase();
+    const hit = keywords.find((k) => k && text.includes(k));
+    if (hit) return `your message mentioned “${hit}”`;
+    const hints = A.workspaceHints || { extensions: [], contains: [] };
+    const ext = (auto.extensions || []).find((e) => (hints.extensions || []).includes(e.toLowerCase()));
+    if (ext) return `the workspace has ${ext} files`;
+    const needle = (auto.contains || []).find((c) => (hints.contains || []).includes(c));
+    if (needle) return `the workspace contains ${needle}`;
+    return null;
+  }
+  function activeSkills(ctx = A.cur) {
+    return allSkills().filter((s) => {
+      const mode = skillMode(s.id, ctx);
+      if (mode === "on") return true;
+      if (mode === "off") return false;
+      return !!skillMatchReason(s, ctx);
+    }).filter((s) => skillBody(s).trim());
+  }
+  async function scanWorkspaceHints() {
+    if (!A.helperOk) { A.workspaceHints = { extensions: [], contains: [] }; return; }
+    try {
+      const data = await helperJson("/api/workspace-scan", { timeout: 8000 });
+      A.workspaceHints = {
+        extensions: (data.extensions || []).map((e) => String(e).toLowerCase()),
+        contains: data.contains || [],
+        filesScanned: data.filesScanned || 0,
+      };
+    } catch { /* older helper has no scan endpoint */ }
+  }
+
+  function systemPrompt(protocol, ctx = A.cur) {
     const p = prefs();
     const info = A.info || {};
     const roots = info.workspaceRoots || [];
@@ -171,6 +261,11 @@ window.__startAgent = () => {
     }
     for (const r of info.rules || []) lines.push(`PROJECT RULES (${r.file})`, r.content.trim(), "");
     if (p.instructions?.trim()) lines.push("USER'S CUSTOM INSTRUCTIONS", p.instructions.trim(), "");
+    const skills = activeSkills(ctx);
+    if (skills.length) {
+      lines.push("SKILLS", "Follow these specialized guides when they apply to the current task.", "");
+      for (const sk of skills) lines.push(`### ${sk.name}`, skillBody(sk).trim(), "");
+    }
     if (protocol === "xml") {
       lines.push(
         "TOOLS",
@@ -189,7 +284,7 @@ window.__startAgent = () => {
 
   // Build the OpenAI messages array from stored history.
   function buildMessages(ctx, protocol) {
-    const out = [{ role: "system", content: systemPrompt(protocol) }];
+    const out = [{ role: "system", content: systemPrompt(protocol, ctx) }];
     const limit = prefs().toolOutputLimit || 12000;
     const clip = (s) => (s && s.length > limit ? s.slice(0, limit / 2) + `\n…[${s.length - limit} chars truncated]…\n` + s.slice(-limit / 2) : s || "");
     const h = ctx.history;
@@ -302,7 +397,7 @@ window.__startAgent = () => {
   function renderUsage(ctx = A.cur) {
     if (state.mode !== "agent" || ctx !== A.cur) return;
     const u = ctx.lastUsage;
-    if (!u) return L.setUsage(ctx.history.length ? L.estimateTokens(ctx.history, systemPrompt(prefs().protocol)) : 0, ctx.history.length > 0);
+    if (!u) return L.setUsage(ctx.history.length ? L.estimateTokens(ctx.history, systemPrompt(prefs().protocol, ctx)) : 0, ctx.history.length > 0);
     L.setUsage((u.prompt_tokens || 0) + (u.completion_tokens || 0), !!u.estimated);
   }
 
@@ -595,9 +690,17 @@ window.__startAgent = () => {
         const c = await L.createConversation(title, ctx.model, "agent");
         ctx.id = c.id;
         if (A.cur === ctx) state.currentId = c.id; // still looking at it
+        const ov = ctx.skillOverrides && Object.keys(ctx.skillOverrides).length ? { skills: { ...ctx.skillOverrides } } : null;
+        if (ov) {
+          c.agent_settings = ov;
+          L.updateConversation(c.id, { agent_settings: ov }).catch((err) => toast(err.message, true));
+        }
         L.renderSidebar();
       } catch (e) { toast(e.message, true); return; }
     }
+    ctx.pendingText = text;
+    await ensureSkillBodies();
+    if (A.helperOk) await scanWorkspaceHints();
     const msg = { role: "user", content: text };
     ctx.history.push(msg);
     if (L.isShown(ctx.pane)) show("#empty", false);
@@ -769,6 +872,7 @@ window.__startAgent = () => {
     renderInfo();
     renderToolsTable();
     renderPresets();
+    renderSkills();
     show(modal, true);
     switchTab(tab);
     L.closeSidebar();
@@ -778,6 +882,7 @@ window.__startAgent = () => {
     modal.querySelectorAll(".as-tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
     modal.querySelectorAll(".as-pane").forEach((p) => show(p, p.dataset.pane === tab));
     if (tab === "mcp") loadMcp();
+    if (tab === "skills") { ensureSkillBodies().then(renderSkills); scanWorkspaceHints().then(renderSkills); }
   }
   modal.querySelectorAll(".as-tab").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));
   $("#agent-settings-close").addEventListener("click", () => show(modal, false));
@@ -860,6 +965,98 @@ window.__startAgent = () => {
       </div>`).join("")}`).join("");
   }
   $("#tools-refresh").addEventListener("click", async () => { await connectHelper(); renderToolsTable(); });
+
+  function fmtTokens(n) { return n ? `~${n.toLocaleString()} tokens` : "tokens pending"; }
+  function renderSkills() {
+    const list = $("#skills-list");
+    if (!list) return;
+    const showTask = state.mode === "agent";
+    const items = allSkills();
+    if (!items.length) { list.innerHTML = `<p class="muted small">No built-in skills are bundled, and you haven't added a custom one yet.</p>`; return; }
+    list.innerHTML = items.map((s) => {
+      const g = skillMode(s.id, { skillOverrides: {} }); // global only
+      const t = (A.cur?.skillOverrides || {})[s.id];
+      const tokens = tokensOf(s);
+      const why = skillMatchReason(s, A.cur);
+      const modeNow = skillMode(s.id, A.cur);
+      const included = modeNow === "on" || (modeNow === "auto" && why);
+      const reason = included ? (modeNow === "on" ? "On — will be added to the agent's instructions." : `Auto — will be added because ${why}.`) : (modeNow === "auto" ? "Auto — not a match for this task or workspace yet." : "Off — not added to the instructions.");
+      const seg = (scope, active) => `<div class="seg" data-scope="${scope}" data-id="${esc(s.id)}">${
+        (scope === "task" ? [["default","Default"]] : []).concat([["off","Off"],["auto","Auto"],["on","On"]]).map(([v,l]) =>
+          `<button type="button" data-mode="${v}" class="${active === v ? "active" : ""}">${l}</button>`).join("")
+      }</div>`;
+      const body = skillBody(s);
+      return `<article class="skill-card" data-skill="${esc(s.id)}">
+        <div class="skill-head"><b>${esc(s.name)}</b>${s.custom ? `<span class="badge">custom</span>` : ""}<span class="muted small skill-tokens" title="Estimated size added to the model context when this skill is on">${esc(fmtTokens(tokens))}</span></div>
+        <div class="muted small">${esc(s.description || "")}</div>
+        <div class="skill-row">
+          <span class="muted small">Default</span>${seg("global", g)}
+          ${showTask ? `<span class="muted small skill-this">This task</span>${seg("task", t || "default")}` : ""}
+          ${s.custom ? `<span class="spacer"></span><button type="button" class="btn sm" data-del="${esc(s.id)}">Remove</button>` : ""}
+        </div>
+        <div class="muted small skill-why">${esc(reason)}</div>
+        <details><summary>Preview</summary><pre>${esc(body || "(loading…)")}</pre></details>
+      </article>`;
+    }).join("");
+    list.querySelectorAll(".seg button").forEach((b) => b.addEventListener("click", () => {
+      const seg = b.parentElement;
+      setSkillMode(seg.dataset.id, b.dataset.mode, seg.dataset.scope);
+    }));
+    list.querySelectorAll("[data-del]").forEach((b) => b.addEventListener("click", () => removeCustomSkill(b.dataset.del)));
+  }
+  function setSkillMode(id, mode, scope) {
+    if (scope === "task") {
+      const ov = { ...(A.cur.skillOverrides || {}) };
+      if (mode === "default") delete ov[id];
+      else ov[id] = mode;
+      A.cur.skillOverrides = ov;
+      if (A.cur.id) {
+        const c = state.conversations.find((x) => x.id === A.cur.id);
+        const ag = { ...(c?.agent_settings || {}), skills: { ...ov } };
+        if (c) c.agent_settings = ag;
+        L.updateConversation(A.cur.id, { agent_settings: ag }).catch((err) => toast(err.message, true));
+      }
+    } else {
+      const p = prefs();
+      p.skills = { ...(p.skills || {}), [id]: mode };
+      state.settings.agent_prefs = p;
+    }
+    renderSkills();
+  }
+  function removeCustomSkill(id) {
+    const p = prefs();
+    p.customSkills = customSkillList().filter((s) => s.id !== id);
+    if (p.skills) delete p.skills[id];
+    state.settings.agent_prefs = p;
+    skillBodies.delete(id);
+    renderSkills();
+  }
+  function slugSkill(name) {
+    const slug = (name || "skill").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "skill";
+    const ids = new Set(allSkills().map((s) => s.id));
+    let id = "custom-" + slug, n = 2;
+    while (ids.has(id)) { id = "custom-" + slug + "-" + n; n++; }
+    return id;
+  }
+  $("#sk-add-btn")?.addEventListener("click", async () => {
+    const name = $("#sk-name").value.trim();
+    const body = $("#sk-body").value.trim();
+    const msg = $("#sk-add-msg");
+    if (!name || !body) { msg.textContent = "Name and skill text are required."; return; }
+    const keywords = $("#sk-keys").value.split(",").map((k) => k.trim()).filter(Boolean);
+    const skill = { id: slugSkill(name), name, description: $("#sk-desc").value.trim() || name, body, auto: { keywords, extensions: [], contains: [] } };
+    const p = prefs();
+    p.customSkills = [...customSkillList(), skill];
+    p.skills = { ...(p.skills || {}), [skill.id]: keywords.length ? "auto" : "on" };
+    state.settings.agent_prefs = p;
+    skillBodies.set(skill.id, { body, tokens: Math.round(body.length / 4) });
+    try {
+      await savePrefs(p);
+      msg.textContent = "Added and saved ✓";
+      $("#sk-name").value = $("#sk-desc").value = $("#sk-keys").value = $("#sk-body").value = "";
+      renderSkills();
+    } catch (e) { msg.textContent = e.message; }
+  });
 
   function collectPrefs() {
     const p = prefs();
@@ -1184,17 +1381,19 @@ window.__startAgent = () => {
   window.Agent = {
     get busy() { return A.cur.busy; },
     get current() { return A.cur; },
-    init() { connectHelper(true).then(() => { if (state.mode === "agent" && !A.cur.history.length) setEmpty(); }); },
+    init() { ensureSkillBodies(); connectHelper(true).then(() => { if (state.mode === "agent" && !A.cur.history.length) setEmpty(); }); },
     activate() { renderHelperStatus(); renderUsage(); if (helperBase() && !A.helperOk) connectHelper(true).then(setEmpty); },
     // Show a fresh, empty task in the given pane (a running task elsewhere is left alone).
     reset(pane) { A.cur = newCtx(null, [], pane || L.mountPane(L.newPane())); renderUsage(); setEmpty(); },
     // Show a saved task that isn't running.
-    open(conv, messages, pane) { A.cur = newCtx(conv.id, messages.map((m) => ({ ...m })), pane || L.mountPane(L.newPane())); renderUsage(); renderHistory(A.cur); },
+    open(conv, messages, pane) { A.cur = newCtx(conv.id, messages.map((m) => ({ ...m })), pane || L.mountPane(L.newPane())); A.cur.skillOverrides = { ...(conv.agent_settings?.skills || {}) }; renderUsage(); renderHistory(A.cur); },
     // Show a task that is running (or finished in the background); its pane is already mounted.
     attach(ctx) { A.cur = ctx; renderUsage(); setEmpty(); L.updateSend(); },
     submit,
     stop: () => stop(A.cur),
     openSettings: openAgentSettings,
+    allSkills, activeSkills, skillMode, skillMatchReason, systemPrompt, ensureSkillBodies,
+    get workspaceHints() { return A.workspaceHints; },
     _state: A,
   };
 };

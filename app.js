@@ -304,7 +304,7 @@ function startApp() {
     state.settings = { ...state.settings, ...data };
   }
   async function loadConversations() {
-    const { data, error } = await sb.from("conversations").select("id,title,model,mode,created_at,updated_at").order("updated_at", { ascending: false });
+    const { data, error } = await sb.from("conversations").select("id,title,model,mode,agent_settings,created_at,updated_at").order("updated_at", { ascending: false });
     dbErr(error);
     state.conversations = data || [];
   }

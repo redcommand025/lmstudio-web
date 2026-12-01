@@ -108,6 +108,38 @@ async function* walk(dir, { hidden = false, maxDepth = 25 } = {}, depth = 0) {
     } else if (e.isFile() || e.isSymbolicLink()) yield { full, dir: false };
   }
 }
+export async function scanWorkspace(cfg, { maxFiles = 2000, maxMs = 2500 } = {}) {
+  const extensions = new Set();
+  const contains = new Set();
+  const needles = ["StoryData", "StoryTitle"];
+  const peekExt = new Set([".twee", ".tw", ".js", ".md", ".html", ".txt", ".css"]);
+  const started = Date.now();
+  let filesScanned = 0, timedOut = false;
+  for (const root of cfg.workspaceRoots || []) {
+    for await (const e of walk(root)) {
+      if (e.dir) continue;
+      if (Date.now() - started > maxMs) { timedOut = true; break; }
+      filesScanned++;
+      const ext = path.extname(e.full).toLowerCase();
+      if (ext) extensions.add(ext);
+      const base = path.basename(e.full);
+      for (const n of needles) if (base.includes(n)) contains.add(n);
+      if (peekExt.has(ext)) {
+        try {
+          const fh = await fsp.open(e.full, "r");
+          const buf = Buffer.alloc(4096);
+          const { bytesRead } = await fh.read(buf, 0, 4096, 0);
+          await fh.close();
+          const text = buf.slice(0, bytesRead).toString("utf8");
+          for (const n of needles) if (text.includes(n)) contains.add(n);
+        } catch {}
+      }
+      if (filesScanned >= maxFiles) { timedOut = true; break; }
+    }
+    if (timedOut) break;
+  }
+  return { extensions: [...extensions].sort(), contains: [...contains], filesScanned, timedOut };
+}
 function diffOf(file, before, after) {
   return createTwoFilesPatch(file, file, before ?? "", after ?? "", before == null ? "(new file)" : "", "", { context: 3 });
 }

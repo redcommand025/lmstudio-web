@@ -373,3 +373,22 @@ a.btn { text-decoration: none; color: inherit; display: inline-block; }
 .run-dot.pulse { animation: run-pulse 1.6s ease-in-out infinite; }
 @keyframes run-pulse { 0%, 100% { box-shadow: 0 0 0 0 #3ecf8e66; opacity: 1; } 50% { box-shadow: 0 0 0 4px #3ecf8e00; opacity: .55; } }
 @media (prefers-reduced-motion: reduce) { .run-dot.pulse { animation: none; } }
+
+/* Agent skills */
+.skills-list { display: flex; flex-direction: column; gap: 10px; margin: 8px 0 14px; }
+.skill-card { border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; background: var(--bg); }
+.skill-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.skill-head b { font-size: 14px; }
+.skill-tokens { margin-left: auto; white-space: nowrap; }
+.skill-card .muted.small { margin-top: 4px; }
+.skill-row { display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap; margin-top: 10px; }
+.seg { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+.seg button { background: none; border: 0; color: var(--muted); padding: 5px 10px; font-size: 12.5px; cursor: pointer; }
+.seg button + button { border-left: 1px solid var(--border); }
+.seg button.active { background: var(--hover); color: var(--text); font-weight: 600; }
+.skill-why { margin-top: 6px; }
+.skill-card details { margin-top: 8px; }
+.skill-card details pre { white-space: pre-wrap; max-height: 240px; overflow: auto; font-size: 12px; background: var(--panel, var(--bg)); border: 1px solid var(--border); border-radius: 8px; padding: 10px; margin: 8px 0 0; }
+.skill-add { margin: 8px 0 4px; }
+.skill-add summary { cursor: pointer; font-weight: 600; }
+.skill-add .grid2 { margin-top: 10px; }
