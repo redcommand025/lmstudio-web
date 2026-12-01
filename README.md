@@ -179,16 +179,17 @@ Sidebar → **⚡ Agent settings & tools** → **Connection**: paste the helper 
 - The agent follows `.clinerules`, `AGENTS.md` or `CLAUDE.md` found in the workspace folder, plus your own **Custom instructions** (Agent settings → Instructions).
 
 ### Skills
-Agent settings → **Skills**. Skills are short guides (for example, how to write Twine / SugarCube 2 stories and compile them with Tweego) that get added to the agent's instructions.
+Agent settings → **Skills**. Skills are short guides (for example, how to write Twine / SugarCube 2 stories and compile them with Tweego, or how Degrees of Lewdity is laid out and built) that get added to the agent's instructions.
 
-- **Off / Auto / On** is the default for every new task. **Auto** turns a skill on when your message or the workspace looks like a match (Twine, SugarCube, Tweego, `.twee` / `.tw` files, or a `StoryData` passage).
+- **Off / Auto / On** is the default for every new task. **Auto** turns a skill on when your message or the workspace looks like a match (Twine, SugarCube, Tweego, `.twee` / `.tw` files, or a `StoryData` passage; for DoL: "Degrees of Lewdity", "DoL", "Vrelnir", or a tree with `compile.sh`/`compile.bat` and a `game/` folder).
+- When the DoL skill turns on, the Twine skill is included too unless you set Twine to Off.
 - **This task** (while you're in Agent mode) overrides the default for the current task only.
 - The token cost next to each skill is an estimate of how much context it uses when it's on — useful for smaller local models.
 - **Add a custom skill** to paste your own guide; it's saved in your account.
 
 Built-in skills live in the `skills/` folder of this repo. Adding one is a markdown file plus an entry in `skills-catalog.js`.
 
-To compile Twine stories the **Tweego** binary must be installed on the rig and on the `PATH`. The agent runs it with the terminal tool (`tweego -v` to check). After updating the helper to v1.1.1, restart it so Auto can see `.twee` files in the workspace.
+To compile Twine stories the **Tweego** binary must be installed on the rig and on the `PATH`. Official DoL already bundles Tweego under `devTools/tweego/` and should be built with `./compile.sh` or `compile.bat`, not a bare `tweego` command. After updating the helper to v1.1.2, restart it so Auto can recognise a DoL workspace (and `.twee` files).
 
 ### Approvals
 In Agent settings → **Approvals** you can auto-approve read-only tools (on by default), file edits, commands, browser actions, MCP tools, or everything. The **Tools** tab has a per-tool on/off switch and "always allow" toggle. **Commands that look dangerous** (`rm -rf`, `sudo`, `format`, `dd`, `git push --force`, piping curl into a shell, …) **always ask**, even in auto-approve-all mode. *Max steps* limits how many model turns a run can take before it pauses.

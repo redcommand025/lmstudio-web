@@ -108,21 +108,33 @@ async function* walk(dir, { hidden = false, maxDepth = 25 } = {}, depth = 0) {
     } else if (e.isFile() || e.isSymbolicLink()) yield { full, dir: false };
   }
 }
-export async function scanWorkspace(cfg, { maxFiles = 2000, maxMs = 2500 } = {}) {
+export async function scanWorkspace(cfg, { maxFiles = 4000, maxMs = 2500 } = {}) {
   const extensions = new Set();
   const contains = new Set();
-  const needles = ["StoryData", "StoryTitle"];
-  const peekExt = new Set([".twee", ".tw", ".js", ".md", ".html", ".txt", ".css"]);
+  const names = new Set();
+  const dirs = new Set();
+  const needles = ["StoryData", "StoryTitle", "StartConfig", "variablesVersionUpdate", "Degrees of Lewdity"];
+  const peekExt = new Set([".twee", ".tw", ".js", ".md", ".html", ".txt", ".css", ".sh", ".bat"]);
+  const skipDeep = new Set(["img", "keys", "dist", "release"]);
   const started = Date.now();
   let filesScanned = 0, timedOut = false;
   for (const root of cfg.workspaceRoots || []) {
+    let top;
+    try { top = await fsp.readdir(root, { withFileTypes: true }); } catch { continue; }
+    for (const e of top) {
+      if (e.isDirectory()) dirs.add(e.name);
+      else if (e.isFile()) names.add(e.name);
+    }
     for await (const e of walk(root)) {
-      if (e.dir) continue;
+      const rel = path.relative(root, e.full).split(path.sep);
+      if (rel.some((part) => skipDeep.has(part))) continue;
+      if (e.dir) { dirs.add(rel[0]); continue; }
       if (Date.now() - started > maxMs) { timedOut = true; break; }
       filesScanned++;
       const ext = path.extname(e.full).toLowerCase();
       if (ext) extensions.add(ext);
       const base = path.basename(e.full);
+      names.add(base);
       for (const n of needles) if (base.includes(n)) contains.add(n);
       if (peekExt.has(ext)) {
         try {
@@ -138,7 +150,7 @@ export async function scanWorkspace(cfg, { maxFiles = 2000, maxMs = 2500 } = {})
     }
     if (timedOut) break;
   }
-  return { extensions: [...extensions].sort(), contains: [...contains], filesScanned, timedOut };
+  return { extensions: [...extensions].sort(), contains: [...contains], names: [...names].sort(), dirs: [...dirs].sort(), filesScanned, timedOut };
 }
 function diffOf(file, before, after) {
   return createTwoFilesPatch(file, file, before ?? "", after ?? "", before == null ? "(new file)" : "", "", { context: 3 });

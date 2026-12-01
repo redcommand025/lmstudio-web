@@ -148,7 +148,7 @@ window.__startAgent = () => {
 
   // ---------- Prompt ----------
   // ---------- Skills (guides injected into the system prompt) ----------
-  const SKILL_CACHE_V = "20261201a";
+  const SKILL_CACHE_V = "20261201b";
   const builtinSkills = () => (window.SKILLS_CATALOG || []).map((s) => ({ ...s }));
   let skillBodies = new Map(); // id -> { body, tokens }
   function customSkillList() { return Array.isArray(prefs().customSkills) ? prefs().customSkills : []; }
@@ -196,37 +196,67 @@ window.__startAgent = () => {
     if (g === "on" || g === "off" || g === "auto") return g;
     return skillById(id)?.custom ? "on" : "auto";
   }
+  function escapeRe(s) { return String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); }
+  function keywordHit(text, k) {
+    const low = String(k).toLowerCase();
+    if (!low) return false;
+    if (low.length <= 3) return new RegExp("(^|[^a-z0-9])" + escapeRe(low) + "([^a-z0-9]|$)", "i").test(text);
+    return text.includes(low);
+  }
   function skillMatchReason(skill, ctx = A.cur) {
     const auto = skill.auto || {};
-    const keywords = (auto.keywords || []).map((k) => String(k).toLowerCase()).filter(Boolean);
     const text = [
       ...(ctx?.history || []).filter((m) => m.role === "user").map((m) => m.content || ""),
       ctx?.pendingText || "",
     ].join("\n").toLowerCase();
-    const hit = keywords.find((k) => k && text.includes(k));
+    const words = [...(auto.keywords || []), ...(auto.wordKeywords || [])];
+    const hit = words.find((k) => keywordHit(text, k));
     if (hit) return `your message mentioned “${hit}”`;
-    const hints = A.workspaceHints || { extensions: [], contains: [] };
+    const hints = A.workspaceHints || { extensions: [], contains: [], names: [], dirs: [] };
+    const names = (hints.names || []).map((n) => n.toLowerCase());
+    const dirs = (hints.dirs || []).map((d) => d.toLowerCase());
+    const named = (auto.files || []).find((f) => names.includes(String(f).toLowerCase()));
+    if (named) return `the workspace has ${named}`;
+    const fileAny = auto.fileAny || [];
+    const dirAny = auto.dirAny || [];
+    if (fileAny.length && dirAny.length && fileAny.some((f) => names.includes(String(f).toLowerCase())) && dirAny.some((d) => dirs.includes(String(d).toLowerCase()))) {
+      return "the workspace looks like a Degrees of Lewdity tree (compile script + game/)";
+    }
     const ext = (auto.extensions || []).find((e) => (hints.extensions || []).includes(e.toLowerCase()));
     if (ext) return `the workspace has ${ext} files`;
     const needle = (auto.contains || []).find((c) => (hints.contains || []).includes(c));
     if (needle) return `the workspace contains ${needle}`;
     return null;
   }
+  function alsoPulledIn(skill, ctx = A.cur) {
+    if (skillMode(skill.id, ctx) === "off") return null;
+    for (const other of allSkills()) {
+      if (other.id === skill.id) continue;
+      if (!((other.alsoEnable || []).includes(skill.id))) continue;
+      const mode = skillMode(other.id, ctx);
+      if (mode === "off") continue;
+      if (mode === "on" || skillMatchReason(other, ctx)) return other.name;
+    }
+    return null;
+  }
+  function skillIsActive(s, ctx = A.cur) {
+    const mode = skillMode(s.id, ctx);
+    if (mode === "off") return false;
+    if (mode === "on") return true;
+    return !!skillMatchReason(s, ctx) || !!alsoPulledIn(s, ctx);
+  }
   function activeSkills(ctx = A.cur) {
-    return allSkills().filter((s) => {
-      const mode = skillMode(s.id, ctx);
-      if (mode === "on") return true;
-      if (mode === "off") return false;
-      return !!skillMatchReason(s, ctx);
-    }).filter((s) => skillBody(s).trim());
+    return allSkills().filter((s) => skillIsActive(s, ctx) && skillBody(s).trim());
   }
   async function scanWorkspaceHints() {
-    if (!A.helperOk) { A.workspaceHints = { extensions: [], contains: [] }; return; }
+    if (!A.helperOk) { A.workspaceHints = { extensions: [], contains: [], names: [], dirs: [] }; return; }
     try {
       const data = await helperJson("/api/workspace-scan", { timeout: 8000 });
       A.workspaceHints = {
         extensions: (data.extensions || []).map((e) => String(e).toLowerCase()),
         contains: data.contains || [],
+        names: data.names || [],
+        dirs: data.dirs || [],
         filesScanned: data.filesScanned || 0,
       };
     } catch { /* older helper has no scan endpoint */ }
@@ -978,9 +1008,14 @@ window.__startAgent = () => {
       const t = (A.cur?.skillOverrides || {})[s.id];
       const tokens = tokensOf(s);
       const why = skillMatchReason(s, A.cur);
+      const pulled = alsoPulledIn(s, A.cur);
       const modeNow = skillMode(s.id, A.cur);
-      const included = modeNow === "on" || (modeNow === "auto" && why);
-      const reason = included ? (modeNow === "on" ? "On — will be added to the agent's instructions." : `Auto — will be added because ${why}.`) : (modeNow === "auto" ? "Auto — not a match for this task or workspace yet." : "Off — not added to the instructions.");
+      const included = skillIsActive(s, A.cur);
+      const reason = modeNow === "off" ? "Off — not added to the instructions."
+        : modeNow === "on" ? "On — will be added to the agent's instructions."
+        : included && why ? `Auto — will be added because ${why}.`
+        : included && pulled ? `Auto — will be added because the ${pulled} skill is on.`
+        : "Auto — not a match for this task or workspace yet.";
       const seg = (scope, active) => `<div class="seg" data-scope="${scope}" data-id="${esc(s.id)}">${
         (scope === "task" ? [["default","Default"]] : []).concat([["off","Off"],["auto","Auto"],["on","On"]]).map(([v,l]) =>
           `<button type="button" data-mode="${v}" class="${active === v ? "active" : ""}">${l}</button>`).join("")
