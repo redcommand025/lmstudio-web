@@ -17,10 +17,11 @@ A clean, dark, ChatGPT-style web app for chatting with the models running on **y
 ```
 Browser (GitHub Pages) ──► Supabase (auth + chat history)
         │
-        └──────────────► https tunnel ──► LM Studio server on your rig (:1234)
+        └──────────────► one https URL ──► rig helper :8765 ──► files / terminal / MCP
+                                              └── /lmstudio ──► LM Studio :1234
 ```
 
-The browser talks to your rig directly; chat content does not pass through any third-party server other than your tunnel provider.
+Paste **one** public URL (the rig helper's) into Settings. Chat, the model list, the token bar, and agent tools all use that address. The browser talks to your rig directly; chat content does not pass through any third-party server other than your tunnel provider.
 
 ---
 
@@ -51,7 +52,7 @@ Only the Supabase **publishable** key is in this repo (`config.js`). It is desig
    - **Enable CORS** — *required*. Without it the browser blocks every request and the app shows a "couldn't reach your rig" error.
    - **Just-in-Time model loading** — lets a chat request auto-load a model that isn't loaded yet.
    - *(Optional)* **Auto unload unused JIT models / Idle TTL** to free VRAM automatically.
-   - *(Recommended)* **Require Authentication** → create an **API token**. Paste it into the site's Settings → API token.
+   - *(Recommended)* **Require Authentication** → create an **API token**. Pass it to the helper with `--lmstudio-token` so the site only needs the helper's access token.
 3. Click **Start server** (default port **1234**). Or headless: `lms server start --port 1234 --cors`.
 
 Check locally: `curl http://localhost:1234/api/v1/models`
@@ -71,17 +72,30 @@ Selecting a not-loaded model in the picker loads it; chatting with any model als
 
 GitHub Pages is served over **https**, so your rig must be reachable over **https** too (browsers block http from https pages).
 
-### Option A — Cloudflare quick tunnel (fastest, URL changes every run)
+Point the tunnel at the **rig helper** on port **8765**, not at LM Studio directly. The helper forwards chat and model APIs at `/lmstudio`, so one public address covers both chat and agent tools.
+
+### Option A — Tailscale Funnel (recommended: stable `*.ts.net` URL, no domain)
+
+```bash
+# install Tailscale and log in, then enable HTTPS + Funnel for your tailnet in the admin console
+# start the helper first (see Agent mode below)
+tailscale funnel --bg 8765
+tailscale funnel status
+```
+Copy the printed `https://<machine>.<tailnet>.ts.net` URL into the site's **Settings → Rig address**, paste the helper's access token, click **Test connection**, then **Save**. Because of `--bg`, the address stays the same across restarts.
+
+### Option B — Cloudflare quick tunnel (fastest, URL changes every run)
 
 ```bash
 # install: https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/
-cloudflared tunnel --url http://localhost:1234
+cloudflared tunnel --url http://localhost:8765
 ```
-Copy the `https://<random>.trycloudflare.com` URL it prints into the site's **Settings → Rig server URL**, click **Test connection**, then **Save**. You'll need to update it each time you restart the tunnel.
+Copy the `https://<random>.trycloudflare.com` URL it prints into **Settings → Rig address**. You'll need to update it each time you restart the tunnel.
 
-### Option B — Cloudflare named tunnel (stable URL on your own domain)
+### Option C — Cloudflare named tunnel (stable URL on your own domain)
 
-Requires a free Cloudflare account and a domain on Cloudflare.
+Requires a free Cloudflare account and a domain on Cloudflare. Point the ingress at `http://localhost:8765` (the helper), not at LM Studio's port 1234.
+
 ```bash
 cloudflared tunnel login
 cloudflared tunnel create lmstudio
@@ -91,30 +105,26 @@ tunnel: lmstudio
 credentials-file: /home/<you>/.cloudflared/<TUNNEL-ID>.json
 ingress:
   - hostname: lmstudio.example.com
-    service: http://localhost:1234
+    service: http://localhost:8765
   - service: http_status:404
 YAML
 cloudflared tunnel run lmstudio
 # run at boot:  sudo cloudflared service install
 ```
-Use `https://lmstudio.example.com` as the rig URL.
+Use `https://lmstudio.example.com` as the rig address.
 
-### Option C — Tailscale Funnel (stable `*.ts.net` URL, no domain needed)
+### Chat only (no helper)
 
-```bash
-# install Tailscale and log in, enable HTTPS + Funnel for your tailnet in the admin console
-tailscale funnel --bg 1234
-tailscale funnel status
-```
-Use the printed `https://<machine>.<tailnet>.ts.net` URL.
+If you only want to chat (no agent tools), you can still tunnel LM Studio's port 1234 and paste that URL. The site will detect LM Studio, connect chat and the model list, and tell you that agent tools need the helper.
 
 ---
 
 ## 4. Use it
 
 1. Open the site, create an account, sign in.
-2. **Settings & rig connection** → paste your tunnel URL (and API token if enabled) → **Test connection** → **Save**.
-3. Click the model name at the top to see all models, load/switch/unload, and start chatting.
+2. Start the rig helper and its tunnel (sections 3 and Agent mode).
+3. **Settings** → paste the **one** helper URL into **Rig address**, plus the helper's access token → **Test connection** → **Save**. Chat and agent mode both use this address. You do not paste a second URL in Agent settings.
+4. Click the model name at the top to see all models, load/switch/unload, and start chatting. Switch to **⚡ Agent** when you want tools.
 
 ---
 
@@ -122,7 +132,8 @@ Use the printed `https://<machine>.<tailnet>.ts.net` URL.
 
 A public tunnel URL means **anyone who finds it can use your rig** (run prompts, load/unload models, consume your GPU). Signing in to this site does **not** protect the rig itself — the browser talks to the rig directly. Protect it with at least one of:
 
-- **LM Studio "Require Authentication"** with an API token (simplest; paste the token in Settings). Note the token is stored in your Supabase settings row (readable only by your account via RLS) and sent from your browser.
+- **The rig helper's access token** (recommended). Anyone who finds the Funnel URL still needs this token. If LM Studio itself has Require Authentication on, start the helper with `--lmstudio-token` so the site only stores the helper token. The helper token is stored in your Supabase settings row (readable only by your account via RLS) and sent from your browser.
+- **LM Studio "Require Authentication"** if you connect to LM Studio directly (no helper); paste its API token in Settings.
 - **Cloudflare Access** in front of a named tunnel (Zero Trust → Access → Applications). For browser use, prefer a policy that lets the site's CORS preflight through, or use a **service token** behind a small proxy.
 - A small **token-checking reverse proxy** (e.g. Caddy/nginx requiring a bearer header) between the tunnel and LM Studio.
 - Keep quick-tunnel URLs private and stop the tunnel when you're not using it.
@@ -141,7 +152,7 @@ It has two parts:
 
 ```
 Browser ──► https tunnel ──► rig helper :8765 ──► files / terminal / browser / MCP servers
-                                   └── /lmstudio ──► LM Studio :1234   (optional: one tunnel for both)
+                                   └── /lmstudio ──► LM Studio :1234   (one public URL covers chat too)
 ```
 
 ### 1. Install Node.js (once)
@@ -160,16 +171,18 @@ On first run it creates `~/.lmstudio-agent/config.json` and prints an **access t
 Useful flags: `--print-token`, `--rotate-token`, `--port 8765`, `--root <dir>` (repeat for several), `--allow-outside`, `--origin <url>`, `--lmstudio-url http://localhost:1234`, `--lmstudio-token <LM Studio API token>`, `--no-proxy`, `--install-browser`, `--help`.
 
 ### 3. Expose it with a tunnel
-In a **second** terminal:
-```bash
-cloudflared tunnel --url http://localhost:8765
-```
-Copy the `https://….trycloudflare.com` URL. (A named Cloudflare tunnel or `tailscale funnel --bg 8765` gives a stable URL; see section 3 above.)
+Point a tunnel at port **8765** (see section 3). Tailscale Funnel is the recommended permanent option:
 
-**One tunnel for everything (optional):** the helper also forwards LM Studio at `/lmstudio`. In Agent settings → Connection, click **"Use helper for LM Studio too"**. The chat then uses `https://<helper-url>/lmstudio` with the helper token, and you can stop the separate LM Studio tunnel. If LM Studio has "Require Authentication" on, start the helper with `--lmstudio-token <token>`.
+```bash
+tailscale funnel --bg 8765
+```
+
+`cloudflared tunnel --url http://localhost:8765` also works if you don't mind the URL changing each run.
+
+The helper forwards LM Studio at `/lmstudio`, so this one address is all the site needs. If LM Studio has "Require Authentication" on, start the helper with `--lmstudio-token <token>`.
 
 ### 4. Connect the site
-Sidebar → **⚡ Agent settings & tools** → **Connection**: paste the helper URL and token → **Test connection** → **Save**. The top bar shows "Helper · N tools".
+Open **Settings**, paste the helper's public URL into **Rig address** and the helper's access token, then **Test connection** → **Save**. That single address drives chat, the model list, the token bar, and agent tools. Agent settings → Connection just shows the address already in use (and can re-test the helper). The top bar shows "Helper + LM Studio" when both are up, and "Helper · N tools" in agent mode.
 
 ### 5. Use it
 - Switch to **⚡ Agent**, then pick **Plan** (read-only: explore and propose a plan) or **Act** (do it) next to the message box.

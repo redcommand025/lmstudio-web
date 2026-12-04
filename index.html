@@ -6,11 +6,11 @@
   <title>LM Studio Web</title>
   <meta name="theme-color" content="#0f1013" />
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' rx='14' fill='%236d5efc'/><text x='50%25' y='56%25' font-size='30' text-anchor='middle' fill='white' font-family='Arial' font-weight='700' dominant-baseline='middle'>LM</text></svg>" />
-  <link rel="stylesheet" href="styles.css?v=20261201b" />
+  <link rel="stylesheet" href="styles.css?v=20261204a" />
   <script src="vendor/supabase.min.js?v=2.119.2"></script>
   <script src="vendor/marked.umd.min.js?v=18.3.0"></script>
   <script src="vendor/purify.min.js?v=3.5.0"></script>
-  <script src="config.js?v=20261201b"></script>
+  <script src="config.js?v=20261204a"></script>
 </head>
 <body>
   <!-- Loading -->
@@ -143,13 +143,13 @@
   <div id="settings" class="modal hidden" role="dialog" aria-modal="true">
     <form id="settings-form" class="modal-card">
       <h2>Settings</h2>
-      <label>Rig server URL
-        <input id="set-url" type="url" placeholder="https://your-tunnel.trycloudflare.com" />
-        <small class="muted">Public URL of LM Studio's server (port 1234) via Cloudflare Tunnel or Tailscale Funnel. Must be https.</small>
+      <label>Rig address
+        <input id="set-url" type="url" placeholder="https://yourrig.your-tailnet.ts.net" />
+        <small class="muted">One address for both chat and agent tools. Paste your rig helper's public URL (Tailscale Funnel is recommended). A direct LM Studio URL still works for chat only, if the helper isn't running.</small>
       </label>
-      <label>API token <span class="muted">(optional)</span>
-        <input id="set-token" type="password" placeholder="LM Studio API token or proxy token" autocomplete="off" />
-        <small class="muted">Sent as <code>Authorization: Bearer …</code>. Use LM Studio's "Require Authentication" token or your proxy's token.</small>
+      <label>Access token <span class="muted">(from the helper)</span>
+        <input id="set-token" type="password" placeholder="Token printed by the helper on start" autocomplete="off" />
+        <small class="muted">The helper's token protects your rig. If LM Studio has Require Authentication on, start the helper with <code>--lmstudio-token</code> so the site only needs this one token. Connecting to LM Studio directly (no helper)? Use LM Studio's API token instead.</small>
       </label>
       <label>System prompt <span class="muted">(optional)</span>
         <textarea id="set-system" rows="3" placeholder="You are a helpful assistant."></textarea>
@@ -157,6 +157,13 @@
       <label>Temperature <span id="temp-val" class="muted"></span>
         <input id="set-temp" type="range" min="0" max="2" step="0.05" />
       </label>
+      <details class="set-advanced" id="set-advanced">
+        <summary>Advanced</summary>
+        <label>LM Studio URL override <span class="muted">(optional)</span>
+          <input id="set-lms-url" type="url" placeholder="Leave blank to use this address for everything" />
+          <small class="muted">Only if chat must use a different URL than the helper. Leave blank for the usual one-link setup.</small>
+        </label>
+      </details>
       <div id="test-result" class="msg hidden"></div>
       <div class="modal-actions">
         <button id="test-conn" class="btn" type="button">Test connection</button>
@@ -193,14 +200,11 @@
       </div>
 
       <section class="as-pane" data-pane="connection">
-        <p class="muted small">The agent's tools run through the <b>rig helper</b>, a small program on your rig (see README → Agent mode). Start it, expose it with a tunnel, then paste its URL and token here.</p>
-        <label>Rig helper URL<input id="ag-url" type="url" placeholder="https://your-helper.trycloudflare.com" /></label>
-        <label>Helper token<input id="ag-token" type="password" autocomplete="off" placeholder="Printed by the helper on start" /></label>
+        <p class="muted small">Chat and agent tools share the same <b>rig address</b> from Settings. Paste it once there — there's no separate helper URL.</p>
+        <div id="ag-rig-summary" class="info-grid"></div>
         <div class="row-btns">
-          <button id="ag-test" class="btn" type="button">Test connection</button>
-          <button id="ag-save-conn" class="btn primary" type="button">Save</button>
-          <span class="spacer"></span>
-          <button id="ag-use-proxy" class="btn" type="button" title="Point the chat's LM Studio connection at this helper so you only need one tunnel">Use helper for LM Studio too</button>
+          <button id="ag-open-settings" class="btn" type="button">Open Settings</button>
+          <button id="ag-test" class="btn" type="button">Test helper</button>
         </div>
         <div id="ag-conn-msg" class="msg hidden"></div>
         <div id="ag-info" class="info-grid hidden"></div>
@@ -329,9 +333,9 @@
     <button type="button" class="icon-btn" aria-label="Dismiss" onclick="this.parentNode.classList.add('hidden')">✕</button>
   </div>
   <div id="toast" class="toast hidden"></div>
-  <script src="app.js?v=20261201b"></script>
-  <script src="mcp-catalog.js?v=20261201b"></script>
-  <script src="skills-catalog.js?v=20261201b"></script>
-  <script src="agent.js?v=20261201b"></script>
+  <script src="app.js?v=20261204a"></script>
+  <script src="mcp-catalog.js?v=20261204a"></script>
+  <script src="skills-catalog.js?v=20261204a"></script>
+  <script src="agent.js?v=20261204a"></script>
 </body>
 </html>

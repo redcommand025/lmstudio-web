@@ -57,8 +57,8 @@ window.__startAgent = () => {
     const { timeout, ...rest } = opts;
     opts = rest;
     const base = override?.url ?? helperBase();
-    const token = override?.token ?? state.settings.agent_token ?? "";
-    if (!base) throw new HelperError("No rig helper connected. Open Agent settings → Connection.");
+    const token = override?.token ?? state.settings.agent_token ?? state.settings.api_token ?? "";
+    if (!base) throw new HelperError("No rig helper connected. Open Settings and paste your helper's public URL.");
     let res;
     try {
       const init = { ...opts, headers: { "Content-Type": "application/json", Authorization: "Bearer " + token.trim(), ...(opts.headers || {}) } };
@@ -66,7 +66,7 @@ window.__startAgent = () => {
     } catch (e) {
       if (e.name === "AbortError") throw e;
       if (e.name === "TimeoutError") throw new HelperError(`The rig helper at ${base} didn't answer within ${Math.round(timeout / 1000)}s. Is it running, and is its tunnel up?`);
-      if (location.protocol === "https:" && /^http:\/\//i.test(base)) throw new HelperError("The helper URL is http://, which browsers block from this https site. Use the https tunnel URL (cloudflared).");
+      if (location.protocol === "https:" && /^http:\/\//i.test(base)) throw new HelperError("The helper URL is http://, which browsers block from this https site. Use the https tunnel URL (Tailscale Funnel is recommended).");
       throw new HelperError(`Couldn't reach the rig helper at ${base}.\nCheck that:\n• the helper is running on your rig (npx github:redcommand025/lmstudio-web)\n• its tunnel is running (cloudflared tunnel --url http://localhost:8765) and the URL is current\n• this site's address is in the helper's allowed origins (default: ${location.origin})`);
     }
     if (res.status === 401) throw new HelperError("The helper rejected the token. Copy the token the helper printed (or run it with --print-token).");
@@ -885,8 +885,7 @@ window.__startAgent = () => {
   const modal = $("#agent-settings");
   function openAgentSettings(tab = "connection") {
     const p = prefs();
-    $("#ag-url").value = state.settings.agent_url || "";
-    $("#ag-token").value = state.settings.agent_token || "";
+    renderRigSummary();
     $("#ap-read").checked = p.autoApprove.readOnly;
     $("#ap-edit").checked = p.autoApprove.edits;
     $("#ap-cmd").checked = p.autoApprove.commands;
@@ -940,34 +939,37 @@ window.__startAgent = () => {
     $("#in-project-rules").innerHTML = i.rules?.length ? `Project rules found and applied automatically: ${i.rules.map((r) => `<code>${esc(r.file)}</code>`).join(", ")}` : "Tip: put a <code>.clinerules</code> or <code>AGENTS.md</code> file in the workspace folder and the agent will follow it.";
   }
 
+  function renderRigSummary() {
+    const el = $("#ag-rig-summary");
+    if (!el) return;
+    const addr = L.displayRigUrl ? L.displayRigUrl() : (state.settings.agent_url || state.settings.server_url || "");
+    const helper = !!(state.settings.agent_url);
+    el.innerHTML = addr
+      ? `<div class="k">Rig address</div><div class="v">${esc(addr)}${helper ? ' <span class="badge loaded">helper</span>' : ' <span class="badge loading">LM Studio only</span>'}</div>
+         <div class="k">Chat</div><div class="v">${esc((state.settings.server_url || "").replace(/\/+$/, "") || "—")}</div>`
+      : `<div class="k">Rig address</div><div class="v">Not set — open Settings and paste your helper's public URL.</div>`;
+    show(el, true);
+  }
+  $("#ag-open-settings").addEventListener("click", () => { show(modal, false); L.openSettings(); });
   $("#ag-test").addEventListener("click", async () => {
+    const addr = state.settings.agent_url || state.settings.server_url;
+    if (!addr) { setMsg($("#ag-conn-msg"), "Set your rig address in Settings first.", "error"); return; }
     setMsg($("#ag-conn-msg"), "Testing…");
-    const override = { url: $("#ag-url").value.trim().replace(/\/+$/, ""), token: $("#ag-token").value };
     try {
-      const info = await helperJson("/api/info", {}, override);
-      const tools = await helperJson("/api/tools", {}, override);
-      setMsg($("#ag-conn-msg"), `Connected to ${info.hostname} ✓  ${tools.tools.length} tools available. Click Save to keep this connection.`, "ok");
+      const probe = await L.probeRig(addr, state.settings.agent_token || state.settings.api_token || "");
+      if (probe.kind === "helper") {
+        const info = await helperJson("/api/info", {}, { url: probe.base, token: state.settings.agent_token || state.settings.api_token || "" });
+        const tools = await helperJson("/api/tools", {}, { url: probe.base, token: state.settings.agent_token || state.settings.api_token || "" });
+        const lms = probe.lmsOk ? "LM Studio is reachable through this address." : (probe.error || "LM Studio is not reachable through /lmstudio yet.");
+        setMsg($("#ag-conn-msg"), `Helper on ${info.hostname} ✓  ${tools.tools.length} tools. ${lms}`, probe.lmsOk ? "ok" : "error");
+      } else if (probe.kind === "lms") {
+        setMsg($("#ag-conn-msg"), "This address is LM Studio only. Agent tools need the rig helper — paste the helper's public URL in Settings.", "error");
+      } else {
+        setMsg($("#ag-conn-msg"), probe.error || "Couldn't reach the rig address.", "error");
+      }
     } catch (e) { setMsg($("#ag-conn-msg"), e.message, "error"); }
   });
-  $("#ag-save-conn").addEventListener("click", async () => {
-    try {
-      await L.saveSettings({ agent_url: $("#ag-url").value.trim().replace(/\/+$/, ""), agent_token: $("#ag-token").value.trim() });
-      const ok = await connectHelper(true);
-      setMsg($("#ag-conn-msg"), ok ? `Saved and connected ✓  ${A.tools.length} tools.` : "Saved, but the helper isn't reachable yet. Use Test connection to see why.", ok ? "ok" : "error");
-      renderInfo(); renderToolsTable(); setEmpty();
-    } catch (e) { setMsg($("#ag-conn-msg"), e.message, "error"); }
-  });
-  $("#ag-use-proxy").addEventListener("click", async () => {
-    const url = $("#ag-url").value.trim().replace(/\/+$/, "");
-    if (!url) return setMsg($("#ag-conn-msg"), "Enter the helper URL first.", "error");
-    if (!confirm(`Point the chat's LM Studio connection at ${url}/lmstudio ? (The helper forwards to LM Studio on your rig, so you only need one tunnel.)`)) return;
-    try {
-      await L.saveSettings({ server_url: url + "/lmstudio", api_token: $("#ag-token").value.trim(), agent_url: url, agent_token: $("#ag-token").value.trim() });
-      setMsg($("#ag-conn-msg"), "LM Studio now goes through the helper ✓", "ok");
-      L.refreshModels();
-    } catch (e) { setMsg($("#ag-conn-msg"), e.message, "error"); }
-  });
-  $("#ag-save-roots").addEventListener("click", async () => {
+    $("#ag-save-roots").addEventListener("click", async () => {
     const roots = $("#ag-roots").value.split("\n").map((s) => s.trim()).filter(Boolean);
     if (!roots.length) return toast("Enter at least one folder", true);
     try {
@@ -1118,8 +1120,7 @@ window.__startAgent = () => {
   $("#as-save").addEventListener("click", async () => {
     try {
       const p = collectPrefs();
-      const url = $("#ag-url").value.trim().replace(/\/+$/, ""), token = $("#ag-token").value.trim();
-      await L.saveSettings({ agent_prefs: p, agent_url: url, agent_token: token });
+      await L.saveSettings({ agent_prefs: p });
       $("#as-saved").textContent = "Saved ✓";
       await connectHelper(true);
       renderToolsTable(); setEmpty();

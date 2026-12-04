@@ -108,7 +108,7 @@ function startApp() {
 
   const state = {
     user: null,
-    settings: { server_url: "", api_token: "", system_prompt: "", default_model: "", temperature: 0.7 },
+    settings: { server_url: "", api_token: "", agent_url: "", agent_token: "", system_prompt: "", default_model: "", temperature: 0.7 },
     conversations: [],
     currentId: null,
     messages: [], // {id?, role, content, model?}
@@ -158,23 +158,160 @@ function startApp() {
   // ---------- LM Studio client ----------
   class RigError extends Error { constructor(msg, kind) { super(msg); this.kind = kind; } }
 
+  // Strip trailing slashes and a pasted /lmstudio, /v1, /v0 or /api/v1 suffix so one pasted link works.
+  function normalizeRigUrl(raw) {
+    let u = String(raw || "").trim();
+    if (!u) return "";
+    let prev;
+    do {
+      prev = u;
+      u = u.replace(/\/+$/, "");
+      u = u.replace(/\/(lmstudio|v1|v0|api\/v1|api\/v0)$/i, "");
+    } while (u !== prev);
+    return u;
+  }
+  function helperChatUrl(agent) { return normalizeRigUrl(agent) + "/lmstudio"; }
+  function isHelperPassthrough(s = state.settings) {
+    const a = normalizeRigUrl(s.agent_url);
+    if (!a) return false;
+    const srv = (s.server_url || "").trim().replace(/\/+$/, "");
+    return !srv || srv === a || srv === a + "/lmstudio" || normalizeRigUrl(srv) === a;
+  }
+  function displayRigUrl(s = state.settings) {
+    return normalizeRigUrl(s.agent_url) || normalizeRigUrl(s.server_url) || "";
+  }
+  function lmsOverrideUrl(s = state.settings) {
+    if (!s.agent_url) return "";
+    const a = normalizeRigUrl(s.agent_url);
+    const srv = (s.server_url || "").trim().replace(/\/+$/, "");
+    if (!srv || srv === a || srv === a + "/lmstudio" || normalizeRigUrl(srv) === a) return "";
+    return srv;
+  }
   function baseUrl() {
     let u = (state.settings.server_url || "").trim().replace(/\/+$/, "");
-    u = u.replace(/\/(v1|api\/v0|api\/v1)$/, "");
+    u = u.replace(/\/(v1|api\/v0|api\/v1)$/i, "");
     return u;
+  }
+  function rigAuthToken() {
+    if (isHelperPassthrough()) return (state.settings.agent_token || state.settings.api_token || "").trim();
+    return (state.settings.api_token || state.settings.agent_token || "").trim();
   }
   function rigHeaders(json = true) {
     const h = {};
     if (json) h["Content-Type"] = "application/json";
-    if (state.settings.api_token) h["Authorization"] = "Bearer " + state.settings.api_token.trim();
+    const tok = rigAuthToken();
+    if (tok) h["Authorization"] = "Bearer " + tok;
     return h;
   }
   function networkHelp(url) {
     if (location.protocol === "https:" && /^http:\/\//i.test(url)) {
-      return `Your rig URL uses http://, but this site is served over https://, so the browser blocks it (mixed content).\nExpose LM Studio through an https tunnel (Cloudflare Tunnel or Tailscale Funnel) and use that https URL.`;
+      return `Your rig URL uses http://, but this site is served over https://, so the browser blocks it (mixed content).\nExpose the rig helper through an https tunnel (Tailscale Funnel is recommended) and use that https URL.`;
     }
-    return `Couldn't reach your rig at ${url}.\nCheck that:\n• LM Studio's server is running (Developer tab → Start server)\n• "Enable CORS" is ON in LM Studio's server settings (most common cause)\n• Your tunnel (cloudflared / Tailscale Funnel) is running and the URL is current\n• The URL in Settings is correct`;
+    return `Couldn't reach your rig at ${url}.\nCheck that:\n• the rig helper is running (npx github:redcommand025/lmstudio-web)\n• LM Studio's server is running (Developer tab → Start server)\n• your tunnel (Tailscale Funnel or cloudflared) is up and the URL is current\n• the access token in Settings matches the helper`;
   }
+  async function probeJson(url, token, timeout = 6000) {
+    const headers = {};
+    if (token) headers.Authorization = "Bearer " + token;
+    const res = await fetchWithTimeout(url, { headers }, timeout);
+    const text = await res.text();
+    let json = null;
+    try { json = JSON.parse(text); } catch { /* not JSON */ }
+    return { res, json };
+  }
+  function isHelperHealth(json) {
+    return !!(json && json.name === "lmstudio-web-agent" && (json.ok || json.version));
+  }
+  async function probeRig(base, token) {
+    const url = normalizeRigUrl(base);
+    if (!url) return { kind: "none", base: "", helperOk: false, lmsOk: false };
+    for (const path of ["/health", "/"]) {
+      try {
+        const { json } = await probeJson(url + (path === "/" ? "/" : path), "", 5000);
+        if (isHelperHealth(json)) {
+          const out = { kind: "helper", base: url, helperOk: true, lmsOk: false, models: 0, version: json.version, error: "" };
+          if (token) {
+            for (const pth of ["/lmstudio/api/v1/models", "/lmstudio/v1/models", "/lmstudio/api/v0/models"]) {
+              try {
+                const r = await probeJson(url + pth, token, 8000);
+                if (r.res.status === 401 || r.res.status === 403) { out.error = "The helper rejected the access token."; break; }
+                if (r.res.ok && r.json && (r.json.models || r.json.data)) {
+                  out.lmsOk = true;
+                  out.models = (r.json.models || r.json.data || []).length;
+                  break;
+                }
+                if (r.res.status === 404) { out.error = "The helper's LM Studio passthrough is off (it may have been started with --no-proxy)."; continue; }
+              } catch { /* try next path */ }
+            }
+            if (!out.lmsOk && !out.error) out.error = "The helper is up, but LM Studio didn't answer through /lmstudio. Is LM Studio's server running on the rig?";
+          } else {
+            out.error = "The helper is up. Add the access token it printed to also reach LM Studio.";
+          }
+          return out;
+        }
+      } catch { /* not a helper at this path */ }
+    }
+    for (const pth of ["/api/v1/models", "/v1/models", "/api/v0/models"]) {
+      try {
+        const r = await probeJson(url + pth, token, 8000);
+        if (r.res.status === 401 || r.res.status === 403) return { kind: "lms", base: url, helperOk: false, lmsOk: false, models: 0, error: "LM Studio rejected the token. Check Require Authentication, or use the helper with --lmstudio-token." };
+        if (r.res.ok && r.json && (r.json.models || r.json.data)) {
+          return { kind: "lms", base: url, helperOk: false, lmsOk: true, models: (r.json.models || r.json.data || []).length };
+        }
+      } catch { /* try next */ }
+    }
+    return { kind: "unreachable", base: url, helperOk: false, lmsOk: false, error: networkHelp(url) };
+  }
+  function describeProbe(p) {
+    if (!p || p.kind === "none") return { kind: "none", text: "No rig address set.", level: "" };
+    if (p.kind === "helper" && p.lmsOk) return { kind: "ok", text: `Connected to helper + LM Studio ✓  ${p.models} model(s) visible.`, level: "ok" };
+    if (p.kind === "helper") return { kind: "warn", text: `Connected to the helper${p.version ? " v" + p.version : ""}, but not LM Studio. ${p.error || "Agent tools will work; chat needs LM Studio running."}`, level: "error" };
+    if (p.kind === "lms" && p.lmsOk) return { kind: "lms", text: `Connected to LM Studio only ✓  ${p.models} model(s). Agent tools need the rig helper — paste the helper's URL instead, and expose it with Tailscale Funnel.`, level: "ok" };
+    if (p.kind === "lms") return { kind: "err", text: p.error || "LM Studio answered but the token was rejected.", level: "error" };
+    return { kind: "err", text: p.error || "Couldn't reach that address.", level: "error" };
+  }
+  function migrateRigSettings() {
+    const s = state.settings;
+    const before = JSON.stringify([s.server_url, s.agent_url, s.api_token, s.agent_token]);
+    let agent = normalizeRigUrl(s.agent_url);
+    const serverRaw = (s.server_url || "").trim().replace(/\/+$/, "");
+    const serverBase = normalizeRigUrl(serverRaw);
+    if (!agent && /\/lmstudio$/i.test(serverRaw)) agent = serverBase;
+    if (agent) {
+      s.agent_url = agent;
+      const override = lmsOverrideUrl({ ...s, agent_url: agent, server_url: serverRaw });
+      if (!override) s.server_url = helperChatUrl(agent);
+      const tok = (s.agent_token || s.api_token || "").trim();
+      if (tok) {
+        if (!s.agent_token) s.agent_token = tok;
+        if (!override && !s.api_token) s.api_token = tok;
+      }
+    } else if (serverBase && s.server_url !== serverBase && !/\/lmstudio$/i.test(serverRaw)) {
+      s.server_url = serverBase;
+    }
+    return JSON.stringify([s.server_url, s.agent_url, s.api_token, s.agent_token]) !== before;
+  }
+  function settingsFromProbe(raw, token, override, probe) {
+    const base = normalizeRigUrl(raw);
+    const over = (override || "").trim().replace(/\/+$/, "");
+    const tok = (token || "").trim();
+    const patch = {};
+    if (probe.kind === "helper" || (!probe.kind || probe.kind === "unreachable")) {
+      // Unreachable defaults to helper mode (the recommended one-link setup).
+      const agent = base;
+      patch.agent_url = agent;
+      patch.agent_token = tok;
+      patch.server_url = over || (agent ? helperChatUrl(agent) : "");
+      if (!over) patch.api_token = tok;
+      else if (tok && !state.settings.api_token) patch.api_token = tok;
+    } else if (probe.kind === "lms") {
+      patch.agent_url = "";
+      patch.agent_token = "";
+      patch.server_url = over || base;
+      patch.api_token = tok;
+    }
+    return patch;
+  }
+
   async function rigFetch(path, opts = {}) {
     const base = baseUrl();
     if (!base) throw new RigError("No rig URL set. Open Settings and enter your LM Studio server URL.", "config");
@@ -189,7 +326,9 @@ function startApp() {
       throw new RigError(networkHelp(base), "network");
     }
     if (res.status === 401 || res.status === 403) {
-      throw new RigError(`Your rig rejected the request (${res.status}). Check the API token in Settings (LM Studio → Server settings → Require Authentication, or your proxy's token).`, "auth");
+      throw new RigError(isHelperPassthrough()
+        ? `Your rig helper rejected the request (${res.status}). Check the access token in Settings (it should match the token the helper printed). If LM Studio itself requires a token, start the helper with --lmstudio-token so the site only needs the helper token.`
+        : `Your rig rejected the request (${res.status}). Check the access token in Settings (LM Studio → Server settings → Require Authentication).`, "auth");
     }
     return res;
   }
@@ -651,7 +790,7 @@ function startApp() {
       input.value = ""; autosize();
       return window.Agent.submit(text);
     }
-    if (!baseUrl()) { openSettings(); toast("Add your rig URL first", true); return; }
+    if (!baseUrl()) { openSettings(); toast("Add your rig address first", true); return; }
     if (!state.model) { toast("Pick a model first", true); openModelMenu(); return; }
     input.value = ""; autosize();
     await send(text);
@@ -792,10 +931,10 @@ function startApp() {
   }
 
   async function refreshModels(quiet = false) {
-    if (!baseUrl()) {
+    if (!baseUrl() && !state.settings.agent_url) {
       state.models = [];
       setConn("none", "No rig connected");
-      setBanner("Connect your rig: open Settings and paste the public URL of your LM Studio server.", false);
+      setBanner("Connect your rig: open Settings and paste your helper's public URL (one address for chat and agent tools).", false);
       renderModelList();
       return;
     }
@@ -803,14 +942,21 @@ function startApp() {
     try {
       state.models = (await listModels()).filter((m) => m.type !== "embedding");
       const loaded = state.models.filter((m) => m.loaded).length;
-      setConn("ok", `Rig online · ${loaded} loaded`);
-      setBanner("");
+      setConn("ok", state.settings.agent_url ? `Helper + LM Studio · ${loaded} loaded` : `LM Studio · ${loaded} loaded`);
+      setBanner(state.settings.agent_url ? "" : (state.mode === "agent" ? "Chat is connected to LM Studio only. Agent tools need the rig helper — paste the helper's URL in Settings." : ""));
       if (!state.model || !state.models.some((m) => m.key === state.model)) {
         const pick = state.models.find((m) => m.key === state.settings.default_model) || state.models.find((m) => m.loaded) || null;
         setModel(pick ? pick.key : "", false);
       } else setModel(state.model, false);
     } catch (err) {
-      setConn("err", "Rig offline");
+      let helperUp = false;
+      if (state.settings.agent_url) {
+        try {
+          const { json } = await probeJson(normalizeRigUrl(state.settings.agent_url) + "/health", "", 4000);
+          helperUp = isHelperHealth(json);
+        } catch { /* helper also down */ }
+      }
+      setConn(helperUp ? "warn" : "err", helperUp ? "Helper · LM Studio offline" : "Rig offline");
       if (!quiet) setBanner(err.message, true);
     }
     renderModelList();
@@ -824,7 +970,7 @@ function startApp() {
       : state.apiVersion === "v0" ? "LM Studio API v0 · loading via JIT; upgrade to 0.4+ to unload"
       : state.apiVersion === "openai" ? "OpenAI-compatible API only · load state unknown" : "";
     if (!state.models.length) {
-      list.innerHTML = `<div class="menu-empty">${baseUrl() ? "No models found (or the rig is offline). Download a model in LM Studio, then Refresh." : "No rig connected yet. Open Settings to add your LM Studio server URL."}</div>`;
+      list.innerHTML = `<div class="menu-empty">${baseUrl() ? "No models found (or the rig is offline). Download a model in LM Studio, then Refresh." : "No rig connected yet. Open Settings and paste your helper's public URL."}</div>`;
       return;
     }
     const sorted = [...state.models].sort((a, b) => (b.loaded === true) - (a.loaded === true) || a.name.localeCompare(b.name));
@@ -880,12 +1026,18 @@ function startApp() {
   document.addEventListener("click", (e) => { if (!e.target.closest(".model-picker")) closeModelMenu(); });
 
   // ---------- Settings ----------
-  function openSettings() {
-    $("#set-url").value = state.settings.server_url || "";
-    $("#set-token").value = state.settings.api_token || "";
+  function fillSettingsForm() {
+    $("#set-url").value = displayRigUrl();
+    $("#set-token").value = state.settings.agent_token || state.settings.api_token || "";
+    const over = lmsOverrideUrl();
+    $("#set-lms-url").value = over;
+    if (over) $("#set-advanced").open = true;
     $("#set-system").value = state.settings.system_prompt || "";
     $("#set-temp").value = state.settings.temperature ?? 0.7;
     $("#temp-val").textContent = Number($("#set-temp").value).toFixed(2);
+  }
+  function openSettings() {
+    fillSettingsForm();
     setMsg($("#test-result"), "");
     show("#settings", true);
     closeSidebar();
@@ -896,30 +1048,35 @@ function startApp() {
   $("#settings").addEventListener("click", (e) => { if (e.target.id === "settings") show("#settings", false); });
   $("#set-temp").addEventListener("input", (e) => ($("#temp-val").textContent = Number(e.target.value).toFixed(2)));
   $("#test-conn").addEventListener("click", async () => {
-    const saved = { ...state.settings };
-    state.settings.server_url = $("#set-url").value;
-    state.settings.api_token = $("#set-token").value;
     setMsg($("#test-result"), "Testing…");
     try {
-      const models = await listModels();
-      const loaded = models.filter((m) => m.loaded).length;
-      setMsg($("#test-result"), `Connected ✓  Found ${models.length} model(s), ${loaded} loaded. API: ${state.apiVersion}.`, "ok");
+      const probe = await probeRig($("#set-url").value, $("#set-token").value.trim());
+      const d = describeProbe(probe);
+      setMsg($("#test-result"), d.text, d.level);
     } catch (err) {
       setMsg($("#test-result"), err.message, "error");
-    } finally { state.settings = saved; }
+    }
   });
   $("#settings-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     try {
+      const probe = await probeRig($("#set-url").value, $("#set-token").value.trim());
+      const d = describeProbe(probe);
+      setMsg($("#test-result"), d.text, d.level);
+      if (probe.kind === "none" || probe.kind === "unreachable") {
+        setMsg($("#test-result"), (d.text || "Couldn't reach that address.") + " Settings were not saved.", "error");
+        return;
+      }
+      const patch = settingsFromProbe($("#set-url").value, $("#set-token").value, $("#set-lms-url").value, probe);
       await saveSettings({
-        server_url: $("#set-url").value.trim(),
-        api_token: $("#set-token").value.trim(),
+        ...patch,
         system_prompt: $("#set-system").value,
         temperature: Number($("#set-temp").value),
       });
       show("#settings", false);
-      toast("Settings saved");
+      toast(probe.kind === "helper" ? "Saved — chat and agent tools use this address" : "Saved — chat uses this address (agent tools need the helper)");
       refreshModels();
+      window.Agent?.init();
     } catch (err) { setMsg($("#test-result"), err.message, "error"); }
   });
 
@@ -979,6 +1136,7 @@ function startApp() {
   window.LMW = {
     sb, state, $, esc, toast, show, setMsg, renderMarkdown, stripThink, decorateCode, nearBottom,
     rigFetch, baseUrl, readError, setUsage, estimateTokens, renderCtx, RigError, refreshModels, saveSettings, createConversation, insertMessage,
+    normalizeRigUrl, probeRig, migrateRigSettings, displayRigUrl, isHelperPassthrough, fillSettingsForm,
     updateConversation, bumpConversation, renderSidebar, updateSend, openSettings, openModelMenu, closeSidebar,
     runs, isActive, setRunStatus, registerRun, updateRunIndicators, mountPane, newPane, isShown,
     get currentModel() { return state.models.find((m) => m.key === state.model) || null; },
@@ -991,6 +1149,10 @@ function startApp() {
     show("#boot", false); show("#auth-view", false); show("#app-view", true);
     try {
       await loadSettings();
+      if (migrateRigSettings()) {
+        try { await saveSettings({ server_url: state.settings.server_url, agent_url: state.settings.agent_url, api_token: state.settings.api_token, agent_token: state.settings.agent_token }); }
+        catch (e) { console.warn("Couldn't persist migrated rig settings:", e); }
+      }
       await loadConversations();
     } catch (err) { setBanner(err.message, true); }
     setMode(state.mode);

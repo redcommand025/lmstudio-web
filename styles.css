@@ -63,6 +63,11 @@ input[type=email], input[type=password], input[type=url], input[type=text], inpu
 }
 input:focus, textarea:focus { border-color: var(--accent); }
 label small { font-size: 12px; line-height: 1.4; }
+details.set-advanced { margin: 4px 0 14px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg); }
+details.set-advanced summary { cursor: pointer; color: var(--muted); font-size: 13px; }
+details.set-advanced[open] summary { margin-bottom: 10px; }
+details.set-advanced label { margin-bottom: 0; }
+.row-btns { display: flex; gap: 8px; flex-wrap: wrap; margin: 8px 0 4px; }
 #forgot-btn { display: block; margin: 12px auto 0; }
 .msg { margin-top: 14px; padding: 10px 12px; border-radius: 10px; font-size: 13.5px; background: var(--panel-2); border: 1px solid var(--border); white-space: pre-wrap; }
 .msg.error { border-color: #f0525266; background: #f052521a; color: #ffc9c9; }
