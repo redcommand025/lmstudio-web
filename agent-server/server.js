@@ -12,11 +12,12 @@ import { builtinTools, makeSandbox, readRules, classifyCommand, scanWorkspace } 
 import { browserTools, browserAvailable, installBrowser } from "./browser.js";
 import { McpManager } from "./mcp.js";
 import { RunEngine } from "./runs.js";
+import { longFetch, applyServerTimeouts, describeUpstreamError } from "./http-agent.js";
 import { maskServers, unmaskServer, unmaskServers, stillMasked, validateAndSanitizeServer } from "./secrets.js";
 import fs from "node:fs";
 import path from "node:path";
 
-const VERSION = "1.2.0";
+const VERSION = "1.2.1";
 const args = parseArgs(process.argv.slice(2));
 
 if (args.help) {
@@ -115,7 +116,7 @@ function corsHeaders(req) {
   return {
     "Access-Control-Allow-Origin": origin,
     "Vary": "Origin",
-    "Access-Control-Allow-Headers": "Authorization, Content-Type, Accept",
+    "Access-Control-Allow-Headers": "Authorization, Content-Type, Accept, Last-Event-ID",
     "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
     "Access-Control-Allow-Private-Network": "true",
     "Access-Control-Max-Age": "600",
@@ -191,15 +192,60 @@ async function proxyLmStudio(req, res, cors, rest) {
   if (cfg.lmstudioToken) headers.authorization = "Bearer " + cfg.lmstudioToken;
   const ctrl = new AbortController();
   res.on("close", () => { if (!res.writableFinished) ctrl.abort(); });
+  const hasBody = !["GET", "HEAD"].includes(req.method);
+  let bodyBuf = null;
+  if (hasBody) {
+    const chunks = [];
+    for await (const c of req) { chunks.push(c); if (chunks.reduce((n, x) => n + x.length, 0) > 20_000_000) throw new Error("Body too large"); }
+    bodyBuf = Buffer.concat(chunks);
+  }
+  const streamHint = /chat\/completions/i.test(rest) && bodyBuf && /"stream"\s*:\s*true/.test(bodyBuf.toString("utf8"));
+  let hb = null;
+  const stopHb = () => { if (hb) { clearInterval(hb); hb = null; } };
+  const startSse = () => {
+    if (res.headersSent) return;
+    res.writeHead(200, { ...cors, "Content-Type": "text/event-stream", "Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no", Connection: "keep-alive" });
+    res.write(": proxy-wait\n\n");
+    let last = Date.now();
+    const mark = () => { last = Date.now(); };
+    res._proxyMark = mark;
+    hb = setInterval(() => { if (Date.now() - last >= 14000) { try { res.write(": hb\n\n"); last = Date.now(); } catch {} } }, 5000);
+  };
+  if (streamHint) startSse();
   try {
-    const hasBody = !["GET", "HEAD"].includes(req.method);
-    const up = await fetch(target, { method: req.method, headers, body: hasBody ? Readable.toWeb(req) : undefined, duplex: hasBody ? "half" : undefined, signal: ctrl.signal });
+    const up = await longFetch(target, { method: req.method, headers, body: bodyBuf || undefined, signal: ctrl.signal });
+    if (streamHint) {
+      if (!up.ok) {
+        const t = await up.text().catch(() => "");
+        let msg = t;
+        try { const j = JSON.parse(t); msg = j.error?.message || j.error || j.message || t; } catch {}
+        res.write("data: " + JSON.stringify({ error: { message: String(msg).slice(0, 500) || ("LM Studio error " + up.status) } }) + "\n\n");
+        res.write("data: [DONE]\n\n");
+        stopHb(); return res.end();
+      }
+      if (up.body) {
+        const reader = up.body.getReader();
+        try {
+          for (;;) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            res._proxyMark?.();
+            res.write(value);
+          }
+        } finally { stopHb(); res.end(); }
+      } else { stopHb(); res.end(); }
+      return;
+    }
     const outHeaders = { ...cors, "Content-Type": up.headers.get("content-type") || "application/json", "Cache-Control": "no-cache", "X-Accel-Buffering": "no" };
     res.writeHead(up.status, outHeaders);
     if (up.body) Readable.fromWeb(up.body).on("error", () => res.end()).pipe(res);
     else res.end();
   } catch (e) {
-    if (!res.headersSent) send(res, 502, { error: { message: `Helper could not reach LM Studio at ${cfg.lmstudioUrl}: ${e.cause?.code || e.message}. Is the LM Studio server running?` } }, cors);
+    const why = describeUpstreamError(e) || e.message;
+    if (streamHint && res.headersSent) {
+      try { res.write("data: " + JSON.stringify({ error: { message: `Helper could not reach LM Studio at ${cfg.lmstudioUrl}: ${why}` } }) + "\n\n"); res.write("data: [DONE]\n\n"); } catch {}
+      stopHb(); res.end();
+    } else if (!res.headersSent) send(res, 502, { error: { message: `Helper could not reach LM Studio at ${cfg.lmstudioUrl}: ${why}. Is the LM Studio server running?` } }, cors);
     else res.end();
   }
 }
@@ -211,7 +257,7 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://x");
   const p = url.pathname.replace(/\/+$/, "") || "/";
   try {
-    if (p === "/health" || p === "/") return send(res, 200, { ok: true, name: "lmstudio-web-agent", version: VERSION, runs: true }, cors);
+    if (p === "/health" || p === "/") return send(res, 200, { ok: true, name: "lmstudio-web-agent", version: VERSION, runs: true, stages: true }, cors);
     if (p === "/oauth/callback" && req.method === "GET") {
       // Browser redirect from an OAuth provider. Validated by the one-time "state" value, not the helper token.
       const code = url.searchParams.get("code"), state = url.searchParams.get("state"), err = url.searchParams.get("error");
@@ -243,12 +289,20 @@ const server = http.createServer(async (req, res) => {
         mcp: mcp.status().map((s) => ({ name: s.name, status: s.status, error: s.error, toolCount: s.tools.length })),
         configFile: CONFIG_FILE,
         prereqs: { node: process.version, npx: hasExe("npx"), uvx: hasExe("uvx"), docker: hasExe("docker") },
-        features: ["mcp-test", "mcp-oauth", "mcp-mask", "mcp-patch", "workspace-scan", "runs"],
+        features: ["mcp-test", "mcp-oauth", "mcp-mask", "mcp-patch", "workspace-scan", "runs", "stages"],
       }, cors);
     }
     if (p === "/api/session" && req.method === "POST") {
-      try { runEngine.setSession(await readJson(req)); return send(res, 200, { ok: true }, cors); }
-      catch (e) { return send(res, 400, { error: e.message }, cors); }
+      try {
+        const body = await readJson(req);
+        const userId = runEngine.setSession(body);
+        return send(res, 200, { ok: true, session: userId ? runEngine.sessionPublic(userId) : null }, cors);
+      } catch (e) { return send(res, 400, { error: e.message }, cors); }
+    }
+    if (p === "/api/session" && req.method === "GET") {
+      const userId = url.searchParams.get("user") || "";
+      const sess = userId ? runEngine.sessionPublic(userId) : null;
+      return sess ? send(res, 200, { ok: true, session: sess }, cors) : send(res, 404, { error: "No session for that user on this helper." }, cors);
     }
     if (p === "/api/runs" && req.method === "GET") return send(res, 200, { runs: runEngine.list(url.searchParams.get("user") || null) }, cors);
     if (p === "/api/runs" && req.method === "POST") {
@@ -387,6 +441,7 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+applyServerTimeouts(server);
 server.listen(cfg.port, cfg.host, async () => {
   const line = "─".repeat(64);
   console.log(`\n${line}\n LM Studio Web rig helper v${VERSION}  →  http://${cfg.host}:${cfg.port}\n${line}`);

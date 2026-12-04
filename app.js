@@ -564,6 +564,9 @@ function startApp() {
       rig.watched.add(r.runId);
       const s = rig.known.get(r.id); if (s && s.id === r.runId) s.status = status === "error" ? "error" : status;
     }
+    if (status === "waiting") { const p = initProg(r); if (p.source !== "helper") { p.stage = "waiting"; p.text = "Waiting for your approval"; } }
+    else if (status === "running") { const p = initProg(r); if (p.source !== "helper" && p.stage === "waiting") { p.stage = "working"; p.text = ""; } }
+    else if (status === "error") { const p = initProg(r); if (p.stage !== "error") { p.stage = "error"; p.text = p.message || p.text || "Something went wrong"; } }
     if (r.remote && r.id) {
       // The helper already saved run_status/unseen; mirror it locally and clear "unseen" if the user is watching.
       const c = state.conversations.find((x) => x.id === r.id);
@@ -572,6 +575,8 @@ function startApp() {
         if (status === "done" || status === "error") { c.unseen = true; if (!r.unseen) markSeen(r.id); }
       }
     }
+    if (status === "done" || status === "stopped") hideStage(r);
+    else paintStage(r);
     updateRunIndicators();
   }
   function registerRun(r) { if (r.id) runs.set(r.id, r); updateRunIndicators(); }
@@ -583,8 +588,11 @@ function startApp() {
       if (!d) { dot?.remove(); return; }
       if (!dot) { dot = document.createElement("span"); (el.querySelector(".title") || el.querySelector("input"))?.before(dot); }
       dot.className = "run-dot " + d[0];
-      dot.title = d[1];
-      dot.setAttribute("aria-label", d[1]);
+      const r = runs.get(el.dataset.id);
+      const tip = (r && isActive(r) && r.prog?.text) ? r.prog.text : d[1];
+      dot.title = tip;
+      dot.setAttribute("aria-label", tip);
+      if (r?.prog?.stage) dot.dataset.stage = r.prog.stage;
     });
     // Mode tabs: show activity in either mode.
     document.querySelectorAll(".mode-tab").forEach((b) => {
@@ -623,6 +631,201 @@ function startApp() {
   }
   // Only runs inside this tab die with it; rig-side runs keep going, so no "leave site?" prompt for those.
   window.addEventListener("beforeunload", (e) => { if ([...runs.values()].some((r) => isActive(r) && !r.remote)) { e.preventDefault(); e.returnValue = ""; } });
+
+  // ---------- Thinking / Working / Reviewing (chat + agent, rig-side and in-tab) ----------
+  const fmtElapsed = (ms) => { const sec = Math.max(0, Math.round((ms || 0) / 1000)); return sec < 60 ? sec + "s" : Math.floor(sec / 60) + "m " + String(sec % 60).padStart(2, "0") + "s"; };
+  const estTok = (t) => Math.max(0, Math.round(String(t || "").length / 4));
+  function toolProgressLabel(name, args = {}) {
+    const a = args && typeof args === "object" ? args : {};
+    if (name === "run_command") return "Running terminal: " + String(a.command || "").replace(/\s+/g, " ").slice(0, 80);
+    if (name === "read_file" || name === "read") return "Reading " + (a.path || "a file");
+    if (name === "write_file") return "Writing " + (a.path || "a file");
+    if (name === "edit_file") return "Editing " + (a.path || "a file");
+    if (name === "list_files" || name === "list_dir") return "Listing " + (a.path || "files");
+    if (name === "search_files" || name === "grep" || name === "search") return "Searching" + (a.pattern ? " /" + a.pattern + "/" : "");
+    if (name && name.startsWith("browser_")) return "Browsing" + (a.url ? ": " + a.url : "");
+    if (name && name.startsWith("mcp__")) {
+      const parts = name.slice(5).split("__");
+      const srv = parts[0] || "mcp", tool = parts.slice(1).join("__") || name;
+      return srv.charAt(0).toUpperCase() + srv.slice(1) + " › " + tool;
+    }
+    return name ? "Running " + name : "Working…";
+  }
+  function initProg(run) {
+    if (!run) return null;
+    if (!run.prog) run.prog = { stage: "thinking", source: null, startedAt: Date.now(), content: "", reasoning: "", tokens: 0, reasoningTokens: 0, firstContentAt: 0, toolsDone: 0, step: 0, maxSteps: 0, toolLabel: "", reviewText: "", text: "Thinking…", message: "" };
+    return run.prog;
+  }
+  function deriveProgressText(run) {
+    const p = run.prog; if (!p) return "";
+    const elapsed = fmtElapsed(Date.now() - p.startedAt);
+    if (p.stage === "waiting" || run.status === "waiting") return "Waiting for your approval";
+    if (p.stage === "error" || run.status === "error") return p.message || p.text || "Something went wrong";
+    if (p.stage === "thinking") return p.reasoningTokens ? `Thinking… ${elapsed} · ${p.reasoningTokens} reasoning token${p.reasoningTokens === 1 ? "" : "s"}` : `Thinking… ${elapsed}`;
+    if (p.stage === "reviewing") return p.reviewText || "Reviewing…";
+    const step = run.kind === "agent" && p.step ? `Step ${p.step}/${p.maxSteps || "?"} · ` : "";
+    if (p.toolLabel) return step + p.toolLabel;
+    const tok = p.tokens || 0;
+    const dt = (Date.now() - (p.firstContentAt || p.startedAt)) / 1000;
+    const tps = tok && dt > 0.4 ? Math.max(1, Math.round(tok / dt)) : 0;
+    let t = (step || "") + "Writing…";
+    if (tok) t += ` ${tok} token${tok === 1 ? "" : "s"}`;
+    if (tps) t += ` · ${tps} tok/s`;
+    return t;
+  }
+  function stageEl(pane) {
+    if (!pane) return null;
+    let el = pane.querySelector(":scope > .run-stage");
+    if (el) return el;
+    el = document.createElement("div");
+    el.className = "run-stage";
+    el.setAttribute("role", "status");
+    el.setAttribute("aria-live", "polite");
+    el.innerHTML = `<ol class="rs-steps">
+      <li class="rs-step" data-st="thinking"><span class="rs-pip"></span>Thinking</li>
+      <li class="rs-arrow" aria-hidden="true">→</li>
+      <li class="rs-step" data-st="working"><span class="rs-pip"></span>Working</li>
+      <li class="rs-arrow" aria-hidden="true">→</li>
+      <li class="rs-step" data-st="reviewing"><span class="rs-pip"></span>Reviewing</li>
+    </ol><div class="rs-text"></div>
+    <details class="rs-think hidden"><summary>Reasoning</summary><div class="rs-think-body"></div></details>`;
+    pane.prepend(el);
+    return el;
+  }
+  function hideStage(run) {
+    run?.pane?.querySelector(":scope > .run-stage")?.remove();
+  }
+  function paintStage(run) {
+    if (!run?.pane) return;
+    const p = initProg(run);
+    const show = isActive(run) || (run.status === "error" && p.stage === "error");
+    if (!show) { hideStage(run); return; }
+    const el = stageEl(run.pane);
+    const st = p.stage === "waiting" || p.stage === "error" ? p.stage : (p.stage || "thinking");
+    el.className = "run-stage" + (st === "waiting" ? " waiting" : st === "error" ? " error" : "");
+    el.dataset.stage = st;
+    const order = ["thinking", "working", "reviewing"];
+    const cur = order.indexOf(order.includes(st) ? st : "");
+    el.querySelectorAll(".rs-step").forEach((s) => {
+      const i = order.indexOf(s.dataset.st);
+      s.classList.toggle("on", s.dataset.st === st);
+      s.classList.toggle("done", cur > i && cur >= 0);
+    });
+    const text = (p.source === "helper" && p.text) ? p.text : deriveProgressText(run);
+    if (p.source !== "helper") p.text = text;
+    el.querySelector(".rs-text").textContent = text;
+    const think = el.querySelector(".rs-think");
+    if (p.reasoning && (st === "thinking" || st === "reviewing")) {
+      think.classList.remove("hidden");
+      think.querySelector(".rs-think-body").textContent = p.reasoning.slice(-4000);
+    } else think.classList.add("hidden");
+    ensureStageTick();
+  }
+  function setProgress(run, stage, extra = {}) {
+    if (!run) return;
+    const p = initProg(run);
+    if (stage) p.stage = stage;
+    Object.assign(p, extra);
+    if (p.source !== "helper" || !extra.text) p.text = extra.text || deriveProgressText(run);
+    paintStage(run);
+    updateRunIndicators();
+  }
+  function noteRunEvent(run, ev) {
+    if (!run || !ev) return;
+    const p = initProg(run);
+    const d = ev.data || {};
+    if (ev.type === "stage") {
+      p.source = "helper";
+      p.stage = d.stage || p.stage;
+      p.text = d.text || p.text;
+      if (d.tokens != null) p.tokens = d.tokens;
+      if (d.reasoningTokens != null) p.reasoningTokens = d.reasoningTokens;
+      if (d.step) p.step = d.step;
+      if (d.maxSteps) p.maxSteps = d.maxSteps;
+      if (d.toolLabel != null) p.toolLabel = d.toolLabel;
+      if (d.stage === "reviewing" && d.text) p.reviewText = d.text;
+      if (d.stage === "error" && d.text) p.message = d.text;
+      paintStage(run);
+      updateRunIndicators();
+      return;
+    }
+    if (ev.type === "init") {
+      if (d.startedAt) p.startedAt = d.startedAt;
+      if (d.stage) { p.stage = d.stage; if (!p.source) p.source = "hint"; }
+      paintStage(run);
+      return;
+    }
+    if (ev.type === "delta" || ev.type === "adelta") {
+      if (d.reasoning) p.reasoning += d.reasoning, p.reasoningTokens = estTok(p.reasoning);
+      if (d.content) { p.content += d.content; p.tokens = estTok(p.content); if (!p.firstContentAt) p.firstContentAt = Date.now(); }
+      if (p.source === "helper") return;
+      if (d.content || d.pending?.length) setProgress(run, "working", { toolLabel: "" });
+      else if (d.reasoning) setProgress(run, p.toolsDone ? "reviewing" : "thinking");
+      return;
+    }
+    if (ev.type === "step") {
+      p.step = d.n || p.step + 1;
+      p.maxSteps = d.maxSteps || p.maxSteps;
+      p.content = ""; p.tokens = 0; p.firstContentAt = 0; p.toolLabel = ""; p.reasoning = ""; p.reasoningTokens = 0;
+      if (p.source === "helper") return;
+      setProgress(run, p.toolsDone ? "reviewing" : "thinking", p.toolsDone ? { reviewText: `Reviewing results of ${p.toolsDone} tool call${p.toolsDone === 1 ? "" : "s"}…` } : {});
+      return;
+    }
+    if (ev.type === "tool" || (ev.type === "tstatus" && (d.status === "running" || d.status === "checking"))) {
+      const name = d.name || d.call?.function?.name || "";
+      const args = d.args || (typeof d.call?.function?.arguments === "string" ? (() => { try { return JSON.parse(d.call.function.arguments); } catch { return {}; } })() : d.call?.function?.arguments) || {};
+      if (p.source === "helper") return;
+      setProgress(run, "working", { toolLabel: toolProgressLabel(name, args) });
+      return;
+    }
+    if (ev.type === "tmsg") {
+      p.toolsDone++; p.toolLabel = "";
+      if (p.source === "helper") return;
+      setProgress(run, "reviewing", { reviewText: `Reviewing results of ${p.toolsDone} tool call${p.toolsDone === 1 ? "" : "s"}…` });
+      return;
+    }
+    if (ev.type === "approval") {
+      if (p.source === "helper") return;
+      setProgress(run, "waiting");
+      return;
+    }
+    if (ev.type === "approval_done") {
+      if (p.source === "helper") return;
+      setProgress(run, "working");
+      return;
+    }
+    if (ev.type === "error") {
+      setProgress(run, "error", { message: d.message || "Error", text: d.message || "Error" });
+      return;
+    }
+    if (ev.type === "reconnect") {
+      const el = run.pane?.querySelector(":scope > .run-stage .rs-text");
+      if (el) el.textContent = "Reconnecting…";
+      if (run.prog) run.prog.text = "Reconnecting…";
+      const bar = run.pane?.querySelector(":scope > .run-stage");
+      if (bar) bar.classList.add("reconnect");
+      updateRunIndicators();
+      return;
+    }
+    if (ev.type === "reconnected") {
+      run.pane?.querySelector(":scope > .run-stage")?.classList.remove("reconnect");
+      paintStage(run);
+      return;
+    }
+    if (ev.type === "end" || ev.type === "gone") {
+      if (d.status === "error" || ev.type === "gone") setProgress(run, "error", { message: ev.type === "gone" ? "The rig no longer has this run." : (p.message || "Something went wrong") });
+      else hideStage(run);
+    }
+  }
+  let stageTick = 0;
+  function ensureStageTick() {
+    if (stageTick) return;
+    stageTick = setInterval(() => {
+      let any = false;
+      for (const r of runs.values()) if (isActive(r) && r.prog) { any = true; if (r.prog.source !== "helper") r.prog.text = deriveProgressText(r); paintStage(r); }
+      if (!any) { clearInterval(stageTick); stageTick = 0; }
+    }, 1000);
+  }
 
   // Panes: each view (and each run) renders into its own container inside #messages.
   function newPane() { const d = document.createElement("div"); d.className = "conv-pane"; return d; }
@@ -677,8 +880,29 @@ function startApp() {
   // your password or refresh token; the page re-sends the token whenever Supabase refreshes it.
   async function sessionPayload() {
     const { data } = await sb.auth.getSession();
-    const t = data?.session?.access_token;
-    return t ? { supabaseUrl: cfg.SUPABASE_URL, anonKey: cfg.SUPABASE_PUBLISHABLE_KEY, accessToken: t } : null;
+    const sess = data?.session;
+    const t = sess?.access_token;
+    return t ? { supabaseUrl: cfg.SUPABASE_URL, anonKey: cfg.SUPABASE_PUBLISHABLE_KEY, accessToken: t, refreshToken: sess.refresh_token || null } : null;
+  }
+  async function applyHelperSession(sess) {
+    if (!sess?.accessToken || !sess.refreshToken) return;
+    try {
+      const { data } = await sb.auth.getSession();
+      const cur = data?.session;
+      // Only adopt the helper's tokens if they're newer, so we don't undo a refresh this tab just did.
+      const curExp = (() => { try { return JSON.parse(atob(cur.access_token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/"))).exp || 0; } catch { return 0; } })();
+      if (cur && cur.access_token === sess.accessToken) return;
+      if (cur && (sess.exp || 0) <= curExp) return;
+      await sb.auth.setSession({ access_token: sess.accessToken, refresh_token: sess.refreshToken });
+      rig.lastTok = sess.accessToken; rig.tokAt = Date.now();
+    } catch (e) { console.warn("Couldn't apply refreshed session from the helper:", e.message); }
+  }
+  async function pullHelperSession() {
+    if (!rigRunsUsable() || !state.user) return;
+    try {
+      const j = await rigApi(`/api/session?user=${encodeURIComponent(state.user.id)}`, { timeout: 8000 });
+      if (j.session) await applyHelperSession(j.session);
+    } catch {}
   }
   async function pushSession(force = false) {
     if (!rigRunsUsable()) return;
@@ -686,8 +910,9 @@ function startApp() {
       const s = await sessionPayload();
       if (!s) return;
       if (!force && s.accessToken === rig.lastTok && Date.now() - rig.tokAt < 300000) return;
-      await rigApi("/api/session", { method: "POST", body: JSON.stringify(s), timeout: 8000 });
+      const j = await rigApi("/api/session", { method: "POST", body: JSON.stringify(s), timeout: 8000 });
       rig.lastTok = s.accessToken; rig.tokAt = Date.now();
+      if (j.session?.rotated) await applyHelperSession(j.session);
     } catch (e) { console.warn("Couldn't send session to the rig helper:", e.message); }
   }
   function markSeen(id, force = false) {
@@ -699,8 +924,10 @@ function startApp() {
 
   // Server-sent events over fetch (EventSource can't send the Authorization header). Resumes after drops.
   function attachRunStream(runId, after, onEvent) {
-    const ctl = { closed: false, lastSeq: after, ctrl: null };
-    ctl.close = () => { ctl.closed = true; try { ctl.ctrl?.abort(); } catch {} };
+    const ctl = { closed: false, lastSeq: after, ctrl: null, reconnecting: false };
+    const onOffline = () => { if (!ctl.closed) { ctl.reconnecting = true; onEvent({ type: "reconnect", data: { text: "Reconnecting…" } }); try { ctl.ctrl?.abort(); } catch {} } };
+    window.addEventListener("offline", onOffline);
+    ctl.close = () => { ctl.closed = true; window.removeEventListener("offline", onOffline); try { ctl.ctrl?.abort(); } catch {} };
     ctl.done = (async () => {
       let backoff = 1000;
       while (!ctl.closed) {
@@ -708,10 +935,11 @@ function startApp() {
         try {
           ctl.ctrl = new AbortController();
           const res = await fetch(`${helperBase()}/api/runs/${encodeURIComponent(runId)}/events?after=${ctl.lastSeq}`,
-            { headers: { Authorization: "Bearer " + helperToken() }, signal: ctl.ctrl.signal, cache: "no-store" });
+            { headers: { Authorization: "Bearer " + helperToken(), "Last-Event-ID": String(ctl.lastSeq) }, signal: ctl.ctrl.signal, cache: "no-store" });
           if (res.status === 404) { onEvent({ type: "gone", data: {} }); return; }
           if (!res.ok) throw new Error("HTTP " + res.status);
           backoff = 1000;
+          if (ctl.reconnecting) { ctl.reconnecting = false; onEvent({ type: "reconnected", data: {} }); }
           const reader = res.body.getReader();
           const dec = new TextDecoder();
           let buf = "";
@@ -733,11 +961,21 @@ function startApp() {
           }
         } catch (e) { if (ctl.closed) return; }
         if (ended || ctl.closed) return;
-        // Closed without an "end": either a network drop (retry) or a run that finished while we were away.
+        // Closed without an "end": either a network drop (retry forever while the run is active)
+        // or a run that finished while we were away. Never treat a drop as a failure.
+        let finished = null;
         try {
           const j = await rigApi(`/api/runs/${encodeURIComponent(runId)}`, { timeout: 8000 });
-          if (j.run && !ACTIVE_ST(j.run.status) && !got) { onEvent({ type: "end", data: { status: j.run.status, unsynced: j.run.unsynced }, synthetic: true }); return; }
-        } catch (e) { if (e.status === 404) { onEvent({ type: "gone", data: {} }); return; } }
+          if (j.run && !ACTIVE_ST(j.run.status)) finished = j.run;
+        } catch (e) {
+          if (e.status === 404) { onEvent({ type: "gone", data: {} }); return; }
+        }
+        if (finished && (ended || got || finished.status)) {
+          // Only conclude if the helper itself says the run is over — not because the stream dropped.
+          if (!ACTIVE_ST(finished.status)) { onEvent({ type: "end", data: { status: finished.status, unsynced: finished.unsynced }, synthetic: true }); return; }
+        }
+        ctl.reconnecting = true;
+        onEvent({ type: "reconnect", data: { text: "Reconnecting…" } });
         await new Promise((res) => setTimeout(res, backoff));
         backoff = Math.min(backoff * 2, 15000);
       }
@@ -809,8 +1047,11 @@ function startApp() {
       decorateCode(row);
       if (!asst.content.trim()) { const i = run.messages.indexOf(asst); if (i >= 0) run.messages.splice(i, 1); row.remove(); row = null; }
     };
+    initProg(run);
+    setProgress(run, run.prog.stage || "thinking");
     run.sub = attachRunStream(runId, 0, (ev) => {
       const d = ev.data || {};
+      noteRunEvent(run, ev);
       switch (ev.type) {
         case "init":
           if (ui.replay) {
@@ -875,6 +1116,7 @@ function startApp() {
     if (s.kind === "agent") return window.Agent?.attachRemote?.(c, s, pane);
     const run = { id: s.convId, kind: "chat", status: s.status, pane, messages: [], model: s.model, usage: null, remote: true };
     if (visible) { state.chatRun = run; state.messages = run.messages; show("#empty", false); }
+    if (s.progress || s.stage) { initProg(run); if (s.progress) { run.prog.source = "helper"; Object.assign(run.prog, s.progress); run.prog.stage = s.progress.stage || s.stage; run.prog.text = s.progress.text || ""; } else run.prog.stage = s.stage; }
     registerRun(run);
     bindChatRun(run, s.id, { replay: true });
     updateSend();
@@ -938,6 +1180,7 @@ function startApp() {
     rig.polling = true;
     try {
       if (await detectRigRuns()) {
+        await pullHelperSession();
         await pushSession();
         const { runs: list } = await rigApi(`/api/runs?user=${encodeURIComponent(state.user.id)}`, { timeout: 8000 });
         handleRunList(list || []);
@@ -1177,6 +1420,8 @@ function startApp() {
     } catch (err) { toast(err.message, true); if (state.chatRun === run) state.chatRun = null; updateSend(); if (state.pane === pane) { input.value = text; autosize(); } return; }
     run.ctrl = new AbortController();
     setRunStatus(run, "running");
+    initProg(run);
+    setProgress(run, "thinking");
     const useRig = state.settings.agent_url ? await detectRigRuns().catch(() => false) && rigRunsUsable() : false;
 
     const userMsg = { role: "user", content: text };
@@ -1218,6 +1463,7 @@ function startApp() {
       usage = await streamChat(history, model, ctrl.signal, ({ content: c, reasoning: r }) => {
         if (r) { reasoning += r; thinkOpen = true; }
         if (c) { if (thinkOpen) thinkOpen = false; content += c; }
+        noteRunEvent(run, { type: "delta", data: { content: c, reasoning: r } });
         // Timer-based throttle keeps painting even when this chat (or the browser tab) is in the background.
         if (!timer) timer = setTimeout(paint, 50);
       });
@@ -1230,6 +1476,7 @@ function startApp() {
           mdEl.classList.remove("cursor");
           mdEl.innerHTML = `<div class="err-text">${esc(msg)}</div>`;
           messages.pop();
+          setProgress(run, "error", { message: msg, text: msg });
           setRunStatus(run, "error");
           if (err.kind === "network") setBanner(msg, true);
           return;
@@ -1250,6 +1497,7 @@ function startApp() {
       : { used: estimateTokens([...history, { content: asst.content }]), estimated: true };
     if (isShown(pane)) setUsage(run.usage.used, run.usage.estimated);
     if (asst.content.trim()) {
+      setProgress(run, "reviewing", { reviewText: "Saving reply…" });
       try { await insertMessage(convId, "assistant", asst.content, model); }
       catch (err) { toast("Couldn't save reply: " + err.message, true); }
       bumpConversation(convId);
@@ -1506,6 +1754,7 @@ function startApp() {
     normalizeRigUrl, probeRig, migrateRigSettings, displayRigUrl, isHelperPassthrough, fillSettingsForm,
     updateConversation, bumpConversation, renderSidebar, updateSend, openSettings, openModelMenu, closeSidebar,
     runs, isActive, setRunStatus, registerRun, updateRunIndicators, mountPane, newPane, isShown,
+    noteRunEvent, setProgress, paintStage, hideStage, initProg, toolProgressLabel,
     rigRunsUsable, detectRigRuns, rigApi, sessionPayload, attachRunStream, markSeen, pollSoon,
     get rigBase() { return helperBase(); },
     get currentModel() { return state.models.find((m) => m.key === state.model) || null; },

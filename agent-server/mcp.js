@@ -8,6 +8,7 @@ import { UnauthorizedError } from "@modelcontextprotocol/sdk/client/auth.js";
 import { expandHome } from "./config.js";
 import { FileOAuthProvider } from "./oauth.js";
 import { validateAndSanitizeServer } from "./secrets.js";
+import { longFetch } from "./http-agent.js";
 
 const clean = (s) => String(s).replace(/[^a-zA-Z0-9_-]/g, "_");
 export function mcpToolName(server, tool) {
@@ -115,26 +116,27 @@ export class McpManager {
       } else if (config.url) {
         const url = new URL(config.url);
         const requestInit = { headers: config.headers || {} };
+        const mcpFetch = (u, init = {}) => longFetch(u, { ...init, headers: { ...(init.headers || {}), ...(config.headers || {}) } });
         const type = (config.type || config.transport || "").toLowerCase();
         if (this.wantsOAuth(config)) {
           const authProvider = this.provider(name, config);
           s.provider = authProvider;
           transport = type === "sse"
-            ? new SSEClientTransport(url, { requestInit, authProvider })
-            : new StreamableHTTPClientTransport(url, { requestInit, authProvider });
+            ? new SSEClientTransport(url, { requestInit, authProvider, fetch: mcpFetch, eventSourceInit: { fetch: mcpFetch } })
+            : new StreamableHTTPClientTransport(url, { requestInit, authProvider, fetch: mcpFetch });
           s.transport = transport;
           await client.connect(transport);
         } else if (type === "sse") {
-          transport = new SSEClientTransport(url, { requestInit, eventSourceInit: { fetch: (u, init) => fetch(u, { ...init, headers: { ...(init?.headers || {}), ...(config.headers || {}) } }) } });
+          transport = new SSEClientTransport(url, { requestInit, fetch: mcpFetch, eventSourceInit: { fetch: mcpFetch } });
           await client.connect(transport);
         } else {
           try {
-            transport = new StreamableHTTPClientTransport(url, { requestInit });
+            transport = new StreamableHTTPClientTransport(url, { requestInit, fetch: mcpFetch });
             await client.connect(transport);
           } catch (e) {
             if (type === "http" || type === "streamable-http" || type === "streamablehttp") throw e;
             // Fall back to legacy SSE transport.
-            transport = new SSEClientTransport(url, { requestInit, eventSourceInit: { fetch: (u, init) => fetch(u, { ...init, headers: { ...(init?.headers || {}), ...(config.headers || {}) } }) } });
+            transport = new SSEClientTransport(url, { requestInit, fetch: mcpFetch, eventSourceInit: { fetch: mcpFetch } });
             await client.connect(transport);
           }
         }
@@ -151,7 +153,7 @@ export class McpManager {
     if (this.wantsOAuth(config)) {
       // Don't start a real sign-in from a test; just check the server is there and asks for OAuth.
       try {
-        const r = await fetch(config.url, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "lmstudio-web-agent", version: "1" } } }), signal: AbortSignal.timeout(15000) });
+        const r = await longFetch(config.url, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "lmstudio-web-agent", version: "1" } } }), signal: AbortSignal.timeout(15000) });
         if (r.status === 401) return { ok: true, needsAuth: true, tools: [], note: "Server is reachable and uses OAuth sign-in. Add it, then click Sign in." };
         if (r.ok) return { ok: true, tools: [], note: "Server is reachable and did not ask for sign-in." };
         return { ok: false, error: `Server answered HTTP ${r.status}` };

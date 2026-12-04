@@ -82,7 +82,7 @@ const uuid = () => crypto.randomUUID();
 
 try {
   const h = await startHelper();
-  ok(h.version === "1.2.0" && h.runs === true, `health reports 1.2.0 with runs (${h.version})`);
+  ok(h.version === "1.2.1" && h.runs === true && h.stages === true, `health reports 1.2.1 with runs+stages (${h.version})`);
   const info = await api("/api/info");
   ok(info.json.features?.includes("runs"), "/api/info lists the runs feature");
   ok((await fetch(`http://127.0.0.1:${port}/api/runs`)).status === 401, "runs API needs the token");
@@ -94,6 +94,8 @@ try {
   const id = st.json.run.id;
   const first = await readEvents(id, 0, { abortAfter: 6 });
   ok(first[0]?.type === "init" && first.some((e) => e.type === "delta"), "stream gives init + deltas, then the client disconnects");
+  ok(first.some((e) => e.type === "stage" && e.data.stage === "thinking"), "chat emits a thinking stage before tokens");
+  ok(first.some((e) => e.type === "stage" && e.data.stage === "working"), "chat moves to working once tokens arrive");
   const dup = await api("/api/runs", { method: "POST", body: JSON.stringify({ kind: "chat", convId: conv, model: "m", messages: [{ role: "user", content: "x" }] }) });
   ok(dup.status === 409, "second run in the same conversation is refused (409)");
   const lastSeq = first[first.length - 1].seq;
@@ -104,8 +106,10 @@ try {
   ok(resumed.at(-1)?.type === "end" && resumed.at(-1).data.status === "done", "end event: done");
   const got = await api(`/api/runs/${id}`);
   ok(got.json.run.status === "done" && got.json.pending.length === 1 && got.json.pending[0].created_at, "no session: reply kept as pending (to be synced by the site)");
+  ok(resumed.some((e) => e.type === "stage" && e.data.stage === "reviewing"), "chat reviewing stage while saving the reply");
   const replay = await readEvents(id, 0, { until: (e) => e.type === "end" });
   ok(replay[0].type === "init" && replay.some((e) => e.type === "cmsg"), "a finished run can be replayed from the start");
+  ok(replay.some((e) => e.type === "stage"), "replay includes stage events");
   const syn = await api(`/api/runs/${id}/synced`, { method: "POST", body: JSON.stringify({ ids: [got.json.pending[0].id] }) });
   ok(syn.json.removed === 1 && (await api(`/api/runs/${id}`)).json.pending.length === 0, "synced removes pending rows");
   const list = await api("/api/runs");
@@ -120,6 +124,7 @@ try {
   let s = null;
   for (let i = 0; i < 50; i++) { s = (await api(`/api/runs/${ag.json.run.id}`)).json.run; if (s.status === "waiting") break; await sleep(100); }
   ok(s.status === "waiting" && s.waitingFor.includes("c1"), "dangerous command waits for approval even with auto-approve all (nobody attached)");
+  ok(s.stage === "waiting" && /approval/i.test(s.progress?.text || ""), `agent stage is waiting (${s.stage}: ${s.progress?.text})`);
   await sleep(500);
   ok((await api(`/api/runs/${ag.json.run.id}`)).json.run.status === "waiting", "still waiting while disconnected");
   const ap = await api(`/api/runs/${ag.json.run.id}/approve`, { method: "POST", body: JSON.stringify({ callId: "c1", ok: false }) });

@@ -6,6 +6,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import { longFetch, describeUpstreamError } from "./http-agent.js";
 
 const MAX_ACTIVE = 4;                 // concurrent running/waiting runs
 const MAX_EVENT_BYTES = 12_000_000;   // per run, in memory; beyond this live deltas stop being buffered
@@ -14,7 +15,9 @@ const KEEP_FINISHED_MS = 7 * 86400_000;
 const KEEP_UNSYNCED_MS = 30 * 86400_000;
 const MAX_FILES = 150;
 const LIST_RECENT_MS = 24 * 3600_000;
-const SUPA_URL_RE = /^https:\/\/[a-z0-9-]+\.supabase\.(co|in)$/i;
+const SUPA_URL_RE = process.env.LMW_TEST_SUPABASE === "1"
+  ? /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i
+  : /^https:\/\/[a-z0-9-]+\.supabase\.(co|in)$/i;
 const ACTIVE = new Set(["running", "waiting"]);
 
 const safeParse = (s) => { try { return typeof s === "string" ? JSON.parse(s || "{}") : s; } catch { return undefined; } };
@@ -39,6 +42,29 @@ function parseXmlCalls(text) {
     if (!m[0].length) break;
   }
   return calls;
+}
+
+function estTokens(s) { return Math.max(0, Math.round(String(s || "").length / 4)); }
+function fmtElapsed(ms) {
+  const sec = Math.max(0, Math.round((ms || 0) / 1000));
+  if (sec < 60) return sec + "s";
+  return Math.floor(sec / 60) + "m " + String(sec % 60).padStart(2, "0") + "s";
+}
+function toolLabel(name, args = {}) {
+  const a = args && typeof args === "object" ? args : {};
+  if (name === "run_command") return "Running terminal: " + String(a.command || "").replace(/\s+/g, " ").slice(0, 80);
+  if (name === "read_file" || name === "read") return "Reading " + (a.path || "a file");
+  if (name === "write_file") return "Writing " + (a.path || "a file");
+  if (name === "edit_file") return "Editing " + (a.path || "a file");
+  if (name === "list_files" || name === "list_dir") return "Listing " + (a.path || "files");
+  if (name === "search_files" || name === "grep" || name === "search") return "Searching" + (a.pattern ? " /" + a.pattern + "/" : "");
+  if (name && name.startsWith("browser_")) return "Browsing" + (a.url ? ": " + a.url : "");
+  if (name && name.startsWith("mcp__")) {
+    const parts = name.slice(5).split("__");
+    const srv = parts[0] || "mcp", tool = parts.slice(1).join("__") || name;
+    return srv.charAt(0).toUpperCase() + srv.slice(1) + " › " + tool;
+  }
+  return name ? "Running " + name : "Working…";
 }
 
 function slimDisplay(d) {
@@ -68,21 +94,62 @@ export class RunEngine {
     const p = jwtPayload(s.accessToken);
     if (!p?.sub) throw new Error("Invalid access token.");
     const prev = this.sessions.get(p.sub);
-    if (!prev || (p.exp || 0) >= (prev.exp || 0)) this.sessions.set(p.sub, { url, key: String(s.anonKey), access: String(s.accessToken), exp: p.exp || 0 });
+    const refresh = s.refreshToken ? String(s.refreshToken) : (prev?.refresh || null);
+    // Never let an older access token from a stale tab overwrite a session we just refreshed.
+    if (!prev || (p.exp || 0) >= (prev.exp || 0)) {
+      this.sessions.set(p.sub, { url, key: String(s.anonKey), access: String(s.accessToken), refresh, exp: p.exp || 0, rotated: false });
+    } else if (refresh && !prev.refresh) {
+      prev.refresh = refresh;
+    }
     // A fresh token: flush anything that couldn't be saved earlier.
     for (const r of this.runs.values()) if (r.userId === p.sub && r.pendingSave.length) this._flush(r).catch(() => {});
     return p.sub;
   }
-  _session(userId) {
+  sessionPublic(userId) {
     const s = this.sessions.get(userId);
     if (!s) return null;
-    if (s.exp && s.exp * 1000 < Date.now() + 15000) return null; // expired: the site will push a fresh one
-    return s;
+    return { userId, accessToken: s.access, refreshToken: s.refresh || null, exp: s.exp || null, rotated: !!s.rotated };
+  }
+  // Refresh with the user's refresh token when the short-lived access token is expired and the
+  // browser is away. The rotated refresh token is kept in memory only (never journaled) so the
+  // site can pick it up on the next attach and stay signed in.
+  async _ensureSession(userId) {
+    const s = this.sessions.get(userId);
+    if (!s) return null;
+    if (!(s.exp && s.exp * 1000 < Date.now() + 20000)) return s;
+    if (!s.refresh) return null;
+    if (s.refreshing) {
+      try { await s.refreshing; } catch { return null; }
+      const cur = this.sessions.get(userId);
+      return cur && !(cur.exp && cur.exp * 1000 < Date.now() + 5000) ? cur : null;
+    }
+    s.refreshing = this._refresh(s).finally(() => { s.refreshing = null; });
+    try { await s.refreshing; } catch (e) {
+      this.log.warn?.(`[runs] Supabase session refresh failed: ${e.message}`);
+      return null;
+    }
+    return this.sessions.get(userId) || null;
+  }
+  async _refresh(s) {
+    const res = await longFetch(s.url + "/auth/v1/token?grant_type=refresh_token", {
+      method: "POST",
+      headers: { apikey: s.key, Authorization: "Bearer " + s.key, "Content-Type": "application/json" },
+      body: JSON.stringify({ refresh_token: s.refresh }),
+      signal: AbortSignal.timeout(15000),
+    });
+    const j = await res.json().catch(() => ({}));
+    if (!res.ok || !j.access_token) throw new Error(`refresh failed ${res.status}`);
+    const p = jwtPayload(j.access_token);
+    s.access = j.access_token;
+    if (j.refresh_token) s.refresh = j.refresh_token;
+    s.exp = p?.exp || (Math.floor(Date.now() / 1000) + (Number(j.expires_in) || 3600));
+    s.rotated = true;
+    this.log.info?.("[runs] refreshed the Supabase session (the site will pick up the new tokens when it reconnects)");
   }
   async _rest(userId, method, pathq, body, prefer) {
-    const s = this._session(userId);
+    const s = await this._ensureSession(userId);
     if (!s) throw new Error("no-session");
-    const res = await fetch(s.url + "/rest/v1/" + pathq, {
+    const res = await longFetch(s.url + "/rest/v1/" + pathq, {
       method,
       headers: { apikey: s.key, Authorization: "Bearer " + s.access, "Content-Type": "application/json", Prefer: prefer || "return=minimal" },
       body: body ? JSON.stringify(body) : undefined,
@@ -123,10 +190,14 @@ export class RunEngine {
       while (r.pendingSave.length) {
         const batch = r.pendingSave.slice(0, 20);
         try { await this._rest(r.userId, "POST", "messages?on_conflict=id", batch, "resolution=ignore-duplicates,return=minimal"); }
-        catch { break; }
+        catch (e) {
+          const why = e.message === "no-session" ? "login session expired while the client was away; will retry when it reconnects or after a token refresh" : e.message;
+          this.log.warn?.(`[runs] ${r.id} couldn't save to history: ${why}`);
+          break;
+        }
         r.pendingSave.splice(0, batch.length);
       }
-      if (r.convPatch && this._session(r.userId)) {
+      if (r.convPatch && (await this._ensureSession(r.userId))) {
         const patch = r.convPatch;
         try { await this._rest(r.userId, "PATCH", `conversations?id=eq.${encodeURIComponent(r.convId)}`, patch); if (r.convPatch === patch) r.convPatch = null; } catch {}
       }
@@ -186,6 +257,7 @@ export class RunEngine {
       v: 1, id: r.id, convId: r.convId, kind: r.kind, userId: r.userId, model: r.model, status: r.status,
       createdAt: r.createdAt, updatedAt: r.updatedAt, endedAt: r.endedAt || null, seq: r.seq, lastTs: r.lastTs,
       init: r.init, pendingSave: r.pendingSave, convPatch: r.convPatch || null, partial,
+      stage: r.stage || null, stageExtra: r.stageExtra || {}, progress: r.progress || null,
       // Live token/output deltas are dropped: the final messages carry the full text.
       events: r.events.filter((e) => e.type !== "delta" && e.type !== "adelta" && e.type !== "tout"),
     };
@@ -212,7 +284,7 @@ export class RunEngine {
     for (const j of loaded.slice(MAX_FILES)) try { fs.unlinkSync(this._file(j.id)); } catch {}
     for (const j of loaded.slice(0, MAX_FILES)) {
       const r = this._newRun({ id: j.id, convId: j.convId, kind: j.kind, userId: j.userId, model: j.model, init: j.init });
-      Object.assign(r, { status: j.status, createdAt: j.createdAt, updatedAt: j.updatedAt, endedAt: j.endedAt, seq: j.seq || 0, lastTs: j.lastTs || 0, pendingSave: j.pendingSave || [], convPatch: j.convPatch || null, events: j.events || [] });
+      Object.assign(r, { status: j.status, createdAt: j.createdAt, updatedAt: j.updatedAt, endedAt: j.endedAt, seq: j.seq || 0, lastTs: j.lastTs || 0, pendingSave: j.pendingSave || [], convPatch: j.convPatch || null, events: j.events || [], stage: j.stage || null, stageExtra: j.stageExtra || {}, progress: j.progress || null });
       this.runs.set(r.id, r);
       if (ACTIVE.has(r.status)) {
         // The helper stopped mid-run. Keep whatever text was generated, mark it interrupted.
@@ -239,6 +311,7 @@ export class RunEngine {
       status: "running", createdAt: Date.now(), updatedAt: Date.now(), endedAt: null,
       events: [], seq: 0, bytes: 0, subs: new Set(), pendingSave: [], convPatch: null, lastTs: 0,
       approvals: new Map(), stopRequested: false, ctrl: null, partial: null,
+      stage: "thinking", stageExtra: {}, progress: null, gen: null,
     };
   }
   summary(r) {
@@ -246,6 +319,7 @@ export class RunEngine {
       id: r.id, convId: r.convId, kind: r.kind, status: r.status, model: r.model,
       createdAt: r.createdAt, updatedAt: r.updatedAt, endedAt: r.endedAt, seq: r.seq,
       unsynced: r.pendingSave.length, waitingFor: [...r.approvals.keys()],
+      stage: r.stage || null, progress: r.progress || null,
     };
   }
   list(userId) {
@@ -287,13 +361,17 @@ export class RunEngine {
     // Order after the site's own last row (DB clock), even if the rig clock lags behind.
     { const at = Date.parse(body.afterTs || ""); if (Number.isFinite(at)) r.lastTs = at; }
     this.runs.set(r.id, r);
-    this._emit(r, "init", { kind, convId: r.convId, model: r.model, startedAt: r.createdAt, history: init.history });
+    this._emit(r, "init", { kind, convId: r.convId, model: r.model, startedAt: r.createdAt, history: init.history, stage: "thinking" });
     this._emit(r, "status", { status: "running" });
+    this._stage(r, "thinking");
+    this._startStageTick(r);
     this._patchConv(r, { run_status: "running", unseen: false }).catch(() => {});
     const job = kind === "chat" ? this._runChat(r) : this._runAgent(r);
     job.catch((e) => {
-      this.log.warn?.(`[runs] ${r.id} crashed: ${e.message}`);
-      this._emit(r, "error", { message: e.message || String(e) });
+      const why = describeUpstreamError(e) || e.message || String(e);
+      this.log.warn?.(`[runs] ${r.id} ended abnormally: ${why}`);
+      this._emit(r, "error", { message: why });
+      this._stage(r, "error", { message: why });
       return this._finish(r, "error");
     });
     this._prune();
@@ -323,12 +401,70 @@ export class RunEngine {
     res({ ok: !!ok, always: !!always });
     return true;
   }
+  // Thinking → Working → Reviewing (plus waiting / error). Throttled so a reload still sees the current stage.
+  _stageText(r) {
+    const st = r.stage, e = r.stageExtra || {};
+    const elapsed = fmtElapsed(Date.now() - (r.createdAt || Date.now()));
+    if (st === "waiting") return "Waiting for your approval";
+    if (st === "error") return e.message ? String(e.message).slice(0, 160) : "Something went wrong";
+    if (st === "thinking") {
+      const rt = e.reasoningTokens || 0;
+      return rt ? `Thinking… ${elapsed} · ${rt} reasoning token${rt === 1 ? "" : "s"}` : `Thinking… ${elapsed}`;
+    }
+    if (st === "reviewing") return e.reviewText || "Reviewing…";
+    const step = e.step && e.maxSteps ? `Step ${e.step}/${e.maxSteps} · ` : "";
+    if (e.toolLabel) return step + e.toolLabel;
+    const tok = e.tokens || 0;
+    const tps = e.tps || 0;
+    let t = (step || "") + "Writing…";
+    if (tok) t += ` ${tok} token${tok === 1 ? "" : "s"}`;
+    if (tps) t += ` · ${tps} tok/s`;
+    if (r.kind !== "agent") t += ` · ${elapsed}`;
+    return t;
+  }
+  _stagePayload(r) {
+    const e = r.stageExtra || {};
+    return { stage: r.stage, text: this._stageText(r), tokens: e.tokens || 0, reasoningTokens: e.reasoningTokens || 0, tps: e.tps || 0, step: e.step || 0, maxSteps: e.maxSteps || 0, toolLabel: e.toolLabel || "", elapsedMs: Date.now() - (r.createdAt || Date.now()) };
+  }
+  _stage(r, stage, extra = {}) {
+    if (stage) r.stage = stage;
+    r.stageExtra = { ...(r.stageExtra || {}), ...extra };
+    if (stage !== "working") r.stageExtra.toolLabel = extra.toolLabel || (stage === "working" ? (r.stageExtra.toolLabel || "") : "");
+    const payload = this._stagePayload(r);
+    r.progress = payload;
+    const now = Date.now();
+    const same = r.lastStageEv && r.lastStageEv.stage === payload.stage && r.lastStageEv.text === payload.text;
+    if (same && now - (r.lastStageAt || 0) < 400) return;
+    r.lastStageAt = now;
+    r.lastStageEv = { stage: payload.stage, text: payload.text };
+    this._emit(r, "stage", payload);
+  }
+  _trackDelta(r, content, reasoning) {
+    const g = r.gen || (r.gen = { content: "", reasoning: "", contentAt: 0 });
+    if (reasoning) g.reasoning += reasoning;
+    if (content) { g.content += content; if (!g.contentAt) g.contentAt = Date.now(); }
+    const tokens = estTokens(g.content), reasoningTokens = estTokens(g.reasoning);
+    const dt = g.contentAt ? (Date.now() - g.contentAt) / 1000 : 0;
+    const tps = tokens && dt > 0.4 ? Math.max(1, Math.round(tokens / dt)) : 0;
+    const extra = { tokens, reasoningTokens, tps };
+    if (content) this._stage(r, "working", { ...extra, toolLabel: "" });
+    else if (reasoning && r.stage === "thinking") this._stage(r, "thinking", extra);
+    else if (reasoning && r.stage === "reviewing") this._stage(r, "reviewing", extra);
+    else this._stage(r, r.stage || "thinking", extra);
+  }
+  _startStageTick(r) {
+    this._stopStageTick(r);
+    r.stageTimer = setInterval(() => { if (ACTIVE.has(r.status)) this._stage(r, r.stage); else this._stopStageTick(r); }, 1000);
+  }
+  _stopStageTick(r) { if (r.stageTimer) { clearInterval(r.stageTimer); r.stageTimer = null; } }
+
   _prune() {
     const fin = [...this.runs.values()].filter((r) => !ACTIVE.has(r.status) && !r.pendingSave.length).sort((a, b) => b.updatedAt - a.updatedAt);
     for (const r of fin.slice(MAX_FILES)) { this.runs.delete(r.id); try { fs.unlinkSync(this._file(r.id)); } catch {} }
   }
   async _finish(r, status) {
     if (!ACTIVE.has(r.status)) return;
+    this._stopStageTick(r);
     this._flushDelta(r);
     r.partial = null;
     r.endedAt = Date.now();
@@ -351,10 +487,12 @@ export class RunEngine {
     if (this.cfg.lmstudioToken) headers.Authorization = "Bearer " + this.cfg.lmstudioToken;
     let res;
     try {
-      res = await fetch(this.cfg.lmstudioUrl.replace(/\/+$/, "") + "/v1/chat/completions", { method: "POST", headers, body: JSON.stringify(body), signal: ctrl.signal });
+      res = await longFetch(this.cfg.lmstudioUrl.replace(/\/+$/, "") + "/v1/chat/completions", { method: "POST", headers, body: JSON.stringify(body), signal: ctrl.signal });
     } catch (e) {
       if (e.name === "AbortError") throw e;
-      throw new Error(`The helper couldn't reach LM Studio at ${this.cfg.lmstudioUrl}: ${e.cause?.code || e.message}. Is LM Studio's server running?`);
+      const why = describeUpstreamError(e) || e.message;
+      this.log.warn?.(`[runs] ${r.id} LM Studio request failed: ${why}`);
+      throw new Error(`The helper couldn't reach LM Studio at ${this.cfg.lmstudioUrl}: ${why}. Is LM Studio's server running?`);
     }
     if (!res.ok) {
       const t = await res.text().catch(() => "");
@@ -393,6 +531,8 @@ export class RunEngine {
     const o = r.opts;
     let content = "", reasoning = "", usage = null, err = null;
     r.partial = { content: "", reasoning: "" };
+    r.gen = { content: "", reasoning: "", contentAt: 0 };
+    this._stage(r, "thinking");
     try {
       usage = await this._stream(r, { model: r.model, messages: o.messages || [], stream: true, stream_options: { include_usage: true }, temperature: Number(o.temperature ?? 0.7) }, (d) => {
         const rc = d.reasoning_content || d.reasoning || "", c = d.content || "";
@@ -400,6 +540,7 @@ export class RunEngine {
         reasoning += rc; content += c;
         r.partial.content = content; r.partial.reasoning = reasoning;
         this._delta(r, "delta", { content: c, reasoning: rc });
+        this._trackDelta(r, c, rc);
         this._journal(r);
       });
     } catch (e) { if (e.name !== "AbortError") err = e; }
@@ -407,11 +548,17 @@ export class RunEngine {
     if (usage) this._emit(r, "usage", { usage });
     const full = (reasoning ? `<think>${reasoning}</think>\n\n` : "") + content;
     if (full.trim()) {
+      this._stage(r, "reviewing", { reviewText: "Saving reply…" });
       const msg = { role: "assistant", content: full };
       const row = await this._save(r, msg);
       this._emit(r, "cmsg", { msg, id: row.id });
     }
-    if (err) this._emit(r, "error", { message: err.message || String(err), partial: !!full.trim() });
+    if (err) {
+      const why = describeUpstreamError(err) || err.message || String(err);
+      this.log.warn?.(`[runs] ${r.id} chat ended abnormally: ${why}`);
+      this._emit(r, "error", { message: why, partial: !!full.trim() });
+      this._stage(r, "error", { message: why });
+    }
     await this._finish(r, r.stopRequested ? "stopped" : err ? "error" : "done");
   }
 
@@ -489,6 +636,8 @@ export class RunEngine {
       const add = { content: c, reasoning: rc };
       if (newName) add.pending = calls.filter(Boolean).map((x) => x.function.name).filter(Boolean);
       if (c || rc || newName) this._delta(r, "adelta", add);
+      if (c || newName) this._trackDelta(r, c || "", "");
+      else if (rc) this._trackDelta(r, "", rc);
       this._journal(r);
     });
     this._flushDelta(r);
@@ -532,7 +681,12 @@ export class RunEngine {
     while (!r.stopRequested) {
       if (step >= maxSteps) { this._emit(r, "notice", { kind: "limit", text: `Reached the limit of ${maxSteps} steps for this run.`, actions: ["continue"] }); break; }
       step++;
-      this._emit(r, "step", { n: step });
+      this._emit(r, "step", { n: step, maxSteps });
+      r.gen = { content: "", reasoning: "", contentAt: 0 };
+      r.stageExtra = { ...(r.stageExtra || {}), step, maxSteps, tokens: 0, tps: 0, toolLabel: "" };
+      const toolsSoFar = r.history.filter((m) => m.role === "tool").length;
+      if (toolsSoFar) this._stage(r, "reviewing", { step, maxSteps, reviewText: `Reviewing results of ${toolsSoFar} tool call${toolsSoFar === 1 ? "" : "s"}…` });
+      else this._stage(r, "thinking", { step, maxSteps });
       let resp;
       try { resp = await this._callModel(r); }
       catch (e) {
@@ -546,6 +700,7 @@ export class RunEngine {
         }
         const tip = /tool/i.test(e.message) && o.protocol !== "xml";
         this._emit(r, "error", { message: e.message || String(e), tip });
+        this._stage(r, "error", { message: e.message || String(e) });
         errored = true;
         break;
       }
@@ -554,13 +709,17 @@ export class RunEngine {
       r.history.push(amsg);
       await this._save(r, amsg);
       this._emit(r, "amsg", { msg: amsg });
-      if (!resp.toolCalls.length) break;
+      if (!resp.toolCalls.length) {
+        this._stage(r, "reviewing", { step, maxSteps, reviewText: "Finishing…" });
+        break;
+      }
 
       let halt = false;
       for (const call of resp.toolCalls) {
         const name = call.function.name;
         const args = safeParse(call.function.arguments);
         this._emit(r, "tool", { call, args });
+        this._stage(r, "working", { step, maxSteps, toolLabel: toolLabel(name, args) });
         const finish = async (status, content, display, extra = {}) => {
           const tmsg = { role: "tool", tool_call_id: call.id, name, content, meta: { status, args, display: slimDisplay(display), ...extra } };
           r.history.push(tmsg);
@@ -589,12 +748,13 @@ export class RunEngine {
           const ans = await new Promise((resolve) => {
             r.approvals.set(call.id, resolve);
             this._emit(r, "approval", { callId: call.id, name });
+            this._stage(r, "waiting", { step, maxSteps, toolLabel: toolLabel(name, args) });
             this._setStatus(r, "waiting");
             this._patchConv(r, { run_status: "waiting" }).catch(() => {});
           });
           r.approvals.delete(call.id);
           this._emit(r, "approval_done", { callId: call.id, ok: ans.ok, always: !!ans.always });
-          if (!r.stopRequested) { this._setStatus(r, "running"); this._patchConv(r, { run_status: "running" }).catch(() => {}); }
+          if (!r.stopRequested) { this._setStatus(r, "running"); this._stage(r, "working", { step, maxSteps, toolLabel: toolLabel(name, args) }); this._patchConv(r, { run_status: "running" }).catch(() => {}); }
           if (ans.ok && ans.always) { o.autoApprove ||= {}; o.autoApprove.tools = [...new Set([...(o.autoApprove.tools || []), name])]; }
           if (!ans.ok) {
             await finish(r.stopRequested ? "skipped" : "rejected", r.stopRequested ? "Skipped: the run was stopped." : "The user rejected this action. Do not retry it; ask the user how they would like to proceed.");
@@ -606,6 +766,8 @@ export class RunEngine {
         this._emit(r, "tstatus", { callId: call.id, status: "running", label: "running…" });
         const res = await this._execTool(r, call.id, name, args);
         await finish(res.stopped ? "stopped" : res.ok ? "done" : "error", res.content || "", res.display, { ms: res.ms });
+        const nDone = r.history.filter((m) => m.role === "tool").length;
+        if (!r.stopRequested && !halt) this._stage(r, "reviewing", { step, maxSteps, reviewText: `Reviewing results of ${nDone} tool call${nDone === 1 ? "" : "s"}…` });
       }
       if (halt && !r.stopRequested) { this._emit(r, "notice", { kind: "rejected", text: "Action rejected. Tell the agent what to do instead, or start a new task." }); break; }
     }

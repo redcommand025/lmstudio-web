@@ -633,6 +633,7 @@ window.__startAgent = () => {
       }
     }
     scrollDown(ctx, true);
+    if (ctx.busy || L.isActive(ctx)) L.paintStage(ctx);
   }
 
   function noticeRow(ctx, html, actions = []) {
@@ -748,6 +749,8 @@ window.__startAgent = () => {
       setBusy(ctx, true);
       ctx.model = ctx.model || state.model;
       L.setRunStatus(ctx, "running");
+      L.initProg(ctx);
+      L.setProgress(ctx, "thinking");
       let ok = false;
       try { ok = await runRemote(ctx); } catch (e) { console.warn("Rig run failed:", e); }
       if (ok) return;
@@ -758,6 +761,8 @@ window.__startAgent = () => {
     ctx.stopRequested = false;
     ctx.model = ctx.model || state.model;
     L.setRunStatus(ctx, "running");
+    L.initProg(ctx);
+    L.setProgress(ctx, "thinking");
     let errored = false;
     const maxSteps = Math.max(1, Number(prefs().maxSteps) || 25);
     let step = 0;
@@ -768,6 +773,8 @@ window.__startAgent = () => {
           break;
         }
         step++;
+        L.noteRunEvent(ctx, { type: "step", data: { n: step, maxSteps } });
+        ctx._lastProg = { content: "", reasoning: "" };
         // 1) Ask the model.
         const row = assistantRow();
         ctx.pane.appendChild(row);
@@ -778,6 +785,9 @@ window.__startAgent = () => {
         try {
           resp = await callModel(ctx, (u) => {
             latest = u;
+            const prev = ctx._lastProg || { content: "", reasoning: "" };
+            L.noteRunEvent(ctx, { type: "adelta", data: { content: (u.content || "").slice((prev.content || "").length), reasoning: (u.reasoning || "").slice((prev.reasoning || "").length), pending: (u.calls || []).filter(Boolean).map((c) => c.function.name).filter(Boolean) } });
+            ctx._lastProg = { content: u.content || "", reasoning: u.reasoning || "" };
             // Timer-based throttle: keeps painting while this task is in the background.
             if (!timer) timer = setTimeout(() => {
               timer = 0;
@@ -794,6 +804,7 @@ window.__startAgent = () => {
           setAssistantText(row, "", false);
           row.querySelector(".md").innerHTML = `<div class="err-text">${esc(e.message)}</div>`;
           if (/tool/i.test(e.message) && prefs().protocol !== "xml") row.querySelector(".md").insertAdjacentHTML("beforeend", `<div class="muted small">Tip: this model may not support native tool calling. Switch "Tool-calling format" to Text tags in Agent settings → Instructions.</div>`);
+          L.noteRunEvent(ctx, { type: "error", data: { message: e.message } });
           errored = true;
           break;
         }
@@ -805,6 +816,7 @@ window.__startAgent = () => {
         await persist(ctx, amsg);
         if (!resp.toolCalls.length) {
           if (!resp.content.trim()) setAssistantText(row, "_(The model returned an empty reply.)_", false);
+          L.setProgress(ctx, "reviewing", { reviewText: "Finishing…" });
           break; // Task finished or the model is asking the user something.
         }
 
@@ -815,6 +827,7 @@ window.__startAgent = () => {
           const args = safeParse(call.function.arguments);
           const el = toolCard(call, args);
           row.querySelector(".calls").appendChild(el);
+          L.noteRunEvent(ctx, { type: "tool", data: { call, args, name } });
           scrollDown(ctx, true);
           const finish = async (status, content, display, extraMeta = {}) => {
             setCardStatus(el, status, status === "done" ? "done" : status);
@@ -859,6 +872,7 @@ window.__startAgent = () => {
             scrollDown(ctx);
           });
           await finish(r.stopped ? "stopped" : r.ok ? "done" : "error", r.content || "", r.display, { ms: r.ms });
+          L.noteRunEvent(ctx, { type: "tmsg", data: { msg: { tool_call_id: call.id, name } } });
         }
         if (halt && !ctx.stopRequested) { noticeRow(ctx, "Action rejected. Tell the agent what to do instead, or start a new task."); break; }
       }
@@ -962,8 +976,11 @@ window.__startAgent = () => {
       rs.content = ""; rs.reasoning = ""; rs.pending = [];
       scrollDown(ctx, true);
     };
+    L.initProg(ctx);
+    L.setProgress(ctx, ctx.prog?.stage || "thinking");
     ctx.sub = L.attachRunStream(runId, 0, (ev) => {
       const d = ev.data || {};
+      L.noteRunEvent(ctx, ev);
       const card = (id) => rs.cards[id];
       switch (ev.type) {
         case "init":
@@ -1655,6 +1672,7 @@ window.__startAgent = () => {
       ctx.model = s.model || state.model;
       ctx.skillOverrides = { ...(conv?.agent_settings?.skills || {}) };
       ctx.status = s.status; ctx.remote = true;
+      if (s.progress || s.stage) { L.initProg(ctx); if (s.progress) { ctx.prog.source = "helper"; Object.assign(ctx.prog, s.progress); ctx.prog.stage = s.progress.stage || s.stage; ctx.prog.text = s.progress.text || ""; } else ctx.prog.stage = s.stage; }
       if (L.isShown(pane)) A.cur = ctx;
       L.registerRun(ctx);
       bindAgentRun(ctx, s.id, true);
