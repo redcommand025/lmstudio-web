@@ -68,3 +68,152 @@ export function unmaskServers(next, prevAll) {
   return next;
 }
 export function stillMasked(c) { return JSON.stringify(c || {}).includes(MASK); }
+
+// Clean a pasted token/key: trim, drop whitespace/newlines, strip a leading
+// "Bearer "/"token " and wrapping quotes. Reject MASK and non-ASCII.
+export function sanitizeSecret(raw, label = "token", opts = {}) {
+  let s = String(raw ?? "").replace(/^\uFEFF/, "");
+  for (let i = 0; i < 6; i++) {
+    const prev = s;
+    s = s.trim();
+    if (s.length >= 2) {
+      const a = s[0], b = s[s.length - 1];
+      if ((a === '"' && b === '"') || (a === "'" && b === "'")) s = s.slice(1, -1).trim();
+    }
+    if (!opts.keepInnerSpace) {
+      if (/^(Bearer|Basic|token)\s+/i.test(s)) s = s.replace(/^(Bearer|Basic|token)\s+/i, "");
+      else s = s.replace(/[\s\u00A0\u200B\u200C\u200D\uFEFF]+/g, "");
+    } else {
+      s = s.replace(/[\r\n]+/g, "").trim();
+    }
+    if (s === prev) break;
+  }
+  if (!opts.keepInnerSpace) s = s.replace(/[\s\u00A0\u200B\u200C\u200D\uFEFF]+/g, "");
+  if (!s) {
+    const err = new Error(`${label} is empty. Paste it again.`);
+    err.code = "BAD_SECRET";
+    throw err;
+  }
+  if (s.includes(MASK) || /•{3,}/.test(s)) {
+    const err = new Error(`${secretMissingMessage(label)}`);
+    err.code = "MASKED_SECRET";
+    throw err;
+  }
+  if (!opts.keepInnerSpace && /[^\x20-\x7E]/.test(s)) {
+    const err = new Error(`${label} contains invalid characters. Paste it again (don't add spaces or quotes).`);
+    err.code = "BAD_SECRET";
+    throw err;
+  }
+  if (opts.keepInnerSpace && /[^\x20-\x7E\t]/.test(s)) {
+    const err = new Error(`${label} contains invalid characters. Paste it again.`);
+    err.code = "BAD_SECRET";
+    throw err;
+  }
+  return s;
+}
+
+function secretMissingMessage(label) {
+  if (/github/i.test(label)) return "GitHub token missing or malformed - paste it again";
+  return `${label} missing or malformed - paste it again.`;
+}
+
+// Normalize an Authorization header value (may already include a scheme).
+export function sanitizeAuthHeader(raw, label = "token") {
+  let s = String(raw ?? "").replace(/^\uFEFF/, "").trim();
+  if (s.includes(MASK) || /•{3,}/.test(s)) {
+    const err = new Error(secretMissingMessage(label));
+    err.code = "MASKED_SECRET";
+    throw err;
+  }
+  // Allow recoverable whitespace/newlines; strip wrapping quotes.
+  if (s.length >= 2) {
+    const a = s[0], b = s[s.length - 1];
+    if ((a === '"' && b === '"') || (a === "'" && b === "'")) s = s.slice(1, -1).trim();
+  }
+  const m = s.match(/^(Bearer|Basic|token)\s+([\s\S]+)$/i);
+  let scheme = "Bearer";
+  let tok = s;
+  if (m) {
+    scheme = m[1].toLowerCase() === "token" ? "token" : (m[1].toLowerCase() === "basic" ? "Basic" : "Bearer");
+    tok = m[2];
+  }
+  tok = sanitizeSecret(tok, label, { keepInnerSpace: scheme === "Basic" });
+  return `${scheme} ${tok}`;
+}
+
+function headerLooksSecret(k) {
+  return isSecretKey(k) || /authorization|x-api-key|x-auth/i.test(k);
+}
+
+function envLooksSecret(k, v) {
+  return isSecretKey(k) || SECRET_VALUE.test(String(v ?? ""));
+}
+
+function labelFor(name, key) {
+  if (/github/i.test(String(name || "")) || /github/i.test(String(key || ""))) return "GitHub token";
+  if (/authorization/i.test(String(key || ""))) return "Authorization token";
+  return key ? `${key}` : "token";
+}
+
+// Mutates config: normalizes headers/env secrets and refuses to leave MASK or
+// non-ASCII values that would be sent on the wire.
+export function validateAndSanitizeServer(config, { name = "" } = {}) {
+  if (!config || typeof config !== "object") return config;
+  if (stillMasked(config)) {
+    const err = new Error(secretMissingMessage(labelFor(name, "token")));
+    err.code = "MASKED_SECRET";
+    throw err;
+  }
+  if (config.headers) {
+    const next = {};
+    for (const [k, v] of Object.entries(config.headers)) {
+      const key = String(k).replace(/[\r\n]/g, "").trim();
+      if (!key) continue;
+      const raw = String(v ?? "");
+      if (raw.includes(MASK) || /•{3,}/.test(raw)) {
+        const err = new Error(secretMissingMessage(labelFor(name, key)));
+        err.code = "MASKED_SECRET";
+        throw err;
+      }
+      if (/[\r\n]/.test(key) || /[^\x20-\x7E]/.test(key)) {
+        const err = new Error(`Header name "${key}" is invalid.`);
+        err.code = "BAD_SECRET";
+        throw err;
+      }
+      if (/^authorization$/i.test(key)) next[key] = sanitizeAuthHeader(raw, labelFor(name, key));
+      else if (headerLooksSecret(key)) next[key] = sanitizeSecret(raw, labelFor(name, key));
+      else {
+        const val = raw.replace(/^\uFEFF/, "").trim();
+        if (/[\r\n]/.test(val) || /[^\x20-\x7E\t]/.test(val)) {
+          const err = new Error(`${key} header is malformed - paste it again.`);
+          err.code = "BAD_SECRET";
+          throw err;
+        }
+        next[key] = val;
+      }
+    }
+    config.headers = next;
+  }
+  if (config.env) {
+    const next = {};
+    for (const [k, v] of Object.entries(config.env)) {
+      const raw = String(v ?? "");
+      if (raw.includes(MASK) || /•{3,}/.test(raw)) {
+        const err = new Error(secretMissingMessage(labelFor(name, k)));
+        err.code = "MASKED_SECRET";
+        throw err;
+      }
+      if (envLooksSecret(k, raw) && raw) {
+        try { next[k] = sanitizeSecret(raw, labelFor(name, k)); }
+        catch (e) {
+          // Env values like URIs may need inner content; if sanitize failed on
+          // whitespace-only rules, at least strip CR/LF and reject MASK (already done).
+          if (e.code === "MASKED_SECRET") throw e;
+          next[k] = raw.replace(/[\r\n]+/g, "").trim();
+        }
+      } else next[k] = raw;
+    }
+    config.env = next;
+  }
+  return config;
+}

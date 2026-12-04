@@ -7,6 +7,7 @@ import { ToolListChangedNotificationSchema } from "@modelcontextprotocol/sdk/typ
 import { UnauthorizedError } from "@modelcontextprotocol/sdk/client/auth.js";
 import { expandHome } from "./config.js";
 import { FileOAuthProvider } from "./oauth.js";
+import { validateAndSanitizeServer } from "./secrets.js";
 
 const clean = (s) => String(s).replace(/[^a-zA-Z0-9_-]/g, "_");
 export function mcpToolName(server, tool) {
@@ -67,6 +68,8 @@ export class McpManager {
     this.servers.set(name, s);
     if (config.disabled) { s.status = "disabled"; return; }
     try {
+      validateAndSanitizeServer(config, { name });
+      s.config = config;
       const { client, transport } = await this._connect(name, config, s);
       s.client = client;
       s.transport = transport;
@@ -143,6 +146,8 @@ export class McpManager {
   async test(name, config, timeoutMs = 120000) {
     const s = { stderr: "" };
     let client;
+    try { validateAndSanitizeServer(config, { name }); }
+    catch (e) { return { ok: false, error: e.message }; }
     if (this.wantsOAuth(config)) {
       // Don't start a real sign-in from a test; just check the server is there and asks for OAuth.
       try {

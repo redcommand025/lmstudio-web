@@ -11,11 +11,11 @@ import { parseArgs, loadConfig, saveConfig, expandHome } from "./config.js";
 import { builtinTools, makeSandbox, readRules, classifyCommand, scanWorkspace } from "./tools.js";
 import { browserTools, browserAvailable, installBrowser } from "./browser.js";
 import { McpManager } from "./mcp.js";
-import { maskServers, unmaskServer, unmaskServers, stillMasked } from "./secrets.js";
+import { maskServers, unmaskServer, unmaskServers, stillMasked, validateAndSanitizeServer } from "./secrets.js";
 import fs from "node:fs";
 import path from "node:path";
 
-const VERSION = "1.1.2";
+const VERSION = "1.1.3";
 const args = parseArgs(process.argv.slice(2));
 
 if (args.help) {
@@ -265,7 +265,8 @@ const server = http.createServer(async (req, res) => {
       const name = String(body.name || "test");
       const conf = unmaskServer(body.config || {}, cfg.mcpServers[name]);
       if (!conf.command && !conf.url) return send(res, 400, { error: 'Server needs "command" or "url".' }, cors);
-      if (stillMasked(conf)) return send(res, 400, { error: "Enter the secret values again; the saved ones belong to a different server name." }, cors);
+      try { validateAndSanitizeServer(conf, { name }); }
+      catch (e) { return send(res, 400, { error: e.message }, cors); }
       return send(res, 200, await mcp.test(name, conf, (body.timeoutSeconds || 150) * 1000), cors);
     }
     if (p === "/api/mcp" && req.method === "PUT") {
@@ -273,7 +274,11 @@ const server = http.createServer(async (req, res) => {
       const body = await readJson(req);
       const servers = body.mcpServers ?? body;
       if (typeof servers !== "object" || Array.isArray(servers)) return send(res, 400, { error: "Expected {\"mcpServers\": {...}}" }, cors);
-      cfg.mcpServers = unmaskServers(servers, cfg.mcpServers); save();
+      const next = unmaskServers(servers, cfg.mcpServers);
+      try {
+        for (const [n, conf] of Object.entries(next)) validateAndSanitizeServer(conf, { name: n });
+      } catch (e) { return send(res, 400, { error: e.message }, cors); }
+      cfg.mcpServers = next; save();
       await mcp.syncAll(cfg.mcpServers);
       return send(res, 200, mcpPublic(), cors);
     }
@@ -305,7 +310,8 @@ const server = http.createServer(async (req, res) => {
       } else if (req.method === "PUT") {
         const body = unmaskServer(await readJson(req), cfg.mcpServers[name]);
         if (!body || (!body.command && !body.url)) return send(res, 400, { error: 'Server needs "command" or "url".' }, cors);
-        if (stillMasked(body)) return send(res, 400, { error: "Some secret fields still show •••• but there's no saved value to keep. Enter them again." }, cors);
+        try { validateAndSanitizeServer(body, { name }); }
+        catch (e) { return send(res, 400, { error: e.message }, cors); }
         cfg.mcpServers[name] = body; save();
         await mcp.start(name, body);
       } else if (req.method === "DELETE") {
@@ -332,7 +338,7 @@ server.listen(cfg.port, cfg.host, async () => {
   console.log(` Allowed sites: ${cfg.allowedOrigins.join(", ")}`);
   console.log(` LM Studio    : ${cfg.proxyLmStudio ? `proxied at /lmstudio → ${cfg.lmstudioUrl}` : "proxy off"}`);
   console.log(` Config file  : ${CONFIG_FILE}${created ? "  (created)" : ""}`);
-  console.log(`${line}\n Next: in another terminal run\n   cloudflared tunnel --url http://localhost:${cfg.port}\n then paste the https URL + token into the site → Agent settings.\n${line}\n`);
+  console.log(`${line}\n Next: expose this port with a stable https URL (Tailscale Funnel is recommended):\n   tailscale funnel --bg ${cfg.port}\n or a tunnel such as cloudflared. Then paste the https address and this access token\n into the site → Settings → Rig address.\n${line}\n`);
   await mcp.syncAll(cfg.mcpServers);
 });
 

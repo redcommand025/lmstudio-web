@@ -1206,6 +1206,10 @@ window.__startAgent = () => {
       else if (f.type === "checkbox") v[f.key] = $(`#msf-${f.key}`).checked;
       else v[f.key] = ($(`#msf-${f.key}`).value || "").trim();
       if (f.required && (!v[f.key] || (Array.isArray(v[f.key]) && !v[f.key].length))) throw new Error(`Fill in “${f.label}”.`);
+      if (f.type === "secret" && v[f.key] && CAT.sanitizeSecret) {
+        const keep = /uri|url|dsn|connection/i.test(f.key) || /connection string/i.test(f.label || "");
+        v[f.key] = CAT.sanitizeSecret(v[f.key], f.label, { keepInnerSpace: keep });
+      }
       if (f.type === "path" || f.type === "textarea") v[f.key] = fillWs(v[f.key]);
     }
     const name = ($("#ms-name").value.trim() || p.name).replace(/[^\w.-]/g, "-");
@@ -1253,7 +1257,24 @@ window.__startAgent = () => {
     show(modal.querySelector(".mcp-remote"), remote);
   }
   $("#mcp-type").addEventListener("change", syncMcpType);
-  const kv = (text, sep) => Object.fromEntries(text.split("\n").map((l) => l.trim()).filter(Boolean).map((l) => { const i = l.indexOf(sep); return i < 0 ? [l, ""] : [l.slice(0, i).trim(), l.slice(i + 1).trim()]; }));
+  const kv = (text, sep) => {
+    const out = {};
+    for (const raw of String(text || "").split(/\r?\n/)) {
+      const l = raw.trim();
+      if (!l) continue;
+      const i = l.indexOf(sep);
+      const k = (i < 0 ? l : l.slice(0, i)).trim();
+      let v = (i < 0 ? "" : l.slice(i + 1)).trim();
+      if (!k) continue;
+      if (/^authorization$/i.test(k) && CAT.sanitizeAuthHeader) v = CAT.sanitizeAuthHeader(v, "Authorization token");
+      else {
+        v = v.replace(/^\uFEFF/, "").trim();
+        if (v.length >= 2 && ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'")))) v = v.slice(1, -1).trim();
+      }
+      out[k] = v;
+    }
+    return out;
+  };
 
   const DOT = { connected: "green", connecting: "amber", needs_auth: "amber", disabled: "", stopped: "" };
   const STATUS_TEXT = { connected: "connected", connecting: "connecting…", needs_auth: "needs sign-in", disabled: "off", error: "error", disconnected: "disconnected", stopped: "stopped" };

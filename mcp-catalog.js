@@ -6,6 +6,53 @@
   const a = (href, text) => `<a href="${href}" target="_blank" rel="noopener">${text}</a>`;
   const lines = (s) => String(s || "").split(/[\n,]/).map((x) => x.trim()).filter(Boolean);
   const NODE = { prereq: "npx" }, UV = { prereq: "uvx" };
+  const MASK = "••••••••";
+
+  // Clean a pasted token/key so it can go into an Authorization header or env var.
+  function sanitizeSecret(raw, label = "token", opts = {}) {
+    let s = String(raw ?? "").replace(/^\uFEFF/, "");
+    for (let i = 0; i < 6; i++) {
+      const prev = s;
+      s = s.trim();
+      if (s.length >= 2) {
+        const a = s[0], b = s[s.length - 1];
+        if ((a === '"' && b === '"') || (a === "'" && b === "'")) s = s.slice(1, -1).trim();
+      }
+      if (!opts.keepInnerSpace) {
+        if (/^(Bearer|Basic|token)\s+/i.test(s)) s = s.replace(/^(Bearer|Basic|token)\s+/i, "");
+        else s = s.replace(/[\s\u00A0\u200B\u200C\u200D\uFEFF]+/g, "");
+      } else {
+        s = s.replace(/[\r\n]+/g, "").trim();
+      }
+      if (s === prev) break;
+    }
+    if (!opts.keepInnerSpace) s = s.replace(/[\s\u00A0\u200B\u200C\u200D\uFEFF]+/g, "");
+    if (!s) throw new Error(`${label} is empty. Paste it again.`);
+    if (s.includes(MASK) || /•{3,}/.test(s)) {
+      throw new Error(/github/i.test(label) ? "GitHub token missing or malformed - paste it again" : `${label} missing or malformed - paste it again.`);
+    }
+    if (!opts.keepInnerSpace && /[^\x20-\x7E]/.test(s)) throw new Error(`${label} contains invalid characters. Paste it again (don't add spaces or quotes).`);
+    if (opts.keepInnerSpace && /[^\x20-\x7E\t]/.test(s)) throw new Error(`${label} contains invalid characters. Paste it again.`);
+    return s;
+  }
+  function sanitizeAuthHeader(raw, label = "token") {
+    let s = String(raw ?? "").replace(/^\uFEFF/, "").trim();
+    if (s.includes(MASK) || /•{3,}/.test(s)) {
+      throw new Error(/github/i.test(label) ? "GitHub token missing or malformed - paste it again" : `${label} missing or malformed - paste it again.`);
+    }
+    if (s.length >= 2) {
+      const a = s[0], b = s[s.length - 1];
+      if ((a === '"' && b === '"') || (a === "'" && b === "'")) s = s.slice(1, -1).trim();
+    }
+    const m = s.match(/^(Bearer|Basic|token)\s+([\s\S]+)$/i);
+    let scheme = "Bearer", tok = s;
+    if (m) {
+      scheme = m[1].toLowerCase() === "token" ? "token" : (m[1].toLowerCase() === "basic" ? "Basic" : "Bearer");
+      tok = m[2];
+    }
+    tok = sanitizeSecret(tok, label, { keepInnerSpace: scheme === "Basic" });
+    return `${scheme} ${tok}`;
+  }
 
   const CATEGORIES = [
     ["dev", "💻 Developer"],
@@ -50,7 +97,7 @@
       build: (v) => ({
         type: "http",
         url: "https://api.githubcopilot.com/mcp/" + (v.toolsets === "all" ? "x/all" : "") + (v.access === "readonly" ? (v.toolsets === "all" ? "/readonly" : "readonly") : ""),
-        headers: { Authorization: `Bearer ${v.token}` },
+        headers: { Authorization: "Bearer " + sanitizeSecret(v.token, "GitHub token") },
       }),
     },
     {
@@ -64,7 +111,7 @@
         { key: "host", label: "GitHub Enterprise host (optional)", type: "text", placeholder: "https://github.mycompany.com" },
       ],
       build: (v) => {
-        const env = { GITHUB_PERSONAL_ACCESS_TOKEN: v.token };
+        const env = { GITHUB_PERSONAL_ACCESS_TOKEN: sanitizeSecret(v.token, "GitHub token") };
         const args = ["run", "-i", "--rm", "-e", "GITHUB_PERSONAL_ACCESS_TOKEN"];
         if (v.readonly) { env.GITHUB_READ_ONLY = "1"; args.push("-e", "GITHUB_READ_ONLY"); }
         if (v.host) { env.GITHUB_HOST = v.host; args.push("-e", "GITHUB_HOST"); }
@@ -92,7 +139,7 @@
       docs: "https://github.com/upstash/context7",
       steps: [`Optional: get a free API key at ${a("https://context7.com/dashboard", "context7.com/dashboard")}.`],
       fields: [{ key: "key", label: "API key (optional)", type: "secret", placeholder: "ctx7sk-…" }],
-      build: (v) => ({ type: "http", url: "https://mcp.context7.com/mcp", ...(v.key ? { headers: { Authorization: `Bearer ${v.key}` } } : {}) }),
+      build: (v) => ({ type: "http", url: "https://mcp.context7.com/mcp", ...(v.key ? { headers: { Authorization: "Bearer " + sanitizeSecret(v.key, "API key") } } : {}) }),
     },
     {
       id: "sentry", name: "sentry", label: "Sentry", icon: "🐞", cat: "dev", auth: "oauth",
@@ -146,7 +193,7 @@
         if (v.readonly) args.push("--read-only");
         return {
           command: "uvx", args,
-          env: { GOOGLE_OAUTH_CLIENT_ID: v.clientId.trim(), GOOGLE_OAUTH_CLIENT_SECRET: v.clientSecret.trim(), USER_GOOGLE_EMAIL: v.email.trim(), OAUTHLIB_INSECURE_TRANSPORT: "1" },
+          env: { GOOGLE_OAUTH_CLIENT_ID: v.clientId.trim(), GOOGLE_OAUTH_CLIENT_SECRET: sanitizeSecret(v.clientSecret, "OAuth Client secret"), USER_GOOGLE_EMAIL: v.email.trim(), OAUTHLIB_INSECURE_TRANSPORT: "1" },
           timeoutSeconds: 300,
         };
       },
@@ -168,7 +215,8 @@
       ],
       build: (v) => {
         const env = {};
-        env[v.token.trim().startsWith("xoxb-") ? "SLACK_MCP_XOXB_TOKEN" : "SLACK_MCP_XOXP_TOKEN"] = v.token.trim();
+        const tok = sanitizeSecret(v.token, "Slack token");
+        env[tok.startsWith("xoxb-") ? "SLACK_MCP_XOXB_TOKEN" : "SLACK_MCP_XOXP_TOKEN"] = tok;
         if (v.post) env.SLACK_MCP_ADD_MESSAGE_TOOL = "true";
         return { command: "npx", args: ["-y", "slack-mcp-server@latest", "--transport", "stdio"], env };
       },
@@ -183,7 +231,7 @@
         `<b>OAuth2 → URL Generator</b>: scope <code>bot</code>, permissions such as Read Messages, Send Messages, Read Message History. Open the generated URL to invite the bot to your server.`,
       ],
       fields: [{ key: "token", label: "Bot token", type: "secret", required: true }],
-      build: (v) => ({ command: "npx", args: ["-y", "mcp-discord"], env: { DISCORD_TOKEN: v.token.trim() } }),
+      build: (v) => ({ command: "npx", args: ["-y", "mcp-discord"], env: { DISCORD_TOKEN: sanitizeSecret(v.token, "Bot token") } }),
     },
 
     // ───────────── Productivity ─────────────
@@ -203,7 +251,7 @@
         `In Notion, open each page/database the agent may use → <b>⋯ → Connections</b> → add your integration.`,
       ],
       fields: [{ key: "token", label: "Integration secret", type: "secret", required: true, placeholder: "ntn_…" }],
-      build: (v) => ({ command: "npx", args: ["-y", "@notionhq/notion-mcp-server"], env: { NOTION_TOKEN: v.token.trim() } }),
+      build: (v) => ({ command: "npx", args: ["-y", "@notionhq/notion-mcp-server"], env: { NOTION_TOKEN: sanitizeSecret(v.token, "Integration secret") } }),
     },
     {
       id: "linear", name: "linear", label: "Linear", icon: "📐", cat: "work", auth: "oauth",
@@ -227,7 +275,7 @@
       docs: "https://github.com/brave/brave-search-mcp-server",
       steps: [`Get an API key at ${a("https://api-dashboard.search.brave.com/app/keys", "Brave Search API dashboard")} (free plan available).`],
       fields: [{ key: "key", label: "Brave API key", type: "secret", required: true, placeholder: "BSA…" }],
-      build: (v) => ({ command: "npx", args: ["-y", "@brave/brave-search-mcp-server", "--transport", "stdio"], env: { BRAVE_API_KEY: v.key.trim() } }),
+      build: (v) => ({ command: "npx", args: ["-y", "@brave/brave-search-mcp-server", "--transport", "stdio"], env: { BRAVE_API_KEY: sanitizeSecret(v.key, "Brave API key") } }),
     },
     {
       id: "tavily", name: "tavily", label: "Tavily search", icon: "🔎", cat: "web", auth: "token", ...NODE,
@@ -235,7 +283,7 @@
       docs: "https://github.com/tavily-ai/tavily-mcp",
       steps: [`Get a free API key at ${a("https://app.tavily.com/home", "app.tavily.com")}.`],
       fields: [{ key: "key", label: "Tavily API key", type: "secret", required: true, placeholder: "tvly-…" }],
-      build: (v) => ({ command: "npx", args: ["-y", "tavily-mcp@latest"], env: { TAVILY_API_KEY: v.key.trim() } }),
+      build: (v) => ({ command: "npx", args: ["-y", "tavily-mcp@latest"], env: { TAVILY_API_KEY: sanitizeSecret(v.key, "Tavily API key") } }),
     },
     {
       id: "firecrawl", name: "firecrawl", label: "Firecrawl", icon: "🔥", cat: "web", auth: "token", ...NODE,
@@ -243,7 +291,7 @@
       docs: "https://github.com/firecrawl/firecrawl-mcp-server",
       steps: [`Get an API key at ${a("https://www.firecrawl.dev/app/api-keys", "firecrawl.dev")}.`],
       fields: [{ key: "key", label: "Firecrawl API key", type: "secret", required: true, placeholder: "fc-…" }],
-      build: (v) => ({ command: "npx", args: ["-y", "firecrawl-mcp"], env: { FIRECRAWL_API_KEY: v.key.trim() } }),
+      build: (v) => ({ command: "npx", args: ["-y", "firecrawl-mcp"], env: { FIRECRAWL_API_KEY: sanitizeSecret(v.key, "Firecrawl API key") } }),
     },
     {
       id: "playwright", name: "playwright", label: "Playwright browser", icon: "🎭", cat: "web", auth: "none", ...NODE,
@@ -267,7 +315,7 @@
       docs: "https://github.com/modelcontextprotocol/servers-archived/tree/main/src/postgres",
       steps: ["Use a database user with only the permissions you want the agent to have. The connection string stays on the rig."],
       fields: [{ key: "uri", label: "Connection string", type: "secret", required: true, placeholder: "postgresql://user:password@localhost:5432/dbname" }],
-      build: (v) => ({ command: "npx", args: ["-y", "@modelcontextprotocol/server-postgres", v.uri.trim()] }),
+      build: (v) => ({ command: "npx", args: ["-y", "@modelcontextprotocol/server-postgres", sanitizeSecret(v.uri, "Connection string", { keepInnerSpace: true })] }),
     },
     {
       id: "sqlite", name: "sqlite", label: "SQLite", icon: "🪶", cat: "data", auth: "none", ...UV,
@@ -291,7 +339,7 @@
         { key: "url", label: "Home Assistant URL", type: "text", required: true, default: "http://homeassistant.local:8123" },
         { key: "token", label: "Long-lived access token", type: "secret", required: true },
       ],
-      build: (v) => ({ type: "http", url: v.url.trim().replace(/\/+$/, "").replace(/\/api\/mcp$/, "") + "/api/mcp", headers: { Authorization: `Bearer ${v.token.trim()}` } }),
+      build: (v) => ({ type: "http", url: v.url.trim().replace(/\/+$/, "").replace(/\/api\/mcp$/, "") + "/api/mcp", headers: { Authorization: "Bearer " + sanitizeSecret(v.token, "access token") } }),
     },
 
     // ───────────── Utilities ─────────────
@@ -331,5 +379,5 @@
     docker: { label: "Docker", link: "https://www.docker.com/products/docker-desktop/" },
   };
 
-  globalThis.MCP_CATALOG = { CATEGORIES, PRESETS, PREREQS };
+  globalThis.MCP_CATALOG = { CATEGORIES, PRESETS, PREREQS, sanitizeSecret, sanitizeAuthHeader };
 })();
