@@ -443,7 +443,7 @@ function startApp() {
     state.settings = { ...state.settings, ...data };
   }
   async function loadConversations() {
-    const { data, error } = await sb.from("conversations").select("id,title,model,mode,agent_settings,created_at,updated_at").order("updated_at", { ascending: false });
+    const { data, error } = await sb.from("conversations").select("id,title,model,mode,agent_settings,created_at,updated_at,run_status,unseen").order("updated_at", { ascending: false });
     dbErr(error);
     state.conversations = data || [];
   }
@@ -459,7 +459,7 @@ function startApp() {
     return data;
   }
   async function insertMessage(conversation_id, role, content, model, extra = {}) {
-    const { data, error } = await sb.from("messages").insert({ conversation_id, role, content, model, user_id: state.user.id, ...extra }).select("id").single();
+    const { data, error } = await sb.from("messages").insert({ conversation_id, role, content, model, user_id: state.user.id, ...extra }).select("id,created_at").single();
     dbErr(error);
     return data;
   }
@@ -540,19 +540,45 @@ function startApp() {
     if (r.unseen && (r.status === "done" || r.status === "error")) return RUN_DOT[r.status];
     return null;
   }
+  // Sidebar dot for a conversation: a run in this tab first, else the flags the rig helper saved
+  // (so a reply that finished while the page was closed, or on another device, still shows blue/amber).
+  function convDot(id) {
+    const r = runs.get(id);
+    const d = runDot(r);
+    if (d || isActive(r)) return d;
+    const c = state.conversations.find((x) => x.id === id);
+    if (!c) return null;
+    if (r && r.status && !r.remote) return null;
+    if (c.run_status === "running" || c.run_status === "waiting") return RUN_DOT[c.run_status];
+    if (c.unseen) return c.run_status === "error" ? RUN_DOT.error : RUN_DOT.done;
+    return null;
+  }
   function setRunStatus(r, status) {
     r.status = status;
     // Blue "new result" only if it finished out of sight (another chat, or the browser tab hidden); errors always flag red.
     if (status === "error") r.unseen = true;
     if (status === "done") r.unseen = document.hidden || !isShown(r.pane);
     if (r.id) runs.set(r.id, r);
+    if (r.remote && r.id && !isActive(r) && r.runId) {
+      // This tab saw the end itself: the poller must not treat it as "finished while away".
+      rig.watched.add(r.runId);
+      const s = rig.known.get(r.id); if (s && s.id === r.runId) s.status = status === "error" ? "error" : status;
+    }
+    if (r.remote && r.id) {
+      // The helper already saved run_status/unseen; mirror it locally and clear "unseen" if the user is watching.
+      const c = state.conversations.find((x) => x.id === r.id);
+      if (c) {
+        c.run_status = status === "stopped" ? null : status;
+        if (status === "done" || status === "error") { c.unseen = true; if (!r.unseen) markSeen(r.id); }
+      }
+    }
     updateRunIndicators();
   }
   function registerRun(r) { if (r.id) runs.set(r.id, r); updateRunIndicators(); }
   function updateRunIndicators() {
     // Patch sidebar dots in place (doesn't disturb a rename in progress).
     document.querySelectorAll("#conv-list .conv[data-id]").forEach((el) => {
-      const d = runDot(runs.get(el.dataset.id));
+      const d = convDot(el.dataset.id);
       let dot = el.querySelector(".run-dot");
       if (!d) { dot?.remove(); return; }
       if (!dot) { dot = document.createElement("span"); (el.querySelector(".title") || el.querySelector("input"))?.before(dot); }
@@ -562,8 +588,8 @@ function startApp() {
     });
     // Mode tabs: show activity in either mode.
     document.querySelectorAll(".mode-tab").forEach((b) => {
-      const list = [...runs.values()].filter((r) => (r.kind === "agent" ? "agent" : "chat") === b.dataset.mode);
-      const waiting = list.some((r) => r.status === "waiting"), active = list.some(isActive), unseen = list.some((r) => runDot(r) && !isActive(r));
+      const list = allDots().filter((x) => x.mode === b.dataset.mode);
+      const waiting = list.some((x) => x.d === RUN_DOT.waiting), active = list.some((x) => x.active), unseen = list.some((x) => !x.active);
       let dot = b.querySelector(".run-dot");
       const cls = waiting ? "amber" : active ? "green pulse" : unseen ? "blue" : "";
       if (!cls) { dot?.remove(); return; }
@@ -572,14 +598,31 @@ function startApp() {
       dot.title = waiting ? "A task is waiting for your approval" : active ? "Something is running" : "New results";
     });
     // Browser tab title: count of running items.
-    const act = [...runs.values()].filter(isActive);
-    const waitN = act.filter((r) => r.status === "waiting").length;
+    const act = allDots().filter((x) => x.active);
+    const waitN = act.filter((x) => x.d === RUN_DOT.waiting).length;
     document.title = (act.length ? `(${act.length}${waitN ? " ⚠" : ""}) ` : "") + BASE_TITLE;
     updateSend();
   }
+  function allDots() {
+    const out = [], seen = new Set();
+    for (const c of state.conversations) {
+      seen.add(c.id);
+      const d = convDot(c.id);
+      if (d) out.push({ mode: c.mode === "agent" ? "agent" : "chat", d, active: d === RUN_DOT.running || d === RUN_DOT.waiting });
+    }
+    for (const r of runs.values()) if (!seen.has(r.id)) { const d = runDot(r); if (d) out.push({ mode: r.kind === "agent" ? "agent" : "chat", d, active: isActive(r) }); }
+    return out;
+  }
   const BASE_TITLE = document.title;
-  function stopAllRuns() { for (const r of runs.values()) if (isActive(r)) try { r.stop?.(); } catch {} runs.clear(); updateRunIndicators(); }
-  window.addEventListener("beforeunload", (e) => { if ([...runs.values()].some(isActive)) { e.preventDefault(); e.returnValue = ""; } });
+  function stopAllRuns() {
+    // Signing out: in-tab runs stop; rig-side runs keep going on the rig (this tab just detaches).
+    for (const r of runs.values()) if (isActive(r)) try { r.remote ? r.sub?.close() : r.stop?.(); } catch {}
+    else try { r.sub?.close(); } catch {}
+    runs.clear(); clearTimeout(rig.pollTimer); rig.known.clear(); rig.lastTok = "";
+    updateRunIndicators();
+  }
+  // Only runs inside this tab die with it; rig-side runs keep going, so no "leave site?" prompt for those.
+  window.addEventListener("beforeunload", (e) => { if ([...runs.values()].some((r) => isActive(r) && !r.remote)) { e.preventDefault(); e.returnValue = ""; } });
 
   // Panes: each view (and each run) renders into its own container inside #messages.
   function newPane() { const d = document.createElement("div"); d.className = "conv-pane"; return d; }
@@ -594,12 +637,320 @@ function startApp() {
   const isShown = (pane) => state.pane === pane && pane.isConnected;
   // Called before the view switches away from the current conversation.
   function leaveCurrent() {
+    if (state.currentId) markSeen(state.currentId);
     const r = state.currentId && runs.get(state.currentId);
     if (r && !isActive(r)) runs.delete(r.id); // finished and seen: clear its dot
     else if (r) r.unseen = false;
     state.chatRun = null;
   }
   function currentRun() { return state.mode === "agent" ? window.Agent?.current : state.chatRun; }
+
+  // ---------- Rig-side runs (helper 1.2.0+) ----------
+  // With a new enough helper, chat replies and agent tasks run ON THE RIG: closing the tab, sleeping the laptop or
+  // losing the connection doesn't stop them. This page only watches a run's event stream; it re-attaches after a
+  // reload or reconnect (or from another device), and the helper saves the result into your history itself.
+  const rig = { ok: false, base: "", checkedAt: 0, known: new Map(), pollTimer: 0, polling: false, lastTok: "", tokAt: 0, reloaded: new Set(), watched: new Set() };
+  const ACTIVE_ST = (st) => st === "running" || st === "waiting";
+  const helperBase = () => normalizeRigUrl(state.settings.agent_url);
+  const helperToken = () => (state.settings.agent_token || state.settings.api_token || "").trim();
+  function rigRunsUsable() { return rig.ok && !!rig.base && rig.base === helperBase() && isHelperPassthrough(); }
+  async function rigApi(path, opts = {}) {
+    const res = await fetchWithTimeout(helperBase() + path, {
+      method: opts.method || "GET", body: opts.body,
+      headers: { "Content-Type": "application/json", Authorization: "Bearer " + helperToken() },
+    }, opts.timeout || 15000);
+    let j = {};
+    try { j = await res.json(); } catch {}
+    if (!res.ok) { const e = new Error(j.error || `Helper error ${res.status}`); e.status = res.status; throw e; }
+    return j;
+  }
+  async function detectRigRuns(force = false) {
+    const base = helperBase();
+    if (!base || !isHelperPassthrough()) { rig.ok = false; rig.base = base; return false; }
+    if (!force && rig.base === base && Date.now() - rig.checkedAt < 60000) return rig.ok;
+    try { const { json } = await probeJson(base + "/health", "", 6000); rig.ok = !!(json && json.runs); }
+    catch { if (rig.base !== base) rig.ok = false; } // keep the last answer through a network blip
+    rig.base = base; rig.checkedAt = Date.now();
+    return rig.ok;
+  }
+  // The helper saves results as you (row-level security), with your current short-lived access token. It never gets
+  // your password or refresh token; the page re-sends the token whenever Supabase refreshes it.
+  async function sessionPayload() {
+    const { data } = await sb.auth.getSession();
+    const t = data?.session?.access_token;
+    return t ? { supabaseUrl: cfg.SUPABASE_URL, anonKey: cfg.SUPABASE_PUBLISHABLE_KEY, accessToken: t } : null;
+  }
+  async function pushSession(force = false) {
+    if (!rigRunsUsable()) return;
+    try {
+      const s = await sessionPayload();
+      if (!s) return;
+      if (!force && s.accessToken === rig.lastTok && Date.now() - rig.tokAt < 300000) return;
+      await rigApi("/api/session", { method: "POST", body: JSON.stringify(s), timeout: 8000 });
+      rig.lastTok = s.accessToken; rig.tokAt = Date.now();
+    } catch (e) { console.warn("Couldn't send session to the rig helper:", e.message); }
+  }
+  function markSeen(id, force = false) {
+    const c = state.conversations.find((x) => x.id === id);
+    if (!c || (!c.unseen && !force)) return;
+    c.unseen = false;
+    sb.from("conversations").update({ unseen: false }).eq("id", id).then(({ error }) => { if (error) console.warn("unseen:", error.message); });
+  }
+
+  // Server-sent events over fetch (EventSource can't send the Authorization header). Resumes after drops.
+  function attachRunStream(runId, after, onEvent) {
+    const ctl = { closed: false, lastSeq: after, ctrl: null };
+    ctl.close = () => { ctl.closed = true; try { ctl.ctrl?.abort(); } catch {} };
+    ctl.done = (async () => {
+      let backoff = 1000;
+      while (!ctl.closed) {
+        let ended = false, got = 0;
+        try {
+          ctl.ctrl = new AbortController();
+          const res = await fetch(`${helperBase()}/api/runs/${encodeURIComponent(runId)}/events?after=${ctl.lastSeq}`,
+            { headers: { Authorization: "Bearer " + helperToken() }, signal: ctl.ctrl.signal, cache: "no-store" });
+          if (res.status === 404) { onEvent({ type: "gone", data: {} }); return; }
+          if (!res.ok) throw new Error("HTTP " + res.status);
+          backoff = 1000;
+          const reader = res.body.getReader();
+          const dec = new TextDecoder();
+          let buf = "";
+          for (;;) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buf += dec.decode(value, { stream: true });
+            let i;
+            while ((i = buf.indexOf("\n\n")) >= 0) {
+              const block = buf.slice(0, i); buf = buf.slice(i + 2);
+              const data = block.split("\n").filter((l) => l.startsWith("data:")).map((l) => l.slice(5).replace(/^ /, "")).join("\n");
+              if (!data) continue;
+              let ev; try { ev = JSON.parse(data); } catch { continue; }
+              if (typeof ev.seq === "number") { if (ev.seq <= ctl.lastSeq) continue; ctl.lastSeq = ev.seq; }
+              got++;
+              try { onEvent(ev); } catch (e) { console.error("run event", e); }
+              if (ev.type === "end") ended = true;
+            }
+          }
+        } catch (e) { if (ctl.closed) return; }
+        if (ended || ctl.closed) return;
+        // Closed without an "end": either a network drop (retry) or a run that finished while we were away.
+        try {
+          const j = await rigApi(`/api/runs/${encodeURIComponent(runId)}`, { timeout: 8000 });
+          if (j.run && !ACTIVE_ST(j.run.status) && !got) { onEvent({ type: "end", data: { status: j.run.status, unsynced: j.run.unsynced }, synthetic: true }); return; }
+        } catch (e) { if (e.status === 404) { onEvent({ type: "gone", data: {} }); return; } }
+        await new Promise((res) => setTimeout(res, backoff));
+        backoff = Math.min(backoff * 2, 15000);
+      }
+    })();
+    return ctl;
+  }
+  const usageOf = (u, history, content) => (u && (u.prompt_tokens || u.total_tokens))
+    ? { used: (u.prompt_tokens || 0) + (u.completion_tokens || 0) || u.total_tokens, estimated: false }
+    : { used: estimateTokens([...(history || []), { content: content || "" }]), estimated: true };
+
+  async function startChatOnRig(run, h) {
+    let started;
+    try {
+      const session = await sessionPayload().catch(() => null);
+      const display = run.messages.filter((m) => m !== h.asst).map((m) => ({ role: m.role, content: m.content, model: m.model || null }));
+      started = (await rigApi("/api/runs", { method: "POST", timeout: 20000, body: JSON.stringify({
+        kind: "chat", convId: h.convId, model: h.model, temperature: Number(state.settings.temperature ?? 0.7),
+        messages: h.history, display, afterTs: h.afterTs || null, session,
+      }) })).run;
+    } catch (e) {
+      if (e.status === 409 || e.status === 429) {
+        h.mdEl.classList.remove("cursor");
+        h.mdEl.innerHTML = `<div class="err-text">${esc(e.message)}</div>`;
+        const i = run.messages.indexOf(h.asst); if (i >= 0) run.messages.splice(i, 1);
+        setRunStatus(run, "error");
+        return true;
+      }
+      console.warn("Couldn't start the reply on the rig; running it in this tab instead:", e.message);
+      if (e.status === 404 || e.status === 405) rig.ok = false; // older helper
+      return false;
+    }
+    run.history = h.history;
+    bindChatRun(run, started.id, { row: h.row, mdEl: h.mdEl, asst: h.asst });
+    if (run.ctrl?.signal.aborted) run.stop();
+    pollSoon();
+    return true;
+  }
+  function bindChatRun(run, runId, ui = {}) {
+    run.remote = true; run.runId = runId;
+    run.stop = () => rigApi(`/api/runs/${encodeURIComponent(runId)}/stop`, { method: "POST" }).catch((e) => toast("Couldn't stop: " + e.message, true));
+    const box = $("#messages");
+    let { row, mdEl, asst } = ui;
+    let reasoning = "", content = "", thinkOpen = false, timer = 0, failed = false, usage = null;
+    const ensureRow = () => {
+      if (row) return;
+      asst = { role: "assistant", content: "", model: run.model };
+      run.messages.push(asst);
+      row = messageRow(asst); mdEl = row.querySelector(".md"); mdEl.classList.add("cursor");
+      run.pane.appendChild(row);
+      if (isShown(run.pane)) box.scrollTop = box.scrollHeight;
+    };
+    const compose = () => (reasoning ? `<think>${reasoning}${thinkOpen ? "" : "</think>"}\n\n` : "") + content;
+    const paint = () => {
+      timer = 0;
+      if (!row) return;
+      asst.content = compose();
+      const stick = isShown(run.pane) && nearBottom(box);
+      mdEl.innerHTML = renderMarkdown(asst.content);
+      if (stick) box.scrollTop = box.scrollHeight;
+    };
+    const finishRow = () => {
+      clearTimeout(timer); timer = 0;
+      if (!row) return;
+      thinkOpen = false;
+      if (content || reasoning) asst.content = compose();
+      mdEl.classList.remove("cursor");
+      if (row.dataset.err) return;
+      mdEl.innerHTML = renderMarkdown(asst.content);
+      decorateCode(row);
+      if (!asst.content.trim()) { const i = run.messages.indexOf(asst); if (i >= 0) run.messages.splice(i, 1); row.remove(); row = null; }
+    };
+    run.sub = attachRunStream(runId, 0, (ev) => {
+      const d = ev.data || {};
+      switch (ev.type) {
+        case "init":
+          if (ui.replay) {
+            run.messages.length = 0;
+            for (const m of d.history || []) { run.messages.push(m); if (m.role !== "system") run.pane.appendChild(messageRow(m)); }
+            if (isShown(run.pane)) box.scrollTop = box.scrollHeight;
+          }
+          break;
+        case "status":
+          if (ACTIVE_ST(d.status) && run.status !== d.status) setRunStatus(run, d.status);
+          break;
+        case "delta":
+          ensureRow();
+          if (d.reasoning) { reasoning += d.reasoning; thinkOpen = true; }
+          if (d.content) { if (thinkOpen) thinkOpen = false; content += d.content; }
+          if (!timer) timer = setTimeout(paint, 50);
+          break;
+        case "cmsg":
+          ensureRow();
+          content = ""; reasoning = ""; thinkOpen = false;
+          asst.content = d.msg?.content || "";
+          finishRow();
+          bumpConversation(run.id);
+          break;
+        case "usage": usage = d.usage || null; break;
+        case "error": {
+          ensureRow();
+          const msg = d.message || "The model returned an error.";
+          if (!content && !reasoning && !asst.content) {
+            clearTimeout(timer); timer = 0;
+            mdEl.classList.remove("cursor");
+            mdEl.innerHTML = `<div class="err-text">${esc(msg)}${d.tip ? `\n${esc(d.tip)}` : ""}</div>`;
+            row.dataset.err = "1";
+            const i = run.messages.indexOf(asst); if (i >= 0) run.messages.splice(i, 1);
+          } else if (Date.now() - (ev.t || 0) < 10000) toast(msg, true);
+          failed = true;
+          break;
+        }
+        case "notice":
+          if (d.kind === "interrupted") failed = true;
+          break;
+        case "end":
+        case "gone": {
+          finishRow();
+          run.usage = usageOf(usage, run.history || run.messages, asst?.content);
+          if (isShown(run.pane)) setUsage(run.usage.used, run.usage.estimated);
+          const st = ev.type === "gone" ? "error" : d.status === "done" ? (failed ? "error" : "done") : d.status === "stopped" ? "stopped" : "error";
+          if (ev.type === "gone" && row && !asst?.content) { mdEl.innerHTML = `<div class="err-text">The rig no longer has this run (the helper was reinstalled or it expired).</div>`; }
+          setRunStatus(run, st);
+          if (st === "stopped" && !isShown(run.pane)) { runs.delete(run.id); updateRunIndicators(); }
+          const s = rig.known.get(run.id); if (s && s.id === runId) s.status = d.status || st;
+          if (d.unsynced) pollSoon();
+          refreshModels(true);
+          break;
+        }
+      }
+    });
+  }
+  // A run found on the rig that this tab isn't watching yet (page reloaded, or started on another device).
+  function attachRemote(c, s, visible) {
+    const pane = visible ? mountPane(newPane()) : newPane();
+    if (s.kind === "agent") return window.Agent?.attachRemote?.(c, s, pane);
+    const run = { id: s.convId, kind: "chat", status: s.status, pane, messages: [], model: s.model, usage: null, remote: true };
+    if (visible) { state.chatRun = run; state.messages = run.messages; show("#empty", false); }
+    registerRun(run);
+    bindChatRun(run, s.id, { replay: true });
+    updateSend();
+    return run;
+  }
+  const syncing = new Set();
+  // If the helper couldn't save (e.g. the access token expired during a long disconnect), the page saves the rows.
+  async function syncRun(s) {
+    if (syncing.has(s.id)) return;
+    syncing.add(s.id);
+    try {
+      const { pending } = await rigApi(`/api/runs/${encodeURIComponent(s.id)}`);
+      const rows = (pending || []).filter((m) => m.conversation_id === s.convId);
+      if (!rows.length) return;
+      const { error } = await sb.from("messages").upsert(rows, { onConflict: "id", ignoreDuplicates: true });
+      if (error) throw error;
+      await rigApi(`/api/runs/${encodeURIComponent(s.id)}/synced`, { method: "POST", body: JSON.stringify({ ids: rows.map((m) => m.id) }) });
+    } catch (e) { console.warn("Couldn't sync a rig run:", e.message); }
+    finally { syncing.delete(s.id); }
+  }
+  function handleRunList(list) {
+    const latest = new Map();
+    for (const s of list) if (!latest.has(s.convId)) latest.set(s.convId, s); // newest first
+    let missing = false;
+    for (const [convId, s] of latest) {
+      const prev = rig.known.get(convId);
+      rig.known.set(convId, s);
+      const c = state.conversations.find((x) => x.id === convId);
+      if (!c) { if (ACTIVE_ST(s.status) && !rig.reloaded.has(convId)) { rig.reloaded.add(convId); missing = true; } continue; }
+      const local = runs.get(convId);
+      if (local && local.remote && local.runId === s.id) { if (s.unsynced && !ACTIVE_ST(s.status)) syncRun(s); continue; }
+      if (local && isActive(local)) continue; // an in-tab run owns this conversation
+      if (rig.watched.has(s.id)) { if (s.unsynced && !ACTIVE_ST(s.status)) syncRun(s); continue; } // we watched it finish
+      if (ACTIVE_ST(s.status)) {
+        c.run_status = s.status;
+        if (state.currentId === convId && (!local || !local.pane)) attachRemote(c, s, true);
+      } else if (prev ? ACTIVE_ST(prev.status) : ACTIVE_ST(c.run_status)) {
+        // Finished while this page wasn't attached.
+        c.run_status = s.status === "stopped" ? null : s.status === "done" ? "done" : "error";
+        const viewing = state.currentId === convId && !document.hidden;
+        if (s.status !== "stopped") c.unseen = !viewing;
+        const reload = () => { if (state.currentId === convId && !runs.get(convId)) { state.currentId = null; openConversation(convId); } };
+        if (s.unsynced) syncRun(s).then(reload); else reload();
+        continue;
+      }
+      if (s.unsynced) syncRun(s);
+    }
+    // Still flagged running in the DB, but the rig has no such run (helper reinstalled, or a different rig).
+    for (const c of state.conversations) {
+      if (ACTIVE_ST(c.run_status) && !latest.has(c.id) && !isActive(runs.get(c.id))) {
+        c.run_status = "error"; c.unseen = true;
+        sb.from("conversations").update({ run_status: "error", unseen: true }).eq("id", c.id).then(() => {});
+      }
+    }
+    if (missing) loadConversations().then(renderSidebar).catch(() => {});
+    updateRunIndicators();
+  }
+  async function pollRigRuns() {
+    clearTimeout(rig.pollTimer); rig.pollTimer = 0;
+    if (!state.user || rig.polling) return;
+    rig.polling = true;
+    try {
+      if (await detectRigRuns()) {
+        await pushSession();
+        const { runs: list } = await rigApi(`/api/runs?user=${encodeURIComponent(state.user.id)}`, { timeout: 8000 });
+        handleRunList(list || []);
+      }
+    } catch (e) { /* rig offline: try again later */ }
+    finally { rig.polling = false; }
+    if (!state.user) return;
+    const busy = [...rig.known.values()].some((s) => ACTIVE_ST(s.status)) || state.conversations.some((c) => ACTIVE_ST(c.run_status));
+    rig.pollTimer = setTimeout(pollRigRuns, document.hidden ? 30000 : busy ? 4000 : 15000);
+  }
+  function pollSoon() { clearTimeout(rig.pollTimer); rig.pollTimer = setTimeout(pollRigRuns, 600); }
+  document.addEventListener("visibilitychange", () => { if (!document.hidden && state.user) pollSoon(); });
+  window.addEventListener("online", () => { if (state.user) pollSoon(); });
 
   // ---------- Sidebar ----------
   function groupLabel(d) {
@@ -701,8 +1052,17 @@ function startApp() {
     state.currentId = id;
     const c = state.conversations.find((x) => x.id === id);
     const r = runs.get(id);
+    markSeen(id);
     renderSidebar();
     closeSidebar();
+    const known = rig.known.get(id);
+    if ((!r || !r.pane) && known && ACTIVE_ST(known.status) && rigRunsUsable()) {
+      // Still running on the rig (started before a reload, or on another device): re-attach live.
+      if (c?.model && state.models.some((m) => m.key === c.model)) setModel(c.model, false);
+      attachRemote(c, known, true);
+      updateRunIndicators();
+      return;
+    }
     if (r && r.pane) {
       // A live (or finished-but-unopened) run: show its pane exactly as it is.
       r.unseen = false;
@@ -817,12 +1177,16 @@ function startApp() {
     } catch (err) { toast(err.message, true); if (state.chatRun === run) state.chatRun = null; updateSend(); if (state.pane === pane) { input.value = text; autosize(); } return; }
     run.ctrl = new AbortController();
     setRunStatus(run, "running");
+    const useRig = state.settings.agent_url ? await detectRigRuns().catch(() => false) && rigRunsUsable() : false;
 
     const userMsg = { role: "user", content: text };
     messages.push(userMsg);
     if (isShown(pane)) show("#empty", false);
     pane.appendChild(messageRow(userMsg));
-    insertMessage(convId, "user", text, model).catch((err) => toast("Couldn't save message: " + err.message, true));
+    // Rig runs save the reply from the rig, so the user's message must be in the DB first (and gives the order).
+    let savedUser = null;
+    if (useRig) savedUser = await insertMessage(convId, "user", text, model).catch((err) => { toast("Couldn't save message: " + err.message, true); return null; });
+    else insertMessage(convId, "user", text, model).catch((err) => toast("Couldn't save message: " + err.message, true));
     bumpConversation(convId);
 
     const history = [];
@@ -837,6 +1201,8 @@ function startApp() {
     const box = $("#messages");
     pane.appendChild(row);
     if (isShown(pane)) box.scrollTop = box.scrollHeight;
+
+    if (useRig && await startChatOnRig(run, { history, asst, row, mdEl, convId, model, afterTs: savedUser?.created_at })) return;
 
     const ctrl = run.ctrl;
     let reasoning = "", content = "", thinkOpen = false, timer = 0, usage = null, failed = false;
@@ -1077,6 +1443,7 @@ function startApp() {
       toast(probe.kind === "helper" ? "Saved — chat and agent tools use this address" : "Saved — chat uses this address (agent tools need the helper)");
       refreshModels();
       window.Agent?.init();
+      rig.checkedAt = 0; rig.lastTok = ""; pollSoon();
     } catch (err) { setMsg($("#test-result"), err.message, "error"); }
   });
 
@@ -1139,6 +1506,8 @@ function startApp() {
     normalizeRigUrl, probeRig, migrateRigSettings, displayRigUrl, isHelperPassthrough, fillSettingsForm,
     updateConversation, bumpConversation, renderSidebar, updateSend, openSettings, openModelMenu, closeSidebar,
     runs, isActive, setRunStatus, registerRun, updateRunIndicators, mountPane, newPane, isShown,
+    rigRunsUsable, detectRigRuns, rigApi, sessionPayload, attachRunStream, markSeen, pollSoon,
+    get rigBase() { return helperBase(); },
     get currentModel() { return state.models.find((m) => m.key === state.model) || null; },
   };
 
@@ -1159,6 +1528,7 @@ function startApp() {
     updateSend();
     refreshModels();
     window.Agent?.init();
+    pollRigRuns(); // re-attach to anything still running on the rig, and pick up results that finished while away
   }
   let enterAuth = function () {
     stopAllRuns();
@@ -1183,6 +1553,7 @@ function startApp() {
   }, 8000);
   sb.auth.onAuthStateChange((event, session) => {
     if (event === "PASSWORD_RECOVERY") show("#recovery", true);
+    if (event === "TOKEN_REFRESHED" && session) setTimeout(() => pushSession(true), 0);
     const uid = session?.user?.id || null;
     if (uid === currentUserId && event !== "INITIAL_SESSION") return;
     currentUserId = uid;

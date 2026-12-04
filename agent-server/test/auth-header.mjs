@@ -221,7 +221,7 @@ async function main() {
   const helperBase = `http://127.0.0.1:${helperPort}`;
   try {
     const health = await waitHealth(helperBase);
-    check("helper version 1.1.3", health.version === "1.1.3", JSON.stringify(health));
+    check("helper version >= 1.1.3", /^1\.(1\.([3-9]|\d\d)|[2-9]\.\d+)$/.test(health.version), JSON.stringify(health));
     const banner = helper.getOut();
     check("banner mentions Rig address / Tailscale", /Rig address/.test(banner) && /tailscale funnel/i.test(banner), "banner hidden");
     check("banner no longer says Agent settings + cloudflared only", !/site → Agent settings/.test(banner));

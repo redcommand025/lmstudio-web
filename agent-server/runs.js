@@ -1,0 +1,619 @@
+// Rig-side runs: chat replies and agent tasks that keep going on the rig when the browser goes away.
+// The site starts a run, then attaches (and re-attaches) to its event stream. Results are written to the
+// user's Supabase account with the user's own access token (RLS applies; only the publishable key is used),
+// and journaled under ~/.lmstudio-agent/runs/ so finished output survives a helper restart.
+// Supabase tokens live in memory only: never written to disk, never logged.
+import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
+
+const MAX_ACTIVE = 4;                 // concurrent running/waiting runs
+const MAX_EVENT_BYTES = 12_000_000;   // per run, in memory; beyond this live deltas stop being buffered
+const MAX_TOOL_LIVE = 200_000;        // live tool output kept per call for replay
+const KEEP_FINISHED_MS = 7 * 86400_000;
+const KEEP_UNSYNCED_MS = 30 * 86400_000;
+const MAX_FILES = 150;
+const LIST_RECENT_MS = 24 * 3600_000;
+const SUPA_URL_RE = /^https:\/\/[a-z0-9-]+\.supabase\.(co|in)$/i;
+const ACTIVE = new Set(["running", "waiting"]);
+
+const safeParse = (s) => { try { return typeof s === "string" ? JSON.parse(s || "{}") : s; } catch { return undefined; } };
+const stripThink = (t) => String(t || "").replace(/<think>[\s\S]*?(<\/think>|$)/g, "").trim();
+const rid = () => "call_" + crypto.randomBytes(5).toString("hex");
+
+function jwtPayload(tok) {
+  try { return JSON.parse(Buffer.from(String(tok).split(".")[1], "base64url").toString("utf8")); } catch { return null; }
+}
+
+function parseXmlCalls(text) {
+  const calls = [];
+  const re = /<tool_call>\s*([\s\S]*?)\s*(<\/tool_call>|$)/g;
+  let m;
+  const body = stripThink(text);
+  while ((m = re.exec(body))) {
+    if (!m[1].trim()) continue;
+    const raw = m[1].trim().replace(/^```(?:json)?\s*|\s*```$/g, "");
+    const j = safeParse(raw);
+    if (j && j.name) calls.push({ id: rid(), type: "function", function: { name: j.name, arguments: JSON.stringify(j.arguments ?? j.parameters ?? {}) } });
+    else calls.push({ id: rid(), type: "function", function: { name: "__invalid__", arguments: raw } });
+    if (!m[0].length) break;
+  }
+  return calls;
+}
+
+function slimDisplay(d) {
+  if (!d) return null;
+  const o = {};
+  if (d.diff) o.diff = d.diff.length > 60000 ? d.diff.slice(0, 60000) + "\n… (diff truncated)" : d.diff;
+  if (d.exitCode !== undefined) o.exitCode = d.exitCode;
+  if (d.image?.data && d.image.data.length < 400000) o.image = d.image;
+  return Object.keys(o).length ? o : null;
+}
+
+export class RunEngine {
+  constructor({ cfg, dir, builtins, mcp, toolList, classifyCommand, log = console }) {
+    Object.assign(this, { cfg, dir, builtins, mcp, toolList, classifyCommand, log });
+    this.runs = new Map();
+    this.sessions = new Map(); // userId -> { url, key, access, exp }
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    this._loadJournal();
+  }
+
+  // ---------- session (Supabase access token, memory only) ----------
+  setSession(s) {
+    if (!s || !s.accessToken || !s.supabaseUrl || !s.anonKey) return null;
+    const url = String(s.supabaseUrl).replace(/\/+$/, "");
+    if (!SUPA_URL_RE.test(url)) throw new Error("Supabase URL not allowed.");
+    if (/^sb_secret_/i.test(s.anonKey) || /service_role/.test(JSON.stringify(jwtPayload(s.anonKey) || {}))) throw new Error("Only the publishable key may be sent to the helper.");
+    const p = jwtPayload(s.accessToken);
+    if (!p?.sub) throw new Error("Invalid access token.");
+    const prev = this.sessions.get(p.sub);
+    if (!prev || (p.exp || 0) >= (prev.exp || 0)) this.sessions.set(p.sub, { url, key: String(s.anonKey), access: String(s.accessToken), exp: p.exp || 0 });
+    // A fresh token: flush anything that couldn't be saved earlier.
+    for (const r of this.runs.values()) if (r.userId === p.sub && r.pendingSave.length) this._flush(r).catch(() => {});
+    return p.sub;
+  }
+  _session(userId) {
+    const s = this.sessions.get(userId);
+    if (!s) return null;
+    if (s.exp && s.exp * 1000 < Date.now() + 15000) return null; // expired: the site will push a fresh one
+    return s;
+  }
+  async _rest(userId, method, pathq, body, prefer) {
+    const s = this._session(userId);
+    if (!s) throw new Error("no-session");
+    const res = await fetch(s.url + "/rest/v1/" + pathq, {
+      method,
+      headers: { apikey: s.key, Authorization: "Bearer " + s.access, "Content-Type": "application/json", Prefer: prefer || "return=minimal" },
+      body: body ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(20000),
+    });
+    if (!res.ok) throw new Error(`supabase ${res.status}`);
+    return res;
+  }
+
+  // ---------- persistence ----------
+  _row(r, msg) {
+    // Strictly increasing timestamps keep message order even if some rows are synced later by the site.
+    let t = Date.now();
+    if (t <= r.lastTs) t = r.lastTs + 1;
+    r.lastTs = t;
+    return {
+      id: crypto.randomUUID(),
+      conversation_id: r.convId,
+      role: msg.role,
+      content: msg.content || "",
+      model: r.model || null,
+      tool_calls: msg.tool_calls?.length ? msg.tool_calls : null,
+      tool_call_id: msg.tool_call_id || null,
+      name: msg.name || null,
+      meta: msg.meta || null,
+      created_at: new Date(t).toISOString(),
+    };
+  }
+  async _save(r, msg) {
+    const row = this._row(r, msg);
+    r.pendingSave.push(row);
+    await this._flush(r);
+    return row;
+  }
+  async _flush(r) {
+    if (r.flushing) return r.flushing;
+    r.flushing = (async () => {
+      while (r.pendingSave.length) {
+        const batch = r.pendingSave.slice(0, 20);
+        try { await this._rest(r.userId, "POST", "messages?on_conflict=id", batch, "resolution=ignore-duplicates,return=minimal"); }
+        catch { break; }
+        r.pendingSave.splice(0, batch.length);
+      }
+      if (r.convPatch && this._session(r.userId)) {
+        const patch = r.convPatch;
+        try { await this._rest(r.userId, "PATCH", `conversations?id=eq.${encodeURIComponent(r.convId)}`, patch); if (r.convPatch === patch) r.convPatch = null; } catch {}
+      }
+      this._journal(r, true);
+    })().finally(() => { r.flushing = null; });
+    return r.flushing;
+  }
+  async _patchConv(r, patch) {
+    r.convPatch = { ...(r.convPatch || {}), ...patch };
+    await this._flush(r);
+  }
+
+  // ---------- events ----------
+  _emit(r, type, data = {}, { live = false } = {}) {
+    if (type !== "delta" && type !== "adelta") this._flushDelta(r);
+    const ev = { seq: ++r.seq, type, data, t: Date.now() };
+    const size = JSON.stringify(data).length;
+    if (!live || r.bytes + size < MAX_EVENT_BYTES) { r.events.push(ev); r.bytes += size; }
+    else r.truncated = true;
+    r.updatedAt = ev.t;
+    for (const sub of r.subs) sub(ev);
+    if (!live) this._journal(r);
+    return ev;
+  }
+  // Coalesce token deltas so replay stays small (~12 events/s).
+  _delta(r, type, add) {
+    const d = (r.deltaBuf ||= { type, content: "", reasoning: "" });
+    if (d.type !== type) { this._flushDelta(r); return this._delta(r, type, add); }
+    d.content += add.content || ""; d.reasoning += add.reasoning || "";
+    if (add.pending) d.pending = add.pending;
+    if (!r.deltaTimer) r.deltaTimer = setTimeout(() => this._flushDelta(r), 80);
+  }
+  _flushDelta(r) {
+    clearTimeout(r.deltaTimer); r.deltaTimer = null;
+    const d = r.deltaBuf; r.deltaBuf = null;
+    if (!d || (!d.content && !d.reasoning && !d.pending)) return;
+    const data = { content: d.content, reasoning: d.reasoning };
+    if (d.pending) data.pending = d.pending;
+    this._emit(r, d.type, data, { live: true });
+  }
+  _setStatus(r, status) {
+    if (r.status === status) return;
+    r.status = status;
+    this._emit(r, "status", { status });
+    this._journal(r, true);
+  }
+
+  // ---------- journal ----------
+  _file(id) { return path.join(this.dir, id.replace(/[^\w-]/g, "") + ".json"); }
+  _journal(r, now = false) {
+    if (now) { clearTimeout(r.jTimer); r.jTimer = null; return this._writeJournal(r); }
+    if (!r.jTimer) r.jTimer = setTimeout(() => { r.jTimer = null; this._writeJournal(r); }, 1000);
+  }
+  _writeJournal(r) {
+    const partial = r.partial ? { ...r.partial } : null;
+    const data = {
+      v: 1, id: r.id, convId: r.convId, kind: r.kind, userId: r.userId, model: r.model, status: r.status,
+      createdAt: r.createdAt, updatedAt: r.updatedAt, endedAt: r.endedAt || null, seq: r.seq, lastTs: r.lastTs,
+      init: r.init, pendingSave: r.pendingSave, convPatch: r.convPatch || null, partial,
+      // Live token/output deltas are dropped: the final messages carry the full text.
+      events: r.events.filter((e) => e.type !== "delta" && e.type !== "adelta" && e.type !== "tout"),
+    };
+    try {
+      const f = this._file(r.id), tmp = f + ".tmp";
+      fs.writeFileSync(tmp, JSON.stringify(data), { mode: 0o600 });
+      fs.renameSync(tmp, f);
+    } catch (e) { this.log.warn?.(`[runs] journal write failed: ${e.message}`); }
+  }
+  _loadJournal() {
+    let files = [];
+    try { files = fs.readdirSync(this.dir).filter((f) => f.endsWith(".json")); } catch { return; }
+    const now = Date.now();
+    const loaded = [];
+    for (const f of files) {
+      try {
+        const j = JSON.parse(fs.readFileSync(path.join(this.dir, f), "utf8"));
+        const age = now - (j.updatedAt || 0);
+        if ((!j.pendingSave?.length && age > KEEP_FINISHED_MS) || age > KEEP_UNSYNCED_MS) { fs.unlinkSync(path.join(this.dir, f)); continue; }
+        loaded.push(j);
+      } catch { try { fs.unlinkSync(path.join(this.dir, f)); } catch {} }
+    }
+    loaded.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+    for (const j of loaded.slice(MAX_FILES)) try { fs.unlinkSync(this._file(j.id)); } catch {}
+    for (const j of loaded.slice(0, MAX_FILES)) {
+      const r = this._newRun({ id: j.id, convId: j.convId, kind: j.kind, userId: j.userId, model: j.model, init: j.init });
+      Object.assign(r, { status: j.status, createdAt: j.createdAt, updatedAt: j.updatedAt, endedAt: j.endedAt, seq: j.seq || 0, lastTs: j.lastTs || 0, pendingSave: j.pendingSave || [], convPatch: j.convPatch || null, events: j.events || [] });
+      this.runs.set(r.id, r);
+      if (ACTIVE.has(r.status)) {
+        // The helper stopped mid-run. Keep whatever text was generated, mark it interrupted.
+        const p = j.partial;
+        if (p && (p.content || p.reasoning)) {
+          const content = (p.reasoning ? `<think>${p.reasoning}</think>\n\n` : "") + (p.content || "") + "\n\n_(Interrupted: the rig helper stopped.)_";
+          const msg = { role: "assistant", content, tool_calls: null };
+          r.pendingSave.push(this._row(r, msg));
+          this._emit(r, r.kind === "chat" ? "cmsg" : "amsg", { msg, interrupted: true });
+        }
+        this._emit(r, "notice", { kind: "interrupted", text: "The rig helper stopped while this was running (it was restarted or the PC went to sleep).", actions: r.kind === "agent" ? ["resume"] : [] });
+        r.status = "interrupted"; r.endedAt = Date.now();
+        r.convPatch = { ...(r.convPatch || {}), run_status: "error", unseen: true };
+        this._emit(r, "end", { status: "interrupted" });
+        this._journal(r, true);
+      }
+    }
+  }
+
+  // ---------- public API ----------
+  _newRun({ id, convId, kind, userId, model, init }) {
+    return {
+      id: id || crypto.randomUUID(), convId, kind, userId, model, init,
+      status: "running", createdAt: Date.now(), updatedAt: Date.now(), endedAt: null,
+      events: [], seq: 0, bytes: 0, subs: new Set(), pendingSave: [], convPatch: null, lastTs: 0,
+      approvals: new Map(), stopRequested: false, ctrl: null, partial: null,
+    };
+  }
+  summary(r) {
+    return {
+      id: r.id, convId: r.convId, kind: r.kind, status: r.status, model: r.model,
+      createdAt: r.createdAt, updatedAt: r.updatedAt, endedAt: r.endedAt, seq: r.seq,
+      unsynced: r.pendingSave.length, waitingFor: [...r.approvals.keys()],
+    };
+  }
+  list(userId) {
+    const now = Date.now();
+    return [...this.runs.values()]
+      .filter((r) => (!userId || !r.userId || r.userId === userId) && (ACTIVE.has(r.status) || r.pendingSave.length || now - r.updatedAt < LIST_RECENT_MS))
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .slice(0, 60)
+      .map((r) => this.summary(r));
+  }
+  get(id) { return this.runs.get(id) || null; }
+  pending(id) { const r = this.runs.get(id); return r ? r.pendingSave : null; }
+  markSynced(id, ids) {
+    const r = this.runs.get(id);
+    if (!r) return 0;
+    const set = new Set(ids || r.pendingSave.map((x) => x.id));
+    const before = r.pendingSave.length;
+    r.pendingSave = r.pendingSave.filter((x) => !set.has(x.id));
+    if (!Array.isArray(ids)) r.convPatch = null;
+    this._journal(r, true);
+    return before - r.pendingSave.length;
+  }
+
+  start(body) {
+    const kind = body.kind === "agent" ? "agent" : body.kind === "chat" ? "chat" : null;
+    if (!kind) throw Object.assign(new Error('kind must be "chat" or "agent"'), { status: 400 });
+    if (!body.convId || !/^[0-9a-f-]{36}$/i.test(body.convId)) throw Object.assign(new Error("convId is required"), { status: 400 });
+    if (!body.model) throw Object.assign(new Error("model is required"), { status: 400 });
+    const active = [...this.runs.values()].filter((r) => ACTIVE.has(r.status));
+    if (active.some((r) => r.convId === body.convId)) throw Object.assign(new Error("This conversation already has a run in progress."), { status: 409 });
+    if (active.length >= MAX_ACTIVE) throw Object.assign(new Error(`The rig is already running ${MAX_ACTIVE} prompts. Wait for one to finish or stop one.`), { status: 429 });
+    let userId = null;
+    if (body.session) { try { userId = this.setSession(body.session); } catch (e) { throw Object.assign(e, { status: 400 }); } }
+    const init = kind === "chat"
+      ? { history: (body.display || []).slice(-400) }
+      : { history: (body.history || []).slice(-2000) };
+    const r = this._newRun({ convId: body.convId, kind, userId, model: String(body.model), init });
+    r.opts = body;
+    // Order after the site's own last row (DB clock), even if the rig clock lags behind.
+    { const at = Date.parse(body.afterTs || ""); if (Number.isFinite(at)) r.lastTs = at; }
+    this.runs.set(r.id, r);
+    this._emit(r, "init", { kind, convId: r.convId, model: r.model, startedAt: r.createdAt, history: init.history });
+    this._emit(r, "status", { status: "running" });
+    this._patchConv(r, { run_status: "running", unseen: false }).catch(() => {});
+    const job = kind === "chat" ? this._runChat(r) : this._runAgent(r);
+    job.catch((e) => {
+      this.log.warn?.(`[runs] ${r.id} crashed: ${e.message}`);
+      this._emit(r, "error", { message: e.message || String(e) });
+      return this._finish(r, "error");
+    });
+    this._prune();
+    return this.summary(r);
+  }
+  subscribe(id, after, fn) {
+    const r = this.runs.get(id);
+    if (!r) return null;
+    for (const ev of r.events) if (ev.seq > after) fn(ev);
+    // A run restored from the journal has no live deltas; the final messages are already in its events.
+    if (!ACTIVE.has(r.status)) return () => {};
+    r.subs.add(fn);
+    return () => r.subs.delete(fn);
+  }
+  stop(id) {
+    const r = this.runs.get(id);
+    if (!r || !ACTIVE.has(r.status)) return false;
+    r.stopRequested = true;
+    for (const [, res] of r.approvals) res({ ok: false, stopped: true });
+    r.ctrl?.abort();
+    return true;
+  }
+  approve(id, callId, ok, always) {
+    const r = this.runs.get(id);
+    const res = r?.approvals.get(callId);
+    if (!res) return false;
+    res({ ok: !!ok, always: !!always });
+    return true;
+  }
+  _prune() {
+    const fin = [...this.runs.values()].filter((r) => !ACTIVE.has(r.status) && !r.pendingSave.length).sort((a, b) => b.updatedAt - a.updatedAt);
+    for (const r of fin.slice(MAX_FILES)) { this.runs.delete(r.id); try { fs.unlinkSync(this._file(r.id)); } catch {} }
+  }
+  async _finish(r, status) {
+    if (!ACTIVE.has(r.status)) return;
+    this._flushDelta(r);
+    r.partial = null;
+    r.endedAt = Date.now();
+    const runStatus = status === "done" ? "done" : status === "stopped" ? null : "error";
+    // Save the conversation flags before announcing the end, so a watching site can clear "unseen" after.
+    await this._patchConv(r, { run_status: runStatus, unseen: status === "done" || status === "error" }).catch(() => {});
+    r.status = status;
+    this._emit(r, "status", { status });
+    this._emit(r, "end", { status, unsynced: r.pendingSave.length });
+    r.subs.clear();
+    this._journal(r, true);
+  }
+
+  // ---------- LM Studio ----------
+  async _stream(r, body, onDelta) {
+    const ctrl = new AbortController();
+    r.ctrl = ctrl;
+    if (r.stopRequested) ctrl.abort();
+    const headers = { "Content-Type": "application/json" };
+    if (this.cfg.lmstudioToken) headers.Authorization = "Bearer " + this.cfg.lmstudioToken;
+    let res;
+    try {
+      res = await fetch(this.cfg.lmstudioUrl.replace(/\/+$/, "") + "/v1/chat/completions", { method: "POST", headers, body: JSON.stringify(body), signal: ctrl.signal });
+    } catch (e) {
+      if (e.name === "AbortError") throw e;
+      throw new Error(`The helper couldn't reach LM Studio at ${this.cfg.lmstudioUrl}: ${e.cause?.code || e.message}. Is LM Studio's server running?`);
+    }
+    if (!res.ok) {
+      const t = await res.text().catch(() => "");
+      let msg = t;
+      try { const j = JSON.parse(t); msg = j.error?.message || j.error || j.message || t; } catch {}
+      throw new Error(`The model returned an error: ${String(msg).slice(0, 500) || res.status}`);
+    }
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "", usage = null;
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let idx;
+        while ((idx = buf.indexOf("\n")) >= 0) {
+          const line = buf.slice(0, idx).trim();
+          buf = buf.slice(idx + 1);
+          if (!line.startsWith("data:")) continue;
+          const data = line.slice(5).trim();
+          if (data === "[DONE]") continue;
+          const j = safeParse(data);
+          if (!j) continue;
+          if (j.error) throw new Error(j.error.message || String(j.error));
+          if (j.usage) usage = j.usage;
+          onDelta(j.choices?.[0]?.delta || {});
+        }
+      }
+    } finally { r.ctrl = null; }
+    return usage;
+  }
+
+  // ---------- chat ----------
+  async _runChat(r) {
+    const o = r.opts;
+    let content = "", reasoning = "", usage = null, err = null;
+    r.partial = { content: "", reasoning: "" };
+    try {
+      usage = await this._stream(r, { model: r.model, messages: o.messages || [], stream: true, stream_options: { include_usage: true }, temperature: Number(o.temperature ?? 0.7) }, (d) => {
+        const rc = d.reasoning_content || d.reasoning || "", c = d.content || "";
+        if (!rc && !c) return;
+        reasoning += rc; content += c;
+        r.partial.content = content; r.partial.reasoning = reasoning;
+        this._delta(r, "delta", { content: c, reasoning: rc });
+        this._journal(r);
+      });
+    } catch (e) { if (e.name !== "AbortError") err = e; }
+    this._flushDelta(r);
+    if (usage) this._emit(r, "usage", { usage });
+    const full = (reasoning ? `<think>${reasoning}</think>\n\n` : "") + content;
+    if (full.trim()) {
+      const msg = { role: "assistant", content: full };
+      const row = await this._save(r, msg);
+      this._emit(r, "cmsg", { msg, id: row.id });
+    }
+    if (err) this._emit(r, "error", { message: err.message || String(err), partial: !!full.trim() });
+    await this._finish(r, r.stopRequested ? "stopped" : err ? "error" : "done");
+  }
+
+  // ---------- agent ----------
+  _tool(name) { return this.toolList().find((t) => t.name === name); }
+  _category(t) {
+    if (!t) return "unknown";
+    if (t.source === "mcp") return "mcp";
+    if (t.name === "run_command") return "command";
+    if (t.name === "write_file" || t.name === "edit_file") return "edit";
+    if (t.name.startsWith("browser_")) return "browser";
+    return t.readOnly ? "read" : "other";
+  }
+  _autoApproved(r, t, danger) {
+    if (danger?.length) return false;
+    const ap = r.opts.autoApprove || {};
+    if (ap.all) return true;
+    if (!t) return false;
+    if ((ap.tools || []).includes(t.name) || t.autoApprove) return true;
+    const c = this._category(t);
+    if (t.readOnly && ap.readOnly) return true;
+    if (c === "edit" && ap.edits) return true;
+    if (c === "command" && ap.commands) return true;
+    if (c === "browser" && ap.browser) return true;
+    if (c === "mcp" && ap.mcp) return true;
+    return false;
+  }
+  _messages(r) {
+    const o = r.opts, protocol = o.protocol === "xml" ? "xml" : "native";
+    const out = [{ role: "system", content: String(o.system || "") }];
+    const limit = Number(o.toolOutputLimit) || 12000;
+    const clip = (s) => (s && s.length > limit ? s.slice(0, limit / 2) + `\n…[${s.length - limit} chars truncated]…\n` + s.slice(-limit / 2) : s || "");
+    const h = r.history;
+    for (let i = 0; i < h.length; i++) {
+      const m = h[i];
+      if (m.role === "user") out.push({ role: "user", content: m.content });
+      else if (m.role === "assistant") {
+        const calls = m.tool_calls || [];
+        const result = (c) => { const x = h.slice(i + 1).find((y) => y.role === "tool" && y.tool_call_id === c.id); return clip(x ? x.content : "Tool call was cancelled."); };
+        if (protocol === "xml") {
+          let content = stripThink(m.content || "");
+          if (calls.length && !/<tool_call>/.test(content)) content += calls.map((c) => `\n<tool_call>\n${JSON.stringify({ name: c.function.name, arguments: safeParse(c.function.arguments) ?? c.function.arguments })}\n</tool_call>`).join("");
+          out.push({ role: "assistant", content });
+          for (const c of calls) out.push({ role: "user", content: `<tool_result name="${c.function.name}">\n${result(c)}\n</tool_result>` });
+        } else {
+          const msg = { role: "assistant", content: stripThink(m.content || "") || (calls.length ? "" : "(no response)") };
+          if (calls.length) msg.tool_calls = calls.map((c) => ({ id: c.id, type: "function", function: { name: c.function.name, arguments: c.function.arguments || "{}" } }));
+          out.push(msg);
+          for (const c of calls) out.push({ role: "tool", tool_call_id: c.id, content: result(c) });
+        }
+      }
+    }
+    return out;
+  }
+  async _callModel(r) {
+    const o = r.opts, protocol = o.protocol === "xml" ? "xml" : "native";
+    const body = { model: r.model, messages: this._messages(r), stream: true, stream_options: { include_usage: true }, temperature: Number(o.temperature ?? 0.7) };
+    if (protocol === "native" && Array.isArray(o.tools) && o.tools.length) { body.tools = o.tools; body.tool_choice = "auto"; }
+    let content = "", reasoning = "";
+    const calls = [];
+    const promptChars = JSON.stringify(body.messages).length + JSON.stringify(body.tools || []).length;
+    r.partial = { content: "", reasoning: "" };
+    let usage = await this._stream(r, body, (d) => {
+      const rc = d.reasoning_content || d.reasoning || "", c = d.content || "";
+      reasoning += rc; content += c;
+      let newName = false;
+      for (const tc of d.tool_calls || []) {
+        const i = tc.index ?? calls.length;
+        calls[i] ||= { id: tc.id || rid(), type: "function", function: { name: "", arguments: "" } };
+        if (tc.id) calls[i].id = tc.id;
+        if (tc.function?.name) { calls[i].function.name += tc.function.name; newName = true; }
+        if (tc.function?.arguments) calls[i].function.arguments += tc.function.arguments;
+      }
+      r.partial.content = content; r.partial.reasoning = reasoning;
+      const add = { content: c, reasoning: rc };
+      if (newName) add.pending = calls.filter(Boolean).map((x) => x.function.name).filter(Boolean);
+      if (c || rc || newName) this._delta(r, "adelta", add);
+      this._journal(r);
+    });
+    this._flushDelta(r);
+    let toolCalls = calls.filter(Boolean);
+    if (!toolCalls.length && o.protocol !== "native" && /<tool_call>/.test(content)) toolCalls = parseXmlCalls(content);
+    if (!usage) usage = { prompt_tokens: Math.round(promptChars / 4), completion_tokens: Math.round((content.length + reasoning.length) / 4), estimated: true };
+    this._emit(r, "usage", { usage });
+    return { content: (reasoning ? `<think>${reasoning}</think>\n\n` : "") + content, toolCalls };
+  }
+  async _execTool(r, callId, name, args) {
+    const ctrl = new AbortController();
+    r.ctrl = ctrl;
+    if (r.stopRequested) ctrl.abort();
+    let live = 0;
+    const emit = (o) => {
+      if (o?.type !== "output") return;
+      const chunk = String(o.data ?? "");
+      live += chunk.length;
+      if (live <= MAX_TOOL_LIVE) this._emit(r, "tout", { callId, chunk }, { live: true });
+    };
+    const ctx = { emit, signal: ctrl.signal, onAbort: (fn) => ctrl.signal.addEventListener("abort", fn, { once: true }) };
+    const started = Date.now();
+    try {
+      let result;
+      if (this.builtins[name]) result = await this.builtins[name].run(args, ctx);
+      else if (name.startsWith("mcp__")) result = await this.mcp.call(name, args, ctrl.signal);
+      else throw new Error(`Unknown tool: ${name}`);
+      if (ctrl.signal.aborted) return { ok: false, content: "Stopped by the user.", stopped: true, ms: Date.now() - started };
+      return { ok: !result.isError, content: String(result.content ?? ""), display: result.display || null, ms: Date.now() - started };
+    } catch (e) {
+      if (ctrl.signal.aborted) return { ok: false, content: "Stopped by the user.", stopped: true, ms: Date.now() - started };
+      return { ok: false, content: `Error: ${e.message || e}`, ms: Date.now() - started };
+    } finally { r.ctrl = null; }
+  }
+  async _runAgent(r) {
+    const o = r.opts;
+    r.history = (o.history || []).map((m) => ({ role: m.role, content: m.content || "", tool_calls: m.tool_calls || null, tool_call_id: m.tool_call_id || null, name: m.name || null, meta: m.meta || null }));
+    const allowed = new Set(Array.isArray(o.allowed) ? o.allowed : (o.tools || []).map((t) => t.function?.name).filter(Boolean));
+    const maxSteps = Math.max(1, Math.min(200, Number(o.maxSteps) || 25));
+    let step = 0, errored = false;
+    while (!r.stopRequested) {
+      if (step >= maxSteps) { this._emit(r, "notice", { kind: "limit", text: `Reached the limit of ${maxSteps} steps for this run.`, actions: ["continue"] }); break; }
+      step++;
+      this._emit(r, "step", { n: step });
+      let resp;
+      try { resp = await this._callModel(r); }
+      catch (e) {
+        if (e.name === "AbortError") {
+          const p = r.partial;
+          if (p?.content || p?.reasoning) {
+            const msg = { role: "assistant", content: (p.reasoning ? `<think>${p.reasoning}</think>\n\n` : "") + (p.content || ""), tool_calls: null };
+            r.history.push(msg); await this._save(r, msg); this._emit(r, "amsg", { msg });
+          }
+          break;
+        }
+        const tip = /tool/i.test(e.message) && o.protocol !== "xml";
+        this._emit(r, "error", { message: e.message || String(e), tip });
+        errored = true;
+        break;
+      }
+      r.partial = null;
+      const amsg = { role: "assistant", content: resp.content, tool_calls: resp.toolCalls.length ? resp.toolCalls : null };
+      r.history.push(amsg);
+      await this._save(r, amsg);
+      this._emit(r, "amsg", { msg: amsg });
+      if (!resp.toolCalls.length) break;
+
+      let halt = false;
+      for (const call of resp.toolCalls) {
+        const name = call.function.name;
+        const args = safeParse(call.function.arguments);
+        this._emit(r, "tool", { call, args });
+        const finish = async (status, content, display, extra = {}) => {
+          const tmsg = { role: "tool", tool_call_id: call.id, name, content, meta: { status, args, display: slimDisplay(display), ...extra } };
+          r.history.push(tmsg);
+          await this._save(r, tmsg);
+          this._emit(r, "tmsg", { msg: tmsg, display: display ? { ...slimDisplay(display) } : null });
+        };
+        if (halt || r.stopRequested) { await finish("skipped", "Skipped: an earlier action was rejected or the run was stopped."); continue; }
+        const t = this._tool(name);
+        if (name === "__invalid__" || args === undefined) { await finish("error", `Error: the tool call could not be parsed as JSON. Send arguments as a valid JSON object.\nReceived: ${call.function.arguments}`); continue; }
+        if (!t || !allowed.has(name)) {
+          const why = t && (o.disabledTools || []).includes(name) ? `Error: the user disabled the tool "${name}".`
+            : t && o.planAct === "plan" && !t.readOnly ? `Error: "${name}" can change things and is not available in PLAN mode. Present your plan and ask the user to switch to Act mode.`
+            : `Error: unknown tool "${name}". Available tools: ${[...allowed].join(", ")}`;
+          await finish("error", why); continue;
+        }
+        this._emit(r, "tstatus", { callId: call.id, status: "checking", label: "checking" });
+        let pv = { danger: [] };
+        if (t.source === "builtin" && this.builtins[name]) {
+          try {
+            const p = this.builtins[name].preview ? await this.builtins[name].preview(args) : {};
+            pv = { diff: p.diff || null, danger: p.danger || (name === "run_command" ? this.classifyCommand(args.command) : []) };
+          } catch (e) { await finish("error", `Error: ${e.message}`); continue; }
+        }
+        if (pv.diff || pv.danger?.length) this._emit(r, "preview", { callId: call.id, diff: pv.diff || null, danger: pv.danger || [] });
+        if (!this._autoApproved(r, t, pv.danger)) {
+          const ans = await new Promise((resolve) => {
+            r.approvals.set(call.id, resolve);
+            this._emit(r, "approval", { callId: call.id, name });
+            this._setStatus(r, "waiting");
+            this._patchConv(r, { run_status: "waiting" }).catch(() => {});
+          });
+          r.approvals.delete(call.id);
+          this._emit(r, "approval_done", { callId: call.id, ok: ans.ok, always: !!ans.always });
+          if (!r.stopRequested) { this._setStatus(r, "running"); this._patchConv(r, { run_status: "running" }).catch(() => {}); }
+          if (ans.ok && ans.always) { o.autoApprove ||= {}; o.autoApprove.tools = [...new Set([...(o.autoApprove.tools || []), name])]; }
+          if (!ans.ok) {
+            await finish(r.stopRequested ? "skipped" : "rejected", r.stopRequested ? "Skipped: the run was stopped." : "The user rejected this action. Do not retry it; ask the user how they would like to proceed.");
+            halt = true;
+            continue;
+          }
+        }
+        if (r.stopRequested) { await finish("skipped", "Skipped: the run was stopped."); continue; }
+        this._emit(r, "tstatus", { callId: call.id, status: "running", label: "running…" });
+        const res = await this._execTool(r, call.id, name, args);
+        await finish(res.stopped ? "stopped" : res.ok ? "done" : "error", res.content || "", res.display, { ms: res.ms });
+      }
+      if (halt && !r.stopRequested) { this._emit(r, "notice", { kind: "rejected", text: "Action rejected. Tell the agent what to do instead, or start a new task." }); break; }
+    }
+    if (r.stopRequested) this._emit(r, "notice", { kind: "stopped", text: "Stopped.", actions: ["resume"] });
+    await this._finish(r, r.stopRequested ? "stopped" : errored ? "error" : "done");
+  }
+
+  closeAll() {
+    for (const r of this.runs.values()) { this._flushDelta(r); this._writeJournal(r); }
+  }
+}

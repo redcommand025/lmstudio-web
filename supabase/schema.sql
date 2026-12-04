@@ -121,3 +121,20 @@ revoke all on public.conversations, public.messages, public.user_settings from a
 grant select, insert, update, delete on public.conversations, public.messages, public.user_settings to authenticated;
 
 notify pgrst, 'reload schema';
+
+-- Rig-side runs (helper v1.2.0+): live status and "finished, not seen yet" for sidebar dots on every device.
+alter table public.conversations add column if not exists run_status text;
+alter table public.conversations add column if not exists unseen boolean not null default false;
+
+-- Run-status flags (and other bookkeeping) must not reorder the sidebar: only real edits bump updated_at.
+create or replace function public.touch_conversation()
+returns trigger language plpgsql as $$
+begin
+  if row(new.title, new.model, new.mode, new.agent_settings) is distinct from row(old.title, old.model, old.mode, old.agent_settings) then
+    new.updated_at = now();
+  end if;
+  return new;
+end $$;
+drop trigger if exists conversations_touch on public.conversations;
+create trigger conversations_touch before update on public.conversations
+  for each row execute function public.touch_conversation();

@@ -655,12 +655,13 @@ window.__startAgent = () => {
   async function persist(ctx, msg) {
     if (!ctx.id) return;
     try {
-      await L.insertMessage(ctx.id, msg.role, msg.content || "", ctx.model, {
+      const row = await L.insertMessage(ctx.id, msg.role, msg.content || "", ctx.model, {
         tool_calls: msg.tool_calls?.length ? msg.tool_calls : null,
         tool_call_id: msg.tool_call_id || null,
         name: msg.name || null,
         meta: msg.meta || null,
       });
+      if (row?.created_at) ctx.lastTs = row.created_at; // rig runs order their rows after this
       L.bumpConversation(ctx.id);
     } catch (e) { toast("Couldn't save to history: " + e.message, true); }
   }
@@ -742,6 +743,17 @@ window.__startAgent = () => {
 
   async function runLoop(ctx) {
     if (ctx.busy) return;
+    // Helper 1.2.0+: run the whole loop on the rig so it survives this tab closing or losing connection.
+    if (ctx.id && state.settings.agent_url && await L.detectRigRuns().catch(() => false) && L.rigRunsUsable()) {
+      setBusy(ctx, true);
+      ctx.model = ctx.model || state.model;
+      L.setRunStatus(ctx, "running");
+      let ok = false;
+      try { ok = await runRemote(ctx); } catch (e) { console.warn("Rig run failed:", e); }
+      if (ok) return;
+      setBusy(ctx, false);
+    }
+    ctx.remote = false;
     setBusy(ctx, true);
     ctx.stopRequested = false;
     ctx.model = ctx.model || state.model;
@@ -864,9 +876,200 @@ window.__startAgent = () => {
 
   function stop(ctx = A.cur) {
     if (!ctx?.busy) return;
+    if (ctx.remote && ctx.runId && ctx.sub) {
+      L.rigApi(`/api/runs/${encodeURIComponent(ctx.runId)}/stop`, { method: "POST" }).catch((e) => toast("Couldn't stop: " + e.message, true));
+      return;
+    }
     ctx.stopRequested = true;
     ctx.pendingApproval?.();
     ctx.abort?.abort();
+  }
+
+  // ---------- Rig-side runs (helper 1.2.0+) ----------
+  // The helper runs the same loop (same system prompt, tools and auto-approve rules); this page just renders its
+  // event stream and sends Approve/Reject. Closing the tab doesn't stop it; approvals wait until you come back.
+  async function runRemote(ctx) {
+    const p = prefs();
+    const protocol = p.protocol === "xml" ? "xml" : "native";
+    const session = await L.sessionPayload().catch(() => null);
+    const body = {
+      kind: "agent", convId: ctx.id, model: ctx.model, temperature: Number(state.settings.temperature ?? 0.7),
+      history: ctx.history.map((m) => ({ role: m.role, content: m.content || "", tool_calls: m.tool_calls || null, tool_call_id: m.tool_call_id || null, name: m.name || null, meta: m.meta || null })),
+      system: systemPrompt(protocol, ctx), protocol: p.protocol,
+      tools: protocol === "native" ? openAiTools() : [],
+      allowed: toolsForMode().map((t) => t.name),
+      maxSteps: Math.max(1, Number(p.maxSteps) || 25), toolOutputLimit: p.toolOutputLimit,
+      autoApprove: p.autoApprove, disabledTools: p.disabledTools, planAct: A.planAct,
+      afterTs: ctx.lastTs || null, session,
+    };
+    let started;
+    try { started = (await L.rigApi("/api/runs", { method: "POST", timeout: 20000, body: JSON.stringify(body) })).run; }
+    catch (e) {
+      if (e.status === 409 || e.status === 429) {
+        noticeRow(ctx, esc(e.message));
+        setBusy(ctx, false);
+        L.setRunStatus(ctx, "error");
+        return true;
+      }
+      console.warn("Couldn't start the task on the rig; running it in this tab instead:", e.message);
+      return false;
+    }
+    bindAgentRun(ctx, started.id, false);
+    L.pollSoon();
+    return true;
+  }
+  function showRemoteApproval(ctx, el, runId, callId, name, live) {
+    const ap = el.querySelector(".tc-approve");
+    show(ap, true);
+    setCardStatus(el, "waiting", "needs approval");
+    el.classList.add("attention");
+    scrollDown(ctx, true);
+    if (ctx.status !== "waiting") L.setRunStatus(ctx, "waiting");
+    if (live && !L.isShown(ctx.pane)) {
+      const title = state.conversations.find((c) => c.id === ctx.id)?.title || "An agent task";
+      toast(`⏸ “${title}” is waiting for your approval`);
+    }
+    const btns = () => el.querySelectorAll(".tc-ok, .tc-reject");
+    const answer = (ok) => {
+      const always = ok && el.querySelector(".tc-always").checked;
+      btns().forEach((b) => (b.disabled = true));
+      L.rigApi(`/api/runs/${encodeURIComponent(runId)}/approve`, { method: "POST", body: JSON.stringify({ callId, ok, always }) })
+        .then((j) => {
+          if (j && j.ok === false) toast("That approval already expired (the run moved on or stopped).", true);
+          if (always) { const p = prefs(); if (!p.autoApprove.tools.includes(name)) { p.autoApprove.tools.push(name); savePrefs(p).catch(() => {}); } }
+        })
+        .catch((e) => { toast("Couldn't reach the rig: " + e.message, true); btns().forEach((b) => (b.disabled = false)); });
+    };
+    el.querySelector(".tc-ok").onclick = () => answer(true);
+    el.querySelector(".tc-reject").onclick = () => answer(false);
+  }
+  function bindAgentRun(ctx, runId, replay) {
+    ctx.remote = true; ctx.runId = runId;
+    setBusy(ctx, true);
+    const rs = { row: null, content: "", reasoning: "", pending: [], timer: 0, cards: {}, live: {}, errored: false };
+    const isLive = (ev) => Date.now() - (ev.t || 0) < 15000;
+    const paint = () => {
+      rs.timer = 0;
+      if (!rs.row) return;
+      const t = (rs.reasoning ? `<think>${rs.reasoning}${rs.content ? "</think>" : ""}\n\n` : "") + rs.content;
+      setAssistantText(rs.row, t, true);
+      rs.row.querySelector(".calls").innerHTML = rs.pending.length ? `<div class="muted small">Preparing ${esc(rs.pending.join(", "))}…</div>` : "";
+      scrollDown(ctx);
+    };
+    const newRow = () => {
+      rs.row = assistantRow(); ctx.pane.appendChild(rs.row);
+      setAssistantText(rs.row, "", true);
+      rs.content = ""; rs.reasoning = ""; rs.pending = [];
+      scrollDown(ctx, true);
+    };
+    ctx.sub = L.attachRunStream(runId, 0, (ev) => {
+      const d = ev.data || {};
+      const card = (id) => rs.cards[id];
+      switch (ev.type) {
+        case "init":
+          if (replay) { ctx.history = (d.history || []).map((m) => ({ ...m })); renderHistory(ctx); }
+          break;
+        case "status":
+          if ((d.status === "running" || d.status === "waiting") && ctx.status !== d.status) L.setRunStatus(ctx, d.status);
+          break;
+        case "step": newRow(); break;
+        case "adelta":
+          if (!rs.row) newRow();
+          rs.content += d.content || ""; rs.reasoning += d.reasoning || "";
+          if (d.pending) rs.pending = d.pending;
+          if (!rs.timer) rs.timer = setTimeout(paint, 50);
+          break;
+        case "usage": ctx.lastUsage = d.usage || null; renderUsage(ctx); break;
+        case "amsg": {
+          clearTimeout(rs.timer); rs.timer = 0;
+          if (!rs.row) newRow();
+          const m = d.msg || {};
+          setAssistantText(rs.row, m.content || "", false);
+          rs.row.querySelector(".calls").innerHTML = "";
+          if (!m.tool_calls?.length && !(m.content || "").trim()) setAssistantText(rs.row, "_(The model returned an empty reply.)_", false);
+          ctx.history.push(m);
+          L.bumpConversation(ctx.id);
+          break;
+        }
+        case "tool": {
+          if (!rs.row) newRow();
+          const el = toolCard(d.call, d.args);
+          rs.row.querySelector(".calls").appendChild(el);
+          rs.cards[d.call.id] = el;
+          scrollDown(ctx, true);
+          break;
+        }
+        case "tstatus": { const el = card(d.callId); if (el) setCardStatus(el, d.status, d.label); break; }
+        case "preview": {
+          const el = card(d.callId); if (!el) break;
+          if (d.diff) el.querySelector(".tc-diff").innerHTML = renderDiff(d.diff);
+          if (d.danger?.length) {
+            const w = el.querySelector(".tc-warn");
+            w.innerHTML = `⚠️ <b>Potentially dangerous:</b> ${esc(d.danger.join(", "))}. Review carefully. This always needs your approval.`;
+            show(w, true);
+          }
+          break;
+        }
+        case "approval": { const el = card(d.callId); if (el) showRemoteApproval(ctx, el, runId, d.callId, d.name, isLive(ev)); break; }
+        case "approval_done": {
+          const el = card(d.callId); if (!el) break;
+          show(el.querySelector(".tc-approve"), false);
+          el.classList.remove("attention");
+          break;
+        }
+        case "tout": {
+          const el = card(d.callId); if (!el) break;
+          rs.live[d.callId] = (rs.live[d.callId] || "") + (d.chunk || "");
+          const live = rs.live[d.callId], out = el.querySelector(".tc-out");
+          show(el.querySelector(".tc-out-wrap"), true);
+          out.textContent = live.length > 20000 ? "…" + live.slice(-20000) : live;
+          out.scrollTop = out.scrollHeight;
+          scrollDown(ctx);
+          break;
+        }
+        case "tmsg": {
+          const m = d.msg || {};
+          const el = card(m.tool_call_id);
+          const st = m.meta?.status || "done";
+          if (el) { setCardStatus(el, st, st === "done" ? "done" : st); setCardOutput(el, m.content || "", d.display || m.meta?.display, st === "error"); }
+          ctx.history.push(m);
+          break;
+        }
+        case "error": {
+          clearTimeout(rs.timer); rs.timer = 0;
+          if (!rs.row) newRow();
+          setAssistantText(rs.row, d.partial ? rs.content : "", false);
+          rs.row.querySelector(".calls").innerHTML = "";
+          rs.row.querySelector(".md").insertAdjacentHTML("beforeend", `<div class="err-text">${esc(d.message || "Error")}</div>`);
+          if (d.tip) rs.row.querySelector(".md").insertAdjacentHTML("beforeend", `<div class="muted small">${esc(d.tip)}</div>`);
+          rs.errored = true;
+          break;
+        }
+        case "notice": {
+          const acts = (d.actions || []).map((a) => [a === "continue" ? "Continue" : "Resume", () => runLoop(ctx), true]);
+          noticeRow(ctx, esc(d.text || ""), acts);
+          if (d.kind === "interrupted") rs.errored = true;
+          break;
+        }
+        case "end":
+        case "gone": {
+          clearTimeout(rs.timer); rs.timer = 0;
+          if (rs.row && rs.row.querySelector(".md.cursor")) {
+            setAssistantText(rs.row, rs.content, false);
+            rs.row.querySelector(".calls").querySelector(".muted")?.remove();
+            if (!rs.content && !rs.row.querySelector(".tool-card, .err-text")) rs.row.remove();
+          }
+          ctx.sub = null;
+          if (ev.type === "gone") noticeRow(ctx, "The rig no longer has this run (the helper was reinstalled, or the run expired).");
+          const st = ev.type === "gone" ? "error" : d.status === "done" ? (rs.errored ? "error" : "done") : d.status === "stopped" ? "stopped" : "error";
+          setBusy(ctx, false);
+          L.setRunStatus(ctx, st);
+          if (st === "stopped" && !L.isShown(ctx.pane) && ctx.id) { L.runs.delete(ctx.id); L.updateRunIndicators(); }
+          if (d.unsynced) L.pollSoon();
+          break;
+        }
+      }
+    });
   }
 
   // ---------- Plan / Act ----------
@@ -1446,6 +1649,19 @@ window.__startAgent = () => {
     open(conv, messages, pane) { A.cur = newCtx(conv.id, messages.map((m) => ({ ...m })), pane || L.mountPane(L.newPane())); A.cur.skillOverrides = { ...(conv.agent_settings?.skills || {}) }; renderUsage(); renderHistory(A.cur); },
     // Show a task that is running (or finished in the background); its pane is already mounted.
     attach(ctx) { A.cur = ctx; renderUsage(); setEmpty(); L.updateSend(); },
+    // Re-attach to a task still running on the rig (after a reload, or started on another device).
+    attachRemote(conv, s, pane) {
+      const ctx = newCtx(conv?.id || s.convId, [], pane);
+      ctx.model = s.model || state.model;
+      ctx.skillOverrides = { ...(conv?.agent_settings?.skills || {}) };
+      ctx.status = s.status; ctx.remote = true;
+      if (L.isShown(pane)) A.cur = ctx;
+      L.registerRun(ctx);
+      bindAgentRun(ctx, s.id, true);
+      renderUsage(ctx);
+      L.updateSend();
+      return ctx;
+    },
     submit,
     stop: () => stop(A.cur),
     openSettings: openAgentSettings,

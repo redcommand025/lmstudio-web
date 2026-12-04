@@ -11,11 +11,12 @@ import { parseArgs, loadConfig, saveConfig, expandHome } from "./config.js";
 import { builtinTools, makeSandbox, readRules, classifyCommand, scanWorkspace } from "./tools.js";
 import { browserTools, browserAvailable, installBrowser } from "./browser.js";
 import { McpManager } from "./mcp.js";
+import { RunEngine } from "./runs.js";
 import { maskServers, unmaskServer, unmaskServers, stillMasked, validateAndSanitizeServer } from "./secrets.js";
 import fs from "node:fs";
 import path from "node:path";
 
-const VERSION = "1.1.3";
+const VERSION = "1.2.0";
 const args = parseArgs(process.argv.slice(2));
 
 if (args.help) {
@@ -75,6 +76,31 @@ function oauthPage(res, ok, msg) {
   res.end(`<!doctype html><meta name=viewport content="width=device-width"><title>LM Studio Web agent</title><body style="font-family:system-ui;background:#0f1115;color:#e6e6e6;display:grid;place-items:center;height:90vh"><div style="max-width:480px;text-align:center"><h2>${ok ? "✅ Connected" : "⚠️ Sign-in failed"}</h2><p>${esc(msg)}</p><p style="opacity:.7">You can close this tab and go back to the site.</p></div><script>setTimeout(()=>{try{window.close()}catch(e){}},${ok ? 2500 : 600000})</script>`);
 }
 const running = new Map(); // call id -> AbortController
+
+// Rig-side runs (chat + agent) that keep going when the browser disconnects.
+const runEngine = new RunEngine({
+  cfg, dir: path.join(path.dirname(CONFIG_FILE), "runs"), builtins, mcp,
+  toolList: () => toolList(), classifyCommand,
+  log: { info: (m) => console.log(m), warn: (m) => console.warn(m) },
+});
+function runEvents(req, res, cors, id, after) {
+  const r = runEngine.get(id);
+  if (!r) return send(res, 404, { error: "No such run (it may have expired)." }, cors);
+  res.writeHead(200, { ...cors, "Content-Type": "text/event-stream", "Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no", Connection: "keep-alive" });
+  res.write(": attached\n\n");
+  let ended = false;
+  const write = (ev) => {
+    if (ended) return;
+    try { res.write(`id: ${ev.seq}\ndata: ${JSON.stringify(ev)}\n\n`); } catch {}
+    if (ev.type === "end") { ended = true; cleanup(); res.end(); }
+  };
+  const hb = setInterval(() => { try { res.write(": hb\n\n"); } catch {} }, 15000);
+  let unsub = () => {};
+  const cleanup = () => { clearInterval(hb); unsub(); };
+  res.on("close", cleanup);
+  unsub = runEngine.subscribe(id, after, write) || (() => {});
+  if (!ended && !["running", "waiting"].includes(r.status)) { ended = true; cleanup(); res.end(); }
+}
 
 function toolList() {
   const list = Object.entries(builtins).map(([name, t]) => ({ name, description: t.description, parameters: t.parameters, readOnly: !!t.readOnly, source: "builtin" }));
@@ -185,7 +211,7 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://x");
   const p = url.pathname.replace(/\/+$/, "") || "/";
   try {
-    if (p === "/health" || p === "/") return send(res, 200, { ok: true, name: "lmstudio-web-agent", version: VERSION }, cors);
+    if (p === "/health" || p === "/") return send(res, 200, { ok: true, name: "lmstudio-web-agent", version: VERSION, runs: true }, cors);
     if (p === "/oauth/callback" && req.method === "GET") {
       // Browser redirect from an OAuth provider. Validated by the one-time "state" value, not the helper token.
       const code = url.searchParams.get("code"), state = url.searchParams.get("state"), err = url.searchParams.get("error");
@@ -217,8 +243,39 @@ const server = http.createServer(async (req, res) => {
         mcp: mcp.status().map((s) => ({ name: s.name, status: s.status, error: s.error, toolCount: s.tools.length })),
         configFile: CONFIG_FILE,
         prereqs: { node: process.version, npx: hasExe("npx"), uvx: hasExe("uvx"), docker: hasExe("docker") },
-        features: ["mcp-test", "mcp-oauth", "mcp-mask", "mcp-patch", "workspace-scan"],
+        features: ["mcp-test", "mcp-oauth", "mcp-mask", "mcp-patch", "workspace-scan", "runs"],
       }, cors);
+    }
+    if (p === "/api/session" && req.method === "POST") {
+      try { runEngine.setSession(await readJson(req)); return send(res, 200, { ok: true }, cors); }
+      catch (e) { return send(res, 400, { error: e.message }, cors); }
+    }
+    if (p === "/api/runs" && req.method === "GET") return send(res, 200, { runs: runEngine.list(url.searchParams.get("user") || null) }, cors);
+    if (p === "/api/runs" && req.method === "POST") {
+      try { return send(res, 200, { run: runEngine.start(await readJson(req)) }, cors); }
+      catch (e) { return send(res, e.status || 500, { error: e.message || String(e) }, cors); }
+    }
+    const rm = p.match(/^\/api\/runs\/([\w-]{8,64})(\/events|\/stop|\/approve|\/synced)?$/);
+    if (rm) {
+      const id = rm[1], act = rm[2] || "";
+      if (!act && req.method === "GET") {
+        const r = runEngine.get(id);
+        return r ? send(res, 200, { run: runEngine.summary(r), pending: r.pendingSave }, cors) : send(res, 404, { error: "No such run" }, cors);
+      }
+      if (act === "/events" && req.method === "GET") {
+        const after = Number(url.searchParams.get("after") ?? req.headers["last-event-id"] ?? 0);
+        return runEvents(req, res, cors, id, Number.isFinite(after) ? after : 0);
+      }
+      if (act === "/stop" && req.method === "POST") return send(res, 200, { ok: runEngine.stop(id) }, cors);
+      if (act === "/approve" && req.method === "POST") {
+        const b = await readJson(req);
+        return send(res, 200, { ok: runEngine.approve(id, String(b.callId || ""), !!b.ok, !!b.always) }, cors);
+      }
+      if (act === "/synced" && req.method === "POST") {
+        const b = await readJson(req);
+        return send(res, 200, { ok: true, removed: runEngine.markSynced(id, Array.isArray(b.ids) ? b.ids.map(String) : undefined) }, cors);
+      }
+      return send(res, 405, { error: "Method not allowed" }, cors);
     }
     if (p === "/api/workspace-scan" && req.method === "GET") {
       try { return send(res, 200, await scanWorkspace(cfg), cors); }
@@ -342,6 +399,6 @@ server.listen(cfg.port, cfg.host, async () => {
   await mcp.syncAll(cfg.mcpServers);
 });
 
-const shutdown = async () => { await mcp.closeAll(); process.exit(0); };
+const shutdown = async () => { try { runEngine.closeAll(); } catch {} await mcp.closeAll(); process.exit(0); };
 process.on("SIGINT", shutdown);
 process.on("SIGTERM", shutdown);

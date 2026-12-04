@@ -207,6 +207,16 @@ To compile Twine stories the **Tweego** binary must be installed on the rig and 
 ### Approvals
 In Agent settings → **Approvals** you can auto-approve read-only tools (on by default), file edits, commands, browser actions, MCP tools, or everything. The **Tools** tab has a per-tool on/off switch and "always allow" toggle. **Commands that look dangerous** (`rm -rf`, `sudo`, `format`, `dd`, `git push --force`, piping curl into a shell, …) **always ask**, even in auto-approve-all mode. *Max steps* limits how many model turns a run can take before it pauses.
 
+### Prompts keep running when you close the page (helper v1.2.0+)
+With helper **v1.2.0 or newer**, chat replies and agent tasks run **on the rig**, not in your browser tab. You can close the tab, lose Wi-Fi or let your phone sleep, and the prompt keeps going.
+- **Coming back:** the finished reply is already in the chat. The sidebar shows a **blue dot** for "finished, not seen yet", a **green** pulsing dot while it is still running, an **amber** dot when an agent task is waiting for your approval, and a **red** dot for an error. These marks sync through Supabase, so another device or browser shows them too. A chat that is still running re-attaches live when you open it, and the Stop button works.
+- **Approvals wait for you.** If an agent task needs approval while you're away, it pauses on the rig (amber dot) until you open it and click Approve or Reject. Your auto-approve rules still apply on the rig, and dangerous commands always ask.
+- **Saving:** the helper saves results to your history as **you**, using the short-lived login token the page gives it. It never gets your password or refresh token. If that token expires during a very long absence, the result waits in `~/.lmstudio-agent/runs/` and the page saves it the next time you open the site.
+- **Limits:** the rig PC must stay **on and awake**, with the helper and tunnel running. Up to 4 prompts run at once. If the helper is restarted or the PC sleeps mid-run, the partial reply is kept and marked *Interrupted* (agent tasks get a **Resume** button). Finished runs are kept on the rig for 7 days.
+- With an older helper, or with LM Studio connected directly (no helper), replies run in the tab as before. Closing the tab stops them, and the browser asks before you leave.
+
+After updating, **restart the helper** (`Ctrl+C`, then run the `npx` command again) to get v1.2.0. Settings → Test connection shows the version.
+
 ### Connecting MCP servers (external tools)
 Agent settings → **MCP servers** → **Add a tool**. Search or pick a category, click a tool, follow the numbered steps (they link straight to the page where you create the token or credentials), click **Test** to check it works, then **Add & connect**. Each connected server shows its status and tool count, an on/off switch, **Reconnect**, **Sign in / Sign out** for OAuth servers, and **Tools…** to switch off individual tools.
 
