@@ -4,7 +4,7 @@ A clean, dark, ChatGPT-style web app for chatting with the models running on **y
 
 **Live site:** https://redcommand025.github.io/lmstudio-web/
 
-- 🔐 Accounts (email + password) via **Supabase Auth**
+- 🔐 Accounts (email + password, or **Continue with Google**) via **Supabase Auth**
 - 💬 Chats and messages saved per user in **Supabase Postgres** with Row Level Security (users only ever see their own data)
 - ⚡ Streaming replies from LM Studio's OpenAI-compatible `/v1/chat/completions`
 - 🧠 Model picker: lists every model on the rig, shows **loaded / not loaded**, and can **load**, **switch**, and **unload** models
@@ -40,6 +40,16 @@ Paste **one** public URL (the rig helper's) into Settings. Chat, the model list,
    **Authentication → Sign In / Providers → Email → Confirm email**. Supabase's built-in mailer is rate-limited
    (a few emails per hour), so for many users configure custom SMTP or leave confirmation off.
    You can also disable new sign-ups entirely once your accounts exist (**Allow new users to sign up**).
+
+4. **Google sign-in (optional).** The site already has a **Continue with Google** button on the sign-in and create-account screens. To turn it on, create a Google Cloud OAuth client and paste it into Supabase:
+
+   1. In [Google Cloud](https://console.cloud.google.com/auth/clients/create), create an **OAuth 2.0 Client ID** of type **Web application**.
+   2. Set the OAuth consent screen app name (for example `LMStudio-Web`).
+   3. **Authorized JavaScript origins:** `https://redcommand025.github.io`
+   4. **Authorized redirect URIs:** `https://dqdktavmuhvntftrjqgi.supabase.co/auth/v1/callback`
+   5. In Supabase, open [Authentication → Sign In / Providers → Google](https://supabase.com/dashboard/project/dqdktavmuhvntftrjqgi/auth/providers) and paste the Client ID and Client secret, then enable the provider.
+
+   If you already have an email-and-password account, signing in with Google using the **same email** links both to one account automatically, as long as that email is verified. (This project's email confirmations are currently auto-confirmed, so that applies to existing accounts here.)
 
 Only the Supabase **publishable** key is in this repo (`config.js`). It is designed to be public; RLS protects the data. Never commit the secret key.
 

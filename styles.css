@@ -70,6 +70,18 @@ details.set-advanced[open] summary { margin-bottom: 10px; }
 details.set-advanced label { margin-bottom: 0; }
 .row-btns { display: flex; gap: 8px; flex-wrap: wrap; margin: 8px 0 4px; }
 #forgot-btn { display: block; margin: 12px auto 0; }
+.btn-google {
+  display: inline-flex; align-items: center; justify-content: center; gap: 10px;
+  background: #fff; color: #1f1f1f; border-color: #dadce0; font-weight: 600; min-height: 44px;
+}
+.btn-google:hover { background: #f7f8f8; border-color: #c6c9ce; }
+.btn-google:focus-visible { outline: 2px solid var(--accent-2); outline-offset: 2px; }
+.btn-google .google-icon { width: 18px; height: 18px; flex-shrink: 0; }
+.auth-divider {
+  display: flex; align-items: center; gap: 12px; margin: 16px 0 4px;
+  color: var(--muted); font-size: 12px; letter-spacing: .08em; text-transform: uppercase;
+}
+.auth-divider::before, .auth-divider::after { content: ""; flex: 1; height: 1px; background: var(--border); }
 .msg { margin-top: 14px; padding: 10px 12px; border-radius: 10px; font-size: 13.5px; background: var(--panel-2); border: 1px solid var(--border); white-space: pre-wrap; }
 .msg.error { border-color: #f0525266; background: #f052521a; color: #ffc9c9; }
 .msg.ok { border-color: #3ecf8e66; background: #3ecf8e1a; color: #c6f6df; }
@@ -887,6 +899,7 @@ a.btn { text-decoration: none; color: inherit; display: inline-block; }
   /* Auth card breathes on a phone. */
   .auth { padding: max(24px, env(safe-area-inset-top)) 16px max(24px, env(safe-area-inset-bottom)); }
   .auth-card { border-radius: 22px; }
+  .btn-google { min-height: 48px; }
 }
 
 /* A little more room on tablets, still show the token count and labels. */

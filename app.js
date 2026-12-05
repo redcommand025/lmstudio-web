@@ -95,6 +95,22 @@ function startApp() {
   "use strict";
   const $ = (s) => document.querySelector(s);
   const cfg = window.APP_CONFIG || {};
+  // Copy OAuth error params before createClient: detectSessionInUrl may clear the hash.
+  const authRedirect = (() => {
+    try {
+      const search = new URLSearchParams(location.search);
+      const hash = new URLSearchParams((location.hash || "").replace(/^#/, ""));
+      const pick = (k) => search.get(k) || hash.get(k);
+      const desc = pick("error_description");
+      return {
+        error: pick("error"),
+        error_code: pick("error_code"),
+        error_description: desc ? decodeURIComponent(String(desc).replace(/\+/g, " ")) : null,
+      };
+    } catch {
+      return { error: null, error_code: null, error_description: null };
+    }
+  })();
   const sb = window.supabase.createClient(cfg.SUPABASE_URL, cfg.SUPABASE_PUBLISHABLE_KEY, {
     auth: {
       persistSession: true, autoRefreshToken: true, detectSessionInUrl: true,
@@ -498,6 +514,46 @@ function startApp() {
   }
 
   // ---------- Auth UI ----------
+  // If someone who signed up with email later uses Google with the same verified
+  // email, Supabase links both identities to one account automatically.
+  function authErrorMessage(err) {
+    const raw = (err && (err.message || err.error_description || err.error_code || err.error)) || String(err || "");
+    const s = String(raw).replace(/\+/g, " ").trim();
+    if (/provider is not enabled|unsupported provider|provider.*not (?:enabled|configured)|google.*not (?:enabled|configured)|validation failed.*provider|unsupported name/i.test(s))
+      return "Google sign-in isn't enabled yet. The site owner still needs to add a Google login client in Supabase.";
+    if (/access_denied|user denied|cancelled|canceled/i.test(s))
+      return "Google sign-in was cancelled.";
+    if (/already registered|email.*already|identity.*exist|manual linking|multiple.*identit/i.test(s))
+      return "An account with this email already exists. Sign in with email and password. If that email is verified, signing in with Google later will link them automatically.";
+    if (/network|failed to fetch|load failed|timeout/i.test(s))
+      return "Couldn't reach the sign-in service. Check your connection and try again.";
+    return s || "Google sign-in didn't work. Try again, or use email and password.";
+  }
+  function cleanAuthUrl() {
+    try {
+      const url = new URL(location.href);
+      let dirty = false;
+      for (const p of ["code", "state", "error", "error_code", "error_description", "error_link"]) {
+        if (url.searchParams.has(p)) { url.searchParams.delete(p); dirty = true; }
+      }
+      if (url.hash) {
+        const h = url.hash === "#" ? "" : url.hash.replace(/^#/, "");
+        const params = new URLSearchParams(h);
+        const keys = ["access_token", "refresh_token", "error", "error_description", "error_code", "provider_token", "provider_refresh_token", "token_type", "expires_in", "expires_at", "type"];
+        if (!h || [...params.keys()].some((k) => keys.includes(k))) {
+          url.hash = "";
+          dirty = true;
+        }
+      }
+      if (dirty) history.replaceState(history.state || null, "", url.pathname + url.search + (url.hash || ""));
+    } catch { /* ignore */ }
+  }
+  function showPendingAuthError() {
+    const msg = authRedirect.error_description || authRedirect.error_code || authRedirect.error;
+    if (!msg) return;
+    authRedirect.error = authRedirect.error_code = authRedirect.error_description = null;
+    setMsg($("#auth-msg"), authErrorMessage(msg), "error");
+  }
   function setAuthMode(mode) {
     state.authMode = mode;
     document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.dataset.mode === mode));
@@ -507,6 +563,22 @@ function startApp() {
     setMsg($("#auth-msg"), "");
   }
   document.querySelectorAll(".tab").forEach((t) => t.addEventListener("click", () => setAuthMode(t.dataset.mode)));
+  $("#google-signin").addEventListener("click", async () => {
+    const btn = $("#google-signin");
+    btn.disabled = true;
+    setMsg($("#auth-msg"), "");
+    try {
+      const { error } = await sb.auth.signInWithOAuth({
+        provider: "google",
+        options: { redirectTo: SITE_URL },
+      });
+      if (error) throw error;
+      // The browser should now navigate to Supabase / Google. If it doesn't, re-enable the button.
+    } catch (err) {
+      setMsg($("#auth-msg"), authErrorMessage(err), "error");
+      btn.disabled = false;
+    }
+  });
   $("#auth-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const email = $("#auth-email").value.trim(), password = $("#auth-password").value;
@@ -2017,8 +2089,8 @@ function startApp() {
   let currentUserId = null;
   let booted = false;
   const _enterApp = enterApp, _enterAuth = enterAuth;
-  enterApp = (u) => { booted = true; return _enterApp(u).catch((e) => { console.error(e); toast(e.message || String(e), true); }); };
-  enterAuth = () => { booted = true; _enterAuth(); };
+  enterApp = (u) => { booted = true; cleanAuthUrl(); return _enterApp(u).catch((e) => { console.error(e); toast(e.message || String(e), true); }); };
+  enterAuth = () => { booted = true; _enterAuth(); showPendingAuthError(); cleanAuthUrl(); };
   // If Supabase never reports the saved session (network/stuck refresh), show the sign-in page instead of spinning forever.
   setTimeout(() => {
     if (booted) return;
