@@ -100,7 +100,8 @@ window.__startAgent = () => {
     const btn = $("#helper-status");
     const enabled = activeTools().length;
     btn.querySelector(".dot").className = "dot " + (A.helperOk ? "green" : helperBase() ? "red" : "");
-    btn.querySelector(".label").textContent = A.helperOk ? `Helper · ${enabled} tools` : helperBase() ? "Helper offline" : "Connect helper";
+    btn.querySelector(".label").innerHTML = A.helperOk ? `Helper<span class="hs-count"> · ${enabled} tools</span>` : helperBase() ? "Helper offline" : "Connect helper";
+    btn.title = A.helperOk ? `Helper · ${enabled} tools` : btn.querySelector(".label").textContent;
   }
 
   // ---------- Tools ----------

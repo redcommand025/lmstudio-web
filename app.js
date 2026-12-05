@@ -1281,8 +1281,8 @@ function startApp() {
   }
   $("#chat-search").addEventListener("input", (e) => { state.search = e.target.value; renderSidebar(); });
   $("#new-chat").addEventListener("click", () => { newChat(); closeSidebar(); });
-  const closeSidebar = () => { $("#sidebar").classList.remove("open"); show("#scrim", false); };
-  $("#open-sidebar").addEventListener("click", () => { $("#sidebar").classList.add("open"); show("#scrim", true); });
+  const closeSidebar = () => { $("#sidebar").classList.remove("open"); $("#scrim").classList.remove("open"); };
+  $("#open-sidebar").addEventListener("click", () => { $("#sidebar").classList.add("open"); $("#scrim").classList.add("open"); });
   $("#close-sidebar").addEventListener("click", closeSidebar);
   $("#scrim").addEventListener("click", closeSidebar);
 
@@ -1736,15 +1736,56 @@ function startApp() {
     const fill = $("#ctx-fill");
     fill.style.width = pct + "%";
     fill.className = pct >= 90 ? "red" : pct >= 75 ? "amber" : "";
+    const tilde = state.usage.estimated ? "~" : "";
     $("#ctx-text").textContent = max
-      ? `${state.usage.estimated ? "~" : ""}${fmt(used)} tokens out of ${fmt(max)} tokens used`
-      : `${state.usage.estimated ? "~" : ""}${fmt(used)} tokens used`;
+      ? `${tilde}${fmt(used)} tokens out of ${fmt(max)} tokens used`
+      : `${tilde}${fmt(used)} tokens used`;
+    const short = $("#ctx-text-short");
+    if (short) short.textContent = max ? `${tilde}${fmt(used)} / ${fmt(max)} tokens` : `${tilde}${fmt(used)} tokens`;
     meter.title = `${pct.toFixed(1)}% of the ${m.loaded ? "loaded" : "maximum"} context window (${max ? fmt(max) : "unknown"} tokens) is used by this conversation` +
       (state.usage.estimated ? ". Estimated (about 4 characters per token) until the next reply reports exact usage." : ", as reported by LM Studio for the last reply.") +
-      (pct >= 75 ? " Consider starting a new chat or loading the model with a larger context." : "");
+      (pct >= 75 ? " Consider starting a new chat or loading the model with a larger context." : "") +
+      " Tap for the full count.";
     meter.classList.toggle("warn", pct >= 75);
     show(meter, true);
   }
+
+  // Tap the compact token count on a phone to expand the full sentence.
+  const ctxMeter = $("#ctx-meter");
+  if (ctxMeter && !ctxMeter.dataset.bound) {
+    ctxMeter.dataset.bound = "1";
+    const toggle = (e) => {
+      if (ctxMeter.classList.contains("hidden")) return;
+      if (window.matchMedia("(max-width: 820px)").matches) {
+        e?.preventDefault?.();
+        const on = ctxMeter.classList.toggle("expanded");
+        ctxMeter.setAttribute("aria-expanded", on ? "true" : "false");
+      }
+    };
+    ctxMeter.addEventListener("click", toggle);
+    ctxMeter.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") toggle(e); });
+  }
+
+  // Keep the header and composer clear of the iOS/Android keyboard and the notch.
+  (function bindMobileChrome() {
+    const head = document.querySelector(".app-head");
+    const setHead = () => {
+      if (head) document.documentElement.style.setProperty("--app-head-h", Math.round(head.getBoundingClientRect().height) + "px");
+    };
+    if (head && typeof ResizeObserver !== "undefined") new ResizeObserver(setHead).observe(head);
+    setHead();
+    const vv = window.visualViewport;
+    if (!vv) return;
+    const apply = () => {
+      const kb = Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop));
+      document.documentElement.style.setProperty("--vv-offset", kb + "px");
+      setHead();
+    };
+    vv.addEventListener("resize", apply);
+    vv.addEventListener("scroll", apply);
+    window.addEventListener("orientationchange", () => setTimeout(apply, 250));
+    apply();
+  })();
 
   // ---------- Chat / Agent mode ----------
   function setMode(mode) {
