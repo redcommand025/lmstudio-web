@@ -8,6 +8,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { cleanEffort, applyEffort, stripRejectedEffort } from "./effort.js";
 import { longFetch, describeUpstreamError } from "./http-agent.js";
+import * as C from "./context-core.js";
 import { isPegError, retryTemp, isGptOss, withReplayReasoning, stripReplayReasoning, PEG_CHAT_MSG, PEG_AGENT_MSG } from "./recovery.js";
 
 const MAX_ACTIVE = 4;                 // concurrent running/waiting runs
@@ -182,6 +183,7 @@ export class RunEngine {
   }
   async _save(r, msg) {
     const row = this._row(r, msg);
+    msg.id = row.id; msg.created_at = row.created_at;
     r.pendingSave.push(row);
     await this._flush(r);
     return row;
@@ -198,6 +200,13 @@ export class RunEngine {
           break;
         }
         r.pendingSave.splice(0, batch.length);
+      }
+      while (r.pendingCkpts?.length) {
+        const cp = r.pendingCkpts[0];
+        try { await this._rest(r.userId, "POST", "context_summaries?on_conflict=id", cp, "resolution=ignore-duplicates,return=minimal"); }
+        catch { break; }
+        r.pendingCkpts.shift();
+        this._emit(r, "compact_saved", { id: cp.id });
       }
       if (r.convPatch && (await this._ensureSession(r.userId))) {
         const patch = r.convPatch;
@@ -258,7 +267,7 @@ export class RunEngine {
     const data = {
       v: 1, id: r.id, convId: r.convId, kind: r.kind, userId: r.userId, model: r.model, status: r.status,
       createdAt: r.createdAt, updatedAt: r.updatedAt, endedAt: r.endedAt || null, seq: r.seq, lastTs: r.lastTs,
-      init: r.init, pendingSave: r.pendingSave, convPatch: r.convPatch || null, partial,
+      init: r.init, pendingSave: r.pendingSave, pendingCkpts: r.pendingCkpts || [], convPatch: r.convPatch || null, partial,
       stage: r.stage || null, stageExtra: r.stageExtra || {}, progress: r.progress || null,
       // Live token/output deltas are dropped: the final messages carry the full text.
       events: r.events.filter((e) => e.type !== "delta" && e.type !== "adelta" && e.type !== "tout"),
@@ -286,7 +295,7 @@ export class RunEngine {
     for (const j of loaded.slice(MAX_FILES)) try { fs.unlinkSync(this._file(j.id)); } catch {}
     for (const j of loaded.slice(0, MAX_FILES)) {
       const r = this._newRun({ id: j.id, convId: j.convId, kind: j.kind, userId: j.userId, model: j.model, init: j.init });
-      Object.assign(r, { status: j.status, createdAt: j.createdAt, updatedAt: j.updatedAt, endedAt: j.endedAt, seq: j.seq || 0, lastTs: j.lastTs || 0, pendingSave: j.pendingSave || [], convPatch: j.convPatch || null, events: j.events || [], stage: j.stage || null, stageExtra: j.stageExtra || {}, progress: j.progress || null });
+      Object.assign(r, { status: j.status, createdAt: j.createdAt, updatedAt: j.updatedAt, endedAt: j.endedAt, seq: j.seq || 0, lastTs: j.lastTs || 0, pendingSave: j.pendingSave || [], pendingCkpts: j.pendingCkpts || [], convPatch: j.convPatch || null, events: j.events || [], stage: j.stage || null, stageExtra: j.stageExtra || {}, progress: j.progress || null });
       this.runs.set(r.id, r);
       if (ACTIVE.has(r.status)) {
         // The helper stopped mid-run. Keep whatever text was generated, mark it interrupted.
@@ -311,7 +320,7 @@ export class RunEngine {
     return {
       id: id || crypto.randomUUID(), convId, kind, userId, model, init,
       status: "running", createdAt: Date.now(), updatedAt: Date.now(), endedAt: null,
-      events: [], seq: 0, bytes: 0, subs: new Set(), pendingSave: [], convPatch: null, lastTs: 0,
+      events: [], seq: 0, bytes: 0, subs: new Set(), pendingSave: [], pendingCkpts: [], convPatch: null, lastTs: 0,
       approvals: new Map(), stopRequested: false, ctrl: null, partial: null,
       stage: "thinking", stageExtra: {}, progress: null, gen: null,
     };
@@ -320,14 +329,14 @@ export class RunEngine {
     return {
       id: r.id, convId: r.convId, kind: r.kind, status: r.status, model: r.model,
       createdAt: r.createdAt, updatedAt: r.updatedAt, endedAt: r.endedAt, seq: r.seq,
-      unsynced: r.pendingSave.length, waitingFor: [...r.approvals.keys()],
+      unsynced: r.pendingSave.length + (r.pendingCkpts?.length || 0), waitingFor: [...r.approvals.keys()],
       stage: r.stage || null, progress: r.progress || null,
     };
   }
   list(userId) {
     const now = Date.now();
     return [...this.runs.values()]
-      .filter((r) => (!userId || !r.userId || r.userId === userId) && (ACTIVE.has(r.status) || r.pendingSave.length || now - r.updatedAt < LIST_RECENT_MS))
+      .filter((r) => (!userId || !r.userId || r.userId === userId) && (ACTIVE.has(r.status) || r.pendingSave.length || r.pendingCkpts?.length || now - r.updatedAt < LIST_RECENT_MS))
       .sort((a, b) => b.createdAt - a.createdAt)
       .slice(0, 60)
       .map((r) => this.summary(r));
@@ -361,6 +370,8 @@ export class RunEngine {
     const r = this._newRun({ convId: body.convId, kind, userId, model: String(body.model), init });
     r.opts = body;
     r.effort = cleanEffort(body.effort);
+    r.ctx = this._ctxInit(body);
+    if (kind === "chat") r.thread = Array.isArray(body.thread) ? body.thread.slice(-5000).map((m) => ({ id: m.id || null, role: m.role, content: m.content || "", created_at: m.created_at || null })) : null;
     // Order after the site's own last row (DB clock), even if the rig clock lags behind.
     { const at = Date.parse(body.afterTs || ""); if (Number.isFinite(at)) r.lastTs = at; }
     this.runs.set(r.id, r);
@@ -416,6 +427,7 @@ export class RunEngine {
       return rt ? `Thinking${eff}… ${elapsed} · ${rt} reasoning token${rt === 1 ? "" : "s"}` : `Thinking${eff}… ${elapsed}`;
     }
     if (st === "reviewing") return e.reviewText || "Reviewing…";
+    if (st === "compacting") return e.reviewText || "Compacting earlier messages…";
     const step = e.step && e.maxSteps ? `Step ${e.step}/${e.maxSteps} · ` : "";
     if (e.toolLabel) return step + e.toolLabel;
     const tok = e.tokens || 0;
@@ -555,41 +567,88 @@ export class RunEngine {
   // ---------- chat ----------
   async _runChat(r) {
     const o = r.opts;
-    let content = "", reasoning = "", usage = null, err = null;
+    let content = "", reasoning = "", usage = null, err = null, log = [];
     r.partial = { content: "", reasoning: "" };
     r.gen = { content: "", reasoning: "", contentAt: 0 };
     this._stage(r, "thinking");
     const t0 = Number(o.temperature ?? 0.7);
-    // Same recovery as the agent: retry silently at a lower temperature; the last try also drops reasoning-specific params.
-    for (let i = 0; i < 3; i++) {
-      if (i > 0) { content = ""; reasoning = ""; usage = null; this._retryNote(r, i, "LM Studio couldn't read the model's output. Retrying…"); }
-      try {
-        usage = await this._stream(r, applyEffort({ model: r.model, messages: o.messages || [], stream: true, stream_options: { include_usage: true }, temperature: retryTemp(t0, i) }, i === 2 ? null : r.effort), (d) => {
-          const rc = d.reasoning_content || d.reasoning || "", c = d.content || "";
-          if (!rc && !c) return;
-          reasoning += rc; content += c;
-          r.partial.content = content; r.partial.reasoning = reasoning;
-          this._delta(r, "delta", { content: c, reasoning: rc });
-          this._trackDelta(r, c, rc);
-          this._journal(r);
-        });
-        err = null;
-        break;
-      } catch (e) {
-        if (e.name === "AbortError") { err = null; break; }
-        err = e;
-        if (!e.peg || r.stopRequested) break;
-        this.log.warn?.(`[runs] ${r.id} chat attempt ${i + 1}/3 hit LM Studio's output-format error: ${String(e.raw || e.message).slice(0, 300)}`);
-        if (i === 2) err = Object.assign(new Error(PEG_CHAT_MSG), { friendly: true, peg: true });
+    // Long-chat handling (helper 1.2.4+): the helper builds the prompt itself (summary checkpoint + memory + recent
+    // messages), compacting first when needed, so it works with no browser tab open.
+    let messages = o.messages || [], mode = "off", names = [];
+    if (r.ctx) {
+      await this._ctxLoad(r);
+      const x = r.ctx, thread = r.thread || [];
+      mode = x.chatMode;
+      const textP = mode === "text" ? C.textToolPrompt(C.toolNames({ history: true, memory: x.memoryOn })) : "";
+      const base = C.composeSystem(String(o.system || ""), textP);
+      const b = await this._prepareCtx(r, thread, base, mode === "native" ? C.est(JSON.stringify(C.openAiDefs(C.toolNames({ history: true, memory: x.memoryOn })))) : 0, false);
+      if (r.stage === "compacting") this._stage(r, "thinking");
+      names = mode === "off" ? [] : C.chatToolNames({ hasCheckpoint: !!b.cpInfo, memoryOn: x.memoryOn });
+      const sys = C.composeSystem(String(o.system || ""), mode === "text" ? C.textToolPrompt(names) : "", b.memText, C.summaryBlock(b.cpInfo));
+      messages = [...(sys ? [{ role: "system", content: sys }] : []), ...C.withLeadingUser(b.list.filter((m) => m.role === "user" || m.role === "assistant")).map((m) => ({ role: m.role, content: m.role === "assistant" ? C.stripThink(m.content) : m.content }))];
+      if (!names.length) mode = "off";
+    }
+    if (r.stopRequested) return this._finish(r, "stopped");
+    // One model call (with the same silent peg-native retries as before; the last try drops effort and native tools).
+    const callOnce = async (msgs, { native, round }) => {
+      if (round > 0) {
+        content = ""; reasoning = ""; r.partial = { content: "", reasoning: "" }; r.gen = { content: "", reasoning: "", contentAt: 0 };
+        this._flushDelta(r); this._emit(r, "cround", { round }); this._stage(r, "thinking");
       }
+      let calls = [], lastErr = null;
+      for (let i = 0; i < 3; i++) {
+        if (i > 0) { content = ""; reasoning = ""; usage = null; calls = []; this._retryNote(r, i, "LM Studio couldn't read the model's output. Retrying…"); }
+        try {
+          const body = applyEffort({ model: r.model, messages: msgs, stream: true, stream_options: { include_usage: true }, temperature: retryTemp(t0, i) }, i === 2 ? null : r.effort);
+          if (native && i < 2) { body.tools = C.openAiDefs(names); body.tool_choice = "auto"; }
+          usage = await this._stream(r, body, (d) => {
+            for (const tc of d.tool_calls || []) {
+              const k = tc.index ?? calls.length;
+              calls[k] ||= { id: tc.id || rid(), type: "function", function: { name: "", arguments: "" } };
+              if (tc.id) calls[k].id = tc.id;
+              if (tc.function?.name) calls[k].function.name += tc.function.name;
+              if (tc.function?.arguments) calls[k].function.arguments += tc.function.arguments;
+            }
+            const rc = d.reasoning_content || d.reasoning || "", c = d.content || "";
+            if (!rc && !c) return;
+            reasoning += rc; content += c;
+            r.partial.content = content; r.partial.reasoning = reasoning;
+            this._delta(r, "delta", { content: c, reasoning: rc });
+            this._trackDelta(r, c, rc);
+            this._journal(r);
+          });
+          lastErr = null;
+          break;
+        } catch (e) {
+          if (e.name === "AbortError") throw e;
+          lastErr = e;
+          if (!e.peg || r.stopRequested) break;
+          this.log.warn?.(`[runs] ${r.id} chat attempt ${i + 1}/3 hit LM Studio's output-format error: ${String(e.raw || e.message).slice(0, 300)}`);
+          if (i === 2) lastErr = Object.assign(new Error(PEG_CHAT_MSG), { friendly: true, peg: true });
+        }
+      }
+      if (lastErr) throw lastErr;
+      return { content, reasoning, toolCalls: calls.filter(Boolean), usage };
+    };
+    try {
+      const res = await C.chatToolRounds({
+        messages, mode, names, callOnce,
+        exec: (name, args) => this._ctxTool(r, name, args),
+        onTool: (t) => { this._emit(r, "ctool", { name: t.name, label: t.label, ok: t.result.ok }); },
+      });
+      content = res.content; log = res.log;
+    } catch (e) {
+      if (e.name !== "AbortError") err = e;
     }
     this._flushDelta(r);
     if (usage) this._emit(r, "usage", { usage });
-    const full = (reasoning ? `<think>${reasoning}</think>\n\n` : "") + content;
+    const full = (reasoning ? `<think>${reasoning}</think>\n\n` : "") + C.stripToolCalls(content);
     if (full.trim()) {
       this._stage(r, "reviewing", { reviewText: "Saving reply…" });
       const msg = { role: "assistant", content: full };
+      if (log.length) msg.meta = { tools: log };
       const row = await this._save(r, msg);
+      if (r.thread) r.thread.push(msg);
       this._emit(r, "cmsg", { msg, id: row.id });
     }
     if (err) {
@@ -601,8 +660,126 @@ export class RunEngine {
     await this._finish(r, r.stopRequested ? "stopped" : err ? "error" : "done");
   }
 
+  // ---------- long chats: compaction, history tools, memory (helper 1.2.4+) ----------
+  _ctxInit(body) {
+    const c = body.ctx;
+    if (!c || typeof c !== "object") return null;
+    return {
+      len: Math.max(0, Number(c.len) || 0), settings: C.normSettings(c.settings),
+      checkpoints: Array.isArray(c.checkpoints) ? c.checkpoints.slice(0, 50) : [],
+      memories: Array.isArray(c.memories) ? c.memories.slice(0, 500) : [],
+      memoryOn: !!c.memoryOn, chatMode: ["native", "text"].includes(c.chatMode) ? c.chatMode : "off", loaded: false,
+    };
+  }
+  async _get(r, pathq) {
+    const res = await this._rest(r.userId, "GET", pathq);
+    return res.json();
+  }
+  // Re-read memory, checkpoints and (for chat) the visible thread from Supabase, so the run works from the saved state
+  // even if the page that started it is gone. Falls back to what the page sent.
+  async _ctxLoad(r) {
+    const x = r.ctx;
+    if (!x || x.loaded || !r.userId) return;
+    x.loaded = true;
+    const conv = encodeURIComponent(r.convId);
+    try { const rows = await this._get(r, `context_summaries?conversation_id=eq.${conv}&select=*&order=created_at.desc&limit=50`); if (Array.isArray(rows)) { const ids = new Set(rows.map((c) => c.id)); x.checkpoints = [...rows, ...x.checkpoints.filter((c) => !ids.has(c.id))]; } } catch (e) { this.log.warn?.(`[runs] ${r.id} couldn't read summaries: ${e.message}`); }
+    if (x.memoryOn) { try { const rows = await this._get(r, `memories?select=id,content,enabled,source,created_at&order=created_at.desc&limit=500`); if (Array.isArray(rows)) x.memories = rows; } catch (e) { this.log.warn?.(`[runs] ${r.id} couldn't read memory: ${e.message}`); } }
+    if (r.kind === "chat") {
+      try {
+        const rows = await this._get(r, `messages?conversation_id=eq.${conv}&archived=eq.false&select=id,role,content,created_at&order=created_at`);
+        // Use the database thread when it has everything the page sent (the page saves the prompt before starting).
+        if (Array.isArray(rows) && (!r.thread || rows.length >= r.thread.filter((m) => m.id).length) && (!r.thread?.length || rows.some((m) => m.id === r.thread[r.thread.length - 1]?.id) || !r.thread[r.thread.length - 1]?.id)) {
+          r.thread = rows.filter((m) => m.role === "user" || m.role === "assistant");
+        }
+      } catch (e) { this.log.warn?.(`[runs] ${r.id} couldn't read the thread: ${e.message}`); }
+    }
+  }
+  async _prepareCtx(r, msgs, base, toolsTokens, agent) {
+    const x = r.ctx;
+    if (!x) { r.ctxBuild = null; return null; }
+    if (agent) await this._ctxLoad(r);
+    const mem = x.memoryOn ? C.memoryBlock(x.memories, x.settings.memoryCap) : { text: "", tokens: 0 };
+    const sysT = C.est(base);
+    const res = await C.prepare({
+      msgs, checkpoints: x.checkpoints, ctxLen: x.len, settings: x.settings, agent, model: r.model,
+      fixedFor: (cp) => sysT + mem.tokens + C.est(C.summaryBlock(cp)) + toolsTokens,
+      io: {
+        complete: (m, mt) => this._complete(r, m, mt),
+        save: (cp) => this._saveCheckpoint(r, cp),
+        onStage: (t) => this._stage(r, "compacting", { reviewText: t }),
+        onCompact: (c) => this._onCompact(r, c),
+        onNotice: (t) => this._emit(r, "notice", { kind: "context", text: t }),
+      },
+    });
+    x.checkpoints = res.checkpoints;
+    r.ctxBuild = { ...res, memText: mem.text };
+    this._emit(r, "ctx", {
+      ctxLen: x.len, tokens: res.tokens, system: sysT, memory: mem.tokens, summary: C.est(C.summaryBlock(res.cpInfo)), messages: res.messageTokens, tools: toolsTokens,
+      checkpointId: res.cpInfo?.cp?.id || null, covered: res.cpInfo ? res.cpInfo.idx + 1 : 0, dropped: res.dropped, shrunk: res.shrunk, truncated: res.truncated,
+    });
+    return r.ctxBuild;
+  }
+  // Non-streaming completion for summaries (same LM Studio, same loaded model).
+  async _complete(r, messages, maxTokens) {
+    const ctrl = new AbortController();
+    r.ctrl = ctrl;
+    if (r.stopRequested) ctrl.abort();
+    const headers = { "Content-Type": "application/json" };
+    if (this.cfg.lmstudioToken) headers.Authorization = "Bearer " + this.cfg.lmstudioToken;
+    try {
+      const res = await longFetch(this.cfg.lmstudioUrl.replace(/\/+$/, "") + "/v1/chat/completions", { method: "POST", headers, body: JSON.stringify({ model: r.model, messages, stream: false, temperature: 0.2, max_tokens: maxTokens }), signal: ctrl.signal });
+      const t = await res.text();
+      let j = {}; try { j = JSON.parse(t); } catch {}
+      if (!res.ok) throw new Error(j.error?.message || j.error || t.slice(0, 200) || `LM Studio error ${res.status}`);
+      return C.stripThink(j.choices?.[0]?.message?.content || "");
+    } finally { r.ctrl = null; }
+  }
+  async _saveCheckpoint(r, cp) {
+    const row = { id: crypto.randomUUID(), conversation_id: r.convId, ...cp, created_at: new Date().toISOString() };
+    if (r.userId) {
+      try { await this._rest(r.userId, "POST", "context_summaries?on_conflict=id", row, "resolution=ignore-duplicates,return=minimal"); row._saved = true; }
+      catch (e) { this.log.warn?.(`[runs] ${r.id} couldn't save the summary yet (${e.message}); will retry`); }
+    }
+    if (!row._saved) { r.pendingCkpts.push({ ...row }); this._journal(r, true); }
+    return row;
+  }
+  async _onCompact(r, c) {
+    const cp = { ...c.checkpoint }; const saved = !!cp._saved; delete cp._saved;
+    this.log.info?.(`[runs] ${r.id} compacted ${c.summarized} earlier message(s) into a summary (~${cp.tokens} tokens)`);
+    this._emit(r, "compact", { checkpoint: cp, summarized: c.summarized, saved });
+    const x = r.ctx;
+    if (!x?.memoryOn || !x.settings.suggestMemories || !c.facts?.length || !r.userId) return;
+    const have = new Set(x.memories.map((m) => String(m.content || "").trim().toLowerCase()));
+    const items = c.facts.filter((f) => !have.has(f.toLowerCase())).map((f) => ({ id: crypto.randomUUID(), content: f.slice(0, 300), enabled: false, source: "suggested", conversation_id: r.convId, created_at: new Date().toISOString() }));
+    if (!items.length) return;
+    try { await this._rest(r.userId, "POST", "memories", items); x.memories.push(...items); this._emit(r, "memory", { op: "suggest", items }); }
+    catch (e) { this.log.warn?.(`[runs] ${r.id} couldn't save memory suggestions: ${e.message}`); }
+  }
+  _memoryIO(r) {
+    const x = r.ctx;
+    if (!x?.memoryOn) return null;
+    return {
+      add: async (fact) => {
+        const row = { id: crypto.randomUUID(), content: fact, enabled: true, source: "model", conversation_id: r.convId, created_at: new Date().toISOString() };
+        if (!r.userId) throw new Error("the rig has no login session for saving memory");
+        await this._rest(r.userId, "POST", "memories", row);
+        this._emit(r, "memory", { op: "add", item: row });
+        return row;
+      },
+      remove: async (id) => {
+        if (!r.userId) throw new Error("the rig has no login session for changing memory");
+        await this._rest(r.userId, "DELETE", `memories?id=eq.${encodeURIComponent(id)}`);
+        this._emit(r, "memory", { op: "remove", item: { id } });
+      },
+    };
+  }
+  async _ctxTool(r, name, args) {
+    const msgs = r.kind === "agent" ? (r.history || []) : (r.thread || []);
+    return C.execTool(name, args, { msgs, memories: r.ctx?.memories || [], memoryIO: this._memoryIO(r) });
+  }
+
   // ---------- agent ----------
-  _tool(name) { return this.toolList().find((t) => t.name === name); }
+  _tool(name) { return C.isContextTool(name) ? C.helperStyleDefs([name])[0] : this.toolList().find((t) => t.name === name); }
   _category(t) {
     if (!t) return "unknown";
     if (t.source === "mcp") return "mcp";
@@ -630,10 +807,12 @@ export class RunEngine {
   _messages(r, textMode = this._textMode(r)) {
     const o = r.opts, protocol = textMode ? "xml" : "native";
     const replay = protocol === "native" && o.protocol === "auto" && isGptOss(r.model);
-    const out = [{ role: "system", content: String((textMode && o.protocol !== "xml" && o.systemXml) || o.system || "") }];
+    const base = String((textMode && o.protocol !== "xml" && o.systemXml) || o.system || "");
+    const b = r.ctxBuild;
+    const out = [{ role: "system", content: b ? C.composeSystem(base, b.memText, C.summaryBlock(b.cpInfo)) : base }];
     const limit = Number(o.toolOutputLimit) || 12000;
     const clip = (s) => (s && s.length > limit ? s.slice(0, limit / 2) + `\n…[${s.length - limit} chars truncated]…\n` + s.slice(-limit / 2) : s || "");
-    const h = r.history;
+    const h = b ? C.withLeadingUser(b.list) : r.history;
     for (let i = 0; i < h.length; i++) {
       const m = h[i];
       if (m.role === "user") out.push({ role: "user", content: m.content });
@@ -731,6 +910,10 @@ export class RunEngine {
     };
     const ctx = { emit, signal: ctrl.signal, onAbort: (fn) => ctrl.signal.addEventListener("abort", fn, { once: true }) };
     const started = Date.now();
+    if (C.isContextTool(name)) {
+      try { const res = await this._ctxTool(r, name, args); return { ok: res.ok, content: res.content, ms: Date.now() - started }; }
+      finally { r.ctrl = null; }
+    }
     try {
       let result;
       if (this.builtins[name]) result = await this.builtins[name].run(args, ctx);
@@ -745,7 +928,7 @@ export class RunEngine {
   }
   async _runAgent(r) {
     const o = r.opts;
-    r.history = (o.history || []).map((m) => ({ role: m.role, content: m.content || "", tool_calls: m.tool_calls || null, tool_call_id: m.tool_call_id || null, name: m.name || null, meta: m.meta || null }));
+    r.history = (o.history || []).map((m) => ({ id: m.id || null, created_at: m.created_at || null, role: m.role, content: m.content || "", tool_calls: m.tool_calls || null, tool_call_id: m.tool_call_id || null, name: m.name || null, meta: m.meta || null }));
     const allowed = new Set(Array.isArray(o.allowed) ? o.allowed : (o.tools || []).map((t) => t.function?.name).filter(Boolean));
     const maxSteps = Math.max(1, Math.min(200, Number(o.maxSteps) || 25));
     let step = 0, errored = false;
@@ -758,6 +941,14 @@ export class RunEngine {
       const toolsSoFar = r.history.filter((m) => m.role === "tool").length;
       if (toolsSoFar) this._stage(r, "reviewing", { step, maxSteps, reviewText: `Reviewing results of ${toolsSoFar} tool call${toolsSoFar === 1 ? "" : "s"}…` });
       else this._stage(r, "thinking", { step, maxSteps });
+      if (r.ctx) {
+        const textMode = this._textMode(r);
+        const base = String((textMode && o.protocol !== "xml" && o.systemXml) || o.system || "");
+        const stage = r.stage, extra = { ...(r.stageExtra || {}) };
+        await this._prepareCtx(r, r.history, base, textMode ? 0 : C.est(JSON.stringify(o.tools || [])), true);
+        if (r.stage === "compacting") this._stage(r, stage === "compacting" ? "thinking" : stage, extra);
+        if (r.stopRequested) break;
+      }
       let resp;
       try { resp = await this._callModel(r); }
       catch (e) {

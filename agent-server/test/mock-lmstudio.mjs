@@ -17,7 +17,7 @@ const MODELS = [
 
 export function createMock({ loadDelayMs = 150, dir = "/tmp" } = {}) {
   const loaded = new Map(); // instance id -> config
-  const state = { requests: [], chats: [], loads: [], unloads: [], guardrailsOff: false, peg: { fails: 0, mode: "stream", when: "any" } };
+  const state = { requests: [], chats: [], loads: [], unloads: [], guardrailsOff: false, peg: { fails: 0, mode: "stream", when: "any" }, summaries: [], long: null, failSummary: false };
   const LOAD_KEYS = new Set(["model", "context_length", "eval_batch_size", "flash_attention", "num_experts", "offload_kv_cache_to_gpu", "echo_load_config"]);
   const server = http.createServer((req, res) => {
     res.setHeader("Access-Control-Allow-Origin", "*"); res.setHeader("Access-Control-Allow-Headers", "*");
@@ -78,6 +78,30 @@ export function createMock({ loadDelayMs = 150, dir = "/tmp" } = {}) {
           if (state.peg.mode === "http") return json(500, { error: PEG });
           return send([{ content: "garbled partial " }, { error: PEG }], false);
         }
+        // Long-chat hooks (compaction test): summarizer requests, a long multi-step agent task, and "remember".
+        const sys0 = String(j.messages[0]?.content || "");
+        if (sys0.includes("CONVERSATION SUMMARIZER")) {
+          const u = String(j.messages[1]?.content || "");
+          state.summaries.push(j);
+          const pos = [...u.matchAll(/· message (\d+)\]/g)].map((m) => +m[1]);
+          const text = `## Goals\n- Finish the user's long task\n## Key facts\n- Summary pass ${state.summaries.length}${/PREVIOUS SUMMARY/.test(u) ? " (incremental)" : ""}; covered messages ${Math.min(...pos)}-${Math.max(...pos)}\n- alpha-marker is the codeword\n## Open items\n- keep going\n## Durable facts\n- The user's name is Danny`;
+          if (state.failSummary) return json(500, { error: { message: "summary failed (test)" } });
+          return json(200, { choices: [{ index: 0, message: { role: "assistant", content: text }, finish_reason: "stop" }], usage: { prompt_tokens: 500, completion_tokens: 80, total_tokens: 580 } });
+        }
+        if (state.long && (j.tools || /<tool_call>/.test(sys0))) {
+          const k = ++state.long.calls;
+          const call = (name, args) => send([{ content: `Step ${k}. ` }, { tool_calls: [{ index: 0, id: "lc" + k, type: "function", function: { name, arguments: JSON.stringify(args) } }] }]);
+          if (k <= state.long.steps) return call("run_command", { command: `node -e "console.log('step${k} '+'y'.repeat(3000))"` });
+          if (k === state.long.steps + 1) return call("search_history", { query: "alpha-marker" });
+          if (k === state.long.steps + 2) return call("remember", { fact: "The user likes long tasks" });
+          return send([{ content: "Long task finished." }]);
+        }
+        if (/remember/i.test(String(last)) || /<tool_result name="remember"/.test(String(last))) {
+          const after = j.messages.some((m) => m.role === "tool") || /<tool_result/.test(String(last));
+          if (after) return send([{ content: "Got it, I'll remember that." }]);
+          if (j.tools?.some((t) => t.function?.name === "remember")) return send([{ tool_calls: [{ index: 0, id: "rm1", type: "function", function: { name: "remember", arguments: JSON.stringify({ fact: "The user likes tea" }) } }] }]);
+          if (/<tool_call>/.test(sys0)) return send([{ content: "Saving.\n<tool_call>\n" + JSON.stringify({ name: "remember", arguments: { fact: "The user likes tea" } }) + "\n</tool_call>" }]);
+        }
         // Agent test hook: a message starting with "TOOLRUN" makes the model call run_command once, then finish.
         if (/^TOOLRUN/.test(String(j.messages.find((m) => m.role === "user")?.content || ""))) {
           const sys = String(j.messages[0]?.content || "");
@@ -106,6 +130,8 @@ export function createMock({ loadDelayMs = 150, dir = "/tmp" } = {}) {
         state.peg = { fails: Number(j.fails) || 0, mode: j.mode === "http" ? "http" : "stream", when: j.when === "tools" ? "tools" : "any" };
         return json(200, { ok: true, peg: state.peg });
       }
+      if (req.url === "/__test/long" && req.method === "POST") { state.long = j.steps ? { steps: Number(j.steps), calls: 0 } : null; state.failSummary = !!j.failSummary; return json(200, { ok: true }); }
+      if (req.url === "/__test/stats" && req.method === "GET") return json(200, { chats: state.chats.length, summaries: state.summaries.length, long: state.long, prompts: state.chats.map((c) => ({ chars: JSON.stringify(c.messages).length, tools: !!c.tools, stream: c.stream !== false, sys: String(c.messages[0]?.content || "").slice(0, 4000), n: c.messages.length, first: c.messages[1]?.role })) });
       if (req.url === "/__test/guardrails" && req.method === "POST") {
         state.guardrailsOff = !!j.off;
         return json(200, { ok: true, guardrailsOff: state.guardrailsOff });

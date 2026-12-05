@@ -6,11 +6,11 @@
   <title>LMStudio-Web</title>
   <meta name="theme-color" content="#0f1013" />
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' rx='14' fill='%236d5efc'/><text x='50%25' y='56%25' font-size='30' text-anchor='middle' fill='white' font-family='Arial' font-weight='700' dominant-baseline='middle'>LM</text></svg>" />
-  <link rel="stylesheet" href="styles.css?v=20261205b" />
+  <link rel="stylesheet" href="styles.css?v=20261205d" />
   <script src="vendor/supabase.min.js?v=2.119.2"></script>
   <script src="vendor/marked.umd.min.js?v=18.3.0"></script>
   <script src="vendor/purify.min.js?v=3.5.0"></script>
-  <script src="config.js?v=20261205b"></script>
+  <script src="config.js?v=20261205d"></script>
 </head>
 <body>
   <!-- Loading -->
@@ -129,6 +129,7 @@
           <span id="ctx-text-short" class="ctx-text-short"></span>
           <span id="ctx-text" class="ctx-text-full"></span>
         </div>
+        <button id="ctx-compact" class="ctx-compact hidden" type="button" title="Compact now: summarize older messages to free up context" aria-label="Compact now"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 14h6v6"/><path d="M20 10h-6V4"/><path d="m14 10 7-7"/><path d="m3 21 7-7"/></svg><span class="cc-label">Compact</span></button>
         <div id="agent-status" class="agent-status agent-only">
           <button id="helper-status" class="helper-status" type="button" title="Agent settings"><span class="dot"></span><span class="label">Helper</span></button>
         </div>
@@ -179,6 +180,25 @@
       <label>Temperature <span id="temp-val" class="muted"></span>
         <input id="set-temp" type="range" min="0" max="2" step="0.05" />
       </label>
+      <details class="set-advanced set-long" id="set-long">
+        <summary>Long chats &amp; memory</summary>
+        <p class="muted small">Saved as soon as you change them. Both apply in chat and agent mode, on the rig and in this tab.</p>
+        <label class="row-check"><input id="lc-auto" type="checkbox" /> Summarize older messages automatically when a chat gets long</label>
+        <div class="lc-grid">
+          <label>Compact at <span class="muted">(% of context)</span><input id="lc-threshold" type="number" min="40" max="95" step="5" /></label>
+          <label>Keep recent messages<input id="lc-keep" type="number" min="1" max="60" /></label>
+          <label>…up to <span class="muted">(% of context)</span><input id="lc-keeppct" type="number" min="5" max="60" step="5" /></label>
+        </div>
+        <label class="row-check"><input id="lc-memory" type="checkbox" /> Use Memory (facts that carry across chats)</label>
+        <div class="lc-grid">
+          <label>Memory budget <span class="muted">(tokens)</span><input id="lc-memcap" type="number" min="100" max="4000" step="50" /></label>
+          <label>History &amp; memory tools in chat
+            <select id="lc-chattools"><option value="auto">Auto</option><option value="native">Native tool calls</option><option value="text">Text tags</option><option value="off">Off</option></select>
+          </label>
+        </div>
+        <label class="row-check"><input id="lc-suggest" type="checkbox" /> Suggest memories when a chat is summarized (you approve them)</label>
+        <div class="row-btns"><button id="open-memory" class="btn" type="button">🧠 Manage memory…</button><span id="lc-saved" class="muted small"></span></div>
+      </details>
       <details class="set-advanced" id="set-advanced">
         <summary>Advanced</summary>
         <label>LM Studio URL override <span class="muted">(optional)</span>
@@ -194,6 +214,30 @@
         <button class="btn primary" type="submit">Save</button>
       </div>
     </form>
+  </div>
+
+  <!-- Memory -->
+  <div id="memory-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="mem-title">
+    <div class="modal-card wide">
+      <div class="modal-head"><h2 id="mem-title">Memory</h2><button id="mem-close" class="icon-btn" type="button" title="Close">✕</button></div>
+      <p class="muted small">Short facts about you that every chat and agent task can use. The model can add them with <code>remember</code> and remove them with <code>forget</code>; you can edit everything here.</p>
+      <div class="mem-top">
+        <label class="row-check"><input id="mem-on" type="checkbox" /> Use memory</label>
+        <span id="mem-cost" class="muted small"></span>
+      </div>
+      <form id="mem-add" class="mem-add"><input id="mem-new" type="text" maxlength="300" placeholder="Add a fact, e.g. “I use Windows and Node 26”" /><button class="btn primary" type="submit">Add</button></form>
+      <div id="mem-list" class="mem-list"></div>
+    </div>
+  </div>
+
+  <!-- Conversation summary -->
+  <div id="summary-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="sum-title">
+    <div class="modal-card wide">
+      <div class="modal-head"><h2 id="sum-title">Summary of earlier messages</h2><button id="sum-close" class="icon-btn" type="button" title="Close">✕</button></div>
+      <p id="sum-meta" class="muted small"></p>
+      <div id="sum-body" class="md sum-body"></div>
+      <div class="modal-actions"><button id="sum-discard" class="btn" type="button" title="Forget this summary; older messages are summarized again next time">Discard summary</button><span class="spacer"></span><button id="sum-copy" class="btn" type="button">Copy</button><button id="sum-ok" class="btn primary" type="button">Close</button></div>
+    </div>
   </div>
 
   <!-- New password (recovery) modal -->
@@ -357,12 +401,14 @@
     <button type="button" class="icon-btn" aria-label="Dismiss" onclick="this.parentNode.classList.add('hidden')">✕</button>
   </div>
   <div id="toast" class="toast hidden"></div>
-  <script src="recover.js?v=20261205b"></script>
-  <script src="app.js?v=20261205b"></script>
-  <script src="mcp-catalog.js?v=20261205b"></script>
-  <script src="skills-catalog.js?v=20261205b"></script>
-  <script src="models.js?v=20261205b"></script>
-  <script src="actions.js?v=20261205b"></script>
-  <script src="agent.js?v=20261205b"></script>
+  <script type="module">import * as C from "./agent-server/context-core.js?v=20261205d"; window.LMWContext = C;</script>
+  <script src="recover.js?v=20261205d"></script>
+  <script src="app.js?v=20261205d"></script>
+  <script src="mcp-catalog.js?v=20261205d"></script>
+  <script src="skills-catalog.js?v=20261205d"></script>
+  <script src="models.js?v=20261205d"></script>
+  <script src="actions.js?v=20261205d"></script>
+  <script src="longchat.js?v=20261205d"></script>
+  <script src="agent.js?v=20261205d"></script>
 </body>
 </html>

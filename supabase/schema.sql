@@ -155,3 +155,57 @@ alter table public.messages add column if not exists branch_id uuid;
 alter table public.messages add column if not exists fork_after uuid;
 create index if not exists messages_conv_archived_idx on public.messages (conversation_id, archived, created_at);
 notify pgrst, 'reload schema';
+-- Long chats + memory (site 20261205c / helper 1.2.4): summary checkpoints and cross-chat memory.
+-- A summary checkpoint covers the visible thread up to and including upto_message_id. It is only used while that
+-- message is still in the visible thread and `covered` still equals its position, so edits, retries and deletes
+-- before it invalidate it automatically (the full history is never changed by compaction).
+create table if not exists public.context_summaries (
+  id               uuid primary key default gen_random_uuid(),
+  user_id          uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  conversation_id  uuid not null references public.conversations(id) on delete cascade,
+  upto_message_id  uuid not null,
+  upto_created_at  timestamptz,
+  covered          integer not null default 0,
+  summary          text not null,
+  tokens           integer,
+  model            text,
+  prev_id          uuid,
+  created_at       timestamptz not null default now()
+);
+create index if not exists context_summaries_conv_idx on public.context_summaries (conversation_id, created_at desc);
+
+-- Per-user memory: short durable facts injected into chats and tasks (Settings → Memory).
+create table if not exists public.memories (
+  id               uuid primary key default gen_random_uuid(),
+  user_id          uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  content          text not null check (char_length(content) between 1 and 500),
+  enabled          boolean not null default true,
+  source           text not null default 'user' check (source in ('user','model','suggested')),
+  conversation_id  uuid references public.conversations(id) on delete set null,
+  created_at       timestamptz not null default now(),
+  updated_at       timestamptz not null default now()
+);
+create index if not exists memories_user_idx on public.memories (user_id, created_at desc);
+drop trigger if exists memories_touch on public.memories;
+create trigger memories_touch before update on public.memories for each row execute function public.touch_updated_at();
+
+alter table public.user_settings add column if not exists context_prefs jsonb not null default '{}'::jsonb;
+
+alter table public.context_summaries enable row level security;
+alter table public.memories enable row level security;
+drop policy if exists "own summaries" on public.context_summaries;
+create policy "own summaries" on public.context_summaries
+  for all to authenticated
+  using (user_id = (select auth.uid()))
+  with check (
+    user_id = (select auth.uid())
+    and exists (select 1 from public.conversations c where c.id = conversation_id and c.user_id = (select auth.uid()))
+  );
+drop policy if exists "own memories" on public.memories;
+create policy "own memories" on public.memories
+  for all to authenticated
+  using (user_id = (select auth.uid()))
+  with check (user_id = (select auth.uid()));
+revoke all on public.context_summaries, public.memories from anon;
+grant select, insert, update, delete on public.context_summaries, public.memories to authenticated;
+notify pgrst, 'reload schema';

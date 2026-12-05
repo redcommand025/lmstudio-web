@@ -1,6 +1,6 @@
 {
   "name": "lmstudio-web",
-  "version": "1.2.3",
+  "version": "1.2.4",
   "private": true,
   "description": "LM Studio Web: static chat/agent site + rig helper. `npx github:redcommand025/lmstudio-web` runs the rig helper.",
   "type": "module",

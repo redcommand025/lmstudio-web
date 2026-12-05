@@ -18,7 +18,7 @@ import { maskServers, unmaskServer, unmaskServers, stillMasked, validateAndSanit
 import fs from "node:fs";
 import path from "node:path";
 
-const VERSION = "1.2.3";
+const VERSION = "1.2.4";
 const args = parseArgs(process.argv.slice(2));
 
 if (args.help) {
@@ -259,7 +259,7 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://x");
   const p = url.pathname.replace(/\/+$/, "") || "/";
   try {
-    if (p === "/health" || p === "/") return send(res, 200, { ok: true, name: "lmstudio-web-agent", version: VERSION, runs: true, stages: true, modelJobs: true, effort: true, recover: true }, cors);
+    if (p === "/health" || p === "/") return send(res, 200, { ok: true, name: "lmstudio-web-agent", version: VERSION, runs: true, stages: true, modelJobs: true, effort: true, recover: true, longchat: true }, cors);
     if (p === "/oauth/callback" && req.method === "GET") {
       // Browser redirect from an OAuth provider. Validated by the one-time "state" value, not the helper token.
       const code = url.searchParams.get("code"), state = url.searchParams.get("state"), err = url.searchParams.get("error");
@@ -291,7 +291,7 @@ const server = http.createServer(async (req, res) => {
         mcp: mcp.status().map((s) => ({ name: s.name, status: s.status, error: s.error, toolCount: s.tools.length })),
         configFile: CONFIG_FILE,
         prereqs: { node: process.version, npx: hasExe("npx"), uvx: hasExe("uvx"), docker: hasExe("docker") },
-        features: ["mcp-test", "mcp-oauth", "mcp-mask", "mcp-patch", "workspace-scan", "runs", "stages", "model-load", "effort"],
+        features: ["mcp-test", "mcp-oauth", "mcp-mask", "mcp-patch", "workspace-scan", "runs", "stages", "model-load", "effort", "longchat"],
       }, cors);
     }
     if (p === "/api/session" && req.method === "POST") {

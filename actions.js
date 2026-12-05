@@ -48,7 +48,7 @@ window.__startActions = () => {
   const when = (r) => (r && r.created_at ? Date.parse(r.created_at) || 0 : 0);
   const rerender = (th) => {
     if (th.kind === "agent") window.Agent.rerender(th.ctx);
-    else { L.renderMessages(); L.setUsage(L.estimateTokens(th.arr, state.settings.system_prompt), true); }
+    else { L.renderMessages(); L.setUsage(L.estimateTokens(th.arr, state.settings.system_prompt), true); window.LMWLong?.estimateChat(th.id, th.arr); }
     L.updateSend();
   };
   const chunks = (a, n = 60) => { const o = []; for (let i = 0; i < a.length; i += n) o.push(a.slice(i, i + n)); return o; };
@@ -271,6 +271,7 @@ window.__startActions = () => {
     rows.forEach(decorate);
     const last = [...rows].reverse().find((r) => r.classList.contains("assistant") && r.querySelector(".msg-actions"));
     last?.classList.add("latest");
+    window.LMWLong?.decorate(pane);
   }
 
   // ---------- Actions ----------
@@ -522,6 +523,8 @@ window.__startActions = () => {
       created_at: new Date(base + k).toISOString(),
     }));
     for (const part of chunks(payload, 40)) { const { error } = await sb.from("messages").insert(part); dbFail(error); }
+    // Carry the summary over when the branch point is past it, so the new chat doesn't need to re-summarize.
+    await window.LMWLong?.copyCheckpoint(th.id, rows, payload, c.id).catch(() => {});
     L.renderSidebar();
     await L.openConversation(c.id);
     toast("Branched into a new " + (c.mode === "agent" ? "task" : "chat"));

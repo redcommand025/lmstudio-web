@@ -123,8 +123,15 @@ window.__startAgent = () => {
     const off = new Set(prefs().disabledTools);
     return A.tools.filter((t) => !off.has(t.name));
   }
-  function toolsForMode() {
-    const t = activeTools();
+  // Long chats: search_history / read_history (always) and remember / forget (when memory is on for this task) run
+  // wherever the loop runs (the rig, or this tab), not through the helper's tool API.
+  function contextTools(ctx = A.cur) {
+    const LC = window.LMWLong, C = window.LMWContext;
+    if (!LC || !C || ctx?._noCtxTools) return [];
+    return C.helperStyleDefs(LC.agentToolNames(ctx));
+  }
+  function toolsForMode(ctx = A.cur) {
+    const t = [...activeTools(), ...contextTools(ctx)];
     return A.planAct === "plan" ? t.filter((x) => x.readOnly) : t;
   }
   function cleanSchema(schema) {
@@ -134,10 +141,10 @@ window.__startAgent = () => {
     if (s.type === "object" && !s.properties) s.properties = {};
     return s;
   }
-  function openAiTools() {
-    return toolsForMode().map((t) => ({ type: "function", function: { name: t.name, description: t.description, parameters: cleanSchema(t.parameters) } }));
+  function openAiTools(ctx = A.cur) {
+    return toolsForMode(ctx).map((t) => ({ type: "function", function: { name: t.name, description: t.description, parameters: cleanSchema(t.parameters) } }));
   }
-  const toolDef = (name) => A.tools.find((t) => t.name === name);
+  const toolDef = (name) => (window.LMWContext?.isContextTool(name) ? window.LMWContext.helperStyleDefs([name])[0] : A.tools.find((t) => t.name === name));
   function category(t) {
     if (!t) return "unknown";
     if (t.source === "mcp") return "mcp";
@@ -322,19 +329,20 @@ window.__startAgent = () => {
         "",
         "Available tools:"
       );
-      for (const t of toolsForMode()) lines.push(`## ${t.name}\n${t.description}\nParameters (JSON Schema): ${JSON.stringify(cleanSchema(t.parameters))}`);
+      for (const t of toolsForMode(ctx)) lines.push(`## ${t.name}\n${t.description}\nParameters (JSON Schema): ${JSON.stringify(cleanSchema(t.parameters))}`);
     }
     return lines.join("\n");
   }
 
   // Build the OpenAI messages array from stored history.
   function buildMessages(ctx, protocol) {
-    const out = [{ role: "system", content: systemPrompt(protocol, ctx) }];
+    const b = ctx.ctxBuild, C = window.LMWContext;
+    const out = [{ role: "system", content: b && C ? C.composeSystem(systemPrompt(protocol, ctx), b.memText, C.summaryBlock(b.cpInfo)) : systemPrompt(protocol, ctx) }];
     const R = window.LMWRecover;
     const replay = !!R && protocol === "native" && prefs().protocol === "auto" && R.isGptOss(ctx.model);
     const limit = prefs().toolOutputLimit || 12000;
     const clip = (s) => (s && s.length > limit ? s.slice(0, limit / 2) + `\n…[${s.length - limit} chars truncated]…\n` + s.slice(-limit / 2) : s || "");
-    const h = ctx.history;
+    const h = b && C ? C.withLeadingUser(b.list) : ctx.history;
     for (let i = 0; i < h.length; i++) {
       const m = h[i];
       if (m.role === "user") out.push({ role: "user", content: m.content });
@@ -386,7 +394,7 @@ window.__startAgent = () => {
   // switch this run to text-tag tools and remember that for the model. `onReset` clears what the failed try had shown.
   async function callModel(ctx, onUpdate, onReset = () => {}) {
     const R = window.LMWRecover, p = prefs(), t0 = Number(state.settings.temperature ?? 0.7);
-    const canText = p.protocol === "auto" && !textModeFor(ctx) && openAiTools().length > 0;
+    const canText = p.protocol === "auto" && !textModeFor(ctx) && openAiTools(ctx).length > 0;
     const plan = [{ temp: t0 }, { temp: R.retryTemp(t0, 1) }, canText ? { temp: R.retryTemp(t0, 2), text: true } : { temp: R.retryTemp(t0, 2), dropEffort: true }];
     for (let i = 0; i < plan.length; i++) {
       const a = plan[i];
@@ -412,7 +420,7 @@ window.__startAgent = () => {
       stream_options: { include_usage: true },
       temperature: att.temp ?? Number(state.settings.temperature ?? 0.7),
     };
-    const tools = openAiTools();
+    const tools = openAiTools(ctx);
     if (protocol === "native" && tools.length) { body.tools = tools; body.tool_choice = "auto"; }
     const ctrl = new AbortController();
     ctx.abort = ctrl;
@@ -473,7 +481,10 @@ window.__startAgent = () => {
   function renderUsage(ctx = A.cur) {
     if (state.mode !== "agent" || ctx !== A.cur) return;
     const u = ctx.lastUsage;
-    if (!u) return L.setUsage(ctx.history.length ? L.estimateTokens(ctx.history, systemPrompt(prefs().protocol, ctx)) : 0, ctx.history.length > 0);
+    if (!u) {
+      if (window.LMWLong && ctx.history.length) return window.LMWLong.estimateAgent(ctx, systemPrompt(prefs().protocol === "xml" ? "xml" : "native", ctx));
+      return L.setUsage(ctx.history.length ? L.estimateTokens(ctx.history, systemPrompt(prefs().protocol, ctx)) : 0, ctx.history.length > 0);
+    }
     L.setUsage((u.prompt_tokens || 0) + (u.completion_tokens || 0), !!u.estimated);
   }
 
@@ -485,6 +496,11 @@ window.__startAgent = () => {
     catch (e) { return { ok: false, error: e.message, danger: [] }; }
   }
   async function executeTool(ctx, name, args, onOutput) {
+    if (window.LMWContext?.isContextTool(name) && window.LMWLong) {
+      const t0 = Date.now();
+      const r = await window.LMWLong.execTool(ctx.id, ctx.history, name, args);
+      return { ok: r.ok, content: r.content, ms: Date.now() - t0 };
+    }
     const id = crypto.randomUUID();
     const ctrl = new AbortController();
     ctx.abort = ctrl;
@@ -808,6 +824,7 @@ window.__startAgent = () => {
       setBusy(ctx, false);
     }
     ctx.remote = false;
+    ctx._noCtxTools = false;
     setBusy(ctx, true);
     ctx.stopRequested = false;
     ctx.model = ctx.model || state.model;
@@ -834,6 +851,12 @@ window.__startAgent = () => {
         scrollDown(ctx, true);
         let timer = 0, latest = null, tFirst = 0;
         let resp;
+        if (window.LMWLong) {
+          const proto = textModeFor(ctx) ? "xml" : "native";
+          await window.LMWLong.agentPrepare(ctx, systemPrompt(proto, ctx), proto === "native" ? Math.ceil(JSON.stringify(openAiTools(ctx)).length / 4) : 0);
+          if (ctx.prog?.stage === "compacting") L.setProgress(ctx, ctx.history.some((m) => m.role === "tool") ? "reviewing" : "thinking");
+          if (ctx.stopRequested) { row.remove(); break; }
+        }
         try {
           resp = await callModel(ctx, (u) => {
             latest = u;
@@ -908,7 +931,7 @@ window.__startAgent = () => {
           if (halt || ctx.stopRequested) { await finish("skipped", "Skipped: an earlier action was rejected or the run was stopped."); continue; }
           const t = toolDef(name);
           if (name === "__invalid__" || args === undefined) { await finish("error", `Error: the tool call could not be parsed as JSON. Send arguments as a valid JSON object.\nReceived: ${call.function.arguments}`); continue; }
-          if (!t) { await finish("error", `Error: unknown tool "${name}". Available tools: ${toolsForMode().map((x) => x.name).join(", ")}`); continue; }
+          if (!t) { await finish("error", `Error: unknown tool "${name}". Available tools: ${toolsForMode(ctx).map((x) => x.name).join(", ")}`); continue; }
           if (prefs().disabledTools.includes(name)) { await finish("error", `Error: the user disabled the tool "${name}".`); continue; }
           if (A.planAct === "plan" && !t.readOnly) { await finish("error", `Error: "${name}" can change things and is not available in PLAN mode. Present your plan and ask the user to switch to Act mode.`); continue; }
 
@@ -975,20 +998,41 @@ window.__startAgent = () => {
   async function runRemote(ctx) {
     const p = prefs();
     const session = await L.sessionPayload().catch(() => null);
+    const LC = window.LMWLong, longRig = !!(LC && L.rigLongchat);
+    ctx._noCtxTools = !longRig;
+    ctx.ctxBuild = null;
     const body = {
       kind: "agent", convId: ctx.id, model: ctx.model, temperature: Number(state.settings.temperature ?? 0.7), effort: ctx.effortReq || undefined,
-      history: ctx.history.map((m) => ({ role: m.role, content: m.content || "", tool_calls: m.tool_calls || null, tool_call_id: m.tool_call_id || null, name: m.name || null, meta: m.meta || null })),
+      history: ctx.history.map((m) => ({ id: m.id || null, created_at: m.created_at || null, role: m.role, content: m.content || "", tool_calls: m.tool_calls || null, tool_call_id: m.tool_call_id || null, name: m.name || null, meta: m.meta || null })),
+      // Helper 1.2.4+ compacts, shrinks tool output, serves history lookback and reads/writes memory itself, mid-run,
+      // with no tab open. It re-reads memory and summary checkpoints from Supabase; these are just a fallback.
+      ...(longRig ? { ctx: LC.ctxPayload(ctx.id, ctx.model, "agent") } : {}),
       system: systemPrompt(p.protocol === "xml" ? "xml" : "native", ctx), protocol: p.protocol,
       // Auto mode: the helper can switch this run to text tags if LM Studio can't parse native tool calls (and starts there
       // when this model is already remembered as needing it).
       systemXml: p.protocol === "auto" ? systemPrompt("xml", ctx) : undefined,
       textTools: p.protocol === "auto" && !!ctx.textMode || (p.protocol === "auto" && !!textToolModels()[ctx.model]),
-      tools: p.protocol === "xml" ? [] : openAiTools(),
-      allowed: toolsForMode().map((t) => t.name),
+      tools: p.protocol === "xml" ? [] : openAiTools(ctx),
+      allowed: toolsForMode(ctx).map((t) => t.name),
       maxSteps: Math.max(1, Number(p.maxSteps) || 25), toolOutputLimit: p.toolOutputLimit,
       autoApprove: p.autoApprove, disabledTools: p.disabledTools, planAct: A.planAct,
       afterTs: ctx.lastTs || null, session,
     };
+    if (!longRig && LC) {
+      // Older helper: compact here once before starting, so at least the start of the run fits.
+      try {
+        const sx = systemPrompt(p.protocol === "xml" ? "xml" : "native", ctx);
+        const b = await LC.agentPrepare(ctx, sx, Math.ceil(JSON.stringify(body.tools).length / 4));
+        if (b) {
+          const C = window.LMWContext;
+          body.history = C.withLeadingUser(b.list).map((m) => ({ role: m.role, content: m.content || "", tool_calls: m.tool_calls || null, tool_call_id: m.tool_call_id || null, name: m.name || null, meta: m.meta || null }));
+          body.system = C.composeSystem(body.system, b.memText, C.summaryBlock(b.cpInfo));
+          if (body.systemXml) body.systemXml = C.composeSystem(body.systemXml, b.memText, C.summaryBlock(b.cpInfo));
+        }
+      } catch (e) { console.warn("Long-chat prep failed:", e); }
+      ctx.ctxBuild = null;
+      L.setProgress(ctx, "thinking");
+    }
     let started;
     try { started = (await L.rigApi("/api/runs", { method: "POST", timeout: 20000, body: JSON.stringify(body) })).run; }
     catch (e) {
@@ -1054,6 +1098,7 @@ window.__startAgent = () => {
     ctx.sub = L.attachRunStream(runId, 0, (ev) => {
       const d = ev.data || {};
       L.noteRunEvent(ctx, ev);
+      window.LMWLong?.onRunEvent(ctx, ev, ctx.history);
       const card = (id) => rs.cards[id];
       switch (ev.type) {
         case "init":
@@ -1773,7 +1818,7 @@ window.__startAgent = () => {
     // Show a fresh, empty task in the given pane (a running task elsewhere is left alone).
     reset(pane) { A.cur = newCtx(null, [], pane || L.mountPane(L.newPane())); renderUsage(); setEmpty(); },
     // Show a saved task that isn't running.
-    open(conv, messages, pane) { A.cur = newCtx(conv.id, messages.map((m) => ({ ...m })), pane || L.mountPane(L.newPane())); A.cur.skillOverrides = { ...(conv.agent_settings?.skills || {}) }; renderUsage(); renderHistory(A.cur); },
+    open(conv, messages, pane) { A.cur = newCtx(conv.id, messages.map((m) => ({ ...m })), pane || L.mountPane(L.newPane())); A.cur.skillOverrides = { ...(conv.agent_settings?.skills || {}) }; renderUsage(); renderHistory(A.cur); window.LMWLong?.onOpen(conv.id, null, A.cur); },
     // Show a task that is running (or finished in the background); its pane is already mounted.
     attach(ctx) { A.cur = ctx; renderUsage(); setEmpty(); L.updateSend(); },
     // Re-attach to a task still running on the rig (after a reload, or started on another device).
@@ -1813,6 +1858,7 @@ window.__startAgent = () => {
     },
     stop: () => stop(A.cur),
     openSettings: openAgentSettings,
+    openAiTools, textModeFor: (ctx) => textModeFor(ctx), renderUsage: (ctx) => renderUsage(ctx),
     allSkills, activeSkills, skillMode, skillMatchReason, systemPrompt, ensureSkillBodies,
     get workspaceHints() { return A.workspaceHints; },
     _state: A,

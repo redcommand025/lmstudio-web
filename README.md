@@ -351,3 +351,27 @@ That is LM Studio's own output parser failing (HTTP 500 or an error inside the s
 - If every try fails you get a short plain message with a **Retry** button (chat and agent). The raw error goes to the browser console and the helper log only.
 
 Needs helper **1.2.3** (restart it) for rig-side runs; in-tab runs need only the site. Test: `node agent-server/test/recover.mjs`.
+
+## Long chats & memory
+
+Long conversations no longer grow every request until they overflow the model's context.
+
+- **Auto-compaction** (chat + agent): when what would be sent reaches **75%** of the loaded context, older messages are
+  summarized by the same model into a structured recap (goals, decisions, key facts, files & commands, open items,
+  user preferences). Later requests send *system prompt + memory + latest summary + the messages after it*. The last
+  **6 messages** (up to **25%** of the context) are always kept word for word; summaries are updated incrementally.
+  In agent tasks old tool output is shrunk first (head + tail) and a tool call is never split from its result.
+  Summaries are saved in Supabase (`context_summaries`, RLS) and pinned to the last message they cover, so edits,
+  retries and deleted messages invalidate them automatically; branching copies the summary.
+- **Full history stays visible**: a slim divider *“Earlier messages summarized · View summary”* marks the point;
+  *Compact now* sits next to the token meter, and tapping the meter shows what the next request sends.
+- **Lookback**: the model can call `search_history` / `read_history` to get exact text back from summarized messages.
+- **Memory**: facts that carry across chats (`memories`, RLS). The model can `remember` / `forget`; after a
+  compaction it can suggest facts that you approve. Settings → *Long chats & memory* → *Manage memory* to view, add,
+  edit, turn off or delete them. Memory is capped (600 tokens by default) and can be turned off per chat from the meter.
+- **Works with the tab closed**: with helper **1.2.4** the rig does all of it on its own — deciding when to compact,
+  summarizing, saving checkpoints and memory to Supabase with your session, shrinking tool output, and answering the
+  history/memory tools — so a long agent task keeps compacting while no browser is connected. Without the helper,
+  the same logic (shared `agent-server/context-core.js`) runs in the tab.
+
+Needs helper **1.2.4** (restart it). Tests: `node agent-server/test/compaction.mjs`.

@@ -416,6 +416,8 @@ function startApp() {
 
   async function streamChat(messages, model, signal, onDelta, effort = null, opts = {}) {
     const body = { model, messages, stream: true, stream_options: { include_usage: true }, temperature: opts.temperature ?? Number(state.settings.temperature ?? 0.7) };
+    if (opts.tools?.length) { body.tools = opts.tools; body.tool_choice = "auto"; }
+    const calls = opts.calls || [];
     const res = window.LMWModels ? await window.LMWModels.chatFetch(body, signal, effort) : await rigFetch("/v1/chat/completions", { method: "POST", body: JSON.stringify(body), signal });
     if (!res.ok) {
       const em = await readError(res);
@@ -449,6 +451,13 @@ function startApp() {
           if (j.usage) usage = j.usage;
           if (j.choices?.[0]?.finish_reason) finish = j.choices[0].finish_reason;
           const d = j.choices?.[0]?.delta || {};
+          for (const tc of d.tool_calls || []) {
+            const k = tc.index ?? calls.length;
+            calls[k] ||= { id: tc.id || "call_" + Math.random().toString(36).slice(2, 10), type: "function", function: { name: "", arguments: "" } };
+            if (tc.id) calls[k].id = tc.id;
+            if (tc.function?.name) calls[k].function.name += tc.function.name;
+            if (tc.function?.arguments) calls[k].function.arguments += tc.function.arguments;
+          }
           onDelta({ content: d.content || "", reasoning: d.reasoning_content || d.reasoning || "" });
         } catch (e) { if (e instanceof RigError || e.peg) throw e; }
       }
@@ -494,6 +503,7 @@ function startApp() {
     dbErr(error);
     state.conversations.unshift(data);
     window.LMWModels?.adoptPending(data);
+    window.LMWLong?.adoptPending(data);
     return data;
   }
   async function insertMessage(conversation_id, role, content, model, extra = {}) {
@@ -760,6 +770,7 @@ function startApp() {
       return p.reasoningTokens ? `Thinking${eff}… ${elapsed} · ${p.reasoningTokens} reasoning token${p.reasoningTokens === 1 ? "" : "s"}` : `Thinking${eff}… ${elapsed}`;
     }
     if (p.stage === "reviewing") return p.reviewText || "Reviewing…";
+    if (p.stage === "compacting") return p.reviewText || "Compacting earlier messages…";
     const step = run.kind === "agent" && p.step ? `Step ${p.step}/${p.maxSteps || "?"} · ` : "";
     if (p.toolLabel) return step + p.toolLabel;
     const tok = p.tokens || 0;
@@ -779,6 +790,8 @@ function startApp() {
     el.setAttribute("role", "status");
     el.setAttribute("aria-live", "polite");
     el.innerHTML = `<ol class="rs-steps">
+      <li class="rs-step rs-compact" data-st="compacting"><span class="rs-pip"></span>Compacting</li>
+      <li class="rs-arrow rs-compact" aria-hidden="true">→</li>
       <li class="rs-step" data-st="thinking"><span class="rs-pip"></span>Thinking</li>
       <li class="rs-arrow" aria-hidden="true">→</li>
       <li class="rs-step" data-st="working"><span class="rs-pip"></span>Working</li>
@@ -801,7 +814,7 @@ function startApp() {
     const st = p.stage === "waiting" || p.stage === "error" ? p.stage : (p.stage || "thinking");
     el.className = "run-stage" + (st === "waiting" ? " waiting" : st === "error" ? " error" : "");
     el.dataset.stage = st;
-    const order = ["thinking", "working", "reviewing"];
+    const order = ["compacting", "thinking", "working", "reviewing"];
     const cur = order.indexOf(order.includes(st) ? st : "");
     el.querySelectorAll(".rs-step").forEach((s) => {
       const i = order.indexOf(s.dataset.st);
@@ -975,7 +988,7 @@ function startApp() {
     const base = helperBase();
     if (!base || !isHelperPassthrough()) { rig.ok = false; rig.base = base; return false; }
     if (!force && rig.base === base && Date.now() - rig.checkedAt < 60000) return rig.ok;
-    try { const { json } = await probeJson(base + "/health", "", 6000); rig.ok = !!(json && json.runs); }
+    try { const { json } = await probeJson(base + "/health", "", 6000); rig.ok = !!(json && json.runs); rig.longchat = !!(json && json.longchat); }
     catch { if (rig.base !== base) rig.ok = false; } // keep the last answer through a network blip
     rig.base = base; rig.checkedAt = Date.now();
     return rig.ok;
@@ -1098,6 +1111,7 @@ function startApp() {
       started = (await rigApi("/api/runs", { method: "POST", timeout: 20000, body: JSON.stringify({
         kind: "chat", convId: h.convId, model: h.model, temperature: Number(state.settings.temperature ?? 0.7), effort: run.effortReq || undefined,
         messages: h.history, display, afterTs: h.afterTs || null, session,
+        ...(h.rigBuilds ? window.LMWLong.rigChatPayload(h.convId, run.messages.filter((m) => m !== h.asst), h.model) : {}),
       }) })).run;
     } catch (e) {
       if (e.status === 409 || e.status === 429) {
@@ -1158,7 +1172,15 @@ function startApp() {
     run.sub = attachRunStream(runId, 0, (ev) => {
       const d = ev.data || {};
       noteRunEvent(run, ev);
+      window.LMWLong?.onRunEvent(run, ev, run.messages);
       switch (ev.type) {
+        case "cround":
+          ensureRow(); clearTimeout(timer); timer = 0;
+          content = ""; reasoning = ""; thinkOpen = false; asst.content = ""; mdEl.innerHTML = "";
+          break;
+        case "ctool":
+          ensureRow(); window.LMWLong?.addChip(row, d.label);
+          break;
         case "init":
           if (ui.replay) {
             run.messages.length = 0;
@@ -1180,6 +1202,7 @@ function startApp() {
           ensureRow();
           content = ""; reasoning = ""; thinkOpen = false;
           asst.content = d.msg?.content || "";
+          if (d.msg?.meta?.tools) asst.meta = { ...(asst.meta || {}), tools: d.msg.meta.tools };
           if (d.id) { asst.id = d.id; savedId = d.id; }
           finishRow();
           bumpConversation(run.id);
@@ -1222,7 +1245,7 @@ function startApp() {
           const st = ev.type === "gone" ? "error" : d.status === "done" ? (failed ? "error" : "done") : d.status === "stopped" ? "stopped" : "error";
           if (ev.type === "gone" && row && !asst?.content) { mdEl.innerHTML = `<div class="err-text">The rig no longer has this run (the helper was reinstalled or it expired).</div>`; }
           if (asst?.content?.trim() && !ui.replay) {
-            asst.meta = replyMeta(run, asst.content.replace(/<think>[\s\S]*?<\/think>/g, "") || asst.content, usage, tFirst, Date.now(), failed || st === "stopped");
+            asst.meta = { ...replyMeta(run, asst.content.replace(/<think>[\s\S]*?<\/think>/g, "") || asst.content, usage, tFirst, Date.now(), failed || st === "stopped"), ...(asst.meta?.tools ? { tools: asst.meta.tools } : {}) };
             if (!tFirst) delete asst.meta.tps;
           } else if (asst?.content?.trim() && (failed || st === "stopped")) asst.meta = { ...(asst.meta || {}), partial: true };
           if (asst?.meta) asst._dirtyMeta = true;
@@ -1458,6 +1481,7 @@ function startApp() {
       if (c?.model && state.models.some((m) => m.key === c.model)) setModel(c.model, false);
       if ((c?.mode || "chat") === "agent") window.Agent.open(c, state.messages, pane);
       else { renderMessages(); setUsage(estimateTokens(state.messages, state.settings.system_prompt), true); }
+      window.LMWLong?.onOpen(id, (c?.mode || "chat") === "agent" ? null : state.messages);
     } catch (err) { toast(err.message, true); }
     updateSend();
   }
@@ -1471,6 +1495,7 @@ function startApp() {
       row.querySelector(".bubble").textContent = m.content;
     } else {
       row.innerHTML = `<div class="avatar">AI</div><div class="bubble"><div class="md"></div></div>`;
+      for (const t of m.meta?.tools || []) window.LMWLong?.addChip(row, t.label);
       row.querySelector(".md").innerHTML = renderMarkdown(m.content || "");
       decorateCode(row);
     }
@@ -1625,9 +1650,22 @@ function startApp() {
       bumpConversation(convId);
     }
 
-    const history = [];
-    if (state.settings.system_prompt?.trim()) history.push({ role: "system", content: state.settings.system_prompt.trim() });
-    for (const m of messages) history.push({ role: m.role, content: m.role === "assistant" ? stripThink(m.content) : m.content });
+    // Long chats: on a 1.2.4+ helper the rig builds the prompt itself (summary + memory + recent messages, compacting
+    // first if needed), so it works with this tab closed. Otherwise this tab does the same thing with the same code.
+    const LC = window.LMWLong;
+    const rigBuilds = useRig && rig.longchat && !!LC;
+    let prep = null;
+    if (!rigBuilds && LC) {
+      try { prep = await LC.prepareChat({ run, convId, messages: cont ? messages : messages.slice(), model }); }
+      catch (e) { console.warn("Long-chat prep failed; sending the plain history:", e); }
+    }
+    let history = prep?.history || null;
+    if (!history) {
+      history = [];
+      if (state.settings.system_prompt?.trim()) history.push({ role: "system", content: state.settings.system_prompt.trim() });
+      for (const m of messages) history.push({ role: m.role, content: m.role === "assistant" ? stripThink(m.content) : m.content });
+    }
+    if (prep) setProgress(run, "thinking");
     // Continue: the reply so far stays; the model is asked to carry on and its text is appended.
     const base = cont ? String(cont.content || "").replace(/<think>(?![\s\S]*<\/think>)[\s\S]*$/, "").replace(/\s+$/, "") : "";
     if (cont) { history[history.length - 1] = { role: "assistant", content: stripThink(base) }; history.push({ role: "user", content: CONTINUE_PROMPT }); }
@@ -1650,11 +1688,16 @@ function startApp() {
     }
     if (isShown(pane)) box.scrollTop = box.scrollHeight;
 
-    if (useRig && await startChatOnRig(run, { history, asst, row, mdEl, convId, model, afterTs: savedUser?.created_at })) return;
+    if (useRig && await startChatOnRig(run, { history, asst, row, mdEl, convId, model, afterTs: savedUser?.created_at, rigBuilds })) return;
+    if (rigBuilds && !prep && LC) { // the rig refused (older helper): build the long-chat prompt here after all
+      try { prep = await LC.prepareChat({ run, convId, messages: messages.filter((m) => m !== asst), model }); if (prep?.history) history = prep.history; } catch {}
+    }
 
     const ctrl = run.ctrl;
     let reasoning = "", content = "", thinkOpen = false, timer = 0, usage = null, failed = false, tFirst = 0;
-    const compose = () => base + (base ? joinGap(base, reasoning ? "\n" : content) : "") + (reasoning ? `<think>${reasoning}${thinkOpen ? "" : "</think>"}\n\n` : "") + content;
+    const toolLog = [];
+    const shown = () => (window.LMWContext ? window.LMWContext.stripToolCalls(content) : content);
+    const compose = () => base + (base ? joinGap(base, reasoning ? "\n" : shown()) : "") + (reasoning ? `<think>${reasoning}${thinkOpen ? "" : "</think>"}\n\n` : "") + shown();
     const paint = () => {
       timer = 0;
       asst.content = compose();
@@ -1666,25 +1709,42 @@ function startApp() {
       // LM Studio can fail to parse a model's own output ("peg-native format"). Retry the same reply silently at a lower
       // temperature; the last try also drops the reasoning-effort parameters. Nothing from a failed try was saved.
       const R = window.LMWRecover, t0 = Number(state.settings.temperature ?? 0.7);
-      for (let attempt = 0; ; attempt++) {
-        try {
-          usage = await streamChat(history, model, ctrl.signal, ({ content: c, reasoning: r }) => {
-            if ((r || c) && !tFirst) tFirst = Date.now();
-            if (r) { reasoning += r; thinkOpen = true; }
-            if (c) { if (thinkOpen) thinkOpen = false; content += c; }
-            noteRunEvent(run, { type: "delta", data: { content: c, reasoning: r } });
-            // Timer-based throttle keeps painting even when this chat (or the browser tab) is in the background.
-            if (!timer) timer = setTimeout(paint, 50);
-          }, attempt >= 2 ? null : run.effortReq, { temperature: R ? R.retryTemp(t0, attempt) : t0 });
-          break;
-        } catch (e) {
-          if (!e.peg || ctrl.signal.aborted) throw e;
-          if (attempt >= 2) throw Object.assign(new Error(R.CHAT_MSG), { friendly: true });
-          clearTimeout(timer); timer = 0; content = ""; reasoning = ""; thinkOpen = false; tFirst = 0;
-          noteRunEvent(run, { type: "retry", data: { attempt: attempt + 1, text: R.NOTE, reset: true } });
-          mdEl.innerHTML = `<div class="muted small">${esc(R.NOTE)}</div>`;
+      const C = window.LMWContext;
+      const names = prep?.names || [], mode = prep?.mode || "off";
+      // One model call; the same silent peg-native retries as before (the last try drops effort and native tools).
+      const callOnce = async (msgs, { native, round }) => {
+        if (round > 0) { clearTimeout(timer); timer = 0; content = ""; reasoning = ""; thinkOpen = false; mdEl.innerHTML = ""; setProgress(run, "thinking"); }
+        let calls = [];
+        for (let attempt = 0; ; attempt++) {
+          try {
+            calls = [];
+            usage = await streamChat(msgs, model, ctrl.signal, ({ content: c, reasoning: r }) => {
+              if ((r || c) && !tFirst) tFirst = Date.now();
+              if (r) { reasoning += r; thinkOpen = true; }
+              if (c) { if (thinkOpen) thinkOpen = false; content += c; }
+              noteRunEvent(run, { type: "delta", data: { content: c, reasoning: r } });
+              // Timer-based throttle keeps painting even when this chat (or the browser tab) is in the background.
+              if (!timer) timer = setTimeout(paint, 50);
+            }, attempt >= 2 ? null : run.effortReq, { temperature: R ? R.retryTemp(t0, attempt) : t0, tools: native && attempt < 2 && C ? C.openAiDefs(names) : null, calls });
+            break;
+          } catch (e) {
+            if (!e.peg || ctrl.signal.aborted) throw e;
+            if (attempt >= 2) throw Object.assign(new Error(R.CHAT_MSG), { friendly: true });
+            clearTimeout(timer); timer = 0; content = ""; reasoning = ""; thinkOpen = false; tFirst = 0;
+            noteRunEvent(run, { type: "retry", data: { attempt: attempt + 1, text: R.NOTE, reset: true } });
+            mdEl.innerHTML = `<div class="muted small">${esc(R.NOTE)}</div>`;
+          }
         }
-      }
+        return { content, reasoning, toolCalls: calls.filter(Boolean), usage };
+      };
+      if (C && names.length) {
+        const res = await C.chatToolRounds({
+          messages: history, mode, names, callOnce,
+          exec: (n, a) => window.LMWLong.execTool(convId, messages.filter((m) => m !== asst), n, a),
+          onTool: (t) => { toolLog.push({ name: t.name, label: t.label, ok: t.result.ok }); window.LMWLong.addChip(row, t.label); },
+        });
+        content = res.content;
+      } else await callOnce(history, { native: false, round: 0 });
     } catch (err) {
       if (err.name !== "AbortError") {
         thinkOpen = false;
@@ -1725,6 +1785,7 @@ function startApp() {
     if (isShown(pane)) setUsage(run.usage.used, run.usage.estimated);
     if (asst.content.trim()) {
       const meta = replyMeta(run, content || reasoning, usage, tFirst, Date.now(), partial);
+      if (toolLog.length) meta.tools = toolLog;
       if (cont && cont.meta?.tokens && !meta.est) meta.tokens += cont.meta.tokens;
       asst.meta = { ...meta, effort: meta.effort || asst.meta?.effort };
       setProgress(run, "reviewing", { reviewText: "Saving reply…" });
@@ -1979,8 +2040,8 @@ function startApp() {
     if (short) short.textContent = max ? `${tilde}${fmt(used)} / ${fmt(max)} tokens` : `${tilde}${fmt(used)} tokens`;
     meter.title = `${pct.toFixed(1)}% of the ${m.loaded ? "loaded" : "maximum"} context window (${max ? fmt(max) : "unknown"} tokens) is used by this conversation` +
       (state.usage.estimated ? ". Estimated (about 4 characters per token) until the next reply reports exact usage." : ", as reported by LM Studio for the last reply.") +
-      (pct >= 75 ? " Consider starting a new chat or loading the model with a larger context." : "") +
-      " Tap for the full count.";
+      (pct >= 75 ? " Older messages are summarized automatically when needed (Settings → Long chats & memory)." : "") +
+      " Tap for the breakdown and Compact now.";
     meter.classList.toggle("warn", pct >= 75);
     show(meter, true);
   }
@@ -1991,8 +2052,9 @@ function startApp() {
     ctxMeter.dataset.bound = "1";
     const toggle = (e) => {
       if (ctxMeter.classList.contains("hidden")) return;
+      e?.preventDefault?.();
+      if (window.LMWLong) return window.LMWLong.openCtxPop(ctxMeter);
       if (window.matchMedia("(max-width: 820px)").matches) {
-        e?.preventDefault?.();
         const on = ctxMeter.classList.toggle("expanded");
         ctxMeter.setAttribute("aria-expanded", on ? "true" : "false");
       }
@@ -2051,7 +2113,7 @@ function startApp() {
     runs, isActive, setRunStatus, registerRun, updateRunIndicators, mountPane, newPane, isShown,
     noteRunEvent, setProgress, paintStage, hideStage, initProg, toolProgressLabel,
     renderModelList, setModel, loadModelPlain: loadModel, rigRunsUsable, detectRigRuns, rigApi, rigRunSettled, addRetryButton, sessionPayload, attachRunStream, markSeen, pollSoon,
-    send, submitPrompt, renderMessages, openConversation, loadMessages, copyText, downloadText, decorateCode, messageRow, replyMeta, estTok, CONTINUE_PROMPT,
+    send, submitPrompt, renderMessages, get rigLongchat() { return !!rig.longchat; }, get currentRun() { return currentRun(); }, openConversation, loadMessages, copyText, downloadText, decorateCode, messageRow, replyMeta, estTok, CONTINUE_PROMPT,
     get rigBase() { return helperBase(); },
     get currentModel() { return state.models.find((m) => m.key === state.model) || null; },
   };
@@ -2084,6 +2146,7 @@ function startApp() {
   // Model load dialog + effort selector (models.js), then agent mode (agent.js), now that window.LMW exists.
   try { window.__startModels?.(); } catch (e) { console.error("Model tools failed to start:", e); }
   try { window.__startActions?.(); } catch (e) { console.error("Message actions failed to start:", e); }
+  try { window.__startLong?.(); } catch (e) { console.error("Long-chat tools failed to start:", e); }
   try { window.__startAgent?.(); } catch (e) { console.error("Agent mode failed to start:", e); }
 
   let currentUserId = null;
