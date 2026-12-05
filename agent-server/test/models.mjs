@@ -37,7 +37,7 @@ async function job(body) {
 }
 try {
   let h; for (let i = 0; i < 50; i++) { try { h = await (await fetch(`http://127.0.0.1:${port}/health`)).json(); break; } catch { await sleep(100); } }
-  ok(h?.version === "1.2.2" && h.modelJobs === true && h.effort === true, "health reports 1.2.2 with modelJobs + effort");
+  ok(h?.version === "1.2.3" && h.modelJobs === true && h.effort === true, "health reports 1.2.3 with modelJobs + effort");
 
   // unit
   const cl = cleanLoadConfig({ context_length: "16384", flash_attention: true, gpu_layers: 20, rope_freq_base: 1e4, eval_batch_size: -5, num_experts: 8, offload_kv_cache_to_gpu: "yes" });
@@ -108,8 +108,7 @@ try {
   c = await chatWith("test/rejects-effort", { level: "off", label: "Off", reasoning_effort: "off" });
   ok(c.run.status === "done" && mock.state.chats.at(-1) && !("reasoning_effort" in mock.state.chats.at(-1)), "a model that rejects the effort parameter still answers (retried without it): " + c.run.status);
   const st = await api("/api/runs", { method: "POST", body: JSON.stringify({ kind: "chat", convId: uuid(), model: "openai/gpt-oss-20b", effort: { level: "high", label: "High", reasoning_effort: "high" }, messages: [{ role: "user", content: "slow" }], display: [] }) });
-  await sleep(500);
-  const g = await api("/api/runs/" + st.json.run.id);
+  let g; for (let i = 0; i < 30; i++) { await sleep(40); g = await api("/api/runs/" + st.json.run.id); if (/Thinking \(High\)/.test(g.json.run.progress?.text || "")) break; }
   ok(/Thinking \(High\)/.test(g.json.run.progress?.text || ""), "the Thinking stage text shows the effort: " + g.json.run.progress?.text);
 } catch (e) { console.error(e); fails++; }
 finally { helper.kill(); mock.server.close(); console.log(fails ? `\n${fails} FAILED` : "\nALL PASS"); process.exit(fails ? 1 : 0); }

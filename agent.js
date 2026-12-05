@@ -11,6 +11,7 @@ window.__startAgent = () => {
 
   const DEFAULT_PREFS = {
     protocol: "auto",
+    textToolModels: {},  // model key -> true: LM Studio couldn't parse its native tool calls, use text tags
     autoApprove: { readOnly: true, edits: false, commands: false, browser: false, mcp: false, all: false, tools: [] },
     maxSteps: 25,
     instructions: "",
@@ -49,6 +50,19 @@ window.__startAgent = () => {
     const p = state.settings.agent_prefs || {};
     return { ...DEFAULT_PREFS, ...p, autoApprove: { ...DEFAULT_PREFS.autoApprove, ...(p.autoApprove || {}) } };
   };
+
+  // Tool calling mode. "auto" = native OpenAI tool calls, but a model LM Studio can't parse (its "peg-native format" error)
+  // is switched to text-tag tools and remembered (prefs.textToolModels). "native" never switches; "xml" is always text.
+  const textToolModels = () => prefs().textToolModels || {};
+  function textModeFor(ctx) { const p = prefs(); return p.protocol === "xml" || !!ctx.textMode || (p.protocol === "auto" && !!textToolModels()[ctx.model]); }
+  function rememberTextTools(model, on = true) {
+    if (!model) return;
+    const p = prefs();
+    p.textToolModels = { ...(p.textToolModels || {}) };
+    if (on) p.textToolModels[model] = true; else delete p.textToolModels[model];
+    state.settings.agent_prefs = p;
+    savePrefs(p).catch(() => {});
+  }
 
   // ---------- Helper client ----------
   const helperBase = () => (state.settings.agent_url || "").trim().replace(/\/+$/, "");
@@ -316,6 +330,8 @@ window.__startAgent = () => {
   // Build the OpenAI messages array from stored history.
   function buildMessages(ctx, protocol) {
     const out = [{ role: "system", content: systemPrompt(protocol, ctx) }];
+    const R = window.LMWRecover;
+    const replay = !!R && protocol === "native" && prefs().protocol === "auto" && R.isGptOss(ctx.model);
     const limit = prefs().toolOutputLimit || 12000;
     const clip = (s) => (s && s.length > limit ? s.slice(0, limit / 2) + `\n…[${s.length - limit} chars truncated]…\n` + s.slice(-limit / 2) : s || "");
     const h = ctx.history;
@@ -335,7 +351,7 @@ window.__startAgent = () => {
         } else {
           const msg = { role: "assistant", content: L.stripThink(m.content || "") || (calls.length ? "" : "(no response)") };
           if (calls.length) msg.tool_calls = calls.map((c) => ({ id: c.id, type: "function", function: { name: c.function.name, arguments: c.function.arguments || "{}" } }));
-          out.push(msg);
+          out.push(calls.length && replay ? R.withReplayReasoning(msg, m.content) : msg);
           for (const c of calls) {
             const r = h.slice(i + 1).find((x) => x.role === "tool" && x.tool_call_id === c.id);
             out.push({ role: "tool", tool_call_id: c.id, content: clip(r ? r.content : "Tool call was cancelled.") });
@@ -365,23 +381,51 @@ window.__startAgent = () => {
   }
 
   // ---------- Model call (streaming) ----------
-  async function callModel(ctx, onUpdate) {
-    const p = prefs();
-    const protocol = p.protocol === "xml" ? "xml" : "native";
+  // LM Studio sometimes can't parse the model's own output ("does not match the expected peg-native format"). Retry the same
+  // step silently (nothing from a failed try was saved; tool approvals only happen after a step completes), then in Auto mode
+  // switch this run to text-tag tools and remember that for the model. `onReset` clears what the failed try had shown.
+  async function callModel(ctx, onUpdate, onReset = () => {}) {
+    const R = window.LMWRecover, p = prefs(), t0 = Number(state.settings.temperature ?? 0.7);
+    const canText = p.protocol === "auto" && !textModeFor(ctx) && openAiTools().length > 0;
+    const plan = [{ temp: t0 }, { temp: R.retryTemp(t0, 1) }, canText ? { temp: R.retryTemp(t0, 2), text: true } : { temp: R.retryTemp(t0, 2), dropEffort: true }];
+    for (let i = 0; i < plan.length; i++) {
+      const a = plan[i];
+      if (i > 0) { onReset(a.text ? R.TEXT_NOTE : R.NOTE); L.noteRunEvent(ctx, { type: "retry", data: { attempt: i, reset: true, text: a.text ? R.TEXT_NOTE : R.NOTE } }); }
+      try {
+        const resp = await callModelOnce(ctx, onUpdate, a);
+        if (a.text) { ctx.textMode = true; rememberTextTools(ctx.model, true); noticeRow(ctx, `<span>Switched <b>${esc(ctx.model || "this model")}</b> to text-mode tool calling (LM Studio couldn't read its native tool calls). You can change this in Agent settings → Instructions → Tool calling.</span>`); }
+        return resp;
+      } catch (e) {
+        if (!e.peg || e.name === "AbortError" || ctx.stopRequested) throw e;
+        console.warn(`[LMStudio-Web] attempt ${i + 1}/${plan.length} hit LM Studio's output-format error:`, String(e.raw || e.message).slice(0, 300));
+        if (i === plan.length - 1) throw Object.assign(new Error(R.AGENT_MSG), { friendly: true });
+      }
+    }
+  }
+  async function callModelOnce(ctx, onUpdate, att = {}) {
+    const p = prefs(), R = window.LMWRecover;
+    const protocol = textModeFor(ctx) || att.text ? "xml" : "native";
     const body = {
       model: ctx.model,
       messages: buildMessages(ctx, protocol),
       stream: true,
       stream_options: { include_usage: true },
-      temperature: Number(state.settings.temperature ?? 0.7),
+      temperature: att.temp ?? Number(state.settings.temperature ?? 0.7),
     };
     const tools = openAiTools();
     if (protocol === "native" && tools.length) { body.tools = tools; body.tool_choice = "auto"; }
     const ctrl = new AbortController();
     ctx.abort = ctrl;
     if (ctx.stopRequested) ctrl.abort();
-    const res = window.LMWModels ? await window.LMWModels.chatFetch(body, ctrl.signal, ctx.effortReq) : await L.rigFetch("/v1/chat/completions", { method: "POST", body: JSON.stringify(body), signal: ctrl.signal });
-    if (!res.ok) throw new Error(`The model returned an error: ${await L.readError(res)}`);
+    const doFetch = (b) => window.LMWModels ? window.LMWModels.chatFetch(b, ctrl.signal, att.dropEffort ? null : ctx.effortReq) : L.rigFetch("/v1/chat/completions", { method: "POST", body: JSON.stringify(b), signal: ctrl.signal });
+    let res = await doFetch(body);
+    if (!res.ok) {
+      const em = await L.readError(res);
+      // Rejected the replayed reasoning fields (gpt-oss only)? Send the same request without them.
+      const lighter = res.status >= 400 && res.status < 500 && /reasoning|unknown|unrecogni|additional|unexpected|invalid/i.test(em) ? R.stripReplayReasoning(body) : null;
+      if (lighter) { res = await doFetch(lighter); if (!res.ok) { const em2 = await L.readError(res); if (R.isPeg(em2)) throw R.pegError(em2); throw new Error(`The model returned an error: ${em2}`); } }
+      else { if (R.isPeg(em)) throw R.pegError(em); throw new Error(`The model returned an error: ${em}`); }
+    }
     const reader = res.body.getReader();
     const dec = new TextDecoder();
     let buf = "", content = "", reasoning = "", usage = null;
@@ -399,8 +443,9 @@ window.__startAgent = () => {
         const data = line.slice(5).trim();
         if (data === "[DONE]") continue;
         const j = safeParse(data);
-        if (!j) continue;
-        if (j.error) throw new Error(j.error.message || String(j.error));
+        if (!j) { if (data[0] !== "{" && R.isPeg(data)) throw R.pegError(data); continue; }
+        const inBand = j.error || (Number(j.code) >= 400 && j.message ? j : null);
+        if (inBand) { const raw = JSON.stringify(inBand); if (R.isPeg(raw)) throw R.pegError(raw); throw new Error(inBand.message || String(inBand)); }
         if (j.usage) usage = j.usage;
         const d = j.choices?.[0]?.delta || {};
         if (d.reasoning_content || d.reasoning) reasoning += d.reasoning_content || d.reasoning;
@@ -800,13 +845,26 @@ window.__startAgent = () => {
               row.querySelector(".calls").innerHTML = pending.length ? `<div class="muted small">Preparing ${esc(pending.join(", "))}…</div>` : "";
               scrollDown(ctx);
             }, 50);
+          }, (note) => {
+            // A try failed with LM Studio's output-format error: clear what it showed and say we're retrying.
+            clearTimeout(timer); timer = 0; latest = null;
+            ctx._lastProg = { content: "", reasoning: "" };
+            setAssistantText(row, "", true);
+            row.querySelector(".calls").innerHTML = `<div class="muted small">${esc(note)}</div>`;
           });
         } catch (e) {
           clearTimeout(timer);
           if (e.name === "AbortError") { setAssistantText(row, latest?.content || "", false); row.querySelector(".calls").innerHTML = ""; if (!latest?.content) row.remove(); break; }
           setAssistantText(row, "", false);
+          if (e.friendly) {
+            row.remove();
+            noticeRow(ctx, `<div class="err-text">${esc(e.message)}</div>`, [["Retry", () => runLoop(ctx), true]]);
+            L.noteRunEvent(ctx, { type: "error", data: { message: e.message } });
+            errored = true;
+            break;
+          }
           row.querySelector(".md").innerHTML = `<div class="err-text">${esc(e.message)}</div>`;
-          if (/tool/i.test(e.message) && prefs().protocol !== "xml") row.querySelector(".md").insertAdjacentHTML("beforeend", `<div class="muted small">Tip: this model may not support native tool calling. Switch "Tool-calling format" to Text tags in Agent settings → Instructions.</div>`);
+          if (/tool/i.test(e.message) && prefs().protocol !== "xml") row.querySelector(".md").insertAdjacentHTML("beforeend", `<div class="muted small">Tip: this model may not support native tool calling. Switch "Tool calling" to Text in Agent settings → Instructions.</div>`);
           L.noteRunEvent(ctx, { type: "error", data: { message: e.message } });
           errored = true;
           break;
@@ -907,13 +965,16 @@ window.__startAgent = () => {
   // event stream and sends Approve/Reject. Closing the tab doesn't stop it; approvals wait until you come back.
   async function runRemote(ctx) {
     const p = prefs();
-    const protocol = p.protocol === "xml" ? "xml" : "native";
     const session = await L.sessionPayload().catch(() => null);
     const body = {
       kind: "agent", convId: ctx.id, model: ctx.model, temperature: Number(state.settings.temperature ?? 0.7), effort: ctx.effortReq || undefined,
       history: ctx.history.map((m) => ({ role: m.role, content: m.content || "", tool_calls: m.tool_calls || null, tool_call_id: m.tool_call_id || null, name: m.name || null, meta: m.meta || null })),
-      system: systemPrompt(protocol, ctx), protocol: p.protocol,
-      tools: protocol === "native" ? openAiTools() : [],
+      system: systemPrompt(p.protocol === "xml" ? "xml" : "native", ctx), protocol: p.protocol,
+      // Auto mode: the helper can switch this run to text tags if LM Studio can't parse native tool calls (and starts there
+      // when this model is already remembered as needing it).
+      systemXml: p.protocol === "auto" ? systemPrompt("xml", ctx) : undefined,
+      textTools: p.protocol === "auto" && !!ctx.textMode || (p.protocol === "auto" && !!textToolModels()[ctx.model]),
+      tools: p.protocol === "xml" ? [] : openAiTools(),
       allowed: toolsForMode().map((t) => t.name),
       maxSteps: Math.max(1, Number(p.maxSteps) || 25), toolOutputLimit: p.toolOutputLimit,
       autoApprove: p.autoApprove, disabledTools: p.disabledTools, planAct: A.planAct,
@@ -1000,6 +1061,22 @@ window.__startAgent = () => {
           if (!rs.timer) rs.timer = setTimeout(paint, 50);
           break;
         case "usage": ctx.lastUsage = d.usage || null; renderUsage(ctx); break;
+        case "retry":
+          // The helper is trying this step again (LM Studio couldn't read the model's output): drop the failed text.
+          clearTimeout(rs.timer); rs.timer = 0;
+          if (!rs.row) newRow();
+          rs.content = ""; rs.reasoning = ""; rs.pending = [];
+          setAssistantText(rs.row, "", true);
+          rs.row.querySelector(".calls").innerHTML = `<div class="muted small">${esc(d.text || "Retrying…")}</div>`;
+          break;
+        case "toolmode":
+          if (d.mode === "text" && d.model) {
+            if (!textToolModels()[d.model]) {
+              rememberTextTools(d.model, true);
+              noticeRow(ctx, `<span>Switched <b>${esc(d.model)}</b> to text-mode tool calling (LM Studio couldn't read its native tool calls). You can change this in Agent settings → Instructions → Tool calling.</span>`);
+            }
+          }
+          break;
         case "amsg": {
           clearTimeout(rs.timer); rs.timer = 0;
           if (!rs.row) newRow();
@@ -1060,6 +1137,12 @@ window.__startAgent = () => {
           if (!rs.row) newRow();
           setAssistantText(rs.row, d.partial ? rs.content : "", false);
           rs.row.querySelector(".calls").innerHTML = "";
+          if (d.retry) {
+            rs.row.remove(); rs.row = null;
+            noticeRow(ctx, `<div class="err-text">${esc(d.message || "Error")}</div>`, [["Retry", async () => { await L.rigRunSettled(runId); runLoop(ctx); }, true]]);
+            rs.errored = true;
+            break;
+          }
           rs.row.querySelector(".md").insertAdjacentHTML("beforeend", `<div class="err-text">${esc(d.message || "Error")}</div>`);
           if (d.tip) rs.row.querySelector(".md").insertAdjacentHTML("beforeend", `<div class="muted small">${esc(d.tip)}</div>`);
           rs.errored = true;
@@ -1118,6 +1201,7 @@ window.__startAgent = () => {
     $("#ap-steps").value = p.maxSteps;
     $("#in-rules").value = p.instructions || "";
     $("#in-protocol").value = p.protocol;
+    renderTextModels();
     $("#in-outlimit").value = p.toolOutputLimit;
     $("#as-saved").textContent = "";
     setMsg($("#ag-conn-msg"), "");
@@ -1318,6 +1402,14 @@ window.__startAgent = () => {
     } catch (e) { msg.textContent = e.message; }
   });
 
+  // Models remembered as needing Text tool calling (set automatically after LM Studio's "peg-native format" error).
+  function renderTextModels() {
+    const box = $("#in-text-models"); if (!box) return;
+    const keys = Object.keys(textToolModels());
+    if (!keys.length) { box.textContent = ""; return; }
+    box.innerHTML = `Using Text tool calling for: ${keys.map((k) => `<span class="chip-forget"><b>${esc(k)}</b> <button type="button" class="btn sm" data-forget="${esc(k)}">Forget</button></span>`).join(" ")}`;
+    box.querySelectorAll("[data-forget]").forEach((b) => b.addEventListener("click", () => { rememberTextTools(b.dataset.forget, false); renderTextModels(); }));
+  }
   function collectPrefs() {
     const p = prefs();
     p.autoApprove.readOnly = $("#ap-read").checked;

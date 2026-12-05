@@ -17,7 +17,7 @@ const MODELS = [
 
 export function createMock({ loadDelayMs = 150, dir = "/tmp" } = {}) {
   const loaded = new Map(); // instance id -> config
-  const state = { requests: [], chats: [], loads: [], unloads: [], guardrailsOff: false };
+  const state = { requests: [], chats: [], loads: [], unloads: [], guardrailsOff: false, peg: { fails: 0, mode: "stream", when: "any" } };
   const LOAD_KEYS = new Set(["model", "context_length", "eval_batch_size", "flash_attention", "num_experts", "offload_kv_cache_to_gpu", "echo_load_config"]);
   const server = http.createServer((req, res) => {
     res.setHeader("Access-Control-Allow-Origin", "*"); res.setHeader("Access-Control-Allow-Headers", "*");
@@ -62,6 +62,34 @@ export function createMock({ loadDelayMs = 150, dir = "/tmp" } = {}) {
         try { fs.writeFileSync(dir + "/lms-mock-last.json", JSON.stringify(j, null, 2)); } catch {}
         if (j.model === "test/rejects-effort" && "reasoning_effort" in j) return json(400, { error: { message: "Unknown parameter: reasoning_effort" } });
         const last = [...j.messages].reverse().find((m) => m.role === "user")?.content || "";
+        const send = (chunks, tail = true) => {
+          res.writeHead(200, { "Content-Type": "text/event-stream" });
+          let i = 0;
+          const t = setInterval(() => {
+            if (i < chunks.length) res.write("data: " + JSON.stringify(chunks[i].error ? chunks[i++] : { choices: [{ index: 0, delta: chunks[i++] }] }) + "\n\n");
+            else { if (tail) { res.write("data: " + JSON.stringify({ choices: [], usage: { prompt_tokens: 20, completion_tokens: 8, total_tokens: 28 } }) + "\n\n"); res.write("data: [DONE]\n\n"); } res.end(); clearInterval(t); }
+          }, 40);
+          res.on("close", () => clearInterval(t));
+        };
+        // Test hook: LM Studio's "peg-native format" error, as an HTTP 500 or in-band in the stream.
+        const PEG = { code: 500, message: "The model produced output that does not match the expected peg-native format", type: "server_error" };
+        if (state.peg.fails > 0 && (state.peg.when === "any" || j.tools)) {
+          state.peg.fails--;
+          if (state.peg.mode === "http") return json(500, { error: PEG });
+          return send([{ content: "garbled partial " }, { error: PEG }], false);
+        }
+        // Agent test hook: a message starting with "TOOLRUN" makes the model call run_command once, then finish.
+        if (/^TOOLRUN/.test(String(j.messages.find((m) => m.role === "user")?.content || ""))) {
+          const sys = String(j.messages[0]?.content || "");
+          if (j.tools) {
+            if (j.messages.some((m) => m.role === "tool")) return send([{ content: "Agent finished (native)." }]);
+            return send([{ content: "Running. " }, { tool_calls: [{ index: 0, id: "c1", type: "function", function: { name: "run_command", arguments: JSON.stringify({ command: "echo hi" }) } }] }]);
+          }
+          if (/<tool_call>/.test(sys)) {
+            if (/<tool_result/.test(last)) return send([{ content: "Agent finished (text)." }]);
+            return send([{ content: "Running.\n<tool_call>\n" + JSON.stringify({ name: "run_command", arguments: { command: "echo hi" } }) + "\n</tool_call>" }]);
+          }
+        }
         const tag = `EFFORT[re=${j.reasoning_effort ?? "-"} mt=${j.max_tokens ?? "-"} nt=${/\/no_think\s*$/.test(String(last))}]`;
         const slow = /slow/.test(last);
         const chunks = [{ reasoning_content: "Thinking it through. " }, ...Array.from({ length: slow ? 14 : 2 }, (_, i) => ({ content: `w${i} ` })), { content: tag }];
@@ -73,6 +101,10 @@ export function createMock({ loadDelayMs = 150, dir = "/tmp" } = {}) {
         }, slow ? 250 : 30);
         res.on("close", () => clearInterval(t));
         return;
+      }
+      if (req.url === "/__test/peg" && req.method === "POST") {
+        state.peg = { fails: Number(j.fails) || 0, mode: j.mode === "http" ? "http" : "stream", when: j.when === "tools" ? "tools" : "any" };
+        return json(200, { ok: true, peg: state.peg });
       }
       if (req.url === "/__test/guardrails" && req.method === "POST") {
         state.guardrailsOff = !!j.off;

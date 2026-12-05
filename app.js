@@ -397,10 +397,14 @@ function startApp() {
     return res.json();
   }
 
-  async function streamChat(messages, model, signal, onDelta, effort = null) {
-    const body = { model, messages, stream: true, stream_options: { include_usage: true }, temperature: Number(state.settings.temperature ?? 0.7) };
+  async function streamChat(messages, model, signal, onDelta, effort = null, opts = {}) {
+    const body = { model, messages, stream: true, stream_options: { include_usage: true }, temperature: opts.temperature ?? Number(state.settings.temperature ?? 0.7) };
     const res = window.LMWModels ? await window.LMWModels.chatFetch(body, signal, effort) : await rigFetch("/v1/chat/completions", { method: "POST", body: JSON.stringify(body), signal });
-    if (!res.ok) throw new RigError(`The model returned an error: ${await readError(res)}`, "http");
+    if (!res.ok) {
+      const em = await readError(res);
+      if (window.LMWRecover?.isPeg(em)) throw window.LMWRecover.pegError(em);
+      throw new RigError(`The model returned an error: ${em}`, "http");
+    }
     const reader = res.body.getReader();
     const dec = new TextDecoder();
     let buf = "", usage = null;
@@ -415,13 +419,19 @@ function startApp() {
         if (!line.startsWith("data:")) continue;
         const data = line.slice(5).trim();
         if (data === "[DONE]") continue;
+        if (data[0] !== "{" && window.LMWRecover?.isPeg(data)) throw window.LMWRecover.pegError(data);
         try {
           const j = JSON.parse(data);
-          if (j.error) throw new RigError(j.error.message || String(j.error), "http");
+          const inBand = j.error || (Number(j.code) >= 400 && j.message ? j : null);
+          if (inBand) {
+            const raw = JSON.stringify(inBand);
+            if (window.LMWRecover?.isPeg(raw)) throw window.LMWRecover.pegError(raw);
+            throw new RigError(inBand.message || String(inBand), "http");
+          }
           if (j.usage) usage = j.usage;
           const d = j.choices?.[0]?.delta || {};
           onDelta({ content: d.content || "", reasoning: d.reasoning_content || d.reasoning || "" });
-        } catch (e) { if (e instanceof RigError) throw e; }
+        } catch (e) { if (e instanceof RigError || e.peg) throw e; }
       }
     }
   }
@@ -864,6 +874,13 @@ function startApp() {
   // reload or reconnect (or from another device), and the helper saves the result into your history itself.
   const rig = { ok: false, base: "", checkedAt: 0, known: new Map(), pollTimer: 0, polling: false, lastTok: "", tokAt: 0, reloaded: new Set(), watched: new Set() };
   const ACTIVE_ST = (st) => st === "running" || st === "waiting";
+  // The rig emits a run's error event a moment before the run is marked finished; a Retry must wait for that or it gets a 409.
+  async function rigRunSettled(id) {
+    for (let i = 0; i < 40; i++) {
+      try { const { run } = await rigApi(`/api/runs/${encodeURIComponent(id)}`, { timeout: 4000 }); if (!run || !ACTIVE_ST(run.status)) return; } catch { return; }
+      await new Promise((r) => setTimeout(r, 150));
+    }
+  }
   const helperBase = () => normalizeRigUrl(state.settings.agent_url);
   const helperToken = () => (state.settings.agent_token || state.settings.api_token || "").trim();
   function rigRunsUsable() { return rig.ok && !!rig.base && rig.base === helperBase() && isHelperPassthrough(); }
@@ -1087,13 +1104,25 @@ function startApp() {
           bumpConversation(run.id);
           break;
         case "usage": usage = d.usage || null; break;
+        case "retry":
+          // The helper is trying the reply again (LM Studio couldn't read the model's output): drop the failed text.
+          ensureRow(); clearTimeout(timer); timer = 0;
+          content = ""; reasoning = ""; thinkOpen = false; asst.content = "";
+          mdEl.innerHTML = `<div class="muted small">${esc(d.text || "Retrying…")}</div>`;
+          break;
         case "error": {
           ensureRow();
           const msg = d.message || "The model returned an error.";
+          // A friendly (retryable) error replaces whatever the failed tries streamed.
+          if (d.retry) { content = ""; reasoning = ""; asst.content = ""; thinkOpen = false; }
           if (!content && !reasoning && !asst.content) {
             clearTimeout(timer); timer = 0;
             mdEl.classList.remove("cursor");
             mdEl.innerHTML = `<div class="err-text">${esc(msg)}${d.tip ? `\n${esc(d.tip)}` : ""}</div>`;
+            if (d.retry) {
+              const failedRow = row, lastUser = [...run.messages].reverse().find((m) => m.role === "user");
+              if (lastUser) addRetryButton(mdEl, async () => { await rigRunSettled(runId); failedRow.remove(); send(lastUser.content, { retry: true }); });
+            }
             row.dataset.err = "1";
             const i = run.messages.indexOf(asst); if (i >= 0) run.messages.splice(i, 1);
           } else if (Date.now() - (ev.t || 0) < 10000) toast(msg, true);
@@ -1411,7 +1440,7 @@ function startApp() {
     await send(text);
   });
 
-  async function send(text) {
+  async function send(text, { retry = false } = {}) {
     const model = state.model;
     const pane = state.pane && state.pane.isConnected ? state.pane : mountPane(newPane());
     const messages = state.messages;
@@ -1436,15 +1465,18 @@ function startApp() {
     setProgress(run, "thinking");
     const useRig = state.settings.agent_url ? await detectRigRuns().catch(() => false) && rigRunsUsable() : false;
 
-    const userMsg = { role: "user", content: text };
-    messages.push(userMsg);
-    if (isShown(pane)) show("#empty", false);
-    pane.appendChild(messageRow(userMsg));
-    // Rig runs save the reply from the rig, so the user's message must be in the DB first (and gives the order).
+    // Retry (after a failed reply) re-asks without adding the user's message again.
     let savedUser = null;
-    if (useRig) savedUser = await insertMessage(convId, "user", text, model).catch((err) => { toast("Couldn't save message: " + err.message, true); return null; });
-    else insertMessage(convId, "user", text, model).catch((err) => toast("Couldn't save message: " + err.message, true));
-    bumpConversation(convId);
+    if (!retry) {
+      const userMsg = { role: "user", content: text };
+      messages.push(userMsg);
+      if (isShown(pane)) show("#empty", false);
+      pane.appendChild(messageRow(userMsg));
+      // Rig runs save the reply from the rig, so the user's message must be in the DB first (and gives the order).
+      if (useRig) savedUser = await insertMessage(convId, "user", text, model).catch((err) => { toast("Couldn't save message: " + err.message, true); return null; });
+      else insertMessage(convId, "user", text, model).catch((err) => toast("Couldn't save message: " + err.message, true));
+      bumpConversation(convId);
+    }
 
     const history = [];
     if (state.settings.system_prompt?.trim()) history.push({ role: "system", content: state.settings.system_prompt.trim() });
@@ -1472,13 +1504,27 @@ function startApp() {
       if (stick) box.scrollTop = box.scrollHeight;
     };
     try {
-      usage = await streamChat(history, model, ctrl.signal, ({ content: c, reasoning: r }) => {
-        if (r) { reasoning += r; thinkOpen = true; }
-        if (c) { if (thinkOpen) thinkOpen = false; content += c; }
-        noteRunEvent(run, { type: "delta", data: { content: c, reasoning: r } });
-        // Timer-based throttle keeps painting even when this chat (or the browser tab) is in the background.
-        if (!timer) timer = setTimeout(paint, 50);
-      }, run.effortReq);
+      // LM Studio can fail to parse a model's own output ("peg-native format"). Retry the same reply silently at a lower
+      // temperature; the last try also drops the reasoning-effort parameters. Nothing from a failed try was saved.
+      const R = window.LMWRecover, t0 = Number(state.settings.temperature ?? 0.7);
+      for (let attempt = 0; ; attempt++) {
+        try {
+          usage = await streamChat(history, model, ctrl.signal, ({ content: c, reasoning: r }) => {
+            if (r) { reasoning += r; thinkOpen = true; }
+            if (c) { if (thinkOpen) thinkOpen = false; content += c; }
+            noteRunEvent(run, { type: "delta", data: { content: c, reasoning: r } });
+            // Timer-based throttle keeps painting even when this chat (or the browser tab) is in the background.
+            if (!timer) timer = setTimeout(paint, 50);
+          }, attempt >= 2 ? null : run.effortReq, { temperature: R ? R.retryTemp(t0, attempt) : t0 });
+          break;
+        } catch (e) {
+          if (!e.peg || ctrl.signal.aborted) throw e;
+          if (attempt >= 2) throw Object.assign(new Error(R.CHAT_MSG), { friendly: true });
+          clearTimeout(timer); timer = 0; content = ""; reasoning = ""; thinkOpen = false;
+          noteRunEvent(run, { type: "retry", data: { attempt: attempt + 1, text: R.NOTE, reset: true } });
+          mdEl.innerHTML = `<div class="muted small">${esc(R.NOTE)}</div>`;
+        }
+      }
     } catch (err) {
       if (err.name !== "AbortError") {
         thinkOpen = false;
@@ -1487,6 +1533,7 @@ function startApp() {
           clearTimeout(timer);
           mdEl.classList.remove("cursor");
           mdEl.innerHTML = `<div class="err-text">${esc(msg)}</div>`;
+          if (err.friendly) addRetryButton(mdEl, () => { row.remove(); send(text, { retry: true }); });
           messages.pop();
           setProgress(run, "error", { message: msg, text: msg });
           setRunStatus(run, "error");
@@ -1520,6 +1567,14 @@ function startApp() {
     if (run.status === "stopped" && !isShown(pane)) { runs.delete(run.id); updateRunIndicators(); }
     // Loading state may have changed (JIT).
     refreshModels(true);
+  }
+  // "Retry" under a reply that failed in a way another try might fix (LM Studio's output-format error).
+  function addRetryButton(mdEl, fn) {
+    const b = document.createElement("button");
+    b.className = "btn sm primary retry-btn"; b.type = "button"; b.textContent = "Retry";
+    b.addEventListener("click", () => { b.disabled = true; fn(); });
+    const wrap = document.createElement("div"); wrap.className = "retry-wrap"; wrap.appendChild(b);
+    mdEl.appendChild(wrap);
   }
   function bumpConversation(id) {
     const c = state.conversations.find((x) => x.id === id);
@@ -1816,7 +1871,7 @@ function startApp() {
     updateConversation, bumpConversation, renderSidebar, updateSend, openSettings, openModelMenu, closeSidebar,
     runs, isActive, setRunStatus, registerRun, updateRunIndicators, mountPane, newPane, isShown,
     noteRunEvent, setProgress, paintStage, hideStage, initProg, toolProgressLabel,
-    renderModelList, setModel, loadModelPlain: loadModel, rigRunsUsable, detectRigRuns, rigApi, sessionPayload, attachRunStream, markSeen, pollSoon,
+    renderModelList, setModel, loadModelPlain: loadModel, rigRunsUsable, detectRigRuns, rigApi, rigRunSettled, sessionPayload, attachRunStream, markSeen, pollSoon,
     get rigBase() { return helperBase(); },
     get currentModel() { return state.models.find((m) => m.key === state.model) || null; },
   };

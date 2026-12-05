@@ -147,7 +147,7 @@ const api = async (p, opts = {}) => {
 
 try {
   const health = (await api("/health")).json;
-  ok(health.version === "1.2.2" && health.runs && health.stages, "helper 1.2.2 is up");
+  ok(health.version === "1.2.3" && health.runs && health.stages, "helper 1.2.3 is up");
 
   // Proxy heartbeats while LM Studio is still thinking
   const pctrl = new AbortController();

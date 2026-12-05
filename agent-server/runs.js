@@ -8,6 +8,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { cleanEffort, applyEffort, stripRejectedEffort } from "./effort.js";
 import { longFetch, describeUpstreamError } from "./http-agent.js";
+import { isPegError, retryTemp, isGptOss, withReplayReasoning, stripReplayReasoning, PEG_CHAT_MSG, PEG_AGENT_MSG } from "./recovery.js";
 
 const MAX_ACTIVE = 4;                 // concurrent running/waiting runs
 const MAX_EVENT_BYTES = 12_000_000;   // per run, in memory; beyond this live deltas stop being buffered
@@ -490,7 +491,7 @@ export class RunEngine {
     if (this.cfg.lmstudioToken) headers.Authorization = "Bearer " + this.cfg.lmstudioToken;
     let res;
     try {
-      res = await longFetch(this.cfg.lmstudioUrl.replace(/\/+$/, "") + "/v1/chat/completions", { method: "POST", headers, body: JSON.stringify(Object.fromEntries(Object.entries(body).filter(([k]) => k !== "_effortRetried"))), signal: ctrl.signal });
+      res = await longFetch(this.cfg.lmstudioUrl.replace(/\/+$/, "") + "/v1/chat/completions", { method: "POST", headers, body: JSON.stringify(Object.fromEntries(Object.entries(body).filter(([k]) => k !== "_effortRetried" && k !== "_replayRetried"))), signal: ctrl.signal });
     } catch (e) {
       if (e.name === "AbortError") throw e;
       const why = describeUpstreamError(e) || e.message;
@@ -508,6 +509,12 @@ export class RunEngine {
         this._emit(r, "notice", { text: "This model didn't accept the effort setting, so it ran at its default." });
         return this._stream(r, { ...lighter, _effortRetried: true }, onDelta);
       }
+      const replayless = res.status >= 400 && res.status < 500 && !body._replayRetried && /reasoning|unknown|unrecogni|additional|unexpected|invalid/i.test(String(msg)) ? stripReplayReasoning(body) : null;
+      if (replayless) {
+        this.log.warn?.(`[runs] ${r.id} LM Studio rejected the replayed reasoning fields (${String(msg).slice(0, 120)}); retrying without them`);
+        return this._stream(r, { ...replayless, _replayRetried: true }, onDelta);
+      }
+      if (isPegError(msg)) { this.log.warn?.(`[runs] ${r.id} LM Studio output-format error (HTTP ${res.status}): ${String(msg).slice(0, 400)}`); throw Object.assign(new Error(`The model returned an error: ${String(msg).slice(0, 500)}`), { peg: true, raw: String(msg) }); }
       throw new Error(`The model returned an error: ${String(msg).slice(0, 500) || res.status}`);
     }
     const reader = res.body.getReader();
@@ -526,8 +533,17 @@ export class RunEngine {
           const data = line.slice(5).trim();
           if (data === "[DONE]") continue;
           const j = safeParse(data);
-          if (!j) continue;
-          if (j.error) throw new Error(j.error.message || String(j.error));
+          if (!j) {
+            if (isPegError(data)) { this.log.warn?.(`[runs] ${r.id} LM Studio output-format error (in stream): ${data.slice(0, 400)}`); throw Object.assign(new Error(data.slice(0, 500)), { peg: true, raw: data }); }
+            continue;
+          }
+          const inBand = j.error || (Number(j.code) >= 400 && j.message ? j : null);
+          if (inBand) {
+            const raw = JSON.stringify(inBand);
+            const em = inBand.message || String(inBand);
+            if (isPegError(raw)) { this.log.warn?.(`[runs] ${r.id} LM Studio output-format error (in stream): ${raw.slice(0, 400)}`); throw Object.assign(new Error(em), { peg: true, raw }); }
+            throw new Error(em);
+          }
           if (j.usage) usage = j.usage;
           onDelta(j.choices?.[0]?.delta || {});
         }
@@ -543,17 +559,30 @@ export class RunEngine {
     r.partial = { content: "", reasoning: "" };
     r.gen = { content: "", reasoning: "", contentAt: 0 };
     this._stage(r, "thinking");
-    try {
-      usage = await this._stream(r, applyEffort({ model: r.model, messages: o.messages || [], stream: true, stream_options: { include_usage: true }, temperature: Number(o.temperature ?? 0.7) }, r.effort), (d) => {
-        const rc = d.reasoning_content || d.reasoning || "", c = d.content || "";
-        if (!rc && !c) return;
-        reasoning += rc; content += c;
-        r.partial.content = content; r.partial.reasoning = reasoning;
-        this._delta(r, "delta", { content: c, reasoning: rc });
-        this._trackDelta(r, c, rc);
-        this._journal(r);
-      });
-    } catch (e) { if (e.name !== "AbortError") err = e; }
+    const t0 = Number(o.temperature ?? 0.7);
+    // Same recovery as the agent: retry silently at a lower temperature; the last try also drops reasoning-specific params.
+    for (let i = 0; i < 3; i++) {
+      if (i > 0) { content = ""; reasoning = ""; usage = null; this._retryNote(r, i, "LM Studio couldn't read the model's output. Retrying…"); }
+      try {
+        usage = await this._stream(r, applyEffort({ model: r.model, messages: o.messages || [], stream: true, stream_options: { include_usage: true }, temperature: retryTemp(t0, i) }, i === 2 ? null : r.effort), (d) => {
+          const rc = d.reasoning_content || d.reasoning || "", c = d.content || "";
+          if (!rc && !c) return;
+          reasoning += rc; content += c;
+          r.partial.content = content; r.partial.reasoning = reasoning;
+          this._delta(r, "delta", { content: c, reasoning: rc });
+          this._trackDelta(r, c, rc);
+          this._journal(r);
+        });
+        err = null;
+        break;
+      } catch (e) {
+        if (e.name === "AbortError") { err = null; break; }
+        err = e;
+        if (!e.peg || r.stopRequested) break;
+        this.log.warn?.(`[runs] ${r.id} chat attempt ${i + 1}/3 hit LM Studio's output-format error: ${String(e.raw || e.message).slice(0, 300)}`);
+        if (i === 2) err = Object.assign(new Error(PEG_CHAT_MSG), { friendly: true, peg: true });
+      }
+    }
     this._flushDelta(r);
     if (usage) this._emit(r, "usage", { usage });
     const full = (reasoning ? `<think>${reasoning}</think>\n\n` : "") + content;
@@ -564,9 +593,9 @@ export class RunEngine {
       this._emit(r, "cmsg", { msg, id: row.id });
     }
     if (err) {
-      const why = describeUpstreamError(err) || err.message || String(err);
+      const why = err.friendly ? err.message : (describeUpstreamError(err) || err.message || String(err));
       this.log.warn?.(`[runs] ${r.id} chat ended abnormally: ${why}`);
-      this._emit(r, "error", { message: why, partial: !!full.trim() });
+      this._emit(r, "error", { message: why, partial: !!full.trim(), ...(err.friendly ? { retry: true } : {}) });
       this._stage(r, "error", { message: why });
     }
     await this._finish(r, r.stopRequested ? "stopped" : err ? "error" : "done");
@@ -596,9 +625,12 @@ export class RunEngine {
     if (c === "mcp" && ap.mcp) return true;
     return false;
   }
-  _messages(r) {
-    const o = r.opts, protocol = o.protocol === "xml" ? "xml" : "native";
-    const out = [{ role: "system", content: String(o.system || "") }];
+  // Text-tag tool calling (no native `tools` field) when the user chose "Text", or after LM Studio couldn't parse native tool output.
+  _textMode(r) { const o = r.opts; return o.protocol === "xml" || !!r.textMode || (o.protocol === "auto" && o.textTools === true && !!o.systemXml); }
+  _messages(r, textMode = this._textMode(r)) {
+    const o = r.opts, protocol = textMode ? "xml" : "native";
+    const replay = protocol === "native" && o.protocol === "auto" && isGptOss(r.model);
+    const out = [{ role: "system", content: String((textMode && o.protocol !== "xml" && o.systemXml) || o.system || "") }];
     const limit = Number(o.toolOutputLimit) || 12000;
     const clip = (s) => (s && s.length > limit ? s.slice(0, limit / 2) + `\n…[${s.length - limit} chars truncated]…\n` + s.slice(-limit / 2) : s || "");
     const h = r.history;
@@ -616,16 +648,45 @@ export class RunEngine {
         } else {
           const msg = { role: "assistant", content: stripThink(m.content || "") || (calls.length ? "" : "(no response)") };
           if (calls.length) msg.tool_calls = calls.map((c) => ({ id: c.id, type: "function", function: { name: c.function.name, arguments: c.function.arguments || "{}" } }));
-          out.push(msg);
+          out.push(calls.length && replay ? withReplayReasoning(msg, m.content) : msg);
           for (const c of calls) out.push({ role: "tool", tool_call_id: c.id, content: result(c) });
         }
       }
     }
     return out;
   }
+  // LM Studio sometimes can't parse the model's own output ("does not match the expected peg-native format"). Retry the same
+  // step silently (nothing from the failed try was saved, and tool approvals only happen after a step completes), then in
+  // Auto mode switch this run to text-tag tools, which don't depend on that parser. The site remembers it per model.
   async _callModel(r) {
-    const o = r.opts, protocol = o.protocol === "xml" ? "xml" : "native";
-    const body = applyEffort({ model: r.model, messages: this._messages(r), stream: true, stream_options: { include_usage: true }, temperature: Number(o.temperature ?? 0.7) }, r.effort);
+    const o = r.opts, t0 = Number(o.temperature ?? 0.7);
+    const canText = o.protocol === "auto" && !!o.systemXml && !this._textMode(r) && Array.isArray(o.tools) && o.tools.length > 0;
+    const plan = [{ temp: t0 }, { temp: retryTemp(t0, 1) }, canText ? { temp: retryTemp(t0, 2), text: true } : { temp: retryTemp(t0, 2), dropEffort: true }];
+    let last;
+    for (let i = 0; i < plan.length; i++) {
+      const a = plan[i];
+      if (i > 0) this._retryNote(r, i, a.text ? "LM Studio couldn't read the model's tool-call format. Switching this run to text-mode tool calling…" : "LM Studio couldn't read the model's output. Retrying…");
+      try {
+        const resp = await this._callModelOnce(r, a);
+        if (a.text) { r.textMode = true; this._emit(r, "toolmode", { model: r.model, mode: "text", why: "peg-native" }); this.log.info?.(`[runs] ${r.id} ${r.model}: continuing in text-mode tool calling after LM Studio's output-format error`); }
+        return resp;
+      } catch (e) {
+        if (!e.peg || e.name === "AbortError" || r.stopRequested) throw e;
+        last = e; this.log.warn?.(`[runs] ${r.id} attempt ${i + 1}/${plan.length} hit LM Studio's output-format error: ${String(e.raw || e.message).slice(0, 300)}`);
+      }
+    }
+    throw Object.assign(new Error(PEG_AGENT_MSG), { friendly: true, raw: last?.raw, peg: true });
+  }
+  _retryNote(r, attempt, text) {
+    this._flushDelta(r);
+    r.partial = { content: "", reasoning: "" };
+    r.gen = { content: "", reasoning: "", contentAt: 0 };
+    this._emit(r, "retry", { attempt, text, reset: true });
+    this._stage(r, r.stage === "reviewing" ? "reviewing" : "thinking", { tokens: 0, reasoningTokens: 0, tps: 0 });
+  }
+  async _callModelOnce(r, att = {}) {
+    const o = r.opts, textMode = this._textMode(r) || !!att.text, protocol = textMode ? "xml" : "native";
+    const body = applyEffort({ model: r.model, messages: this._messages(r, textMode), stream: true, stream_options: { include_usage: true }, temperature: att.temp ?? Number(o.temperature ?? 0.7) }, att.dropEffort ? null : r.effort);
     if (protocol === "native" && Array.isArray(o.tools) && o.tools.length) { body.tools = o.tools; body.tool_choice = "auto"; }
     let content = "", reasoning = "";
     const calls = [];
@@ -708,8 +769,8 @@ export class RunEngine {
           }
           break;
         }
-        const tip = /tool/i.test(e.message) && o.protocol !== "xml";
-        this._emit(r, "error", { message: e.message || String(e), tip });
+        const tip = !e.friendly && /tool/i.test(e.message) && o.protocol !== "xml";
+        this._emit(r, "error", { message: e.message || String(e), tip, ...(e.friendly ? { retry: true } : {}) });
         this._stage(r, "error", { message: e.message || String(e) });
         errored = true;
         break;

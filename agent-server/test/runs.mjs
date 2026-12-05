@@ -82,7 +82,7 @@ const uuid = () => crypto.randomUUID();
 
 try {
   const h = await startHelper();
-  ok(h.version === "1.2.2" && h.runs === true && h.stages === true, `health reports 1.2.2 with runs+stages (${h.version})`);
+  ok(h.version === "1.2.3" && h.runs === true && h.stages === true, `health reports 1.2.3 with runs+stages (${h.version})`);
   const info = await api("/api/info");
   ok(info.json.features?.includes("runs"), "/api/info lists the runs feature");
   ok((await fetch(`http://127.0.0.1:${port}/api/runs`)).status === 401, "runs API needs the token");

@@ -297,7 +297,7 @@ Use a model that LM Studio marks with **tool use** (the 🔨 badge), and load it
 - **Devstral Small** and **Mistral Small 3.x**
 - **GLM-4.5-Air** and **Llama 3.3 70B** if you have the VRAM
 
-Small models (≤ 7B) often loop or call tools with bad arguments. If a model has no native tool support, set **Agent settings → Instructions → Tool-calling format → Text tags**, where the model writes `<tool_call>{…}</tool_call>` blocks instead.
+Small models (≤ 7B) often loop or call tools with bad arguments. If a model has no native tool support, set **Agent settings → Instructions → Tool calling → Text**, where the model writes `<tool_call>{…}</tool_call>` blocks instead.
 
 ### ⚠️ Agent security, please read
 - The helper can **run any command your user account can run**. The workspace sandbox only limits the *file tools*; a shell command can still reach anything on the machine. Approve commands carefully, and avoid "auto-approve everything" outside a throwaway folder.
@@ -316,3 +316,15 @@ No build step. Serve the folder locally:
 python3 -m http.server 8080
 ```
 Files: `index.html`, `styles.css`, `app.js` (chat), `agent.js` (agent mode), `mcp-catalog.js` (the MCP tool catalog + setup guides), `config.js` (Supabase URL + publishable key), `supabase/schema.sql` (full schema; `migrations_agent.sql` = the agent-mode additions), `agent-server/` (rig helper).
+
+
+## "The model produced output that does not match the expected peg-native format"
+
+That is LM Studio's own output parser failing (HTTP 500 or an error inside the stream), mostly on gpt-oss when it writes a reply or tool call in a slightly broken format. The site and helper recover from it instead of showing the raw error:
+
+- **Chat** (in the tab or on the rig): the same reply is retried twice, silently, at a lower temperature (the last try also drops the reasoning-effort setting). Nothing from a failed try is shown or saved.
+- **Agent**: the step is retried the same way. In **Auto** tool calling, the third try switches the run to **Text** tool calls (tools described in the prompt, `<tool_call>` tags), tells you, and remembers that for the model (**Agent settings → Instructions → Tool calling**, with a Forget button per model). **Native** never switches; **Text** always uses tags.
+- gpt-oss + Auto: tool-call turns replayed to LM Studio carry their reasoning (`reasoning_content`), which the Harmony template wants; if LM Studio rejects the field the request is repeated without it.
+- If every try fails you get a short plain message with a **Retry** button (chat and agent). The raw error goes to the browser console and the helper log only.
+
+Needs helper **1.2.3** (restart it) for rig-side runs; in-tab runs need only the site. Test: `node agent-server/test/recover.mjs`.
