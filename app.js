@@ -348,6 +348,9 @@ function startApp() {
         loaded: (m.loaded_instances || []).length > 0,
         instances: (m.loaded_instances || []).map((i) => i.id),
         contextLength: m.loaded_instances?.[0]?.config?.context_length || m.max_context_length || null,
+        maxContext: m.max_context_length || null, sizeBytes: m.size_bytes || 0, arch: m.architecture || "", paramsString: m.params_string || "",
+        loadConfig: m.loaded_instances?.[0]?.config || null,
+        reasoning: m.capabilities?.reasoning || null,
         toolUse: !!m.capabilities?.trained_for_tool_use,
         meta: [m.params_string, m.quantization?.name, fmtBytes(m.size_bytes), m.format].filter(Boolean).join(" · "),
       }));
@@ -358,7 +361,7 @@ function startApp() {
       const j = await res.json();
       state.apiVersion = "v0";
       return (j.data || []).map((m) => ({
-        key: m.id, name: m.id, type: m.type, loaded: m.state === "loaded", instances: m.state === "loaded" ? [m.id] : [],
+        key: m.id, name: m.id, type: m.type, loaded: m.state === "loaded", instances: m.state === "loaded" ? [m.id] : [], arch: m.arch || "", maxContext: m.max_context_length || null,
         contextLength: m.loaded_context_length || m.max_context_length || null,
         meta: [m.arch, m.quantization, m.max_context_length ? `${m.max_context_length} ctx` : ""].filter(Boolean).join(" · "),
       }));
@@ -393,9 +396,9 @@ function startApp() {
     return res.json();
   }
 
-  async function streamChat(messages, model, signal, onDelta) {
+  async function streamChat(messages, model, signal, onDelta, effort = null) {
     const body = { model, messages, stream: true, stream_options: { include_usage: true }, temperature: Number(state.settings.temperature ?? 0.7) };
-    const res = await rigFetch("/v1/chat/completions", { method: "POST", body: JSON.stringify(body), signal });
+    const res = window.LMWModels ? await window.LMWModels.chatFetch(body, signal, effort) : await rigFetch("/v1/chat/completions", { method: "POST", body: JSON.stringify(body), signal });
     if (!res.ok) throw new RigError(`The model returned an error: ${await readError(res)}`, "http");
     const reader = res.body.getReader();
     const dec = new TextDecoder();
@@ -443,7 +446,9 @@ function startApp() {
     state.settings = { ...state.settings, ...data };
   }
   async function loadConversations() {
-    const { data, error } = await sb.from("conversations").select("id,title,model,mode,agent_settings,created_at,updated_at,run_status,unseen").order("updated_at", { ascending: false });
+    const cols = "id,title,model,mode,agent_settings,created_at,updated_at,run_status,unseen";
+    let { data, error } = await sb.from("conversations").select(cols + ",effort").order("updated_at", { ascending: false });
+    if (error && /effort/i.test(error.message || "")) ({ data, error } = await sb.from("conversations").select(cols).order("updated_at", { ascending: false }));
     dbErr(error);
     state.conversations = data || [];
   }
@@ -456,6 +461,7 @@ function startApp() {
     const { data, error } = await sb.from("conversations").insert({ title, model, mode, user_id: state.user.id }).select().single();
     dbErr(error);
     state.conversations.unshift(data);
+    window.LMWModels?.adoptPending(data);
     return data;
   }
   async function insertMessage(conversation_id, role, content, model, extra = {}) {
@@ -661,7 +667,10 @@ function startApp() {
     const elapsed = fmtElapsed(Date.now() - p.startedAt);
     if (p.stage === "waiting" || run.status === "waiting") return "Waiting for your approval";
     if (p.stage === "error" || run.status === "error") return p.message || p.text || "Something went wrong";
-    if (p.stage === "thinking") return p.reasoningTokens ? `Thinking… ${elapsed} · ${p.reasoningTokens} reasoning token${p.reasoningTokens === 1 ? "" : "s"}` : `Thinking… ${elapsed}`;
+    if (p.stage === "thinking") {
+      const eff = run.effortReq?.label ? ` (${run.effortReq.label})` : "";
+      return p.reasoningTokens ? `Thinking${eff}… ${elapsed} · ${p.reasoningTokens} reasoning token${p.reasoningTokens === 1 ? "" : "s"}` : `Thinking${eff}… ${elapsed}`;
+    }
     if (p.stage === "reviewing") return p.reviewText || "Reviewing…";
     const step = run.kind === "agent" && p.step ? `Step ${p.step}/${p.maxSteps || "?"} · ` : "";
     if (p.toolLabel) return step + p.toolLabel;
@@ -992,7 +1001,7 @@ function startApp() {
       const session = await sessionPayload().catch(() => null);
       const display = run.messages.filter((m) => m !== h.asst).map((m) => ({ role: m.role, content: m.content, model: m.model || null }));
       started = (await rigApi("/api/runs", { method: "POST", timeout: 20000, body: JSON.stringify({
-        kind: "chat", convId: h.convId, model: h.model, temperature: Number(state.settings.temperature ?? 0.7),
+        kind: "chat", convId: h.convId, model: h.model, temperature: Number(state.settings.temperature ?? 0.7), effort: run.effortReq || undefined,
         messages: h.history, display, afterTs: h.afterTs || null, session,
       }) })).run;
     } catch (e) {
@@ -1281,6 +1290,7 @@ function startApp() {
   function newChat() {
     leaveCurrent();
     state.currentId = null;
+    window.LMWModels?.onConversationChange();
     state.messages = [];
     const pane = mountPane(newPane());
     if (state.mode === "agent") window.Agent?.reset(pane); else renderMessages();
@@ -1293,6 +1303,7 @@ function startApp() {
     if (id === state.currentId && state.pane?.isConnected) { closeSidebar(); return; }
     leaveCurrent();
     state.currentId = id;
+    window.LMWModels?.onConversationChange();
     const c = state.conversations.find((x) => x.id === id);
     const r = runs.get(id);
     markSeen(id);
@@ -1404,7 +1415,7 @@ function startApp() {
     const pane = state.pane && state.pane.isConnected ? state.pane : mountPane(newPane());
     const messages = state.messages;
     let convId = state.currentId;
-    const run = { id: convId, kind: "chat", status: "running", pane, messages, model, usage: null, stop: () => run.ctrl?.abort() };
+    const run = { id: convId, kind: "chat", status: "running", pane, messages, model, usage: null, effortReq: window.LMWModels?.requestFor(model) || null, stop: () => run.ctrl?.abort() };
     state.chatRun = run;
     updateSend();
     try {
@@ -1466,7 +1477,7 @@ function startApp() {
         noteRunEvent(run, { type: "delta", data: { content: c, reasoning: r } });
         // Timer-based throttle keeps painting even when this chat (or the browser tab) is in the background.
         if (!timer) timer = setTimeout(paint, 50);
-      });
+      }, run.effortReq);
     } catch (err) {
       if (err.name !== "AbortError") {
         thinkOpen = false;
@@ -1524,6 +1535,7 @@ function startApp() {
     dot.className = "dot " + (!key ? "" : state.busyModels.has(key) ? "amber" : m?.loaded ? "green" : m?.loaded === false ? "" : "green");
     $("#empty-hint").textContent = key ? `Chatting with ${m ? m.name : key}.` : "Pick a model above and start chatting.";
     renderCtx();
+    window.LMWModels?.onModelChange();
     if (persist && key && key !== state.settings.default_model) saveSettings({ default_model: key }).catch(() => {});
   }
   function setConn(kind, text) {
@@ -1594,16 +1606,23 @@ function startApp() {
       el.className = "model-item" + (m.key === state.model ? " selected" : "");
       const badge = busy ? `<span class="badge loading">working…</span>` : m.loaded ? `<span class="badge loaded">loaded</span>` : m.loaded === false ? `<span class="badge">not loaded</span>` : "";
       let btns = "";
-      if (!busy && m.loaded === false) btns += `<button class="btn sm" data-act="load">Load</button>`;
-      if (!busy && m.loaded && state.apiVersion === "v1") btns += `<button class="btn sm danger" data-act="unload">Unload</button>`;
+      const LM = window.LMWModels;
+      if (!busy && m.loaded === false) {
+        if (LM && LM.skipOn() && state.apiVersion === "v1") btns += `<button class="btn sm" data-act="options" title="Load options" aria-label="Load options">⚙</button>`;
+        btns += `<button class="btn sm" data-act="load">${LM && !LM.skipOn() && state.apiVersion === "v1" ? "Load…" : "Load"}</button>`;
+      }
+      if (!busy && m.loaded && state.apiVersion === "v1") btns += `<button class="btn sm" data-act="reload" title="Reload with different load settings">Reload…</button><button class="btn sm danger" data-act="unload">Unload</button>`;
       el.innerHTML = `<div class="info"><div class="name">${esc(m.name)}</div><div class="meta">${esc(m.key)}${m.meta ? " · " + esc(m.meta) : ""}</div></div>${badge}<div class="btns">${btns}</div>`;
       el.addEventListener("click", async (e) => {
         const act = e.target.closest("button")?.dataset.act;
-        if (act === "load") return doLoad(m, true);
+        const LM = window.LMWModels;
+        if (act === "load") { if (LM) { setModel(m.key); closeModelMenu(); return LM.loadWithPrefs(m); } return doLoad(m, true); }
+        if (act === "options" && LM) { setModel(m.key); closeModelMenu(); return LM.openLoadDialog(m); }
+        if (act === "reload" && LM) { setModel(m.key); closeModelMenu(); return LM.openLoadDialog(m, { reload: true }); }
         if (act === "unload") return doUnload(m);
         setModel(m.key);
         closeModelMenu();
-        if (m.loaded === false) doLoad(m, false);
+        if (m.loaded === false) { if (LM) LM.loadWithPrefs(m); else doLoad(m, false); }
       });
       list.appendChild(el);
     }
@@ -1755,7 +1774,7 @@ function startApp() {
     updateConversation, bumpConversation, renderSidebar, updateSend, openSettings, openModelMenu, closeSidebar,
     runs, isActive, setRunStatus, registerRun, updateRunIndicators, mountPane, newPane, isShown,
     noteRunEvent, setProgress, paintStage, hideStage, initProg, toolProgressLabel,
-    rigRunsUsable, detectRigRuns, rigApi, sessionPayload, attachRunStream, markSeen, pollSoon,
+    renderModelList, setModel, loadModelPlain: loadModel, rigRunsUsable, detectRigRuns, rigApi, sessionPayload, attachRunStream, markSeen, pollSoon,
     get rigBase() { return helperBase(); },
     get currentModel() { return state.models.find((m) => m.key === state.model) || null; },
   };
@@ -1785,7 +1804,8 @@ function startApp() {
     show("#boot", false); show("#app-view", false); show("#auth-view", true);
   }
 
-  // Start agent mode (agent.js) now that window.LMW exists.
+  // Model load dialog + effort selector (models.js), then agent mode (agent.js), now that window.LMW exists.
+  try { window.__startModels?.(); } catch (e) { console.error("Model tools failed to start:", e); }
   try { window.__startAgent?.(); } catch (e) { console.error("Agent mode failed to start:", e); }
 
   let currentUserId = null;

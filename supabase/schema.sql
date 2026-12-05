@@ -138,3 +138,9 @@ end $$;
 drop trigger if exists conversations_touch on public.conversations;
 create trigger conversations_touch before update on public.conversations
   for each row execute function public.touch_conversation();
+
+-- Model load settings + effort (helper v1.2.2+ / site 20261204e)
+alter table public.user_settings add column if not exists model_load_prefs jsonb not null default '{}'::jsonb;
+alter table public.user_settings add column if not exists default_effort text;
+alter table public.conversations add column if not exists effort text;
+notify pgrst, 'reload schema';

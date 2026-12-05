@@ -511,3 +511,49 @@ a.btn { text-decoration: none; color: inherit; display: inline-block; }
   .rs-step.on .rs-pip { animation: none; }
 }
 .run-stage.reconnect .rs-text { color: var(--amber); }
+
+
+/* ---------- Effort selector ---------- */
+.effort-picker { position: relative; flex: none; }
+.effort-btn { display: flex; align-items: center; gap: 6px; background: var(--panel-2); border: 1px solid var(--border); color: var(--text); padding: 6px 10px; border-radius: 999px; cursor: pointer; font-size: 13px; font-weight: 600; white-space: nowrap; }
+.effort-btn:hover:not(:disabled) { background: var(--hover); }
+.effort-btn.disabled, .effort-btn:disabled { opacity: .5; cursor: not-allowed; }
+.effort-btn .chev { opacity: .6; font-size: 11px; }
+.effort-picker[data-kind="graded"] .effort-btn { border-color: #6d5efc88; }
+.effort-picker[data-kind="hybrid"] .effort-btn { border-color: #3ecf8e77; }
+.effort-picker[data-kind="always"] .effort-btn { border-color: #f5a62388; }
+.effort-menu { position: absolute; top: 44px; left: 0; width: min(360px, 92vw); background: var(--panel); border: 1px solid var(--border); border-radius: 14px; box-shadow: 0 18px 50px #000a; z-index: 30; overflow: hidden; padding-bottom: 4px; }
+.ef-item { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; width: 100%; text-align: left; background: none; border: 0; color: var(--text); padding: 9px 14px; cursor: pointer; border-left: 3px solid transparent; }
+.ef-item:hover { background: var(--hover); }
+.ef-item.on { background: var(--panel-2); border-left-color: var(--accent, #6d5efc); }
+.ef-name { font-weight: 650; font-size: 14px; }
+.ef-desc { font-size: 12px; color: var(--muted); line-height: 1.35; }
+.ef-foot { padding: 8px 14px 6px; border-top: 1px solid var(--border); font-size: 12.5px; }
+
+/* ---------- Model load dialog ---------- */
+.load-card { max-width: 600px; }
+.load-sub { margin: -2px 0 12px; font-size: 13px; overflow-wrap: anywhere; }
+.lf { margin-bottom: 14px; }
+.lf > label { display: block; font-weight: 600; font-size: 14px; margin-bottom: 5px; }
+.lf input[type="number"], .lf select { width: 100%; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--panel-2); color: var(--text); font: inherit; }
+.lf-row { display: flex; gap: 12px; align-items: center; }
+.lf-row input[type="range"] { flex: 1; min-width: 0; }
+.lf-row input[type="number"] { width: 130px; flex: none; }
+.lf small { display: block; margin-top: 4px; font-size: 12px; line-height: 1.4; }
+.load-note { font-size: 12.5px; line-height: 1.5; padding: 10px 12px; border-radius: 10px; background: var(--panel-2); border: 1px solid var(--border); }
+.load-na { opacity: .85; }
+.load-skip { display: flex; gap: 8px; align-items: flex-start; font-size: 12.5px; margin-top: 12px; color: var(--muted); }
+.load-skip input { margin-top: 2px; }
+@media (max-width: 820px) {
+  .effort-btn { padding: 6px 8px; gap: 4px; }
+  .effort-btn .chev { display: none; }
+  .effort-menu { position: fixed; left: 8px; right: 8px; top: 96px; width: auto; }
+  .lf-row { flex-wrap: wrap; }
+  .lf-row input[type="number"] { width: 100%; }
+}
+
+.lf-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0 16px; }
+.lf-grid .lf small { min-height: 2.8em; }
+.load-card { padding-bottom: 0; }
+.load-card .modal-actions { position: sticky; bottom: 0; background: var(--panel); padding: 12px 0 16px; margin-top: 12px; border-top: 1px solid var(--border); }
+@media (max-width: 820px) { .lf-grid { grid-template-columns: 1fr; } .lf-grid .lf small { min-height: 0; } }

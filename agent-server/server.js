@@ -12,12 +12,13 @@ import { builtinTools, makeSandbox, readRules, classifyCommand, scanWorkspace } 
 import { browserTools, browserAvailable, installBrowser } from "./browser.js";
 import { McpManager } from "./mcp.js";
 import { RunEngine } from "./runs.js";
+import { ModelJobs } from "./modeljobs.js";
 import { longFetch, applyServerTimeouts, describeUpstreamError } from "./http-agent.js";
 import { maskServers, unmaskServer, unmaskServers, stillMasked, validateAndSanitizeServer } from "./secrets.js";
 import fs from "node:fs";
 import path from "node:path";
 
-const VERSION = "1.2.1";
+const VERSION = "1.2.2";
 const args = parseArgs(process.argv.slice(2));
 
 if (args.help) {
@@ -84,6 +85,7 @@ const runEngine = new RunEngine({
   toolList: () => toolList(), classifyCommand,
   log: { info: (m) => console.log(m), warn: (m) => console.warn(m) },
 });
+const modelJobs = new ModelJobs(cfg, { info: (m) => console.log(m), warn: (m) => console.warn(m) });
 function runEvents(req, res, cors, id, after) {
   const r = runEngine.get(id);
   if (!r) return send(res, 404, { error: "No such run (it may have expired)." }, cors);
@@ -257,7 +259,7 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://x");
   const p = url.pathname.replace(/\/+$/, "") || "/";
   try {
-    if (p === "/health" || p === "/") return send(res, 200, { ok: true, name: "lmstudio-web-agent", version: VERSION, runs: true, stages: true }, cors);
+    if (p === "/health" || p === "/") return send(res, 200, { ok: true, name: "lmstudio-web-agent", version: VERSION, runs: true, stages: true, modelJobs: true, effort: true }, cors);
     if (p === "/oauth/callback" && req.method === "GET") {
       // Browser redirect from an OAuth provider. Validated by the one-time "state" value, not the helper token.
       const code = url.searchParams.get("code"), state = url.searchParams.get("state"), err = url.searchParams.get("error");
@@ -289,7 +291,7 @@ const server = http.createServer(async (req, res) => {
         mcp: mcp.status().map((s) => ({ name: s.name, status: s.status, error: s.error, toolCount: s.tools.length })),
         configFile: CONFIG_FILE,
         prereqs: { node: process.version, npx: hasExe("npx"), uvx: hasExe("uvx"), docker: hasExe("docker") },
-        features: ["mcp-test", "mcp-oauth", "mcp-mask", "mcp-patch", "workspace-scan", "runs", "stages"],
+        features: ["mcp-test", "mcp-oauth", "mcp-mask", "mcp-patch", "workspace-scan", "runs", "stages", "model-load", "effort"],
       }, cors);
     }
     if (p === "/api/session" && req.method === "POST") {
@@ -303,6 +305,15 @@ const server = http.createServer(async (req, res) => {
       const userId = url.searchParams.get("user") || "";
       const sess = userId ? runEngine.sessionPublic(userId) : null;
       return sess ? send(res, 200, { ok: true, session: sess }, cors) : send(res, 404, { error: "No session for that user on this helper." }, cors);
+    }
+    if (p === "/api/model-jobs" && req.method === "POST") {
+      try { return send(res, 200, { job: modelJobs.start(await readJson(req)) }, cors); }
+      catch (e) { return send(res, e.status || 500, { error: e.message || String(e) }, cors); }
+    }
+    const mj = p.match(/^\/api\/model-jobs\/([\w-]{8,64})$/);
+    if (mj && req.method === "GET") {
+      const j = modelJobs.get(mj[1]);
+      return j ? send(res, 200, { job: j }, cors) : send(res, 404, { error: "No such model job (it may have expired)." }, cors);
     }
     if (p === "/api/runs" && req.method === "GET") return send(res, 200, { runs: runEngine.list(url.searchParams.get("user") || null) }, cors);
     if (p === "/api/runs" && req.method === "POST") {

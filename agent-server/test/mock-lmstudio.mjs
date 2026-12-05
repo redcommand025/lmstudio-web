@@ -1,0 +1,84 @@
+// Mock LM Studio (REST API v1 + OpenAI-compatible chat) for load-options and effort tests.
+// node mock-lmstudio.mjs [port]   — or import { createMock }.
+import http from "node:http";
+import fs from "node:fs";
+import { fileURLToPath } from "node:url";
+
+const MODELS = [
+  { key: "openai/gpt-oss-20b", name: "gpt-oss 20B", arch: "gpt-oss", params: "20B", size: 12e9, ctx: 131072, reasoning: { allowed_options: ["low", "medium", "high"], default: "medium" } },
+  { key: "qwen/qwen3-8b", name: "Qwen3 8B", arch: "qwen3", params: "8B", size: 5e9, ctx: 40960, reasoning: { allowed_options: ["off", "on"], default: "on" } },
+  { key: "deepseek/deepseek-r1-distill-qwen-7b", name: "DeepSeek R1 Distill Qwen 7B", arch: "qwen2", params: "7B", size: 4.5e9, ctx: 131072, reasoning: { allowed_options: ["on"], default: "on" } },
+  { key: "google/gemma-3-12b", name: "Gemma 3 12B", arch: "gemma3", params: "12B", size: 8e9, ctx: 131072 },
+  { key: "qwen/qwen3-30b-a3b", name: "Qwen3 30B A3B (no reasoning info)", arch: "qwen3moe", params: "30B-A3B", size: 18e9, ctx: 40960 },
+  { key: "test/rejects-effort", name: "Rejects Effort (test)", arch: "llama", params: "7B", size: 4e9, ctx: 8192, reasoning: { allowed_options: ["off", "on"], default: "on" } },
+  { key: "big/huge-70b", name: "Huge 70B (OOM test)", arch: "llama", params: "70B", size: 40e9, ctx: 131072 },
+];
+
+export function createMock({ loadDelayMs = 150, dir = "/tmp" } = {}) {
+  const loaded = new Map(); // instance id -> config
+  const state = { requests: [], chats: [], loads: [], unloads: [] };
+  const LOAD_KEYS = new Set(["model", "context_length", "eval_batch_size", "flash_attention", "num_experts", "offload_kv_cache_to_gpu", "echo_load_config"]);
+  const server = http.createServer((req, res) => {
+    res.setHeader("Access-Control-Allow-Origin", "*"); res.setHeader("Access-Control-Allow-Headers", "*");
+    if (req.method === "OPTIONS") { res.writeHead(204); return res.end(); }
+    let body = ""; req.on("data", (d) => (body += d)); req.on("end", async () => {
+      let j = {}; try { j = body ? JSON.parse(body) : {}; } catch {}
+      state.requests.push({ url: req.url, body: j });
+      const json = (code, o) => { res.writeHead(code, { "Content-Type": "application/json" }); res.end(JSON.stringify(o)); };
+      if (req.url === "/api/v1/models" && req.method === "GET") {
+        return json(200, { models: MODELS.map((m) => ({
+          type: "llm", publisher: m.key.split("/")[0], key: m.key, display_name: m.name, architecture: m.arch,
+          quantization: { name: "Q4_K_M", bits_per_weight: 4 }, size_bytes: m.size, params_string: m.params,
+          loaded_instances: loaded.has(m.key) ? [{ id: m.key, config: loaded.get(m.key) }] : [],
+          max_context_length: m.ctx, format: "gguf",
+          capabilities: { vision: false, trained_for_tool_use: true, ...(m.reasoning ? { reasoning: m.reasoning } : {}) },
+        })).concat([{ type: "embedding", key: "text-embedding-nomic", display_name: "Nomic Embed", loaded_instances: [], max_context_length: 2048 }]) });
+      }
+      if (req.url === "/api/v1/models/load") {
+        const m = MODELS.find((x) => x.key === j.model);
+        state.loads.push(j);
+        if (!m) return json(404, { error: { message: `Model not found: ${j.model}` } });
+        const bad = Object.keys(j).find((k) => !LOAD_KEYS.has(k));
+        if (bad) return json(400, { error: { message: `Unrecognized key: ${bad}` } });
+        if (j.context_length > m.ctx) return json(400, { error: { message: `context_length must be <= ${m.ctx}` } });
+        await new Promise((r) => setTimeout(r, loadDelayMs));
+        if (m.key === "big/huge-70b" && (j.context_length || 4096) > 8192) return json(500, { error: { message: "Failed to load model: out of memory (CUDA error: failed to allocate 41 GiB)" } });
+        const cfg = { context_length: j.context_length || 4096, eval_batch_size: j.eval_batch_size || 512, parallel: 4, flash_attention: j.flash_attention ?? true, offload_kv_cache_to_gpu: j.offload_kv_cache_to_gpu ?? true };
+        if (/A\d+B|gpt-oss/i.test(m.params + m.arch + m.key)) cfg.num_experts = j.num_experts || 4;
+        loaded.set(m.key, cfg);
+        return json(200, { type: "llm", instance_id: m.key, load_time_seconds: loadDelayMs / 1000, status: "loaded", ...(j.echo_load_config ? { load_config: cfg } : {}) });
+      }
+      if (req.url === "/api/v1/models/unload") {
+        state.unloads.push(j.instance_id);
+        if (!loaded.has(j.instance_id)) return json(404, { error: { message: "Model instance not found" } });
+        loaded.delete(j.instance_id); return json(200, { instance_id: j.instance_id });
+      }
+      if (req.url === "/v1/chat/completions") {
+        state.chats.push(j);
+        try { fs.writeFileSync(dir + "/lms-mock-last.json", JSON.stringify(j, null, 2)); } catch {}
+        if (j.model === "test/rejects-effort" && "reasoning_effort" in j) return json(400, { error: { message: "Unknown parameter: reasoning_effort" } });
+        const last = [...j.messages].reverse().find((m) => m.role === "user")?.content || "";
+        const tag = `EFFORT[re=${j.reasoning_effort ?? "-"} mt=${j.max_tokens ?? "-"} nt=${/\/no_think\s*$/.test(String(last))}]`;
+        const slow = /slow/.test(last);
+        const chunks = [{ reasoning_content: "Thinking it through. " }, ...Array.from({ length: slow ? 14 : 2 }, (_, i) => ({ content: `w${i} ` })), { content: tag }];
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        let i = 0;
+        const t = setInterval(() => {
+          if (i < chunks.length) res.write("data: " + JSON.stringify({ choices: [{ index: 0, delta: chunks[i++] }] }) + "\n\n");
+          else { res.write("data: " + JSON.stringify({ choices: [], usage: { prompt_tokens: 20, completion_tokens: 8, total_tokens: 28 } }) + "\n\n"); res.write("data: [DONE]\n\n"); res.end(); clearInterval(t); }
+        }, slow ? 250 : 30);
+        res.on("close", () => clearInterval(t));
+        return;
+      }
+      res.writeHead(404); res.end("{}");
+    });
+  });
+  return { server, state, loaded, MODELS };
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const port = Number(process.argv[2] || 1234);
+  const m = createMock({ loadDelayMs: Number(process.env.MOCK_LOAD_MS || 600) });
+  m.loaded.set("qwen/qwen3-8b", { context_length: 8192, eval_batch_size: 512, parallel: 4, flash_attention: true, offload_kv_cache_to_gpu: true });
+  m.server.listen(port, () => console.log("mock LM Studio on", port));
+}

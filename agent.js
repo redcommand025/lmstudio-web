@@ -379,7 +379,7 @@ window.__startAgent = () => {
     const ctrl = new AbortController();
     ctx.abort = ctrl;
     if (ctx.stopRequested) ctrl.abort();
-    const res = await L.rigFetch("/v1/chat/completions", { method: "POST", body: JSON.stringify(body), signal: ctrl.signal });
+    const res = window.LMWModels ? await window.LMWModels.chatFetch(body, ctrl.signal, ctx.effortReq) : await L.rigFetch("/v1/chat/completions", { method: "POST", body: JSON.stringify(body), signal: ctrl.signal });
     if (!res.ok) throw new Error(`The model returned an error: ${await L.readError(res)}`);
     const reader = res.body.getReader();
     const dec = new TextDecoder();
@@ -748,6 +748,7 @@ window.__startAgent = () => {
     if (ctx.id && state.settings.agent_url && await L.detectRigRuns().catch(() => false) && L.rigRunsUsable()) {
       setBusy(ctx, true);
       ctx.model = ctx.model || state.model;
+      ctx.effortReq = window.LMWModels?.requestFor(ctx.model) || null;
       L.setRunStatus(ctx, "running");
       L.initProg(ctx);
       L.setProgress(ctx, "thinking");
@@ -760,6 +761,7 @@ window.__startAgent = () => {
     setBusy(ctx, true);
     ctx.stopRequested = false;
     ctx.model = ctx.model || state.model;
+    ctx.effortReq = window.LMWModels?.requestFor(ctx.model) || null;
     L.setRunStatus(ctx, "running");
     L.initProg(ctx);
     L.setProgress(ctx, "thinking");
@@ -907,7 +909,7 @@ window.__startAgent = () => {
     const protocol = p.protocol === "xml" ? "xml" : "native";
     const session = await L.sessionPayload().catch(() => null);
     const body = {
-      kind: "agent", convId: ctx.id, model: ctx.model, temperature: Number(state.settings.temperature ?? 0.7),
+      kind: "agent", convId: ctx.id, model: ctx.model, temperature: Number(state.settings.temperature ?? 0.7), effort: ctx.effortReq || undefined,
       history: ctx.history.map((m) => ({ role: m.role, content: m.content || "", tool_calls: m.tool_calls || null, tool_call_id: m.tool_call_id || null, name: m.name || null, meta: m.meta || null })),
       system: systemPrompt(protocol, ctx), protocol: p.protocol,
       tools: protocol === "native" ? openAiTools() : [],

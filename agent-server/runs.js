@@ -6,6 +6,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import { cleanEffort, applyEffort, stripRejectedEffort } from "./effort.js";
 import { longFetch, describeUpstreamError } from "./http-agent.js";
 
 const MAX_ACTIVE = 4;                 // concurrent running/waiting runs
@@ -358,6 +359,7 @@ export class RunEngine {
       : { history: (body.history || []).slice(-2000) };
     const r = this._newRun({ convId: body.convId, kind, userId, model: String(body.model), init });
     r.opts = body;
+    r.effort = cleanEffort(body.effort);
     // Order after the site's own last row (DB clock), even if the rig clock lags behind.
     { const at = Date.parse(body.afterTs || ""); if (Number.isFinite(at)) r.lastTs = at; }
     this.runs.set(r.id, r);
@@ -409,7 +411,8 @@ export class RunEngine {
     if (st === "error") return e.message ? String(e.message).slice(0, 160) : "Something went wrong";
     if (st === "thinking") {
       const rt = e.reasoningTokens || 0;
-      return rt ? `Thinking… ${elapsed} · ${rt} reasoning token${rt === 1 ? "" : "s"}` : `Thinking… ${elapsed}`;
+      const eff = r.effort?.label ? ` (${r.effort.label})` : "";
+      return rt ? `Thinking${eff}… ${elapsed} · ${rt} reasoning token${rt === 1 ? "" : "s"}` : `Thinking${eff}… ${elapsed}`;
     }
     if (st === "reviewing") return e.reviewText || "Reviewing…";
     const step = e.step && e.maxSteps ? `Step ${e.step}/${e.maxSteps} · ` : "";
@@ -487,7 +490,7 @@ export class RunEngine {
     if (this.cfg.lmstudioToken) headers.Authorization = "Bearer " + this.cfg.lmstudioToken;
     let res;
     try {
-      res = await longFetch(this.cfg.lmstudioUrl.replace(/\/+$/, "") + "/v1/chat/completions", { method: "POST", headers, body: JSON.stringify(body), signal: ctrl.signal });
+      res = await longFetch(this.cfg.lmstudioUrl.replace(/\/+$/, "") + "/v1/chat/completions", { method: "POST", headers, body: JSON.stringify(Object.fromEntries(Object.entries(body).filter(([k]) => k !== "_effortRetried"))), signal: ctrl.signal });
     } catch (e) {
       if (e.name === "AbortError") throw e;
       const why = describeUpstreamError(e) || e.message;
@@ -498,6 +501,13 @@ export class RunEngine {
       const t = await res.text().catch(() => "");
       let msg = t;
       try { const j = JSON.parse(t); msg = j.error?.message || j.error || j.message || t; } catch {}
+      // The loaded model refused the effort setting: carry on at the model's default instead of failing the run.
+      const lighter = !body._effortRetried && res.status >= 400 && res.status < 500 ? stripRejectedEffort(body, msg) : null;
+      if (lighter) {
+        this.log.warn?.(`[runs] ${r.id} LM Studio rejected the effort setting (${String(msg).slice(0, 120)}); retrying without it`);
+        this._emit(r, "notice", { text: "This model didn't accept the effort setting, so it ran at its default." });
+        return this._stream(r, { ...lighter, _effortRetried: true }, onDelta);
+      }
       throw new Error(`The model returned an error: ${String(msg).slice(0, 500) || res.status}`);
     }
     const reader = res.body.getReader();
@@ -534,7 +544,7 @@ export class RunEngine {
     r.gen = { content: "", reasoning: "", contentAt: 0 };
     this._stage(r, "thinking");
     try {
-      usage = await this._stream(r, { model: r.model, messages: o.messages || [], stream: true, stream_options: { include_usage: true }, temperature: Number(o.temperature ?? 0.7) }, (d) => {
+      usage = await this._stream(r, applyEffort({ model: r.model, messages: o.messages || [], stream: true, stream_options: { include_usage: true }, temperature: Number(o.temperature ?? 0.7) }, r.effort), (d) => {
         const rc = d.reasoning_content || d.reasoning || "", c = d.content || "";
         if (!rc && !c) return;
         reasoning += rc; content += c;
@@ -615,7 +625,7 @@ export class RunEngine {
   }
   async _callModel(r) {
     const o = r.opts, protocol = o.protocol === "xml" ? "xml" : "native";
-    const body = { model: r.model, messages: this._messages(r), stream: true, stream_options: { include_usage: true }, temperature: Number(o.temperature ?? 0.7) };
+    const body = applyEffort({ model: r.model, messages: this._messages(r), stream: true, stream_options: { include_usage: true }, temperature: Number(o.temperature ?? 0.7) }, r.effort);
     if (protocol === "native" && Array.isArray(o.tools) && o.tools.length) { body.tools = o.tools; body.tool_choice = "auto"; }
     let content = "", reasoning = "";
     const calls = [];
