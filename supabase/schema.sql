@@ -144,3 +144,14 @@ alter table public.user_settings add column if not exists model_load_prefs jsonb
 alter table public.user_settings add column if not exists default_effort text;
 alter table public.conversations add column if not exists effort text;
 notify pgrst, 'reload schema';
+
+-- Message actions (site 20261204h): alternate versions + edits.
+-- Messages in the visible thread have archived = false. Replaced replies / edited prompts are kept as archived
+-- "branches": every row of a branch shares branch_id, and fork_after is the id of the message the branch followed
+-- (null = the start of the chat). Switching versions just flips archived on the affected rows. RLS is unchanged:
+-- the existing "own messages" policy already covers update and delete.
+alter table public.messages add column if not exists archived boolean not null default false;
+alter table public.messages add column if not exists branch_id uuid;
+alter table public.messages add column if not exists fork_after uuid;
+create index if not exists messages_conv_archived_idx on public.messages (conversation_id, archived, created_at);
+notify pgrst, 'reload schema';

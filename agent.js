@@ -534,9 +534,10 @@ window.__startAgent = () => {
   // Only scroll when this task is the one on screen.
   function scrollDown(ctx, force) { if (!L.isShown(ctx.pane)) return; const b = $("#messages"); if (force || L.nearBottom(b)) b.scrollTop = b.scrollHeight; }
 
-  function userRow(text) {
+  function userRow(text, msg) {
     const row = document.createElement("div");
     row.className = "row user";
+    if (msg) row._msg = msg;
     row.innerHTML = `<div class="bubble"></div>`;
     row.querySelector(".bubble").textContent = text;
     return row;
@@ -659,9 +660,10 @@ window.__startAgent = () => {
     let curRow = null;
     const cards = {};
     for (const m of ctx.history) {
-      if (m.role === "user") { b.appendChild(userRow(m.content)); curRow = null; }
+      if (m.role === "user") { b.appendChild(userRow(m.content, m)); curRow = null; }
       else if (m.role === "assistant") {
         curRow = assistantRow();
+        curRow._msg = m;
         setAssistantText(curRow, m.content || "", false);
         for (const c of m.tool_calls || []) {
           const el = toolCard(c, safeParse(c.function.arguments));
@@ -678,6 +680,7 @@ window.__startAgent = () => {
         setCardOutput(el, m.content || "", m.meta?.display, st === "error");
       }
     }
+    window.LMWActions?.refreshPane(b);
     scrollDown(ctx, true);
     if (ctx.busy || L.isActive(ctx)) L.paintStage(ctx);
   }
@@ -708,6 +711,7 @@ window.__startAgent = () => {
         name: msg.name || null,
         meta: msg.meta || null,
       });
+      if (row?.id) { msg.id = row.id; msg.created_at = row.created_at; }
       if (row?.created_at) ctx.lastTs = row.created_at; // rig runs order their rows after this
       L.bumpConversation(ctx.id);
     } catch (e) { toast("Couldn't save to history: " + e.message, true); }
@@ -782,7 +786,7 @@ window.__startAgent = () => {
     const msg = { role: "user", content: text };
     ctx.history.push(msg);
     if (L.isShown(ctx.pane)) show("#empty", false);
-    ctx.pane.appendChild(userRow(text));
+    ctx.pane.appendChild(userRow(text, msg));
     scrollDown(ctx, true);
     await persist(ctx, msg);
     await runLoop(ctx);
@@ -794,7 +798,7 @@ window.__startAgent = () => {
     if (ctx.id && state.settings.agent_url && await L.detectRigRuns().catch(() => false) && L.rigRunsUsable()) {
       setBusy(ctx, true);
       ctx.model = ctx.model || state.model;
-      ctx.effortReq = window.LMWModels?.requestFor(ctx.model) || null;
+      ctx.effortReq = window.LMWModels?.requestFor(ctx.model, ctx.levelOverride) || null; ctx.levelOverride = null;
       L.setRunStatus(ctx, "running");
       L.initProg(ctx);
       L.setProgress(ctx, "thinking");
@@ -807,7 +811,7 @@ window.__startAgent = () => {
     setBusy(ctx, true);
     ctx.stopRequested = false;
     ctx.model = ctx.model || state.model;
-    ctx.effortReq = window.LMWModels?.requestFor(ctx.model) || null;
+    ctx.effortReq = window.LMWModels?.requestFor(ctx.model, ctx.levelOverride) || null; ctx.levelOverride = null;
     L.setRunStatus(ctx, "running");
     L.initProg(ctx);
     L.setProgress(ctx, "thinking");
@@ -828,11 +832,12 @@ window.__startAgent = () => {
         ctx.pane.appendChild(row);
         setAssistantText(row, "", true);
         scrollDown(ctx, true);
-        let timer = 0, latest = null;
+        let timer = 0, latest = null, tFirst = 0;
         let resp;
         try {
           resp = await callModel(ctx, (u) => {
             latest = u;
+            if (!tFirst && (u.content || u.reasoning || u.calls?.length)) tFirst = Date.now();
             const prev = ctx._lastProg || { content: "", reasoning: "" };
             L.noteRunEvent(ctx, { type: "adelta", data: { content: (u.content || "").slice((prev.content || "").length), reasoning: (u.reasoning || "").slice((prev.reasoning || "").length), pending: (u.calls || []).filter(Boolean).map((c) => c.function.name).filter(Boolean) } });
             ctx._lastProg = { content: u.content || "", reasoning: u.reasoning || "" };
@@ -866,6 +871,7 @@ window.__startAgent = () => {
           row.querySelector(".md").innerHTML = `<div class="err-text">${esc(e.message)}</div>`;
           if (/tool/i.test(e.message) && prefs().protocol !== "xml") row.querySelector(".md").insertAdjacentHTML("beforeend", `<div class="muted small">Tip: this model may not support native tool calling. Switch "Tool calling" to Text in Agent settings → Instructions.</div>`);
           L.noteRunEvent(ctx, { type: "error", data: { message: e.message } });
+          window.LMWActions?.errorRetry(row, { agent: ctx });
           errored = true;
           break;
         }
@@ -873,6 +879,8 @@ window.__startAgent = () => {
         setAssistantText(row, resp.content, false);
         row.querySelector(".calls").innerHTML = "";
         const amsg = { role: "assistant", content: resp.content, tool_calls: resp.toolCalls.length ? resp.toolCalls : null };
+        amsg.meta = L.replyMeta(ctx, L.stripThink(resp.content) || resp.content, ctx.lastUsage, tFirst, Date.now(), false);
+        row._msg = amsg;
         ctx.history.push(amsg);
         await persist(ctx, amsg);
         if (!resp.toolCalls.length) {
@@ -944,6 +952,7 @@ window.__startAgent = () => {
       if (stopped) noticeRow(ctx, "Stopped.", [["Resume", () => runLoop(ctx), true]]);
       ctx.stopRequested = false;
       L.setRunStatus(ctx, stopped ? "stopped" : errored ? "error" : "done");
+      window.LMWActions?.afterRun(ctx);
       // Stopped while nobody was looking: nothing new to flag.
       if (stopped && !L.isShown(ctx.pane) && ctx.id) { L.runs.delete(ctx.id); L.updateRunIndicators(); }
     }
@@ -1024,7 +1033,7 @@ window.__startAgent = () => {
   function bindAgentRun(ctx, runId, replay) {
     ctx.remote = true; ctx.runId = runId;
     setBusy(ctx, true);
-    const rs = { row: null, content: "", reasoning: "", pending: [], timer: 0, cards: {}, live: {}, errored: false };
+    const rs = { row: null, content: "", reasoning: "", pending: [], timer: 0, cards: {}, live: {}, errored: false, usage: null, tFirst: 0 };
     const isLive = (ev) => Date.now() - (ev.t || 0) < 15000;
     const paint = () => {
       rs.timer = 0;
@@ -1037,7 +1046,7 @@ window.__startAgent = () => {
     const newRow = () => {
       rs.row = assistantRow(); ctx.pane.appendChild(rs.row);
       setAssistantText(rs.row, "", true);
-      rs.content = ""; rs.reasoning = ""; rs.pending = [];
+      rs.content = ""; rs.reasoning = ""; rs.pending = []; rs.usage = null; rs.tFirst = 0;
       scrollDown(ctx, true);
     };
     L.initProg(ctx);
@@ -1056,16 +1065,17 @@ window.__startAgent = () => {
         case "step": newRow(); break;
         case "adelta":
           if (!rs.row) newRow();
+          if (!rs.tFirst && !replay && (d.content || d.reasoning)) rs.tFirst = Date.now();
           rs.content += d.content || ""; rs.reasoning += d.reasoning || "";
           if (d.pending) rs.pending = d.pending;
           if (!rs.timer) rs.timer = setTimeout(paint, 50);
           break;
-        case "usage": ctx.lastUsage = d.usage || null; renderUsage(ctx); break;
+        case "usage": ctx.lastUsage = d.usage || null; rs.usage = d.usage || null; renderUsage(ctx); break;
         case "retry":
           // The helper is trying this step again (LM Studio couldn't read the model's output): drop the failed text.
           clearTimeout(rs.timer); rs.timer = 0;
           if (!rs.row) newRow();
-          rs.content = ""; rs.reasoning = ""; rs.pending = [];
+          rs.content = ""; rs.reasoning = ""; rs.pending = []; rs.tFirst = 0;
           setAssistantText(rs.row, "", true);
           rs.row.querySelector(".calls").innerHTML = `<div class="muted small">${esc(d.text || "Retrying…")}</div>`;
           break;
@@ -1084,6 +1094,8 @@ window.__startAgent = () => {
           setAssistantText(rs.row, m.content || "", false);
           rs.row.querySelector(".calls").innerHTML = "";
           if (!m.tool_calls?.length && !(m.content || "").trim()) setAssistantText(rs.row, "_(The model returned an empty reply.)_", false);
+          if (!replay || rs.tFirst) { m.meta = L.replyMeta(ctx, L.stripThink(m.content || "") || m.content || "", rs.usage, rs.tFirst, Date.now(), false); m._dirtyMeta = true; }
+          rs.row._msg = m;
           ctx.history.push(m);
           L.bumpConversation(ctx.id);
           break;
@@ -1144,6 +1156,7 @@ window.__startAgent = () => {
             break;
           }
           rs.row.querySelector(".md").insertAdjacentHTML("beforeend", `<div class="err-text">${esc(d.message || "Error")}</div>`);
+          window.LMWActions?.errorRetry(rs.row, { agent: ctx });
           if (d.tip) rs.row.querySelector(".md").insertAdjacentHTML("beforeend", `<div class="muted small">${esc(d.tip)}</div>`);
           rs.errored = true;
           break;
@@ -1166,7 +1179,9 @@ window.__startAgent = () => {
           if (ev.type === "gone") noticeRow(ctx, "The rig no longer has this run (the helper was reinstalled, or the run expired).");
           const st = ev.type === "gone" ? "error" : d.status === "done" ? (rs.errored ? "error" : "done") : d.status === "stopped" ? "stopped" : "error";
           setBusy(ctx, false);
+          { const last = ctx.history[ctx.history.length - 1]; if (last && last.role === "assistant" && (st === "stopped" || st === "error") && (last.content || "").trim()) { last.meta = { ...(last.meta || {}), partial: true }; last._dirtyMeta = true; } }
           L.setRunStatus(ctx, st);
+          window.LMWActions?.afterRun(ctx);
           if (st === "stopped" && !L.isShown(ctx.pane) && ctx.id) { L.runs.delete(ctx.id); L.updateRunIndicators(); }
           if (d.unsynced) L.pollSoon();
           break;
@@ -1776,6 +1791,26 @@ window.__startAgent = () => {
       return ctx;
     },
     submit,
+    // Message actions: redraw a task after its history changed, re-run it from the end of the (already truncated) history, or carry on.
+    rerender(ctx) { renderHistory(ctx); renderUsage(ctx); setEmpty(); },
+    async rerunFrom(ctx, opts = {}) {
+      if (opts.model) ctx.model = opts.model;
+      ctx.levelOverride = opts.level || null;
+      renderHistory(ctx); renderUsage(ctx);
+      await ensureSkillBodies();
+      return runLoop(ctx);
+    },
+    async continueRun(ctx) {
+      const last = ctx.history[ctx.history.length - 1];
+      if (last && last.role === "assistant" && !last.tool_calls?.length) {
+        const msg = { role: "user", content: "Continue from where you stopped." };
+        ctx.history.push(msg);
+        ctx.pane.appendChild(userRow(msg.content, msg));
+        await persist(ctx, msg);
+      }
+      await ensureSkillBodies();
+      return runLoop(ctx);
+    },
     stop: () => stop(A.cur),
     openSettings: openAgentSettings,
     allSkills, activeSkills, skillMode, skillMatchReason, systemPrompt, ensureSkillBodies,

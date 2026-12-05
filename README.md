@@ -309,13 +309,26 @@ Small models (≤ 7B) often loop or call tools with bad arguments. If a model ha
 
 ---
 
+## Message actions (copy, retry, edit, …)
+
+Every message in chat and agent mode has a small toolbar (hover on desktop, always visible on phones):
+
+- **Assistant:** Copy (Markdown, or plain text under ⋯), **Retry** (the ▾ next to it picks another model/effort), `‹ 2/3 ›` to flip between versions, **Continue** when a reply was cut off or stopped, Branch into a new chat, Delete. A meta line shows tokens, tok/s, model and effort.
+- **You:** Copy, **Edit & resend** (Esc cancels; ↑ in an empty composer edits your last message), Branch, Delete. Resending replaces everything after that point; the old branch stays reachable via `‹ 1/2 ›`.
+- **Code blocks:** Copy and ⤓ download on each block.
+- **Agent mode:** Retry/Edit re-run the task from that step and ask for confirmation first, because file and terminal side effects from the earlier attempt already happened and are not undone.
+
+Versions are stored as archived branches in `public.messages` (`archived`, `branch_id`, `fork_after`; see the "Message actions" block at the end of `supabase/schema.sql`; run it once in the SQL editor). RLS is unchanged. The helper needs no changes. Code lives in `actions.js`.
+
+---
+
 ## Development
 
 No build step. Serve the folder locally:
 ```bash
 python3 -m http.server 8080
 ```
-Files: `index.html`, `styles.css`, `app.js` (chat), `agent.js` (agent mode), `mcp-catalog.js` (the MCP tool catalog + setup guides), `config.js` (Supabase URL + publishable key), `supabase/schema.sql` (full schema; `migrations_agent.sql` = the agent-mode additions), `agent-server/` (rig helper).
+Files: `index.html`, `styles.css`, `app.js` (chat), `agent.js` (agent mode), `actions.js` (message toolbar, versions, edit/retry/continue/branch), `mcp-catalog.js` (the MCP tool catalog + setup guides), `config.js` (Supabase URL + publishable key), `supabase/schema.sql` (full schema; `migrations_agent.sql` = the agent-mode additions), `agent-server/` (rig helper).
 
 
 ## "The model produced output that does not match the expected peg-native format"

@@ -116,6 +116,7 @@ function startApp() {
     apiVersion: null, // "v1" | "v0" | "openai"
     model: "",
     busyModels: new Set(),
+    archived: new Map(), // conversation id -> archived message rows (older versions / edited-away branches)
     chatRun: null, // the chat run shown in the current view (if any)
     pane: null, // DOM container for the current view's messages
     authMode: "signin",
@@ -407,10 +408,11 @@ function startApp() {
     }
     const reader = res.body.getReader();
     const dec = new TextDecoder();
-    let buf = "", usage = null;
+    let buf = "", usage = null, finish = null;
+    const out = () => (finish ? { ...(usage || {}), finish_reason: finish } : usage);
     for (;;) {
       const { value, done } = await reader.read();
-      if (done) return usage;
+      if (done) return out();
       buf += dec.decode(value, { stream: true });
       let idx;
       while ((idx = buf.indexOf("\n")) >= 0) {
@@ -429,6 +431,7 @@ function startApp() {
             throw new RigError(inBand.message || String(inBand), "http");
           }
           if (j.usage) usage = j.usage;
+          if (j.choices?.[0]?.finish_reason) finish = j.choices[0].finish_reason;
           const d = j.choices?.[0]?.delta || {};
           onDelta({ content: d.content || "", reasoning: d.reasoning_content || d.reasoning || "" });
         } catch (e) { if (e instanceof RigError || e.peg) throw e; }
@@ -466,7 +469,9 @@ function startApp() {
   async function loadMessages(id) {
     const { data, error } = await sb.from("messages").select("*").eq("conversation_id", id).order("created_at");
     dbErr(error);
-    return data || [];
+    const rows = data || [];
+    state.archived.set(id, rows.filter((r) => r.archived));
+    return rows.filter((r) => !r.archived);
   }
   async function createConversation(title, model, mode = state.mode) {
     const { data, error } = await sb.from("conversations").insert({ title, model, mode, user_id: state.user.id }).select().single();
@@ -1026,6 +1031,8 @@ function startApp() {
       if (e.status === 409 || e.status === 429) {
         h.mdEl.classList.remove("cursor");
         h.mdEl.innerHTML = `<div class="err-text">${esc(e.message)}</div>`;
+        h.row.dataset.err = "1";
+        window.LMWActions?.errorRetry(h.row, { model: h.model });
         const i = run.messages.indexOf(h.asst); if (i >= 0) run.messages.splice(i, 1);
         setRunStatus(run, "error");
         return true;
@@ -1045,7 +1052,7 @@ function startApp() {
     run.stop = () => rigApi(`/api/runs/${encodeURIComponent(runId)}/stop`, { method: "POST" }).catch((e) => toast("Couldn't stop: " + e.message, true));
     const box = $("#messages");
     let { row, mdEl, asst } = ui;
-    let reasoning = "", content = "", thinkOpen = false, timer = 0, failed = false, usage = null;
+    let reasoning = "", content = "", thinkOpen = false, timer = 0, failed = false, usage = null, tFirst = 0, savedId = null;
     const ensureRow = () => {
       if (row) return;
       asst = { role: "assistant", content: "", model: run.model };
@@ -1092,6 +1099,7 @@ function startApp() {
           break;
         case "delta":
           ensureRow();
+          if ((d.reasoning || d.content) && !tFirst && !ui.replay) tFirst = Date.now();
           if (d.reasoning) { reasoning += d.reasoning; thinkOpen = true; }
           if (d.content) { if (thinkOpen) thinkOpen = false; content += d.content; }
           if (!timer) timer = setTimeout(paint, 50);
@@ -1100,6 +1108,7 @@ function startApp() {
           ensureRow();
           content = ""; reasoning = ""; thinkOpen = false;
           asst.content = d.msg?.content || "";
+          if (d.id) { asst.id = d.id; savedId = d.id; }
           finishRow();
           bumpConversation(run.id);
           break;
@@ -1125,6 +1134,7 @@ function startApp() {
             }
             row.dataset.err = "1";
             const i = run.messages.indexOf(asst); if (i >= 0) run.messages.splice(i, 1);
+            window.LMWActions?.errorRetry(row, { model: run.model, level: run.effortReq?.level });
           } else if (Date.now() - (ev.t || 0) < 10000) toast(msg, true);
           failed = true;
           break;
@@ -1139,7 +1149,13 @@ function startApp() {
           if (isShown(run.pane)) setUsage(run.usage.used, run.usage.estimated);
           const st = ev.type === "gone" ? "error" : d.status === "done" ? (failed ? "error" : "done") : d.status === "stopped" ? "stopped" : "error";
           if (ev.type === "gone" && row && !asst?.content) { mdEl.innerHTML = `<div class="err-text">The rig no longer has this run (the helper was reinstalled or it expired).</div>`; }
+          if (asst?.content?.trim() && !ui.replay) {
+            asst.meta = replyMeta(run, asst.content.replace(/<think>[\s\S]*?<\/think>/g, "") || asst.content, usage, tFirst, Date.now(), failed || st === "stopped");
+            if (!tFirst) delete asst.meta.tps;
+          } else if (asst?.content?.trim() && (failed || st === "stopped")) asst.meta = { ...(asst.meta || {}), partial: true };
+          if (asst?.meta) asst._dirtyMeta = true;
           setRunStatus(run, st);
+          window.LMWActions?.afterRun(run);
           if (st === "stopped" && !isShown(run.pane)) { runs.delete(run.id); updateRunIndicators(); }
           const s = rig.known.get(run.id); if (s && s.id === runId) s.status = d.status || st;
           if (d.unsynced) pollSoon();
@@ -1377,27 +1393,50 @@ function startApp() {
   function messageRow(m) {
     const row = document.createElement("div");
     row.className = "row " + m.role;
+    row._msg = m;
     if (m.role === "user") {
       row.innerHTML = `<div class="bubble"></div>`;
       row.querySelector(".bubble").textContent = m.content;
     } else {
-      row.innerHTML = `<div class="avatar">AI</div><div class="bubble"><div class="md"></div>
-        <div class="msg-meta"><button data-act="copy">Copy</button><span class="model-tag">${esc(m.model || "")}</span></div></div>`;
+      row.innerHTML = `<div class="avatar">AI</div><div class="bubble"><div class="md"></div></div>`;
       row.querySelector(".md").innerHTML = renderMarkdown(m.content || "");
-      row.querySelector('[data-act="copy"]').addEventListener("click", () => {
-        navigator.clipboard.writeText(stripThink(m.content)); toast("Copied");
-      });
       decorateCode(row);
     }
     return row;
   }
+  const CODE_EXT = { javascript: "js", js: "js", typescript: "ts", ts: "ts", python: "py", py: "py", bash: "sh", sh: "sh", shell: "sh", powershell: "ps1", json: "json", html: "html", css: "css", markdown: "md", md: "md", yaml: "yml", yml: "yml", rust: "rs", go: "go", java: "java", c: "c", cpp: "cpp", csharp: "cs", cs: "cs", sql: "sql", xml: "xml", ruby: "rb", php: "php", kotlin: "kt", swift: "swift", lua: "lua", toml: "toml", diff: "diff", text: "txt" };
+  function copyText(text) {
+    const fallback = () => {
+      const ta = document.createElement("textarea");
+      ta.value = text; ta.setAttribute("readonly", ""); ta.style.cssText = "position:fixed;left:-9999px;top:0;opacity:0";
+      document.body.appendChild(ta); ta.select();
+      let ok = false; try { ok = document.execCommand("copy"); } catch {}
+      ta.remove(); return ok;
+    };
+    state.lastCopied = text;
+    if (navigator.clipboard?.writeText) return navigator.clipboard.writeText(text).then(() => true, () => fallback());
+    return Promise.resolve(fallback());
+  }
+  function downloadText(name, text, type = "text/plain") {
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([text], { type: type + ";charset=utf-8" }));
+    a.download = name; document.body.appendChild(a); a.click();
+    setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1500);
+  }
   function decorateCode(root) {
     root.querySelectorAll(".md pre").forEach((pre) => {
-      if (pre.querySelector(".copy-code")) return;
-      const b = document.createElement("button");
-      b.className = "copy-code"; b.textContent = "Copy";
-      b.addEventListener("click", () => { navigator.clipboard.writeText(pre.querySelector("code")?.innerText || pre.innerText); b.textContent = "Copied"; setTimeout(() => (b.textContent = "Copy"), 1200); });
-      pre.appendChild(b);
+      if (pre.querySelector(".code-tools")) return;
+      pre.querySelector(":scope > .copy-code")?.remove();
+      const code = pre.querySelector("code");
+      const lang = ((code?.className || "").match(/language-([\w+#-]+)/) || [])[1] || "";
+      const tools = document.createElement("div");
+      tools.className = "code-tools";
+      tools.innerHTML = `${lang ? `<span class="code-lang">${esc(lang)}</span>` : ""}<button type="button" class="copy-code" title="Copy code" aria-label="Copy code">Copy</button><button type="button" class="dl-code" title="Download code" aria-label="Download code">⤓</button>`;
+      const text = () => code?.innerText || pre.innerText;
+      const cb = tools.querySelector(".copy-code");
+      cb.addEventListener("click", async () => { const ok = await copyText(text()); cb.textContent = ok ? "Copied" : "Copy failed"; setTimeout(() => (cb.textContent = "Copy"), 1200); });
+      tools.querySelector(".dl-code").addEventListener("click", () => { const ext = CODE_EXT[lang.toLowerCase()] || (lang ? lang.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 6) : "") || "txt"; downloadText("snippet." + ext, text() + "\n"); toast("Downloaded snippet." + ext); });
+      pre.appendChild(tools);
     });
   }
   function renderMessages() {
@@ -1407,6 +1446,7 @@ function startApp() {
     if (state.mode === "agent") return window.Agent?.reset(pane);
     show("#empty", state.messages.length === 0);
     for (const m of state.messages) if (m.role !== "system") pane.appendChild(messageRow(m));
+    window.LMWActions?.refreshPane(pane);
     box.scrollTop = box.scrollHeight;
   }
   const nearBottom = (el) => el.scrollHeight - el.scrollTop - el.clientHeight < 120;
@@ -1417,11 +1457,24 @@ function startApp() {
   input.addEventListener("input", autosize);
   input.addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("#composer").requestSubmit(); }
+    else if (e.key === "ArrowUp" && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey && !e.isComposing && !input.value && window.LMWActions?.editLast()) e.preventDefault();
   });
   function updateSend() {
     const btn = $("#send");
+    document.body.classList.toggle("run-active", isActive(currentRun()));
     if (isActive(currentRun())) { btn.textContent = "■"; btn.classList.add("stop"); btn.disabled = false; btn.title = "Stop"; }
     else { btn.textContent = "↑"; btn.classList.remove("stop"); btn.disabled = !input.value.trim(); btn.title = "Send"; }
+  }
+  async function submitPrompt(text) {
+    if (state.mode === "agent") {
+      if (!state.model) { toast("Pick a model first", true); openModelMenu(); return false; }
+      window.Agent.submit(text);
+      return true;
+    }
+    if (!baseUrl()) { openSettings(); toast("Add your rig address first", true); return false; }
+    if (!state.model) { toast("Pick a model first", true); openModelMenu(); return false; }
+    await send(text);
+    return true;
   }
   $("#composer").addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -1440,12 +1493,30 @@ function startApp() {
     await send(text);
   });
 
-  async function send(text, { retry = false } = {}) {
-    const model = state.model;
+  // Gap between a reply's existing text and its continuation (a model that continues a sentence starts with its own space).
+  const joinGap = (base, next) => (/[.!?:;)\]"'`*]$/.test(base) && /^[A-Za-z0-9#*\-]/.test(next) ? " " : "");
+  const CONTINUE_PROMPT = "Continue exactly where your previous reply stopped. Don't repeat anything you already wrote and don't add any introduction; just keep going.";
+  // Builds the small per-reply stats stored with an assistant message (shown under the reply).
+  function replyMeta(run, content, usage, t0, t1, partial) {
+    const est = !(usage && usage.completion_tokens);
+    const tokens = est ? estTok(content) : usage.completion_tokens;
+    const secs = t0 && t1 ? (t1 - t0) / 1000 : 0;
+    const meta = { tokens, ms: t0 && t1 ? Math.round(t1 - t0) : null };
+    if (est) meta.est = true;
+    if (tokens && secs > 0.4) meta.tps = Math.round((tokens / secs) * 10) / 10;
+    if (run?.effortReq?.label) meta.effort = run.effortReq.label;
+    if (partial) meta.partial = true;
+    return meta;
+  }
+  // opts: { resend: re-answer the last user message (Retry), model, level (effort override), cont: assistant message to continue (runs in this tab), row }
+  async function send(text, opts = {}) {
+    opts = { ...opts, resend: opts.resend || opts.retry };
+    const model = opts.model || state.model;
     const pane = state.pane && state.pane.isConnected ? state.pane : mountPane(newPane());
     const messages = state.messages;
+    const cont = opts.cont || null;
     let convId = state.currentId;
-    const run = { id: convId, kind: "chat", status: "running", pane, messages, model, usage: null, effortReq: window.LMWModels?.requestFor(model) || null, stop: () => run.ctrl?.abort() };
+    const run = { id: convId, kind: "chat", status: "running", pane, messages, model, usage: null, effortReq: window.LMWModels?.requestFor(model, opts.level || null) || null, stop: () => run.ctrl?.abort() };
     state.chatRun = run;
     updateSend();
     try {
@@ -1463,39 +1534,55 @@ function startApp() {
     setRunStatus(run, "running");
     initProg(run);
     setProgress(run, "thinking");
-    const useRig = state.settings.agent_url ? await detectRigRuns().catch(() => false) && rigRunsUsable() : false;
+    const useRig = cont ? false : state.settings.agent_url ? await detectRigRuns().catch(() => false) && rigRunsUsable() : false;
 
-    // Retry (after a failed reply) re-asks without adding the user's message again.
     let savedUser = null;
-    if (!retry) {
+    if (opts.resend || cont) {
+      // Retry / Continue (opts.retry is the error-recovery Retry button): the prompt is already in the thread and the database.
+      const um = [...messages].reverse().find((m) => m.role === "user");
+      if (um?.created_at) savedUser = { created_at: um.created_at };
+    } else {
       const userMsg = { role: "user", content: text };
       messages.push(userMsg);
       if (isShown(pane)) show("#empty", false);
       pane.appendChild(messageRow(userMsg));
       // Rig runs save the reply from the rig, so the user's message must be in the DB first (and gives the order).
-      if (useRig) savedUser = await insertMessage(convId, "user", text, model).catch((err) => { toast("Couldn't save message: " + err.message, true); return null; });
-      else insertMessage(convId, "user", text, model).catch((err) => toast("Couldn't save message: " + err.message, true));
+      const adopt = (r) => { if (r) { userMsg.id = r.id; userMsg.created_at = r.created_at; } return r; };
+      if (useRig) savedUser = adopt(await insertMessage(convId, "user", text, model).catch((err) => { toast("Couldn't save message: " + err.message, true); return null; }));
+      else insertMessage(convId, "user", text, model).then(adopt).catch((err) => toast("Couldn't save message: " + err.message, true));
       bumpConversation(convId);
     }
 
     const history = [];
     if (state.settings.system_prompt?.trim()) history.push({ role: "system", content: state.settings.system_prompt.trim() });
     for (const m of messages) history.push({ role: m.role, content: m.role === "assistant" ? stripThink(m.content) : m.content });
+    // Continue: the reply so far stays; the model is asked to carry on and its text is appended.
+    const base = cont ? String(cont.content || "").replace(/<think>(?![\s\S]*<\/think>)[\s\S]*$/, "").replace(/\s+$/, "") : "";
+    if (cont) { history[history.length - 1] = { role: "assistant", content: stripThink(base) }; history.push({ role: "user", content: CONTINUE_PROMPT }); }
 
-    const asst = { role: "assistant", content: "", model };
-    messages.push(asst);
-    const row = messageRow(asst);
-    const mdEl = row.querySelector(".md");
-    mdEl.classList.add("cursor");
     const box = $("#messages");
-    pane.appendChild(row);
+    let asst, row, mdEl;
+    if (cont) {
+      asst = cont;
+      row = opts.row && opts.row.isConnected ? opts.row : [...pane.querySelectorAll(".row.assistant")].find((r) => r._msg === cont);
+      row?.querySelector(".msg-actions")?.remove();
+      mdEl = row?.querySelector(".md") || document.createElement("div");
+      mdEl.classList.add("cursor");
+    } else {
+      asst = { role: "assistant", content: "", model };
+      messages.push(asst);
+      row = messageRow(asst);
+      mdEl = row.querySelector(".md");
+      mdEl.classList.add("cursor");
+      pane.appendChild(row);
+    }
     if (isShown(pane)) box.scrollTop = box.scrollHeight;
 
     if (useRig && await startChatOnRig(run, { history, asst, row, mdEl, convId, model, afterTs: savedUser?.created_at })) return;
 
     const ctrl = run.ctrl;
-    let reasoning = "", content = "", thinkOpen = false, timer = 0, usage = null, failed = false;
-    const compose = () => (reasoning ? `<think>${reasoning}${thinkOpen ? "" : "</think>"}\n\n` : "") + content;
+    let reasoning = "", content = "", thinkOpen = false, timer = 0, usage = null, failed = false, tFirst = 0;
+    const compose = () => base + (base ? joinGap(base, reasoning ? "\n" : content) : "") + (reasoning ? `<think>${reasoning}${thinkOpen ? "" : "</think>"}\n\n` : "") + content;
     const paint = () => {
       timer = 0;
       asst.content = compose();
@@ -1510,6 +1597,7 @@ function startApp() {
       for (let attempt = 0; ; attempt++) {
         try {
           usage = await streamChat(history, model, ctrl.signal, ({ content: c, reasoning: r }) => {
+            if ((r || c) && !tFirst) tFirst = Date.now();
             if (r) { reasoning += r; thinkOpen = true; }
             if (c) { if (thinkOpen) thinkOpen = false; content += c; }
             noteRunEvent(run, { type: "delta", data: { content: c, reasoning: r } });
@@ -1520,7 +1608,7 @@ function startApp() {
         } catch (e) {
           if (!e.peg || ctrl.signal.aborted) throw e;
           if (attempt >= 2) throw Object.assign(new Error(R.CHAT_MSG), { friendly: true });
-          clearTimeout(timer); timer = 0; content = ""; reasoning = ""; thinkOpen = false;
+          clearTimeout(timer); timer = 0; content = ""; reasoning = ""; thinkOpen = false; tFirst = 0;
           noteRunEvent(run, { type: "retry", data: { attempt: attempt + 1, text: R.NOTE, reset: true } });
           mdEl.innerHTML = `<div class="muted small">${esc(R.NOTE)}</div>`;
         }
@@ -1532,12 +1620,18 @@ function startApp() {
         if (!content && !reasoning) {
           clearTimeout(timer);
           mdEl.classList.remove("cursor");
-          mdEl.innerHTML = `<div class="err-text">${esc(msg)}</div>`;
-          if (err.friendly) addRetryButton(mdEl, () => { row.remove(); send(text, { retry: true }); });
-          messages.pop();
+          if (cont) { asst.content = base; mdEl.innerHTML = renderMarkdown(base); decorateCode(row); toast(msg, true); }
+          else {
+            mdEl.innerHTML = `<div class="err-text">${esc(msg)}</div>`;
+            if (err.friendly) addRetryButton(mdEl, () => { row.remove(); send(text, { retry: true, model: opts.model, level: opts.level }); });
+            row.dataset.err = "1";
+            messages.pop();
+            window.LMWActions?.errorRetry(row, { model, level: opts.level });
+          }
           setProgress(run, "error", { message: msg, text: msg });
           setRunStatus(run, "error");
           if (err.kind === "network") setBanner(msg, true);
+          if (cont) window.LMWActions?.afterRun(run);
           return;
         }
         failed = true;
@@ -1551,18 +1645,31 @@ function startApp() {
     mdEl.classList.remove("cursor");
     mdEl.innerHTML = renderMarkdown(asst.content);
     decorateCode(row);
+    const hitLimit = usage?.finish_reason === "length";
+    const partial = failed || ctrl.signal.aborted || hitLimit;
     run.usage = usage && (usage.prompt_tokens || usage.total_tokens)
       ? { used: (usage.prompt_tokens || 0) + (usage.completion_tokens || 0) || usage.total_tokens, estimated: false }
       : { used: estimateTokens([...history, { content: asst.content }]), estimated: true };
     if (isShown(pane)) setUsage(run.usage.used, run.usage.estimated);
     if (asst.content.trim()) {
+      const meta = replyMeta(run, content || reasoning, usage, tFirst, Date.now(), partial);
+      if (cont && cont.meta?.tokens && !meta.est) meta.tokens += cont.meta.tokens;
+      asst.meta = { ...meta, effort: meta.effort || asst.meta?.effort };
       setProgress(run, "reviewing", { reviewText: "Saving reply…" });
-      try { await insertMessage(convId, "assistant", asst.content, model); }
-      catch (err) { toast("Couldn't save reply: " + err.message, true); }
+      try {
+        if (cont) {
+          const { error } = await sb.from("messages").update({ content: asst.content, meta: asst.meta }).eq("id", cont.id);
+          dbErr(error);
+        } else {
+          const r = await insertMessage(convId, "assistant", asst.content, model, { meta: asst.meta });
+          asst.id = r.id; asst.created_at = r.created_at;
+        }
+      } catch (err) { toast("Couldn't save reply: " + err.message, true); }
       bumpConversation(convId);
     }
     if (!asst.content.trim()) { const i = messages.indexOf(asst); if (i >= 0) messages.splice(i, 1); row.remove(); }
     setRunStatus(run, ctrl.signal.aborted ? "stopped" : failed ? "error" : "done");
+    window.LMWActions?.afterRun(run);
     // A stopped run that nobody is looking at has nothing new to show.
     if (run.status === "stopped" && !isShown(pane)) { runs.delete(run.id); updateRunIndicators(); }
     // Loading state may have changed (JIT).
@@ -1871,7 +1978,8 @@ function startApp() {
     updateConversation, bumpConversation, renderSidebar, updateSend, openSettings, openModelMenu, closeSidebar,
     runs, isActive, setRunStatus, registerRun, updateRunIndicators, mountPane, newPane, isShown,
     noteRunEvent, setProgress, paintStage, hideStage, initProg, toolProgressLabel,
-    renderModelList, setModel, loadModelPlain: loadModel, rigRunsUsable, detectRigRuns, rigApi, rigRunSettled, sessionPayload, attachRunStream, markSeen, pollSoon,
+    renderModelList, setModel, loadModelPlain: loadModel, rigRunsUsable, detectRigRuns, rigApi, rigRunSettled, addRetryButton, sessionPayload, attachRunStream, markSeen, pollSoon,
+    send, submitPrompt, renderMessages, openConversation, loadMessages, copyText, downloadText, decorateCode, messageRow, replyMeta, estTok, CONTINUE_PROMPT,
     get rigBase() { return helperBase(); },
     get currentModel() { return state.models.find((m) => m.key === state.model) || null; },
   };
@@ -1903,6 +2011,7 @@ function startApp() {
 
   // Model load dialog + effort selector (models.js), then agent mode (agent.js), now that window.LMW exists.
   try { window.__startModels?.(); } catch (e) { console.error("Model tools failed to start:", e); }
+  try { window.__startActions?.(); } catch (e) { console.error("Message actions failed to start:", e); }
   try { window.__startAgent?.(); } catch (e) { console.error("Agent mode failed to start:", e); }
 
   let currentUserId = null;
