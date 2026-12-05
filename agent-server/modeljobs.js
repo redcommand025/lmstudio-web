@@ -18,8 +18,16 @@ export function cleanLoadConfig(c) {
   return out;
 }
 
+export function isGuardrailError(msg) {
+  return /model loading was stopped due to insufficient system resources|adjust the model loading guardrails|would likely overload your system/i.test(String(msg || ""));
+}
+
 export function friendlyLoadError(msg, model, cfg = {}) {
   const raw = String(msg || "").trim();
+  if (isGuardrailError(raw)) {
+    const est = raw.match(/approximately\s+([0-9.]+\s*GB)/i);
+    return `LM Studio's memory guardrail blocked loading ${model}${est ? " (it estimated " + est[1] + ")" : ""}. It sometimes under-counts RAM, and there's no way to override this from the site. In the LM Studio app, set Model loading guardrails to Off or Relaxed, then retry. LM Studio said: ${raw.slice(0, 360)}`;
+  }
   if (/out of memory|insufficient|not enough (?:vram|memory|ram)|failed to allocate|cuda error|oom|memory/i.test(raw)) {
     const hints = [];
     if (cfg.context_length) hints.push(`a smaller context length (now ${cfg.context_length.toLocaleString("en-US")})`);

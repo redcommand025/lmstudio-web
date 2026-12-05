@@ -6,7 +6,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createMock } from "./mock-lmstudio.mjs";
-import { cleanLoadConfig, friendlyLoadError } from "../modeljobs.js";
+import { cleanLoadConfig, friendlyLoadError, isGuardrailError } from "../modeljobs.js";
 import { cleanEffort, applyEffort, stripRejectedEffort } from "../effort.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -43,6 +43,9 @@ try {
   const cl = cleanLoadConfig({ context_length: "16384", flash_attention: true, gpu_layers: 20, rope_freq_base: 1e4, eval_batch_size: -5, num_experts: 8, offload_kv_cache_to_gpu: "yes" });
   ok(Object.keys(cl).sort().join() === "context_length,flash_attention,num_experts" && cl.context_length === 16384, "cleanLoadConfig keeps only the five documented settings and drops junk");
   ok(/Not enough memory/.test(friendlyLoadError("CUDA error: out of memory", "X", { context_length: 65536 })) && /65,536/.test(friendlyLoadError("out of memory", "X", { context_length: 65536 })), "OOM error becomes a clear message with a context hint");
+  const rail = "Failed to load LLM 'x': Error: Model loading was stopped due to insufficient system resources. Under the current settings, this model requires approximately 22.92 GB of memory, and continuing to load it would likely overload your system and cause it to freeze. If you think this is incorrect, you can adjust the model loading guardrails in settings.";
+  ok(isGuardrailError(rail) && /memory guardrail/.test(friendlyLoadError(rail, "X")) && /22\.92 GB/.test(friendlyLoadError(rail, "X")), "guardrail error is detected and explained");
+  ok(!isGuardrailError("Failed to load model: out of memory (CUDA error: failed to allocate 41 GiB)"), "real OOM is not treated as a guardrail");
   ok(JSON.stringify(cleanEffort({ level: "max", label: "Max", reasoning_effort: "high", max_tokens: -1, evil: 1 })) === JSON.stringify({ level: "max", label: "Max", reasoning_effort: "high", max_tokens: -1 }), "cleanEffort whitelists fields");
   ok(cleanEffort({ level: "x", reasoning_effort: "extreme" }).reasoning_effort === undefined, "cleanEffort drops an unknown reasoning_effort");
   const b = applyEffort({ messages: [{ role: "user", content: "hi" }, { role: "assistant", content: "a" }, { role: "user", content: "q" }] }, { soft_off: true });
@@ -71,6 +74,12 @@ try {
   ok(r.job?.phase === "error" && /can't find the model/.test(r.job.error), "unknown model error is clear");
   r = await job({ model: "google/gemma-3-12b", config: { context_length: 999999 } });
   ok(r.job?.phase === "error" && /rejected one of the load settings|must be/.test(r.job.error), "LM Studio's own validation error is surfaced");
+  r = await job({ model: "mistral/mistral-nemo", config: { context_length: 32768 } });
+  ok(r.job?.phase === "error" && isGuardrailError(r.job.error) && /memory guardrail/.test(r.job.error), "guardrail load is refused with the official error");
+  await fetch("http://127.0.0.1:" + mock.server.address().port + "/__test/guardrails", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ off: true }) });
+  r = await job({ model: "mistral/mistral-nemo", config: { context_length: 32768 } });
+  ok(r.job?.phase === "done" && mock.loaded.get("mistral/mistral-nemo")?.context_length === 32768, "load succeeds after guardrails are turned off");
+  await fetch("http://127.0.0.1:" + mock.server.address().port + "/__test/guardrails", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ off: false }) });
   r = await api("/api/model-jobs", { method: "POST", body: JSON.stringify({}) });
   ok(r.status === 400, "job without a model is a 400");
   r = await api("/api/model-jobs/00000000-0000-0000-0000-000000000000");

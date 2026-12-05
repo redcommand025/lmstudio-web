@@ -12,11 +12,12 @@ const MODELS = [
   { key: "qwen/qwen3-30b-a3b", name: "Qwen3 30B A3B (no reasoning info)", arch: "qwen3moe", params: "30B-A3B", size: 18e9, ctx: 40960 },
   { key: "test/rejects-effort", name: "Rejects Effort (test)", arch: "llama", params: "7B", size: 4e9, ctx: 8192, reasoning: { allowed_options: ["off", "on"], default: "on" } },
   { key: "big/huge-70b", name: "Huge 70B (OOM test)", arch: "llama", params: "70B", size: 40e9, ctx: 131072 },
+  { key: "mistral/mistral-nemo", name: "Mistral Nemo (guardrail test)", arch: "mistral", params: "12B", size: 7e9, ctx: 131072, guardrailAbove: 8192 },
 ];
 
 export function createMock({ loadDelayMs = 150, dir = "/tmp" } = {}) {
   const loaded = new Map(); // instance id -> config
-  const state = { requests: [], chats: [], loads: [], unloads: [] };
+  const state = { requests: [], chats: [], loads: [], unloads: [], guardrailsOff: false };
   const LOAD_KEYS = new Set(["model", "context_length", "eval_batch_size", "flash_attention", "num_experts", "offload_kv_cache_to_gpu", "echo_load_config"]);
   const server = http.createServer((req, res) => {
     res.setHeader("Access-Control-Allow-Origin", "*"); res.setHeader("Access-Control-Allow-Headers", "*");
@@ -43,6 +44,9 @@ export function createMock({ loadDelayMs = 150, dir = "/tmp" } = {}) {
         if (j.context_length > m.ctx) return json(400, { error: { message: `context_length must be <= ${m.ctx}` } });
         await new Promise((r) => setTimeout(r, loadDelayMs));
         if (m.key === "big/huge-70b" && (j.context_length || 4096) > 8192) return json(500, { error: { message: "Failed to load model: out of memory (CUDA error: failed to allocate 41 GiB)" } });
+        if (m.guardrailAbove && !state.guardrailsOff && (j.context_length || 4096) > m.guardrailAbove) {
+          return json(500, { error: { type: "model_load_failed", message: "Failed to load LLM '" + m.key + "': Error: Model loading was stopped due to insufficient system resources. Under the current settings, this model requires approximately 22.92 GB of memory, and continuing to load it would likely overload your system and cause it to freeze. If you think this is incorrect, you can adjust the model loading guardrails in settings." } });
+        }
         const cfg = { context_length: j.context_length || 4096, eval_batch_size: j.eval_batch_size || 512, parallel: 4, flash_attention: j.flash_attention ?? true, offload_kv_cache_to_gpu: j.offload_kv_cache_to_gpu ?? true };
         if (/A\d+B|gpt-oss/i.test(m.params + m.arch + m.key)) cfg.num_experts = j.num_experts || 4;
         loaded.set(m.key, cfg);
@@ -69,6 +73,10 @@ export function createMock({ loadDelayMs = 150, dir = "/tmp" } = {}) {
         }, slow ? 250 : 30);
         res.on("close", () => clearInterval(t));
         return;
+      }
+      if (req.url === "/__test/guardrails" && req.method === "POST") {
+        state.guardrailsOff = !!j.off;
+        return json(200, { ok: true, guardrailsOff: state.guardrailsOff });
       }
       res.writeHead(404); res.end("{}");
     });

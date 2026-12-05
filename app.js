@@ -128,6 +128,7 @@ function startApp() {
   let toastTimer;
   function toast(text, isError = false) {
     const t = $("#toast");
+    if (!t) return;
     t.textContent = text;
     t.className = "toast" + (isError ? " error" : "");
     clearTimeout(toastTimer);

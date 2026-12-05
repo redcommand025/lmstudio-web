@@ -273,8 +273,15 @@ window.__startModels = function () {
   const NOT_IN_API = "GPU offload layers, KV cache quantization, CPU threads, RoPE base/scale, mmap, keep-in-memory, seed and idle TTL aren't settable through LM Studio's API, so they're not shown here. Set them in the LM Studio app.";
   const isMoe = (m, cfg) => cfg?.num_experts != null || /\bA\d+B\b|moe|mixtral|gpt-oss|-a\d+b/i.test(`${m.paramsString || ""} ${m.key} ${m.arch || ""}`);
 
+  function isGuardrailError(msg) {
+    return /model loading was stopped due to insufficient system resources|adjust the model loading guardrails|would likely overload your system/i.test(String(msg || ""));
+  }
   function friendlyLoadError(msg, model, cfg = {}) {
     const raw = String(msg || "").trim();
+    if (isGuardrailError(raw)) {
+      const est = raw.match(/approximately\s+([0-9.]+\s*GB)/i);
+      return `LM Studio's memory guardrail blocked loading ${model}${est ? " (it estimated " + est[1] + ")" : ""}. It sometimes under-counts RAM, and there's no way to override this from the site. In the LM Studio app, set Model loading guardrails to Off or Relaxed, then retry. LM Studio said: ${raw.slice(0, 360)}`;
+    }
     if (/out of memory|insufficient|not enough (?:vram|memory|ram)|failed to allocate|cuda error|oom|memory/i.test(raw)) {
       const hints = [];
       if (cfg.context_length) hints.push(`a smaller context length (now ${fmtN(cfg.context_length)})`);
@@ -308,7 +315,7 @@ window.__startModels = function () {
         for (;;) {
           onPhase(job.phase, job.elapsedMs);
           if (job.phase === "done") return { result: job.result };
-          if (job.phase === "error") { const e = new Error(job.error || "Load failed"); e.restored = job.restored; throw e; }
+          if (job.phase === "error") { const e = new Error(job.error || "Load failed"); e.restored = job.restored; e.guardrail = isGuardrailError(job.error); throw e; }
           await sleep(900);
           try { job = (await L.rigApi("/api/model-jobs/" + encodeURIComponent(job.id), { timeout: 8000 })).job; fails = 0; }
           catch (e) { if (e.status === 404) throw new Error("The helper lost track of this load (it may have restarted). Refresh the model list to see whether the model loaded."); if (++fails > 120) throw e; }
@@ -334,11 +341,12 @@ window.__startModels = function () {
     try { return { result: await doLoad(config) }; }
     catch (e) {
       let msg = friendlyLoadError(e.message, m.name, config);
+      const rail = isGuardrailError(e.message) || isGuardrailError(msg);
       if (previousOk) {
-        try { await doLoad(previous || {}); msg += " The previous settings were loaded again."; const er = new Error(msg); er.restored = true; throw er; }
+        try { await doLoad(previous || {}); msg += " The previous settings were loaded again."; const er = new Error(msg); er.restored = true; er.guardrail = rail; throw er; }
         catch (e2) { if (e2.restored) throw e2; msg += " The model is now unloaded (restoring it also failed)."; }
       }
-      throw new Error(msg);
+      throw Object.assign(new Error(msg), { guardrail: rail });
     }
   }
 
@@ -353,6 +361,22 @@ window.__startModels = function () {
       <div id="load-fields"></div>
       <div id="load-note" class="load-note muted"></div>
       <div id="load-msg" class="msg hidden"></div>
+      <div id="load-anyway" class="load-anyway hidden">
+        <div class="la-hd">LM Studio blocked this load</div>
+        <p id="load-anyway-est" class="la-est hidden"></p>
+        <p>The site can't override that from here. LM Studio's REST API and <code>lms load</code> have no “Load anyway” option — only the LM Studio app does. If it under-counts your RAM, relax the guardrail in the app, then retry.</p>
+        <ol>
+          <li>Open the <b>LM Studio</b> app on your PC.</li>
+          <li>Open <b>Settings</b> (the gear in the bottom-left corner, or <kbd>Ctrl+,</kbd> on Windows / <kbd>Cmd+,</kbd> on a Mac).</li>
+          <li>Find <b>Model loading guardrails</b> and set it to <b>Off</b> or <b>Relaxed</b>.</li>
+          <li>Come back here and click <b>Retry</b>.</li>
+        </ol>
+        <p class="la-fine">Off turns the check off completely. If the model really doesn't fit, your PC may swap hard or freeze.</p>
+        <div class="la-actions">
+          <button type="button" class="btn primary" id="load-anyway-btn">Load anyway</button>
+          <button type="button" class="btn" id="load-retry">Retry</button>
+        </div>
+      </div>
       <label class="load-skip"><input type="checkbox" id="load-skip" /> Don't ask next time — load with these settings (use ⚙ on a model to change them)</label>
       <div class="modal-actions">
         <button type="button" class="btn" id="load-reset">Reset to defaults</button>
@@ -392,8 +416,8 @@ window.__startModels = function () {
       const ctx = init.context_length || ctxDef;
       box.innerHTML = `
         <div class="lf" data-k="context_length"><label for="lf-ctx">Context length</label>
-          <div class="lf-row"><input id="lf-ctx-r" type="range" min="256" max="${maxCtx}" step="256" value="${Math.min(ctx, maxCtx)}" /><input id="lf-ctx" type="number" min="1" max="${maxCtx}" step="256" value="${ctx}" /></div>
-          <small class="muted">Tokens the model considers. Max for this model: ${fmtN(maxCtx)}. LM Studio's default is ${fmtN(ctxDef)}. More context uses more memory.</small></div>
+          <div class="lf-row"><input id="lf-ctx-r" type="range" min="256" max="${maxCtx}" step="256" value="${Math.min(ctx, maxCtx)}" /><input id="lf-ctx" type="number" min="1" step="256" value="${ctx}" /></div>
+          <small class="muted">Tokens the model considers. Trained max for this model: ${fmtN(maxCtx)}. LM Studio's default is ${fmtN(ctxDef)}. You can type a higher value. More context uses more memory.</small></div>
         <div class="lf-grid"><div class="lf" data-k="eval_batch_size"><label for="lf-batch">Evaluation batch size</label>
           <input id="lf-batch" type="number" min="1" step="64" placeholder="Auto (LM Studio default, usually 512)" value="${init.eval_batch_size ?? ""}" />
           <small class="muted">Input tokens processed together. Only applies to models run by LM Studio's llama.cpp engine.</small></div>
@@ -410,17 +434,42 @@ window.__startModels = function () {
       r.oninput = () => { n.value = r.value; est(); };
       n.oninput = () => { if (n.value) r.value = Math.min(Number(n.value), maxCtx); est(); };
     }
+    const anyway = el.querySelector("#load-anyway");
+    const anywayEst = el.querySelector("#load-anyway-est");
+    const hideAnyway = () => { anyway.classList.add("hidden"); anywayEst.classList.add("hidden"); anywayEst.textContent = ""; };
+    const showAnyway = (errMsg) => {
+      anyway.classList.remove("hidden");
+      const estm = String(errMsg || "").match(/approximately\s+([0-9.]+\s*GB)/i);
+      anywayEst.textContent = estm ? `It estimated this needs approximately ${estm[1]}.` : "";
+      anywayEst.classList.toggle("hidden", !estm);
+      const card = el.querySelector(".load-card");
+      requestAnimationFrame(() => {
+        anyway.scrollIntoView({ block: "center", behavior: "auto" });
+        if (card) {
+          const top = anyway.offsetTop - 16;
+          card.scrollTo({ top: Math.max(0, top), behavior: "auto" });
+        }
+      });
+    };
     const est = () => {
       const c = Number(el.querySelector("#lf-ctx")?.value) || 0;
       const size = fmtGB(m.sizeBytes);
+      const acknowledged = !!(prefsAll()[m.key] || {}).loadAnyway;
+      let warn = "";
+      if (c > maxCtx) warn += `<div class="load-warn">This is beyond the model's trained context (${fmtN(maxCtx)}). Quality may drop, and LM Studio may refuse the load.</div>`;
+      if (c >= 16384) warn += acknowledged
+        ? `<div class="load-warn mild">LM Studio may think this won't fit in your RAM. If it blocks the load, use Load anyway for steps to relax its guardrails.</div>`
+        : `<div class="load-warn">LM Studio may think this won't fit in your RAM. If it blocks the load, you'll get a Load anyway option with steps to relax its guardrails.</div>`;
       el.querySelector("#load-note").innerHTML =
-        `<b>Memory:</b> ${size ? `the weights take about ${esc(size)} (file size). ` : ""}LM Studio's API doesn't give a memory estimate; the KV cache grows with context length${c > 32768 ? ` — ${fmtN(c)} tokens is large, so watch for out-of-memory errors` : ""}. If a load fails you'll see the reason here.` +
+        `<b>Memory:</b> ${size ? `the weights take about ${esc(size)} (file size). ` : ""}LM Studio's API doesn't give a memory estimate; the KV cache grows with context length. If a load fails you'll see the reason here.` +
+        warn +
         `<br><span class="load-na">Not shown: ${esc(NOT_IN_API)}</span>`;
     };
     est();
     const msg = el.querySelector("#load-msg");
     const setMsg = (t, kind) => { msg.className = "msg " + (kind || "") + (t ? "" : " hidden"); msg.textContent = t || ""; };
     setMsg("");
+    hideAnyway();
     el.querySelector("#load-skip").checked = !!prefs._skipDialog;
     const go = el.querySelector("#load-go"), form = el.querySelector("#load-form");
     const collect = () => {
@@ -440,12 +489,18 @@ window.__startModels = function () {
       const ex = el.querySelector("#lf-exp"); if (ex) ex.value = "";
       setMsg("Reset to LM Studio's defaults. Nothing is sent for the blank settings.", "ok"); est();
     };
-    form.onsubmit = async (e) => {
-      e.preventDefault();
+    const rememberAnyway = async (config) => {
+      const all = { ...prefsAll() };
+      all[m.key] = { ...(all[m.key] || {}), ...config, loadAnyway: true, at: Date.now() };
+      all._skipDialog = el.querySelector("#load-skip").checked;
+      await persistSetting("model_load_prefs", all);
+    };
+    const runLoad = async (config) => {
       if (el._busy) return;
-      const config = collect();
       el._busy = true;
-      for (const x of el.querySelectorAll("input,select,button")) if (x.id !== "load-x") x.disabled = true;
+      for (const x of el.querySelectorAll("input,select,button")) if (x.id !== "load-x" && x.id !== "load-anyway-btn" && x.id !== "load-retry") x.disabled = true;
+      el.querySelector("#load-anyway-btn").disabled = true;
+      el.querySelector("#load-retry").disabled = true;
       go.textContent = reload ? "Reloading…" : "Loading…";
       setMsg("Starting…", "");
       const t0 = Date.now();
@@ -459,16 +514,24 @@ window.__startModels = function () {
         const applied = result?.load_config || config;
         const bits = [applied.context_length ? fmtN(applied.context_length) + " ctx" : "", result?.load_time_seconds ? Number(result.load_time_seconds).toFixed(1) + "s" : ""].filter(Boolean).join(" · ");
         toast(`${m.name} ${reload ? "reloaded" : "loaded"}${bits ? " (" + bits + ")" : ""}`);
+        el._busy = false;
+        show(el, false);
         if (v1) {
           const all = { ...prefsAll() };
-          all[key] = { ...config, at: Date.now() };
+          const prev = all[key] || {};
+          all[key] = { ...config, at: Date.now(), ...(prev.loadAnyway ? { loadAnyway: true } : {}) };
           all._skipDialog = el.querySelector("#load-skip").checked;
           await persistSetting("model_load_prefs", all);
         }
-        el._busy = false;
-        show(el, false);
       } catch (err) {
-        setMsg(err.message || String(err), "error");
+        const text = err.message || String(err);
+        if (err.guardrail || isGuardrailError(text)) {
+          setMsg("LM Studio's memory guardrail blocked this load.", "error");
+          showAnyway(text);
+        } else {
+          setMsg(text, "error");
+          hideAnyway();
+        }
       } finally {
         el._busy = false;
         for (const x of el.querySelectorAll("input,select,button")) x.disabled = false;
@@ -478,6 +541,16 @@ window.__startModels = function () {
         if (ok && !m.loaded) { /* list refreshed above */ }
       }
     };
+    form.onsubmit = async (e) => {
+      e.preventDefault();
+      await runLoad(collect());
+    };
+    el.querySelector("#load-anyway-btn").onclick = async () => {
+      const config = collect();
+      await rememberAnyway(config);
+      await runLoad(config);
+    };
+    el.querySelector("#load-retry").onclick = () => { runLoad(collect()); };
     show(el, true);
     setTimeout(() => el.querySelector("#lf-ctx")?.focus(), 30);
   }
@@ -498,7 +571,7 @@ window.__startModels = function () {
 
   window.LMWModels = {
     capsOf, requestFor, effective, describe, onModelChange, onConversationChange, adoptPending, applyToBody, chatFetch,
-    openLoadDialog, loadWithPrefs, skipOn, friendlyLoadError, renderEffort, LABEL,
+    openLoadDialog, loadWithPrefs, skipOn, friendlyLoadError, isGuardrailError, renderEffort, LABEL,
     labelFor: (key) => requestFor(key)?.label || "",
   };
   initEffortUI();
