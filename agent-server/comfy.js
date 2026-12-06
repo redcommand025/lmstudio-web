@@ -1,0 +1,115 @@
+// ComfyUI bridge for the LM Studio Web helper (1.3.0+).
+// The site reaches ComfyUI through the same Rig address and token as everything else:
+//   /comfyui/*      → authenticated HTTP proxy to the ComfyUI server (object_info, prompt, queue, history, view, upload, interrupt…)
+//   /comfyui/ws     → authenticated websocket proxy (browsers can't send headers on a websocket, so the token rides in ?token=)
+//   GET  /api/comfyui         → detect / health (version, GPU) of the configured ComfyUI
+//   POST /api/comfyui/config  → { url } change the ComfyUI URL (saved to the helper config)
+// ComfyUI never sees the browser's Origin (it rejects cross-origin requests), so no CORS setup is needed on ComfyUI.
+import http from "node:http";
+import https from "node:https";
+import net from "node:net";
+import tls from "node:tls";
+import crypto from "node:crypto";
+
+export const DEFAULT_COMFY_URL = "http://127.0.0.1:8188";
+export const START_HINT = "Start ComfyUI on the rig with:  python main.py --listen 127.0.0.1 --port 8188  (or the ComfyUI desktop app), then set its address in Settings → ComfyUI.";
+
+export function normComfyUrl(u) {
+  let s = String(u || "").trim();
+  if (!s) return DEFAULT_COMFY_URL;
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(s) && !/^https?:\/\//i.test(s)) throw new Error("ComfyUI URL must start with http:// or https://");
+  if (!/^https?:\/\//i.test(s)) s = "http://" + s;
+  const url = new URL(s);
+  if (!/^https?:$/.test(url.protocol)) throw new Error("ComfyUI URL must start with http:// or https://");
+  return url.origin + url.pathname.replace(/\/+$/, "");
+}
+
+const HOP = new Set(["connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade", "host", "authorization", "origin", "referer", "cookie"]);
+
+export function makeComfy({ cfg, save, corsHeaders, tokenOk, log = console }) {
+  const base = () => normComfyUrl(cfg.comfyuiUrl || DEFAULT_COMFY_URL);
+
+  async function health() {
+    const url = base();
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), 5000);
+    try {
+      const r = await fetch(url + "/system_stats", { signal: ctrl.signal });
+      if (!r.ok) return { ok: false, url, status: r.status, error: `ComfyUI at ${url} answered ${r.status}.`, hint: START_HINT };
+      const j = await r.json().catch(() => ({}));
+      const sys = j.system || {};
+      return {
+        ok: true, url,
+        version: sys.comfyui_version || null, python: sys.python_version || null, os: sys.os || null,
+        devices: (j.devices || []).map((d) => ({ name: d.name, type: d.type, vram: d.vram_total || 0, vramFree: d.vram_free || 0 })),
+      };
+    } catch (e) {
+      const code = e.cause?.code || (e.name === "AbortError" ? "timeout" : e.message);
+      return { ok: false, url, error: `Couldn't reach ComfyUI at ${url} (${code}).`, hint: START_HINT };
+    } finally { clearTimeout(t); }
+  }
+
+  async function setUrl(u) {
+    cfg.comfyuiUrl = normComfyUrl(u);
+    save();
+    return health();
+  }
+
+  // Plain HTTP proxy (streams both ways, so uploads and big images aren't buffered).
+  function proxy(req, res, cors, rest) {
+    const target = new URL(base() + "/" + String(rest || "").replace(/^\/+/, ""));
+    target.searchParams.delete("token");
+    const headers = {};
+    for (const [k, v] of Object.entries(req.headers)) if (!HOP.has(k.toLowerCase()) && !k.toLowerCase().startsWith("sec-fetch") && !k.toLowerCase().startsWith("access-control")) headers[k] = v;
+    headers.host = target.host;
+    const lib = target.protocol === "https:" ? https : http;
+    const up = lib.request(target, { method: req.method, headers, timeout: 0 }, (ur) => {
+      const out = { ...cors };
+      for (const [k, v] of Object.entries(ur.headers)) if (!HOP.has(k.toLowerCase()) && !/^access-control-/i.test(k) && k.toLowerCase() !== "set-cookie") out[k] = v;
+      out["cache-control"] = out["cache-control"] || "no-cache";
+      res.writeHead(ur.statusCode || 502, out);
+      ur.pipe(res);
+    });
+    up.on("error", (e) => {
+      const code = e.code || e.message;
+      if (!res.headersSent) { res.writeHead(502, { "Content-Type": "application/json", ...cors }); res.end(JSON.stringify({ error: `The helper couldn't reach ComfyUI at ${base()} (${code}). ${START_HINT}`, comfyDown: true })); }
+      else res.end();
+    });
+    res.on("close", () => { if (!res.writableFinished) up.destroy(); });
+    if (["GET", "HEAD"].includes(req.method)) up.end(); else req.pipe(up);
+  }
+
+  // Websocket upgrade: authenticate, then splice the browser socket to ComfyUI's /ws (frames pass through untouched).
+  function upgrade(req, socket, head) {
+    const url = new URL(req.url, "http://x");
+    if (!/^\/comfyui\/ws\/?$/.test(url.pathname)) return false;
+    const fail = (code, msg) => { try { socket.end(`HTTP/1.1 ${code} ${msg}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`); } catch {} };
+    if (req.headers.origin && corsHeaders(req) === null) { fail(403, "Forbidden"); return true; }
+    const tok = url.searchParams.get("token") || "";
+    const ok = tokenOk(tok, req);
+    if (ok === "ratelimited") { fail(429, "Too Many Requests"); return true; }
+    if (!ok) { fail(401, "Unauthorized"); return true; }
+    url.searchParams.delete("token");
+    const target = new URL(base());
+    const port = Number(target.port) || (target.protocol === "https:" ? 443 : 80);
+    const path = (target.pathname.replace(/\/+$/, "") || "") + "/ws" + (url.search || "");
+    const up = target.protocol === "https:" ? tls.connect({ host: target.hostname, port, servername: target.hostname }) : net.connect({ host: target.hostname, port });
+    const lines = [`GET ${path} HTTP/1.1`, `Host: ${target.host}`, "Upgrade: websocket", "Connection: Upgrade",
+      `Sec-WebSocket-Key: ${req.headers["sec-websocket-key"] || crypto.randomBytes(16).toString("base64")}`,
+      `Sec-WebSocket-Version: ${req.headers["sec-websocket-version"] || 13}`];
+    if (req.headers["sec-websocket-extensions"]) lines.push(`Sec-WebSocket-Extensions: ${req.headers["sec-websocket-extensions"]}`);
+    if (req.headers["sec-websocket-protocol"]) lines.push(`Sec-WebSocket-Protocol: ${req.headers["sec-websocket-protocol"]}`);
+    up.once(target.protocol === "https:" ? "secureConnect" : "connect", () => {
+      up.write(lines.join("\r\n") + "\r\n\r\n");
+      if (head?.length) up.write(head);
+      up.pipe(socket); socket.pipe(up);
+    });
+    const close = () => { try { socket.destroy(); } catch {} try { up.destroy(); } catch {} };
+    up.on("error", (e) => { log.warn?.(`[comfyui] websocket to ${base()} failed: ${e.code || e.message}`); if (!socket.destroyed && socket.bytesWritten === 0) fail(502, "Bad Gateway"); close(); });
+    socket.on("error", close); socket.on("close", close); up.on("close", close);
+    socket.setNoDelay?.(true); socket.setTimeout?.(0);
+    return true;
+  }
+
+  return { health, setUrl, proxy, upgrade, base };
+}

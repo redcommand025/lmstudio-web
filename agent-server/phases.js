@@ -11,6 +11,7 @@ const GROUPS = {
   queued: "think", loading: "think", prompt: "think", compacting: "think", history: "think", memory: "think", thinking: "think", retry: "think", texttools: "think",
   writing: "work", tool: "work", command: "work", edit: "work", mcp: "work", approval: "work",
   reviewing: "review",
+  sampling: "work", decoding: "review", saving: "review", // ComfyUI image generations
 };
 export const groupOf = (kind) => GROUPS[kind] || null;
 

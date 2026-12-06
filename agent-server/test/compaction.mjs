@@ -118,7 +118,7 @@ const ctxTools = C.openAiDefs(C.toolNames({ history: true, memory: true }));
 
 try {
   const h = (await api("/health")).json;
-  ok(/^1\.2\.[4-9]$/.test(h.version) && h.longchat, "helper 1.2.4 advertises longchat");
+  ok(/^1\.(2\.[4-9]|[3-9]\.\d+)$/.test(h.version) && h.longchat, "helper 1.2.4 advertises longchat");
 
   // ---- A) long agent run, no subscriber attached (browser closed), crosses the threshold several times ----
   const conv = uuid(); db.conversations.push({ id: conv, user_id: user });

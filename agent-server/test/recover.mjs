@@ -99,7 +99,7 @@ const of = (evs, t) => evs.filter((e) => e.type === t);
 try {
   for (let i = 0; i < 50; i++) { try { if ((await fetch(`http://127.0.0.1:${port}/health`)).ok) break; } catch {} await sleep(100); }
   const h = await (await fetch(`http://127.0.0.1:${port}/health`)).json();
-  ok(/^1\.2\.[4-9]$/.test(h.version) && h.recover === true, "health reports 1.2.4 with recover");
+  ok(/^1\.(2\.[4-9]|[3-9]\.\d+)$/.test(h.version) && h.recover === true, "health reports 1.2.4 with recover");
 
   // unit
   ok(isPegError("Engine protocol predict stream returned an error: {\"code\":500,\"message\":\"The model produced output that does not match the expected peg-native format\"}") && isPegError(new Error("x does not match the expected y")) && !isPegError("out of memory"), "isPegError matches the real error text only");

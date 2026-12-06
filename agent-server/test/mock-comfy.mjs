@@ -1,0 +1,188 @@
+// Mock ComfyUI server for the helper and site tests: object_info, prompt, queue, history, view, upload, interrupt,
+// system_stats and the /ws progress websocket (text events + binary latent previews), with ComfyUI's same-origin check.
+// node agent-server/test/mock-comfy.mjs [port]      (GET /__reset clears state; GET /__state shows it)
+import http from "node:http";
+import crypto from "node:crypto";
+import zlib from "node:zlib";
+import { fileURLToPath } from "node:url";
+
+const CRC = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
+const crc32 = (buf) => { let c = 0xffffffff; for (const b of buf) c = CRC[(c ^ b) & 0xff] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
+const chunk = (type, data) => { const len = Buffer.alloc(4); len.writeUInt32BE(data.length); const td = Buffer.concat([Buffer.from(type, "latin1"), data]); const c = Buffer.alloc(4); c.writeUInt32BE(crc32(td)); return Buffer.concat([len, td, c]); };
+export function solidPng(w, h, [r, g, b]) {
+  const raw = Buffer.alloc((w * 3 + 1) * h);
+  for (let y = 0; y < h; y++) { raw[y * (w * 3 + 1)] = 0; for (let x = 0; x < w; x++) { const o = y * (w * 3 + 1) + 1 + x * 3; const k = ((x >> 3) + (y >> 3)) & 1; raw[o] = k ? r : r >> 1; raw[o + 1] = k ? g : g >> 1; raw[o + 2] = k ? b : b >> 1; } }
+  const ihdr = Buffer.alloc(13); ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4); ihdr[8] = 8; ihdr[9] = 2;
+  return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk("IHDR", ihdr), chunk("IDAT", zlib.deflateSync(raw)), chunk("IEND", Buffer.alloc(0))]);
+}
+const colorOf = (seed) => { const h = crypto.createHash("md5").update(String(seed)).digest(); return [h[0], h[1], h[2]]; };
+
+export function startMockComfy(port = 0) {
+  let st;
+  const reset = () => { st = { n: 0, queue: [], running: null, history: {}, files: new Map(), uploads: [], prompts: [], interrupts: 0, originRejects: 0, clients: new Map() }; };
+  reset();
+  const OBJECT_INFO = {
+    CheckpointLoaderSimple: { input: { required: { ckpt_name: [["sd_xl_base_1.0.safetensors", "dreamshaper_8.safetensors"]] } }, output: ["MODEL", "CLIP", "VAE"], category: "loaders" },
+    LoraLoader: { input: { required: { model: ["MODEL"], clip: ["CLIP"], lora_name: [["add_detail.safetensors", "pixel_art.safetensors"]], strength_model: ["FLOAT", { default: 1 }], strength_clip: ["FLOAT", { default: 1 }] } }, output: ["MODEL", "CLIP"] },
+    KSampler: { input: { required: { model: ["MODEL"], seed: ["INT", { default: 0 }], steps: ["INT", { default: 20 }], cfg: ["FLOAT", { default: 8 }], sampler_name: [["euler", "euler_ancestral", "dpmpp_2m", "dpmpp_2m_sde"]], scheduler: [["normal", "karras", "exponential", "simple"]], positive: ["CONDITIONING"], negative: ["CONDITIONING"], latent_image: ["LATENT"], denoise: ["FLOAT", { default: 1 }] } } },
+    CLIPTextEncode: { input: { required: { text: ["STRING", { multiline: true }], clip: ["CLIP"] } } },
+    EmptyLatentImage: { input: { required: { width: ["INT", { default: 512 }], height: ["INT", { default: 512 }], batch_size: ["INT", { default: 1 }] } } },
+    VAEDecode: { input: { required: { samples: ["LATENT"], vae: ["VAE"] } } },
+    VAEEncode: { input: { required: { pixels: ["IMAGE"], vae: ["VAE"] } } },
+    LoadImage: { input: { required: { image: [["example.png"], { image_upload: true }] } } },
+    SaveImage: { input: { required: { images: ["IMAGE"], filename_prefix: ["STRING", { default: "ComfyUI" }] } } },
+    RepeatLatentBatch: { input: { required: { samples: ["LATENT"], amount: ["INT", { default: 1 }] } } },
+  };
+  const wsSend = (sock, data, bin = false) => {
+    if (!sock || sock.destroyed) return;
+    const payload = bin ? data : Buffer.from(JSON.stringify(data));
+    const len = payload.length;
+    let hdr;
+    if (len < 126) hdr = Buffer.from([bin ? 0x82 : 0x81, len]);
+    else if (len < 65536) { hdr = Buffer.alloc(4); hdr[0] = bin ? 0x82 : 0x81; hdr[1] = 126; hdr.writeUInt16BE(len, 2); }
+    else { hdr = Buffer.alloc(10); hdr[0] = bin ? 0x82 : 0x81; hdr[1] = 127; hdr.writeBigUInt64BE(BigInt(len), 2); }
+    try { sock.write(Buffer.concat([hdr, payload])); } catch {}
+  };
+  const toClient = (cid, data, bin) => { for (const s of st.clients.get(cid) || []) wsSend(s, data, bin); };
+  const toAll = (data) => { for (const set of st.clients.values()) for (const s of set) wsSend(s, data); };
+  const queueRemaining = () => st.queue.length + (st.running ? 1 : 0);
+  const status = () => toAll({ type: "status", data: { status: { exec_info: { queue_remaining: queueRemaining() } } } });
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  async function execute(job) {
+    st.running = job; status();
+    const { id, prompt, client_id: cid } = job;
+    const nodes = Object.entries(prompt);
+    const find = (ct) => nodes.filter(([, n]) => n.class_type === ct).map(([k]) => k);
+    const ks = nodes.find(([, n]) => n.class_type === "KSampler");
+    const steps = Math.max(1, Math.min(200, Number(ks?.[1].inputs.steps) || 20));
+    const texts = nodes.filter(([, n]) => n.class_type === "CLIPTextEncode").map(([, n]) => String(n.inputs.text || "")).join(" ");
+    const per = /\bslow\b/.test(texts) ? 450 : /\bfail\b/.test(texts) ? 30 : 40;
+    toClient(cid, { type: "execution_start", data: { prompt_id: id, timestamp: Date.now() } });
+    toClient(cid, { type: "execution_cached", data: { nodes: [], prompt_id: id } });
+    const exec = async (node) => { toClient(cid, { type: "executing", data: { node, display_node: node, prompt_id: id } }); await sleep(60); };
+    try {
+      for (const k of [...find("CheckpointLoaderSimple"), ...find("LoraLoader"), ...find("LoadImage"), ...find("CLIPTextEncode"), ...find("EmptyLatentImage"), ...find("VAEEncode")]) { if (job.interrupted) throw new Error("interrupted"); await exec(k); }
+      if (ks) {
+        await exec(ks[0]);
+        for (let i = 1; i <= steps; i++) {
+          if (job.interrupted) throw new Error("interrupted");
+          await sleep(per);
+          if (/\bfail\b/.test(texts) && i === 2) throw Object.assign(new Error("fail"), { fail: true });
+          toClient(cid, { type: "progress", data: { value: i, max: steps, prompt_id: id, node: ks[0] } });
+          const pv = solidPng(16, 16, colorOf(i));
+          const head = Buffer.alloc(8); head.writeUInt32BE(1, 0); head.writeUInt32BE(2, 4);
+          toClient(cid, Buffer.concat([head, pv]), true);
+        }
+      }
+      for (const k of find("VAEDecode")) { if (job.interrupted) throw new Error("interrupted"); await exec(k); }
+      const outputs = {};
+      for (const k of find("SaveImage")) {
+        await exec(k);
+        const el = nodes.find(([, n]) => n.class_type === "EmptyLatentImage")?.[1].inputs || {};
+        const batch = Math.max(1, Math.min(8, Number(el.batch_size) || 1));
+        const seed = ks?.[1].inputs.seed ?? 0;
+        const images = [];
+        for (let b = 0; b < batch; b++) {
+          st.n++;
+          const filename = `${prompt[k].inputs.filename_prefix || "ComfyUI"}_${String(st.n).padStart(5, "0")}_.png`;
+          st.files.set("output/" + filename, solidPng(64, 64, colorOf(String(seed) + ":" + b)));
+          images.push({ filename, subfolder: "", type: "output" });
+        }
+        outputs[k] = { images };
+        toClient(cid, { type: "executed", data: { node: k, display_node: k, output: { images }, prompt_id: id } });
+      }
+      st.history[id] = { prompt: [job.number, id, prompt, { client_id: cid }, Object.keys(outputs)], outputs, status: { status_str: "success", completed: true, messages: [["execution_success", { prompt_id: id }]] } };
+      toClient(cid, { type: "executing", data: { node: null, prompt_id: id } });
+      toClient(cid, { type: "execution_success", data: { prompt_id: id, timestamp: Date.now() } });
+    } catch (e) {
+      if (job.interrupted) {
+        st.history[id] = { prompt: [job.number, id, prompt, { client_id: cid }, []], outputs: {}, status: { status_str: "error", completed: false, messages: [["execution_interrupted", { prompt_id: id }]] } };
+        toClient(cid, { type: "execution_interrupted", data: { prompt_id: id, node_id: ks?.[0] || null } });
+      } else {
+        st.history[id] = { prompt: [job.number, id, prompt, { client_id: cid }, []], outputs: {}, status: { status_str: "error", completed: false, messages: [["execution_error", { prompt_id: id, exception_message: "CUDA out of memory (mock)" }]] } };
+        toClient(cid, { type: "execution_error", data: { prompt_id: id, node_id: ks?.[0], node_type: "KSampler", exception_message: "CUDA out of memory (mock)", exception_type: "torch.OutOfMemoryError" } });
+      }
+      toClient(cid, { type: "executing", data: { node: null, prompt_id: id } });
+    }
+    st.running = null; status();
+  }
+  async function pump() { if (st.running) return; const j = st.queue.shift(); if (!j) return; await execute(j); pump(); }
+
+  const readBody = (req) => new Promise((res) => { const c = []; req.on("data", (d) => c.push(d)); req.on("end", () => res(Buffer.concat(c))); });
+  const json = (res, code, obj) => { res.writeHead(code, { "Content-Type": "application/json" }); res.end(JSON.stringify(obj)); };
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url, "http://x");
+    const p = url.pathname;
+    if (p === "/__reset") { reset(); return json(res, 200, { ok: true }); }
+    if (p === "/__state") return json(res, 200, { prompts: st.prompts, uploads: st.uploads, interrupts: st.interrupts, originRejects: st.originRejects, queue: st.queue.length, running: !!st.running, history: Object.keys(st.history) });
+    // ComfyUI rejects requests whose Origin doesn't match Host (CSRF protection); the helper must not forward the site's Origin.
+    if (req.headers.origin) { try { if (new URL(req.headers.origin).host !== req.headers.host) { st.originRejects++; res.writeHead(403); return res.end("Forbidden"); } } catch {} }
+    const body = await readBody(req);
+    if (p === "/system_stats") return json(res, 200, { system: { os: "posix", comfyui_version: "0.3.99-mock", python_version: "3.12.0" }, devices: [{ name: "cuda:0 NVIDIA GeForce RTX 4090 : cudaMallocAsync", type: "cuda", vram_total: 25757220864, vram_free: 20000000000 }] });
+    if (p === "/object_info") return json(res, 200, OBJECT_INFO);
+    if (p.startsWith("/object_info/")) { const k = decodeURIComponent(p.slice(13)); return json(res, 200, OBJECT_INFO[k] ? { [k]: OBJECT_INFO[k] } : {}); }
+    if (p === "/prompt" && req.method === "POST") {
+      let j; try { j = JSON.parse(body.toString("utf8")); } catch { return json(res, 400, { error: { type: "invalid_prompt", message: "bad json" } }); }
+      const prompt = j.prompt || {};
+      const bad = Object.entries(prompt).find(([, n]) => !OBJECT_INFO[n.class_type]);
+      if (bad) return json(res, 400, { error: { type: "invalid_prompt", message: `Cannot execute because node ${bad[1].class_type} does not exist.`, details: "" }, node_errors: {} });
+      const ck = Object.entries(prompt).find(([, n]) => n.class_type === "CheckpointLoaderSimple");
+      if (ck && !OBJECT_INFO.CheckpointLoaderSimple.input.required.ckpt_name[0].includes(ck[1].inputs.ckpt_name)) return json(res, 400, { error: { type: "prompt_outputs_failed_validation", message: "Prompt outputs failed validation" }, node_errors: { [ck[0]]: { errors: [{ type: "value_not_in_list", message: "Value not in list", details: `ckpt_name: '${ck[1].inputs.ckpt_name}' not in list` }], class_type: "CheckpointLoaderSimple" } } });
+      const id = crypto.randomUUID();
+      const job = { id, prompt, client_id: j.client_id || "", number: st.prompts.length };
+      st.prompts.push({ id, client_id: job.client_id, prompt });
+      st.queue.push(job); status();
+      setTimeout(pump, 30);
+      return json(res, 200, { prompt_id: id, number: job.number, node_errors: {} });
+    }
+    if (p === "/queue" && req.method === "GET") return json(res, 200, { queue_running: st.running ? [[st.running.number, st.running.id, st.running.prompt, { client_id: st.running.client_id }, []]] : [], queue_pending: st.queue.map((q) => [q.number, q.id, q.prompt, { client_id: q.client_id }, []]) });
+    if (p === "/queue" && req.method === "POST") { const j = JSON.parse(body.toString() || "{}"); if (j.clear) st.queue = []; if (j.delete) st.queue = st.queue.filter((q) => !j.delete.includes(q.id)); status(); return json(res, 200, {}); }
+    if (p === "/interrupt" && req.method === "POST") { st.interrupts++; if (st.running) st.running.interrupted = true; return json(res, 200, {}); }
+    if (p === "/history" && req.method === "GET") return json(res, 200, st.history);
+    if (p === "/history" && req.method === "POST") { const j = JSON.parse(body.toString() || "{}"); for (const id of j.delete || []) delete st.history[id]; if (j.clear) st.history = {}; return json(res, 200, {}); }
+    if (p.startsWith("/history/")) { const id = decodeURIComponent(p.slice(9)); return json(res, 200, st.history[id] ? { [id]: st.history[id] } : {}); }
+    if (p === "/view") {
+      const key = (url.searchParams.get("type") || "output") + "/" + (url.searchParams.get("subfolder") ? url.searchParams.get("subfolder") + "/" : "") + url.searchParams.get("filename");
+      const f = st.files.get(key);
+      if (!f) { res.writeHead(404); return res.end("not found"); }
+      res.writeHead(200, { "Content-Type": "image/png", "Content-Length": f.length }); return res.end(f);
+    }
+    if (p === "/upload/image" && req.method === "POST") {
+      const ct = req.headers["content-type"] || "";
+      const bnd = (ct.match(/boundary=(.+)$/) || [])[1];
+      if (!bnd) return json(res, 400, { error: "no multipart" });
+      const s = body.toString("latin1");
+      const m = s.match(/name="image"; filename="([^"]+)"[\s\S]*?\r\n\r\n/);
+      if (!m) return json(res, 400, { error: "no image field" });
+      const start = s.indexOf(m[0]) + m[0].length, end = s.indexOf("\r\n--" + bnd, start);
+      const data = Buffer.from(s.slice(start, end), "latin1");
+      const name = m[1].replace(/[^\w.-]/g, "_");
+      st.files.set("input/" + name, data); st.uploads.push({ name, bytes: data.length });
+      return json(res, 200, { name, subfolder: "", type: "input" });
+    }
+    res.writeHead(404); res.end("not found");
+  });
+  server.on("upgrade", (req, sock) => {
+    const url = new URL(req.url, "http://x");
+    if (url.pathname !== "/ws") return sock.end("HTTP/1.1 404 Not Found\r\n\r\n");
+    if (req.headers.origin && (() => { try { return new URL(req.headers.origin).host !== req.headers.host; } catch { return false; } })()) { st.originRejects++; return sock.end("HTTP/1.1 403 Forbidden\r\n\r\n"); }
+    const key = req.headers["sec-websocket-key"];
+    const accept = crypto.createHash("sha1").update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
+    sock.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+    const cid = url.searchParams.get("clientId") || crypto.randomUUID();
+    if (!st.clients.has(cid)) st.clients.set(cid, new Set());
+    st.clients.get(cid).add(sock);
+    wsSend(sock, { type: "status", data: { status: { exec_info: { queue_remaining: queueRemaining() } }, sid: cid } });
+    if (st.running && st.running.client_id === cid) wsSend(sock, { type: "executing", data: { node: null, prompt_id: null } });
+    sock.on("data", (d) => { if ((d[0] & 0x0f) === 8) { try { sock.end(Buffer.from([0x88, 0])); } catch {} } });
+    const drop = () => st.clients.get(cid)?.delete(sock);
+    sock.on("close", drop); sock.on("error", drop);
+  });
+  return new Promise((resolve) => server.listen(port, "127.0.0.1", () => resolve({ server, port: server.address().port, state: () => st, reset })));
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const port = Number(process.argv[2] || 8188);
+  startMockComfy(port).then((m) => console.log(`mock ComfyUI on http://127.0.0.1:${m.port}`));
+}

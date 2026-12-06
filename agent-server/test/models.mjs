@@ -37,7 +37,7 @@ async function job(body) {
 }
 try {
   let h; for (let i = 0; i < 50; i++) { try { h = await (await fetch(`http://127.0.0.1:${port}/health`)).json(); break; } catch { await sleep(100); } }
-  ok(/^1\.2\.[4-9]$/.test(h?.version) && h.modelJobs === true && h.effort === true, "health reports 1.2.4 with modelJobs + effort");
+  ok(/^1\.(2\.[4-9]|[3-9]\.\d+)$/.test(h?.version) && h.modelJobs === true && h.effort === true, "health reports 1.2.4 with modelJobs + effort");
 
   // unit
   const cl = cleanLoadConfig({ context_length: "16384", flash_attention: true, gpu_layers: 20, rope_freq_base: 1e4, eval_batch_size: -5, num_experts: 8, offload_kv_cache_to_gpu: "yes" });

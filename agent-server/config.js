@@ -28,6 +28,7 @@ export function defaults() {
     proxyLmStudio: true,
     lmstudioUrl: "http://localhost:1234",
     lmstudioToken: "",
+    comfyuiUrl: "http://127.0.0.1:8188",
     shell: "",
     commandTimeoutSeconds: 120,
     maxOutputChars: 100000,
@@ -51,6 +52,9 @@ export function parseArgs(argv) {
       case "--lmstudio-url": out.lmstudioUrl = next(); break;
       case "--lmstudio-token": out.lmstudioToken = next(); break;
       case "--no-proxy": out.proxy = false; break;
+      case "--comfyui-url": out.comfyuiUrl = next(); break;
+      case "--sillytavern": out.sillytavern = true; break;
+      case "--no-sillytavern": out.sillytavern = false; break;
       case "--config": out.config = next(); break;
       case "--rotate-token": out.rotateToken = true; break;
       case "--print-token": out.printToken = true; break;
@@ -79,6 +83,8 @@ export function loadConfig(args) {
   if (args.lmstudioUrl) cfg.lmstudioUrl = args.lmstudioUrl;
   if (args.lmstudioToken !== undefined) cfg.lmstudioToken = args.lmstudioToken;
   if (args.proxy === false) cfg.proxyLmStudio = false;
+  if (args.comfyuiUrl) cfg.comfyuiUrl = args.comfyuiUrl;
+  if (args.sillytavern !== undefined) cfg.sillytavern = { ...(cfg.sillytavern || {}), autostart: args.sillytavern };
   cfg.workspaceRoots = cfg.workspaceRoots.map((r) => path.resolve(expandHome(r)));
   for (const r of cfg.workspaceRoots) fs.mkdirSync(r, { recursive: true });
   saveConfig(cfg, file);

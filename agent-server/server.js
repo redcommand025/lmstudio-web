@@ -14,11 +14,13 @@ import { McpManager } from "./mcp.js";
 import { RunEngine } from "./runs.js";
 import { ModelJobs } from "./modeljobs.js";
 import { longFetch, applyServerTimeouts, describeUpstreamError } from "./http-agent.js";
+import { makeComfy } from "./comfy.js";
+import { makeSillyTavern } from "./sillytavern.js";
 import { maskServers, unmaskServer, unmaskServers, stillMasked, validateAndSanitizeServer } from "./secrets.js";
 import fs from "node:fs";
 import path from "node:path";
 
-const VERSION = "1.2.5";
+const VERSION = "1.3.0";
 const args = parseArgs(process.argv.slice(2));
 
 if (args.help) {
@@ -37,6 +39,8 @@ Options:
   --lmstudio-url <u>   LM Studio server to proxy at /lmstudio (default http://localhost:1234).
   --lmstudio-token <t> LM Studio API token to add when proxying.
   --no-proxy           Disable the /lmstudio proxy.
+  --comfyui-url <u>    ComfyUI server to proxy at /comfyui (default http://127.0.0.1:8188). Saved.
+  --sillytavern        Start SillyTavern with the helper (installs nothing; saved). --no-sillytavern turns it off.
   --rotate-token       Generate a new access token.
   --print-token        Print the token and exit.
   --install-browser    Install Playwright + Chromium for the browser tools, then exit.
@@ -135,11 +139,13 @@ async function readJson(req) {
 }
 const failures = new Map();
 function authOk(req) {
+  const h = req.headers.authorization || "";
+  return tokenOk(h.startsWith("Bearer ") ? h.slice(7).trim() : "", req);
+}
+function tokenOk(tok, req) {
   const ip = req.headers["cf-connecting-ip"] || req.socket.remoteAddress;
   const f = failures.get(ip);
   if (f && f.count >= 20 && Date.now() - f.t < 60_000) return "ratelimited";
-  const h = req.headers.authorization || "";
-  const tok = h.startsWith("Bearer ") ? h.slice(7).trim() : "";
   const a = Buffer.from(tok), b = Buffer.from(cfg.token);
   const ok = a.length === b.length && crypto.timingSafeEqual(a, b);
   if (!ok) {
@@ -148,6 +154,10 @@ function authOk(req) {
   }
   return ok;
 }
+
+const comfy = makeComfy({ cfg, save, corsHeaders, tokenOk, log: { info: (m) => console.log(m), warn: (m) => console.warn(m) } });
+
+const sillyTavern = makeSillyTavern({ cfg, save, configDir: path.dirname(CONFIG_FILE), corsHeaders, log: { info: (m) => console.log(m), warn: (m) => console.warn(m) } });
 
 // ---------- Routes ----------
 async function handleToolCall(req, res, cors) {
@@ -259,7 +269,7 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://x");
   const p = url.pathname.replace(/\/+$/, "") || "/";
   try {
-    if (p === "/health" || p === "/") return send(res, 200, { ok: true, name: "lmstudio-web-agent", version: VERSION, runs: true, stages: true, phases: true, modelJobs: true, effort: true, recover: true, longchat: true }, cors);
+    if (p === "/health" || p === "/") return send(res, 200, { ok: true, name: "lmstudio-web-agent", version: VERSION, runs: true, stages: true, phases: true, modelJobs: true, effort: true, recover: true, longchat: true, comfyui: true, sillytavern: true }, cors);
     if (p === "/oauth/callback" && req.method === "GET") {
       // Browser redirect from an OAuth provider. Validated by the one-time "state" value, not the helper token.
       const code = url.searchParams.get("code"), state = url.searchParams.get("state"), err = url.searchParams.get("error");
@@ -275,6 +285,23 @@ const server = http.createServer(async (req, res) => {
     if (!auth) return send(res, 401, { error: "Missing or invalid helper token." }, cors);
 
     if (p.startsWith("/lmstudio/") || p === "/lmstudio") return await proxyLmStudio(req, res, cors, req.url.replace(/^\/lmstudio\/?/, ""));
+    if (p === "/api/comfyui" && req.method === "GET") return send(res, 200, await comfy.health(), cors);
+    if (p === "/api/comfyui/config" && req.method === "POST") {
+      try { const b = await readJson(req); return send(res, 200, await comfy.setUrl(b.url), cors); }
+      catch (e) { return send(res, 400, { error: e.message }, cors); }
+    }
+    if (p === "/api/sillytavern" && req.method === "GET") return send(res, 200, sillyTavern.status(), cors);
+    if (p === "/api/sillytavern/logs" && req.method === "GET") return send(res, 200, sillyTavern.logs(Number(url.searchParams.get("since")) || 0), cors);
+    if (p === "/api/sillytavern/credentials" && req.method === "GET") return send(res, 200, sillyTavern.credentials(), { ...cors, "Cache-Control": "no-store" });
+    const stm = p.match(/^\/api\/sillytavern\/(install|update|start|stop|restart|link|config|preset)$/);
+    if (stm && req.method === "POST") {
+      try {
+        const b = stm[1] === "config" ? await readJson(req) : {};
+        const r = stm[1] === "config" ? sillyTavern.setConfig(b) : stm[1] === "link" ? sillyTavern.link() : await sillyTavern[stm[1]]();
+        return send(res, 200, r, { ...cors, "Cache-Control": "no-store" });
+      } catch (e) { return send(res, e.status || 500, { error: e.message || String(e) }, cors); }
+    }
+    if (p.startsWith("/comfyui/") || p === "/comfyui") return comfy.proxy(req, res, cors, req.url.replace(/^\/comfyui\/?/, ""));
     if (p === "/api/info" && req.method === "GET") {
       return send(res, 200, {
         version: VERSION,
@@ -286,12 +313,13 @@ const server = http.createServer(async (req, res) => {
         allowOutsideWorkspace: cfg.allowOutsideWorkspace,
         lmstudioProxy: cfg.proxyLmStudio,
         lmstudioUrl: cfg.lmstudioUrl,
+        comfyuiUrl: comfy.base(),
         browserAvailable: cfg.browser?.enabled !== false && (await browserAvailable()),
         rules: await readRules(cfg),
         mcp: mcp.status().map((s) => ({ name: s.name, status: s.status, error: s.error, toolCount: s.tools.length })),
         configFile: CONFIG_FILE,
         prereqs: { node: process.version, npx: hasExe("npx"), uvx: hasExe("uvx"), docker: hasExe("docker") },
-        features: ["mcp-test", "mcp-oauth", "mcp-mask", "mcp-patch", "workspace-scan", "runs", "stages", "model-load", "effort", "longchat"],
+        features: ["mcp-test", "mcp-oauth", "mcp-mask", "mcp-patch", "workspace-scan", "runs", "stages", "model-load", "effort", "longchat", "comfyui", "sillytavern"],
       }, cors);
     }
     if (p === "/api/session" && req.method === "POST") {
@@ -453,6 +481,10 @@ const server = http.createServer(async (req, res) => {
 });
 
 applyServerTimeouts(server);
+server.on("upgrade", (req, socket, head) => {
+  try { if (!comfy.upgrade(req, socket, head)) socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"); }
+  catch (e) { console.warn("[upgrade]", e.message); try { socket.destroy(); } catch {} }
+});
 server.listen(cfg.port, cfg.host, async () => {
   const line = "─".repeat(64);
   console.log(`\n${line}\n LM Studio Web rig helper v${VERSION}  →  http://${cfg.host}:${cfg.port}\n${line}`);
@@ -460,11 +492,14 @@ server.listen(cfg.port, cfg.host, async () => {
   console.log(` Workspace    : ${cfg.workspaceRoots.join(", ")}${cfg.allowOutsideWorkspace ? "  (outside access ALLOWED)" : "  (sandboxed)"}`);
   console.log(` Allowed sites: ${cfg.allowedOrigins.join(", ")}`);
   console.log(` LM Studio    : ${cfg.proxyLmStudio ? `proxied at /lmstudio → ${cfg.lmstudioUrl}` : "proxy off"}`);
+  console.log(` ComfyUI      : proxied at /comfyui → ${comfy.base()}`);
+  console.log(` SillyTavern  : ${sillyTavern.status().installed ? "installed" : "not installed"} · gateway http://127.0.0.1:${sillyTavern.conf().gatewayPort}${sillyTavern.conf().autostart ? " · autostart on" : ""}`);
   console.log(` Config file  : ${CONFIG_FILE}${created ? "  (created)" : ""}`);
   console.log(`${line}\n Next: expose this port with a stable https URL (Tailscale Funnel is recommended):\n   tailscale funnel --bg ${cfg.port}\n or a tunnel such as cloudflared. Then paste the https address and this access token\n into the site → Settings → Rig address.\n${line}\n`);
+  sillyTavern.boot();
   await mcp.syncAll(cfg.mcpServers);
 });
 
-const shutdown = async () => { try { runEngine.closeAll(); } catch {} await mcp.closeAll(); process.exit(0); };
+const shutdown = async () => { try { runEngine.closeAll(); } catch {} try { await sillyTavern.shutdown(); } catch {} await mcp.closeAll(); process.exit(0); };
 process.on("SIGINT", shutdown);
 process.on("SIGTERM", shutdown);
