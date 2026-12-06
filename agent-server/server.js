@@ -20,7 +20,7 @@ import { maskServers, unmaskServer, unmaskServers, stillMasked, validateAndSanit
 import fs from "node:fs";
 import path from "node:path";
 
-const VERSION = "1.3.1";
+const VERSION = "1.3.2";
 const args = parseArgs(process.argv.slice(2));
 
 if (args.help) {

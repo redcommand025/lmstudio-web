@@ -180,7 +180,7 @@ try {
     // a same-origin navigation without the query (e.g. location.href = "/") keeps the session through the Referer
     await page.evaluate(() => { location.href = "/"; });
     ok(await stReady(page) && new URL(page.url()).searchParams.get("__lmw_s") === strictSid, "strict mode: navigating to / keeps the session");
-    ok(!(await page.$("#lmw-st-overlay")), "strict mode: no error overlay");
+    ok(!(await page.$("#lmw-st-diag")), "strict mode: no diagnostics panel");
     await shot(page, "strict-reloaded");
     if (fails) console.log(log.join("\n"));
     await ctx.close();

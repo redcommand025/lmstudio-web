@@ -96,6 +96,11 @@ window.__startST = () => {
       }
     } catch (e) { try { w?.close(); } catch {} toast(e.message || String(e), true); }
   }
+  // In-app browsers (Android WebViews, kiosks) often open new windows as a blank page that never loads: same tab instead.
+  async function openHere() {
+    try { const lk = await api("/api/sillytavern/link", { method: "POST" }); location.assign(publicBase() + lk.path); }
+    catch (e) { toast(e.message || String(e), true); }
+  }
   async function checkReach() {
     const u = publicBase();
     if (!u) return;
@@ -132,7 +137,7 @@ window.__startST = () => {
     let main = "";
     if (st.state === "not_installed") main = `<p>SillyTavern isn't installed on your PC yet. Install downloads it (${st.git ? "with git" : "as a zip"}) into <code>${esc(st.dir)}</code>, runs <code>npm install</code> and starts it. Takes a few minutes the first time.</p><div class="row-btns">${btn("install", "Install SillyTavern", "primary")}</div>`;
     else if (busy) main = `<p class="st-busy"><span class="spinner sm"></span> ${esc((STATE_TXT[st.state] || [])[1] || st.state)}${st.job === "install" ? " This can take a few minutes (npm install)." : ""}</p><p class="st-lastline muted mono"></p>`;
-    else if (st.state === "running") main = `<div class="row-btns st-open-row"><button type="button" class="btn primary big" data-a="open">Open SillyTavern ↗</button>${btn("restart", "Restart")}${btn("stop", "Stop")}</div><a class="st-fallback hidden" target="_blank" rel="noopener noreferrer"></a>${st.cookielessSessions === undefined ? `<p class="muted small">Restart the helper on your PC (<code>${HELPER_CMD}</code>) to get v1.3.1: SillyTavern then also opens in browsers that block cookies and storage, instead of a white screen.</p>` : ""}`;
+    else if (st.state === "running") main = `<div class="row-btns st-open-row"><button type="button" class="btn primary big" data-a="open">Open SillyTavern ↗</button>${btn("restart", "Restart")}${btn("stop", "Stop")}</div><a class="st-fallback hidden" target="_blank" rel="noopener noreferrer"></a><p class="muted small">New tab blank or white (in-app browsers do that)? <button type="button" class="btn sm" data-a="openhere">Open in this tab instead</button></p>${st.forceNoStorage === undefined ? `<p class="muted small">Restart the helper on your PC (<code>${HELPER_CMD}</code>) to get v1.3.2: SillyTavern then also opens in browsers that block cookies and storage, instead of a white screen.</p>` : ""}`;
     else main = `${st.lastError ? `<p class="msg error">${esc(st.lastError)}</p>` : `<p>SillyTavern is installed but not running.</p>`}<div class="row-btns">${btn("start", "Start SillyTavern", "primary")}${st.state === "error" || st.state === "crashed" ? `<button type="button" class="btn" data-a="showlogs">Show logs</button>` : ""}</div>`;
     const pub = publicBase(st);
     const local = /^http:\/\/(localhost|127\.)/.test(pub);
@@ -154,6 +159,8 @@ window.__startST = () => {
       </div>
       <div class="st-card"><h3>Settings</h3>
         <label class="row-check"><input type="checkbox" data-a="autostart" ${st.autostart ? "checked" : ""}/> Start SillyTavern with the helper</label>
+        ${st.forceNoStorage === undefined ? "" : `<label class="row-check"><input type="checkbox" data-a="nostorage" ${st.forceNoStorage ? "checked" : ""}/> Always use no-storage mode</label>
+        <p class="muted small">For browsers that can't keep anything (in-app browsers, kiosks, strict privacy modes): SillyTavern then never touches the browser's storage and keeps its data in memory and on your PC. Reload the SillyTavern tab after changing it.${st.diagReports ? ` ${st.diagReports} diagnostics report${st.diagReports === 1 ? "" : "s"} saved on your PC${st.diagLast ? `, latest <code>${esc(st.diagLast)}</code>` : ""}.` : ""}</p>`}
         <div class="st-ports"><label>SillyTavern port <input type="number" min="1024" max="65535" class="st-port" value="${st.port}"/></label><label>Funnel port <select class="st-pub">${[8443, 10000, 443].map((p) => `<option ${p === st.publicPort ? "selected" : ""}>${p}</option>`).join("")}</select></label><button type="button" class="btn sm" data-a="saveports">Save</button></div>
         <p class="muted small">Preset on first start: Chat Completion → Custom (OpenAI-compatible) → <code>${esc(st.lmstudioUrl)}</code>${st.preconfigured ? " ✓" : ""}. Change anything inside SillyTavern; the helper won't overwrite it.</p>
         <div class="row-btns">${btn("preset", "Point it at LM Studio again")}<span class="muted small">Resets only SillyTavern's API source, URL and model.</span></div>
@@ -190,6 +197,7 @@ window.__startST = () => {
     else if (a === "preset") { if (confirm(`Set SillyTavern's API back to LM Studio (${S.st?.lmstudioUrl || ""})? Reload any open SillyTavern tab afterwards.`)) act("preset", "SillyTavern now points at LM Studio. Reload its tab."); }
     else if (a === "update") { if (confirm("Update SillyTavern to the latest release? It restarts if it's running. Your characters, chats and settings are kept.")) act("update", "Updating SillyTavern…"); }
     else if (a === "open") openST();
+    else if (a === "openhere") openHere();
     else if (a === "check") checkReach();
     else if (a === "refresh") refresh(true);
     else if (a === "settings") L.openSettings();
@@ -201,6 +209,7 @@ window.__startST = () => {
     else if (a === "saveports") { const port = Number(S.pane.querySelector(".st-port").value), pub = Number(S.pane.querySelector(".st-pub").value); saveCfg({ port, publicPort: pub }, "Saved"); }
   }
   function onChange(e) {
+    if (e.target.dataset.a === "nostorage") saveCfg({ forceNoStorage: e.target.checked }, e.target.checked ? "No-storage mode on: reload SillyTavern" : "No-storage mode off: reload SillyTavern");
     if (e.target.dataset.a === "autostart") saveCfg({ autostart: e.target.checked }, e.target.checked ? "SillyTavern will start with the helper" : "Autostart off");
   }
   window.LMWST = {

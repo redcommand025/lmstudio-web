@@ -27,7 +27,7 @@ const auth = { Authorization: "Bearer " + TOKEN };
 try {
   for (let i = 0; i < 50 && !/rig helper v/.test(out); i++) await sleep(100);
   const health = await (await fetch(H + "/health")).json();
-  ok(health.version === "1.3.1" && health.comfyui === true, "health reports 1.3.1 with comfyui");
+  ok(health.version === "1.3.2" && health.comfyui === true, "health reports 1.3.2 with comfyui");
   ok(/ComfyUI\s+: proxied at \/comfyui/.test(out), "startup banner shows the ComfyUI proxy");
   ok((await fetch(H + "/api/comfyui")).status === 401, "detect needs the token");
   ok((await fetch(H + "/comfyui/object_info")).status === 401, "proxy needs the token");

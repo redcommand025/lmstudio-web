@@ -1,4 +1,4 @@
-// The real SillyTavern (https://github.com/SillyTavern/SillyTavern, release branch), managed by the helper (1.3.0+; cookieless sessions + storage shim 1.3.1).
+// The real SillyTavern (https://github.com/SillyTavern/SillyTavern, release branch), managed by the helper (1.3.0+; cookieless sessions + storage shim 1.3.1; inline shim, IndexedDB fallback, diagnostics, no-storage mode 1.3.2).
 //
 // · Install: git clone (or the release zip when git is missing) into ~/.lmstudio-agent/sillytavern, then npm install.
 // · Run: `node server.js` as a child process on 127.0.0.1:<port> (default 8000, never listening on the network),
@@ -278,6 +278,7 @@ export function makeSillyTavern({ cfg, save, configDir, corsHeaders, log = conso
       uptime: S.readyAt ? Date.now() - S.readyAt : 0, lastError: S.lastError || "", preconfigured: !!c.preconfigured, lmstudioUrl: String(cfg.lmstudioUrl || "") + "/v1",
       gateway: gw.listening ? `http://127.0.0.1:${c.gatewayPort}` : null, gatewayError: gw.error || "",
       cookielessSessions: [...sessions.values()].filter((x) => x.kind === "session").length,
+      forceNoStorage: !!c.forceNoStorage, diagReports: diag.count, diagLast: diag.last ? path.join(DIAG_DIR, diag.last) : "", diagDir: DIAG_DIR,
       funnel: `tailscale funnel --bg --https=${c.publicPort} http://127.0.0.1:${c.gatewayPort}`,
       logSeq: S.logSeq,
     };
@@ -291,6 +292,7 @@ export function makeSillyTavern({ cfg, save, configDir, corsHeaders, log = conso
     if (b.gatewayPort != null) { if (!portOk(b.gatewayPort)) throw Object.assign(new Error("Gateway port must be 1024–65535"), { status: 400 }); c.gatewayPort = Number(b.gatewayPort); }
     if (b.publicPort != null) { if (![443, 8443, 10000].includes(Number(b.publicPort))) throw Object.assign(new Error("Tailscale Funnel only allows 443, 8443 or 10000"), { status: 400 }); c.publicPort = Number(b.publicPort); }
     if (b.autostart != null) c.autostart = !!b.autostart;
+    if (b.forceNoStorage != null) c.forceNoStorage = !!b.forceNoStorage;
     if (b.rotateCredentials) { c.username = stDefaults().username; c.password = rand(18); c.secret = rand(32); revokeAll(); logLine("helper", "Gateway sign-in rotated: old links, cookies, cookieless sessions and passwords no longer work."); }
     if (c.port === c.gatewayPort) throw Object.assign(new Error("SillyTavern's port and the gateway port must differ"), { status: 400 });
     save();
@@ -449,8 +451,39 @@ export function makeSillyTavern({ cfg, save, configDir, corsHeaders, log = conso
   }
   // The storage shim (+ in-memory IndexedDB, loaded only when needed), injected first into SillyTavern's HTML.
   const asset = (f) => { try { return fs.readFileSync(new URL("./" + f, import.meta.url)); } catch { return Buffer.from(`console.error("LMStudio-Web helper: ${f} is missing")`); } };
-  const ASSETS = { "/__lmw/st-shim.js": asset("sillytavern-shim.browser.js"), "/__lmw/st-idb.js": asset("sillytavern-idb.browser.js") };
-  const SHIM_V = crypto.createHash("sha256").update(ASSETS["/__lmw/st-shim.js"]).update(ASSETS["/__lmw/st-idb.js"]).digest("hex").slice(0, 10);
+  // The storage shim + diagnostics and the lazy in-memory IndexedDB are inlined as the first scripts of SillyTavern's
+  // page (1.3.2): nothing extra to load, so they run even when every other request fails or a cookie is missing.
+  const inlineJs = (f) => { let t; try { t = fs.readFileSync(new URL("./" + f, import.meta.url), "utf8"); } catch { t = `console.error("LMStudio-Web helper: ${f} is missing")`; } return t.replace(/<\/(script)/gi, "<\\/$1").replace(/<!--/g, "<\\!--"); };
+  const SHIM_JS = inlineJs("sillytavern-shim.browser.js"), IDB_JS = inlineJs("sillytavern-idb.browser.js");
+  const SHIM_V = crypto.createHash("sha256").update(SHIM_JS).update(IDB_JS).digest("hex").slice(0, 10);
+  const NS = "lmw-nostorage", NS_COOKIE = "lmw_ns";
+  const forced = (req, a) => !!(conf().forceNoStorage || a?.sess?.force || parseCookies(req.headers.cookie)[NS_COOKIE] === "1");
+  const nsCookie = (req, on) => `${NS_COOKIE}=${on ? "1" : ""}; Path=/; Max-Age=${on ? 30 * 86400 : 0}; HttpOnly; SameSite=Lax${secure(req) ? "; Secure" : ""}`;
+  const DIAG_DIR = path.join(configDir, "sillytavern-diag");
+  const diag = { count: 0, last: "" };
+  try { diag.count = fs.readdirSync(DIAG_DIR).filter((f) => f.endsWith(".json")).length; } catch {}
+  function saveDiag(req, res, a) {
+    let size = 0; const chunks = [];
+    req.on("data", (d) => { size += d.length; if (size <= 256 * 1024) chunks.push(d); });
+    req.on("end", () => {
+      const out = (code, j) => { res.writeHead(code, { "Content-Type": "application/json", "Cache-Control": "no-store" }); res.end(JSON.stringify(j)); };
+      if (size > 256 * 1024) return out(413, { error: "too big" });
+      let j; try { j = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { return out(400, { error: "not JSON" }); }
+      if (Date.now() - (diag.at || 0) < 3000) return out(429, { error: "wait a few seconds" });
+      diag.at = Date.now();
+      try {
+        fs.mkdirSync(DIAG_DIR, { recursive: true });
+        const file = new Date().toISOString().replace(/[:.]/g, "-") + "-" + rand(3).replace(/[^A-Za-z0-9]/g, "x") + ".json";
+        fs.writeFileSync(path.join(DIAG_DIR, file), JSON.stringify({ received: new Date().toISOString(), via: a.via, forced: forced(req, a), report: j }, null, 2));
+        const all = fs.readdirSync(DIAG_DIR).filter((f) => f.endsWith(".json")).sort();
+        for (const f of all.slice(0, Math.max(0, all.length - 50))) fs.rmSync(path.join(DIAG_DIR, f), { force: true });
+        diag.count = Math.min(all.length, 50); diag.last = file;
+        const ua = String(j.ua || "").replace(/\s+/g, " ").slice(0, 160);
+        logLine("helper", `SillyTavern diagnostics from a browser saved: ${path.join(DIAG_DIR, file)} (${ua}; replaced: ${(j.shimmed || []).join(", ") || "nothing"})`);
+        out(200, { ok: true, file });
+      } catch (e) { out(500, { error: e.message }); }
+    });
+  }
   const isDocument = (req) => { const d = req.headers["sec-fetch-dest"]; return d ? d === "document" || d === "iframe" || d === "frame" : /text\/html/.test(req.headers.accept || ""); };
   function addNonce(csp, n) {
     const parts = String(csp).split(";").map((s) => s.trim()).filter(Boolean);
@@ -460,16 +493,19 @@ export function makeSillyTavern({ cfg, save, configDir, corsHeaders, log = conso
     if (idx.length) idx.forEach(add); else if (at("default-src") >= 0) add(at("default-src"));
     return parts.join("; ");
   }
-  function injectShim(html, a, nonce) {
+  function injectShim(html, a, nonce, req) {
     const store = a.sess || (a.via === "cookie" ? cookieStore(a.cookie, false) : null);
-    const c = { v: SHIM_V, sid: a.sid || "", persist: !!(a.sess || a.via === "cookie"), ls: store?.ls || null };
+    const c = { v: SHIM_V, sid: a.sid || "", auth: a.via, force: forced(req, a), persist: !!(a.sess || a.via === "cookie"), ls: store?.ls || null };
     const json = JSON.stringify(c).replace(/</g, "\\u003c").replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
     const na = nonce ? ` nonce="${nonce}"` : "";
-    const tag = `<script${na}>window.__LMW_ST=${json};</script><script${na} src="/__lmw/st-shim.js?v=${SHIM_V}"></script>`;
+    const tag = `<script${na}>window.__LMW_ST=${json};</script><script${na}>${IDB_JS}</script><script${na}>${SHIM_JS}</script>`;
     // SillyTavern has <base href="/">. With the session in the page URL, "#tab" links would then resolve to a different
     // URL than the page, and jQuery UI tabs would fetch "/" as remote tab content (re-running jQuery, breaking startup).
-    // A base with the same query keeps "#…" links local; path-relative URLs ("script.js", "api/…") resolve as before.
-    if (a.sid) html = html.replace(/<base\s+href=(["'])\/\1/i, `<base href="/?${QP}=${a.sid}"`);
+    // A base equal to the page URL keeps "#…" links local; path-relative URLs ("script.js", "api/…") resolve as before.
+    if (a.sid) {
+      const u = new URL(stripQP(req.url), "http://x");
+      if (u.pathname === "/") { u.searchParams.set(QP, a.sid); html = html.replace(/<base\s+href=(["'])\/\1/i, `<base href="${(u.pathname + u.search).replace(/&/g, "&amp;").replace(/"/g, "&quot;")}"`); }
+    }
     const m = /<head(\s[^>]*)?>/i.exec(html);
     return m ? html.slice(0, m.index + m[0].length) + tag + html.slice(m.index + m[0].length) : tag + html;
   }
@@ -495,17 +531,13 @@ export function makeSillyTavern({ cfg, save, configDir, corsHeaders, log = conso
       res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store", ...cors });
       return res.end(JSON.stringify({ ok: true, gateway: "lmstudio-web", st: S.state, cookieless: true }));
     }
-    if (ASSETS[url.pathname] && (req.method === "GET" || req.method === "HEAD")) {
-      res.writeHead(200, { "Content-Type": "text/javascript; charset=utf-8", "Cache-Control": url.searchParams.get("v") === SHIM_V ? "public, max-age=604800, immutable" : "no-cache", "X-Content-Type-Options": "nosniff" });
-      return res.end(req.method === "HEAD" ? undefined : ASSETS[url.pathname]);
-    }
     if (url.pathname === "/__lmw/login") {
       const t = url.searchParams.get("t") || "";
       const exp = links.get(t);
       links.delete(t);
       if (!exp || exp < Date.now()) return page(res, 401, "Sign-in link expired", "<p>This link was already used or is older than 5 minutes. Open SillyTavern again from LMStudio-Web.</p>");
       // Set the cookie, then check on the next request whether the browser kept it.
-      res.writeHead(302, { Location: `/__lmw/check?c=${newCheck()}`, "Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "Set-Cookie": setCookie(req) });
+      res.writeHead(302, { Location: `/__lmw/check?c=${newCheck()}${url.searchParams.get(NS) === "1" ? `&${NS}=1` : ""}`, "Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "Set-Cookie": setCookie(req) });
       return res.end();
     }
     if (url.pathname === "/__lmw/check") {
@@ -513,9 +545,11 @@ export function makeSillyTavern({ cfg, save, configDir, corsHeaders, log = conso
       const exp = checks.get(c);
       checks.delete(c);
       if (!exp || exp < Date.now()) return page(res, 401, "Sign-in link expired", "<p>This sign-in step was already used or took too long. Open SillyTavern again from LMStudio-Web.</p>");
-      if (validCookie(req)) { res.writeHead(302, { Location: "/", "Cache-Control": "no-store" }); return res.end(); }
+      const ns = url.searchParams.get(NS) === "1"; // ?lmw-nostorage=1 on the sign-in link: always use the full shim
+      if (validCookie(req)) { res.writeHead(302, { Location: "/", "Cache-Control": "no-store", ...(ns ? { "Set-Cookie": nsCookie(req, true) } : {}) }); return res.end(); }
       // No cookies in this browser: sign in with a cookieless session instead.
       const id = newSession();
+      if (ns) { sessions.get(hid(id)).force = true; saveSessions(); }
       logLine("helper", "A browser that keeps no cookies signed in to SillyTavern (cookieless gateway session).");
       res.writeHead(302, { Location: `/?${QP}=${id}`, "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" });
       return res.end();
@@ -534,6 +568,19 @@ export function makeSillyTavern({ cfg, save, configDir, corsHeaders, log = conso
       return page(res, 401, "SillyTavern (LMStudio-Web)", "<p>Open SillyTavern from <b>LMStudio-Web → SillyTavern → Open SillyTavern</b> to sign in automatically, or sign in with the gateway username and password shown in its settings.</p>", { "WWW-Authenticate": 'Basic realm="SillyTavern (LMStudio-Web)", charset="UTF-8"' });
     }
     if (url.pathname === "/__lmw/ls" && req.method === "POST") return saveLs(req, res, a);
+    if (url.pathname === "/__lmw/diag" && req.method === "POST") return saveDiag(req, res, a);
+    // ?lmw-nostorage=1 / =0 on a page ("Try no-storage mode"): remember it for this session or browser, then drop it from
+    // the URL (SillyTavern's <base> must match the page URL).
+    if (url.searchParams.has(NS) && req.method === "GET" && isDocument(req)) {
+      const on = url.searchParams.get(NS) === "1";
+      const h = { "Cache-Control": "no-store", "Referrer-Policy": "same-origin" };
+      if (a.sess) { a.sess.force = on; saveSessions(); } else h["Set-Cookie"] = nsCookie(req, on);
+      const u = new URL(req.url, "http://x"); u.searchParams.delete(NS);
+      if (a.sid) u.searchParams.set(QP, a.sid);
+      h.Location = u.pathname + u.search;
+      res.writeHead(302, h);
+      return res.end();
+    }
     // A page opened without the session in its URL (e.g. location.href = "/"): put it back before the HTML loads, so
     // the browser's preload scanner already sends the session in the Referer of the page's styles and images.
     if (a.via === "referer" && req.method === "GET" && isDocument(req)) {
@@ -573,7 +620,7 @@ export function makeSillyTavern({ cfg, save, configDir, corsHeaders, log = conso
           try { if (enc === "gzip") body = zlib.gunzipSync(body); else if (enc === "br") body = zlib.brotliDecompressSync(body); else if (enc === "deflate") body = zlib.inflateSync(body); } catch {}
           let nonce = "";
           for (const k of ["content-security-policy", "content-security-policy-report-only"]) if (h[k]) { nonce ||= rand(16); h[k] = addNonce(h[k], nonce); }
-          const out = Buffer.from(injectShim(body.toString("utf8"), a, nonce), "utf8");
+          const out = Buffer.from(injectShim(body.toString("utf8"), a, nonce, req), "utf8");
           delete h["content-encoding"]; delete h.etag; delete h["last-modified"];
           h["content-length"] = String(out.length);
           h["cache-control"] = "no-store";
