@@ -12,6 +12,7 @@ A clean, dark, ChatGPT-style web app for chatting with the models running on **y
 - 🧩 Shows "thinking" from reasoning models in a collapsible block
 - 📊 A thin context bar next to the model name: "1,234 tokens out of 32,768 tokens used" (exact `usage` from LM Studio, estimated until the first reply)
 - ⚡ **Agent mode** (Cline-style): the AI can read/edit files, run terminal commands, fetch the web, drive a headless browser and use **any MCP server** on your rig, with per-action approval, Plan/Act modes and saved task history
+- 🎛 **Mode menu**: Chat · Agent · **SillyTavern** (the real app, run by the helper) · **ComfyUI** (image generation) — one button in the header
 - Pure static site (HTML/CSS/JS) hosted on GitHub Pages — no build step
 
 ```
@@ -332,13 +333,47 @@ Versions are stored as archived branches in `public.messages` (`archived`, `bran
 
 ---
 
+## Modes: Chat · Agent · SillyTavern · ComfyUI (helper v1.3.0+)
+
+The button at the top left (💬 Chat ▾) opens the mode menu: a dropdown on desktop, a bottom sheet on a phone (arrow keys + Enter, Esc, or 1–4 work too). Each mode shows a status line (e.g. *ComfyUI not detected*, *SillyTavern · Running*), the app remembers your last mode per account, every chat in the sidebar has its mode icon, and the chips under the search box filter by mode. Opening a chat switches to its mode. **Restart the helper** (`npx github:redcommand025/lmstudio-web`) to get v1.3.0.
+
+### 🎨 ComfyUI mode
+
+Start ComfyUI on the rig — it only needs to listen locally, the helper reaches it on the PC:
+
+```bash
+python main.py --listen 127.0.0.1 --port 8188     # or the ComfyUI desktop app (default port 8000)
+```
+
+The helper proxies it at `/comfyui/*` (HTTP + websocket, signed in with your helper token). If ComfyUI isn't on `http://127.0.0.1:8188`, set its address in ComfyUI mode → ⚙ Settings → Connection (or start the helper with `--comfyui-url http://127.0.0.1:8000`).
+
+- **Simple**: type a prompt and press 🎨. Chips above the box: checkpoint, size, steps/CFG, seed (random or fixed), batch, LoRAs; ⚙ Settings has the negative prompt, sampler, scheduler, LoRA picker and **image to image** (upload a start image or press ↺ on any result; denoise slider).
+- **Advanced**: in ComfyUI use *Workflow → Export (API)*, import the .json — its prompt, seed, steps, sampler, size, checkpoint, LoRA and image inputs show up as fields; save it to *My workflows*.
+- Live progress in the run bar and on the card: Queued · position, Loading model, Sampling step x/y (with ComfyUI's preview), Decoding, Saving. **Interrupt**, and a **Queue** view with Cancel.
+- Results stay in the chat thread (params, download, copy seed, reuse settings, run again, send to img2img, delete). Jobs live in ComfyUI's queue, so they **finish with the tab closed**; when you come back the site asks ComfyUI's `/history` and saves the result (a blue dot marks it).
+- ✨ **Expand idea** turns a short idea into a detailed prompt with your LM Studio model.
+
+### 🎭 SillyTavern mode (the real SillyTavern)
+
+The helper installs and runs the actual [SillyTavern](https://github.com/SillyTavern/SillyTavern) (release branch) on your PC: SillyTavern mode → **Install** (git clone, or the release zip when git is missing, into `~/.lmstudio-agent/sillytavern`, then `npm install`). It's started as a child process on `127.0.0.1:8000` only (the ComfyUI desktop app also likes port 8000: change SillyTavern's port in the panel if both run), restarted if it crashes, and can be stopped, restarted and updated from the site (logs included). `--sillytavern` makes the helper start it every time (`--no-sillytavern` turns that off; also a checkbox in the panel).
+
+On its first start SillyTavern is set to **Chat Completion → Custom (OpenAI-compatible) → your LM Studio** (the helper's LM Studio URL + `/v1`, the first model LM Studio lists, and your LM Studio token if you set one). Later changes you make in SillyTavern are never overwritten (there's a *Point it at LM Studio again* button if you want the preset back).
+
+**Opening it from anywhere.** SillyTavern can't run under a sub-path, so the helper serves it through a small **sign-in gateway** on `127.0.0.1:8766`. Publish that once with a second Tailscale Funnel port (it survives reboots):
+
+```bash
+tailscale funnel --bg --https=8443 http://127.0.0.1:8766
+```
+
+Then **Open SillyTavern** in the site opens `https://<your-pc>.ts.net:8443/` in a new tab and signs you in automatically (one-time link → a 30-day cookie for that browser). Anywhere else, use the gateway user name + password from the panel (*Reveal* / *Rotate*; stored only in `~/.lmstudio-agent/config.json`). Without them the gateway answers 401, and SillyTavern itself never listens beyond 127.0.0.1. Its CSRF protection, sessions and whitelist stay on.
+
 ## Development
 
 No build step. Serve the folder locally:
 ```bash
 python3 -m http.server 8080
 ```
-Files: `index.html`, `styles.css`, `app.js` (chat), `agent.js` (agent mode), `actions.js` (message toolbar, versions, edit/retry/continue/branch), `mcp-catalog.js` (the MCP tool catalog + setup guides), `config.js` (Supabase URL + publishable key), `supabase/schema.sql` (full schema; `migrations_agent.sql` = the agent-mode additions), `agent-server/` (rig helper).
+Files: `index.html`, `styles.css`, `app.js` (chat), `agent.js` (agent mode), `actions.js` (message toolbar, versions, edit/retry/continue/branch), `mcp-catalog.js` (the MCP tool catalog + setup guides), `config.js` (Supabase URL + publishable key), `supabase/schema.sql` (full schema; `migrations_agent.sql` = the agent-mode additions), `agent-server/` (rig helper; `comfy.js` = ComfyUI proxy, `sillytavern.js` = SillyTavern manager + gateway), `comfy.js` / `comfy-core.js` (ComfyUI mode), `sillytavern.js` (SillyTavern panel), `supabase/migrations_modes.sql` (last mode + ComfyUI tables). Tests: `node tests/comfy-core.test.mjs`, `node agent-server/test/comfy.mjs` (mock ComfyUI), `node agent-server/test/sillytavern.mjs` (installs the real SillyTavern; slow).
 
 
 ## "The model produced output that does not match the expected peg-native format"
