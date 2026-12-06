@@ -658,6 +658,7 @@ function startApp() {
     return null;
   }
   function setRunStatus(r, status) {
+    if (status === "running" && r.prog?.ended) r.prog = null; // a new run on a reused run object starts a fresh timeline
     r.status = status;
     // Blue "new result" only if it finished out of sight (another chat, or the browser tab hidden); errors always flag red.
     if (status === "error") r.unseen = true;
@@ -668,9 +669,16 @@ function startApp() {
       rig.watched.add(r.runId);
       const s = rig.known.get(r.id); if (s && s.id === r.runId) s.status = status === "error" ? "error" : status;
     }
-    if (status === "waiting") { const p = initProg(r); if (p.source !== "helper") { p.stage = "waiting"; p.text = "Waiting for your approval"; } }
-    else if (status === "running") { const p = initProg(r); if (p.source !== "helper" && p.stage === "waiting") { p.stage = "working"; p.text = ""; } }
+    if (status === "waiting") {
+      const p = initProg(r);
+      if (p.source !== "helper") { p.stage = "waiting"; p.text = "Waiting for your approval"; const lt = p.lastTool; pushPhase(r, { kind: "approval", label: "Waiting for your approval", detail: lt ? [lt.label, lt.detail].filter(Boolean).join(" · ") : (p.toolLabel || ""), callId: lt?.callId || null }); }
+    }
+    else if (status === "running") {
+      const p = initProg(r);
+      if (p.source !== "helper" && p.stage === "waiting") { p.stage = "working"; p.text = ""; if (curPhase(p)?.k === "approval" && p.lastTool) pushPhase(r, p.lastTool); }
+    }
     else if (status === "error") { const p = initProg(r); if (p.stage !== "error") { p.stage = "error"; p.text = p.message || p.text || "Something went wrong"; } }
+    if (status === "done" || status === "stopped" || status === "error") finalizeRun(r, status);
     if (r.remote && r.id) {
       // The helper already saved run_status/unseen; mirror it locally and clear "unseen" if the user is watching.
       const c = state.conversations.find((x) => x.id === r.id);
@@ -679,8 +687,6 @@ function startApp() {
         if (status === "done" || status === "error") { c.unseen = true; if (!r.unseen) markSeen(r.id); }
       }
     }
-    if (status === "done" || status === "stopped") hideStage(r);
-    else paintStage(r);
     updateRunIndicators();
   }
   function registerRun(r) { if (r.id) runs.set(r.id, r); updateRunIndicators(); }
@@ -714,6 +720,7 @@ function startApp() {
     const waitN = act.filter((x) => x.d === RUN_DOT.waiting).length;
     document.title = (act.length ? `(${act.length}${waitN ? " ⚠" : ""}) ` : "") + BASE_TITLE;
     updateSend();
+    renderBar();
   }
   function allDots() {
     const out = [], seen = new Set();
@@ -736,9 +743,17 @@ function startApp() {
   // Only runs inside this tab die with it; rig-side runs keep going, so no "leave site?" prompt for those.
   window.addEventListener("beforeunload", (e) => { if ([...runs.values()].some((r) => isActive(r) && !r.remote)) { e.preventDefault(); e.returnValue = ""; } });
 
-  // ---------- Thinking / Working / Reviewing (chat + agent, rig-side and in-tab) ----------
+  // ---------- Run progress bar (chat + agent, rig-side and in-tab) ----------
+  // One persistent bar above the composer. It always shows the current chat's state: Ready, the live step of a run
+  // (Queued → Loading model → Processing prompt → Thinking → Writing → tool calls → Reviewing …), or the last result.
+  // Steps are real events only: "phase" events from the rig helper (replayed after a reload, so they work with the tab closed)
+  // and the same phases derived from this tab's own events for in-tab runs. It never shows the model's reasoning text.
   const fmtElapsed = (ms) => { const sec = Math.max(0, Math.round((ms || 0) / 1000)); return sec < 60 ? sec + "s" : Math.floor(sec / 60) + "m " + String(sec % 60).padStart(2, "0") + "s"; };
+  const fmtDur = (ms) => { ms = Math.max(0, ms || 0); if (ms < 100) return "<0.1s"; if (ms < 10000) return (ms / 1000).toFixed(1) + "s"; return fmtElapsed(ms); };
   const estTok = (t) => Math.max(0, Math.round(String(t || "").length / 4));
+  const PHASES = () => window.LMWPhases || { FINAL_KINDS: ["done", "stopped", "error"], groupOf: () => null, toolPhase: (n) => ({ kind: "tool", label: "Calling tool " + n, detail: "" }) };
+  const FINAL_KINDS = ["done", "stopped", "error"];
+  const lastRuns = new Map(); // conversation id -> how its last run ended (kept while the page is open)
   function toolProgressLabel(name, args = {}) {
     const a = args && typeof args === "object" ? args : {};
     if (name === "run_command") return "Running terminal: " + String(a.command || "").replace(/\s+/g, " ").slice(0, 80);
@@ -757,7 +772,7 @@ function startApp() {
   }
   function initProg(run) {
     if (!run) return null;
-    if (!run.prog) run.prog = { stage: "thinking", source: null, startedAt: Date.now(), content: "", reasoning: "", tokens: 0, reasoningTokens: 0, firstContentAt: 0, toolsDone: 0, step: 0, maxSteps: 0, toolLabel: "", reviewText: "", text: "Thinking…", message: "" };
+    if (!run.prog) run.prog = { stage: "thinking", source: null, startedAt: Date.now(), contentChars: 0, reasoningChars: 0, tokens: 0, reasoningTokens: 0, tps: 0, firstContentAt: 0, toolsDone: 0, step: 0, maxSteps: 0, toolLabel: "", reviewText: "", text: "Thinking…", message: "", tl: [], phaseSeen: false, ended: false, usageOut: 0, lastTool: null };
     return run.prog;
   }
   function deriveProgressText(run) {
@@ -774,101 +789,148 @@ function startApp() {
     const step = run.kind === "agent" && p.step ? `Step ${p.step}/${p.maxSteps || "?"} · ` : "";
     if (p.toolLabel) return step + p.toolLabel;
     const tok = p.tokens || 0;
-    const dt = (Date.now() - (p.firstContentAt || p.startedAt)) / 1000;
-    const tps = tok && dt > 0.4 ? Math.max(1, Math.round(tok / dt)) : 0;
     let t = (step || "") + "Writing…";
     if (tok) t += ` ${tok} token${tok === 1 ? "" : "s"}`;
-    if (tps) t += ` · ${tps} tok/s`;
+    if (p.tps) t += ` · ${p.tps} tok/s`;
     return t;
   }
-  function stageEl(pane) {
-    if (!pane) return null;
-    let el = pane.querySelector(":scope > .run-stage");
-    if (el) return el;
-    el = document.createElement("div");
-    el.className = "run-stage";
-    el.setAttribute("role", "status");
-    el.setAttribute("aria-live", "polite");
-    el.innerHTML = `<ol class="rs-steps">
-      <li class="rs-step rs-compact" data-st="compacting"><span class="rs-pip"></span>Compacting</li>
-      <li class="rs-arrow rs-compact" aria-hidden="true">→</li>
-      <li class="rs-step" data-st="thinking"><span class="rs-pip"></span>Thinking</li>
-      <li class="rs-arrow" aria-hidden="true">→</li>
-      <li class="rs-step" data-st="working"><span class="rs-pip"></span>Working</li>
-      <li class="rs-arrow" aria-hidden="true">→</li>
-      <li class="rs-step" data-st="reviewing"><span class="rs-pip"></span>Reviewing</li>
-    </ol><div class="rs-text"></div>
-    <details class="rs-think hidden"><summary>Reasoning</summary><div class="rs-think-body"></div></details>`;
-    pane.prepend(el);
-    return el;
+
+  // -- timeline model: p.tl = [{ k, label, detail, callId, pct, tokens, rt, tok, tps, attempt, of, t0, t1 }] --
+  function pushPhase(run, ph, t = Date.now()) {
+    const p = initProg(run);
+    if (!p || !ph || !ph.kind) return;
+    const isFinal = FINAL_KINDS.includes(ph.kind);
+    if (p.ended && !isFinal) return;
+    if (isFinal && p.ended) return;
+    const tl = p.tl, cur = tl[tl.length - 1];
+    const callId = ph.callId || null;
+    const label = ph.label || ph.kind;
+    if (cur && !cur.t1 && cur.k === ph.kind && cur.label === label && (cur.callId || null) === callId && !isFinal) {
+      if (ph.detail != null) cur.detail = ph.detail;
+      for (const k of ["pct", "tokens", "attempt", "of"]) if (ph[k] != null) cur[k] = ph[k];
+      cur.t0 = Math.min(cur.t0, t);
+      return;
+    }
+    if (cur && !cur.t1) { cur.t0 = Math.min(cur.t0, t); cur.t1 = Math.max(t, cur.t0); }
+    const e = { k: ph.kind, label, detail: ph.detail || "", callId, pct: ph.pct ?? null, tokens: ph.tokens ?? null, attempt: ph.attempt || 0, of: ph.of || 0, tool: ph.tool || "", t0: t, t1: isFinal ? t : 0, rt: 0, tok: 0, tps: 0 };
+    tl.push(e);
+    if (tl.length > 300) tl.splice(1, tl.length - 300);
+    if (["tool", "command", "edit", "mcp", "history", "memory"].includes(ph.kind)) p.lastTool = { kind: ph.kind, label, detail: e.detail, callId, tool: e.tool };
+    if (isFinal) { p.ended = true; p.endStatus = ph.kind; p.endAt = t; if (ph.ms != null) p.endMs = ph.ms; }
+  }
+  const curPhase = (p) => p?.tl?.[p.tl.length - 1] || null;
+  // Keep the live entry's counters in step with the run's counters (reasoning tokens only: never the text).
+  function syncCounters(run) {
+    const p = run.prog, e = curPhase(p);
+    if (!e || e.t1) return;
+    if (p.source !== "helper") {
+      p.tokens = Math.round(p.contentChars / 4); p.reasoningTokens = Math.round(p.reasoningChars / 4);
+      const dt = p.firstContentAt ? (Date.now() - p.firstContentAt) / 1000 : 0;
+      p.tps = p.tokens && dt > 0.4 ? Math.max(1, Math.round(p.tokens / dt)) : 0;
+    }
+    if (e.k === "thinking") e.rt = Math.max(e.rt, p.reasoningTokens || 0);
+    if (e.k === "writing") { e.tok = Math.max(e.tok, p.tokens || 0); e.tps = p.tps || e.tps; }
+  }
+  // Older helpers (before 1.2.5) only send "stage" events: derive the same steps from them.
+  function fallbackPhase(run, d, t) {
+    const p = run.prog;
+    if (d.stage === "thinking") pushPhase(run, { kind: p.toolsDone ? "reviewing" : "thinking", label: p.toolsDone ? "Reviewing" : "Thinking" }, t);
+    else if (d.stage === "reviewing") pushPhase(run, { kind: "reviewing", label: String(d.text || "Reviewing").replace(/…$/, "") }, t);
+    else if (d.stage === "compacting") pushPhase(run, { kind: "compacting", label: "Compacting context", detail: String(d.text || "").replace(/…$/, "") }, t);
+    else if (d.stage === "waiting") pushPhase(run, { kind: "approval", label: "Waiting for your approval", detail: d.toolLabel || "" }, t);
+    else if (d.stage === "working") {
+      if (d.toolLabel) pushPhase(run, { kind: "tool", label: d.toolLabel }, t);
+      else pushPhase(run, { kind: "writing", label: "Writing" }, t);
+    }
+  }
+  // In-tab runs: the model call is going out.
+  function notePrompt(run, msgs, model) {
+    const p = initProg(run);
+    if (!p || p.source === "helper" || p.retrying) return;
+    const tok = Math.round(JSON.stringify(msgs || []).length / 4);
+    const m = state.models.find((x) => x.key === (model || run.model));
+    if (m && m.loaded === false && !p.loadedOnce) pushPhase(run, { kind: "loading", label: "Loading model", detail: m.name || m.key });
+    else pushPhase(run, { kind: "prompt", label: "Processing prompt", detail: `~${tok.toLocaleString("en-US")} tokens`, tokens: tok });
+    renderBar();
+  }
+  function finalizeRun(run, status) {
+    const p = initProg(run);
+    if (!p || p.summarized) return;
+    p.summarized = true;
+    syncCounters(run);
+    const t = Date.now();
+    if (!p.ended) pushPhase(run, { kind: status, label: status === "done" ? "Done" : status === "stopped" ? "Stopped" : "Error", detail: status === "error" ? (p.message || "") : "", ms: t - p.startedAt }, t);
+    const act = p.tl.filter((e) => e.k === "thinking" || e.k === "writing").reduce((a, e) => a + Math.max(0, (e.t1 || t) - e.t0), 0);
+    p.out = p.usageOut || p.tl.reduce((a, e) => a + (e.tok || 0) + (e.rt || 0), 0);
+    p.avgTps = p.out && act > 500 ? Math.round(p.out / (act / 1000)) : 0;
+    if (run.id && !run.fake) lastRuns.set(run.id, { status, ms: p.endMs ?? (p.endAt ? p.endAt - p.startedAt : t - p.startedAt), out: p.out, tps: p.avgTps, model: run.model, message: p.message || "", tl: p.tl.slice(), startedAt: p.startedAt, at: t });
   }
   function hideStage(run) {
-    run?.pane?.querySelector(":scope > .run-stage")?.remove();
+    if (run && state.sideRun === run) { state.sideRun = null; }
+    renderBar();
   }
-  function paintStage(run) {
-    if (!run?.pane) return;
-    const p = initProg(run);
-    const show = isActive(run) || (run.status === "error" && p.stage === "error");
-    if (!show) { hideStage(run); return; }
-    const el = stageEl(run.pane);
-    const st = p.stage === "waiting" || p.stage === "error" ? p.stage : (p.stage || "thinking");
-    el.className = "run-stage" + (st === "waiting" ? " waiting" : st === "error" ? " error" : "");
-    el.dataset.stage = st;
-    const order = ["compacting", "thinking", "working", "reviewing"];
-    const cur = order.indexOf(order.includes(st) ? st : "");
-    el.querySelectorAll(".rs-step").forEach((s) => {
-      const i = order.indexOf(s.dataset.st);
-      s.classList.toggle("on", s.dataset.st === st);
-      s.classList.toggle("done", cur > i && cur >= 0);
-    });
-    const text = (p.source === "helper" && p.text) ? p.text : deriveProgressText(run);
-    if (p.source !== "helper") p.text = text;
-    el.querySelector(".rs-text").textContent = text;
-    const think = el.querySelector(".rs-think");
-    if (p.reasoning && (st === "thinking" || st === "reviewing")) {
-      think.classList.remove("hidden");
-      think.querySelector(".rs-think-body").textContent = p.reasoning.slice(-4000);
-    } else think.classList.add("hidden");
-    ensureStageTick();
-  }
+  function paintStage() { renderBar(); }
   function setProgress(run, stage, extra = {}) {
     if (!run) return;
     const p = initProg(run);
+    if (run.fake) state.sideRun = run;
     if (stage) p.stage = stage;
-    Object.assign(p, extra);
-    if (p.source !== "helper" || !extra.text) p.text = extra.text || deriveProgressText(run);
-    paintStage(run);
+    const { text, ...rest } = extra;
+    Object.assign(p, rest);
+    if (p.source !== "helper") {
+      if (stage === "compacting") pushPhase(run, { kind: "compacting", label: "Compacting context", detail: String(text || extra.reviewText || "").replace(/…$/, "") });
+      else if (stage === "reviewing" && extra.reviewText && !/^Reviewing results/.test(extra.reviewText)) pushPhase(run, { kind: "reviewing", label: extra.reviewText.replace(/…$/, "") });
+    }
+    if (p.source !== "helper" || !text) p.text = text || deriveProgressText(run);
+    else p.text = text;
+    renderBar();
     updateRunIndicators();
   }
   function noteRunEvent(run, ev) {
     if (!run || !ev) return;
     const p = initProg(run);
-    const d = ev.data || {};
+    const d = ev.data || {}, t = ev.t || Date.now();
+    if (ev.type === "phase") {
+      p.source = "helper"; p.phaseSeen = true;
+      pushPhase(run, d, t);
+      syncCounters(run);
+      renderBar();
+      return;
+    }
     if (ev.type === "stage") {
       p.source = "helper";
       p.stage = d.stage || p.stage;
       p.text = d.text || p.text;
       if (d.tokens != null) p.tokens = d.tokens;
       if (d.reasoningTokens != null) p.reasoningTokens = d.reasoningTokens;
+      if (d.tps != null) p.tps = d.tps;
       if (d.step) p.step = d.step;
       if (d.maxSteps) p.maxSteps = d.maxSteps;
       if (d.toolLabel != null) p.toolLabel = d.toolLabel;
       if (d.stage === "reviewing" && d.text) p.reviewText = d.text;
       if (d.stage === "error" && d.text) p.message = d.text;
-      paintStage(run);
+      if (!p.phaseSeen) fallbackPhase(run, d, t);
+      syncCounters(run);
+      renderBar();
       updateRunIndicators();
       return;
     }
     if (ev.type === "init") {
       if (d.startedAt) p.startedAt = d.startedAt;
       if (d.stage) { p.stage = d.stage; if (!p.source) p.source = "hint"; }
-      paintStage(run);
+      renderBar();
       return;
     }
+    if (ev.type === "usage") { p.usageOut += Number(d.usage?.completion_tokens) || 0; return; }
     if (ev.type === "delta" || ev.type === "adelta") {
-      if (d.reasoning) p.reasoning += d.reasoning, p.reasoningTokens = estTok(p.reasoning);
-      if (d.content) { p.content += d.content; p.tokens = estTok(p.content); if (!p.firstContentAt) p.firstContentAt = Date.now(); }
+      if (d.reasoning) { p.reasoningChars += d.reasoning.length; p.reasoningTokens = Math.round(p.reasoningChars / 4); }
+      if (d.content) { p.contentChars += d.content.length; p.tokens = Math.round(p.contentChars / 4); if (!p.firstContentAt) p.firstContentAt = Date.now(); }
       if (p.source === "helper") return;
+      const cur = curPhase(p)?.k;
+      if (d.content || d.reasoning) p.retrying = false;
+      if (d.content) pushPhase(run, { kind: "writing", label: "Writing" }, t);
+      else if (d.reasoning && cur !== "writing") pushPhase(run, { kind: "thinking", label: "Thinking" }, t);
+      syncCounters(run);
       if (d.content || d.pending?.length) setProgress(run, "working", { toolLabel: "" });
       else if (d.reasoning) setProgress(run, p.toolsDone ? "reviewing" : "thinking");
       return;
@@ -876,8 +938,9 @@ function startApp() {
     if (ev.type === "step") {
       p.step = d.n || p.step + 1;
       p.maxSteps = d.maxSteps || p.maxSteps;
-      p.content = ""; p.tokens = 0; p.firstContentAt = 0; p.toolLabel = ""; p.reasoning = ""; p.reasoningTokens = 0;
+      p.contentChars = 0; p.reasoningChars = 0; p.tokens = 0; p.tps = 0; p.firstContentAt = 0; p.toolLabel = ""; p.reasoningTokens = 0;
       if (p.source === "helper") return;
+      if (p.toolsDone) pushPhase(run, { kind: "reviewing", label: `Reviewing ${p.toolsDone} tool result${p.toolsDone === 1 ? "" : "s"}`, detail: `step ${p.step}` }, t);
       setProgress(run, p.toolsDone ? "reviewing" : "thinking", p.toolsDone ? { reviewText: `Reviewing results of ${p.toolsDone} tool call${p.toolsDone === 1 ? "" : "s"}…` } : {});
       return;
     }
@@ -885,6 +948,7 @@ function startApp() {
       const name = d.name || d.call?.function?.name || "";
       const args = d.args || (typeof d.call?.function?.arguments === "string" ? (() => { try { return JSON.parse(d.call.function.arguments); } catch { return {}; } })() : d.call?.function?.arguments) || {};
       if (p.source === "helper") return;
+      if (ev.type === "tool") { const ph = PHASES().toolPhase(name, args); pushPhase(run, { ...ph, callId: d.call?.id || null, tool: name }, t); }
       setProgress(run, "working", { toolLabel: toolProgressLabel(name, args) });
       return;
     }
@@ -904,38 +968,223 @@ function startApp() {
       setProgress(run, "working");
       return;
     }
+    if (ev.type === "retry") {
+      if (p.source === "helper") return;
+      const n = (d.attempt || 0) + 1;
+      pushPhase(run, { kind: "retry", label: "Retrying", attempt: n, of: 3, detail: d.text || "" }, t);
+      if (d.textMode) pushPhase(run, { kind: "texttools", label: "Switched to text tools", detail: "LM Studio couldn't read native tool calls" }, t);
+      p.contentChars = 0; p.reasoningChars = 0; p.tokens = 0; p.reasoningTokens = 0; p.firstContentAt = 0; p.retrying = true;
+      renderBar();
+      return;
+    }
     if (ev.type === "error") {
+      p.message = d.message || "Error";
       setProgress(run, "error", { message: d.message || "Error", text: d.message || "Error" });
       return;
     }
     if (ev.type === "reconnect") {
-      const el = run.pane?.querySelector(":scope > .run-stage .rs-text");
-      if (el) el.textContent = "Reconnecting…";
-      if (run.prog) run.prog.text = "Reconnecting…";
-      const bar = run.pane?.querySelector(":scope > .run-stage");
-      if (bar) bar.classList.add("reconnect");
+      const cur = curPhase(p);
+      if (cur && !cur.t1 && cur.k !== "reconnecting") p.beforeReconnect = { kind: cur.k, label: cur.label, detail: cur.detail, callId: cur.callId, tool: cur.tool };
+      pushPhase(run, { kind: "reconnecting", label: "Reconnecting", detail: "lost the connection to the rig; trying again" });
+      run.reconnecting = true;
+      renderBar();
       updateRunIndicators();
       return;
     }
     if (ev.type === "reconnected") {
-      run.pane?.querySelector(":scope > .run-stage")?.classList.remove("reconnect");
-      paintStage(run);
+      run.reconnecting = false;
+      const cur = curPhase(p);
+      if (cur && cur.k === "reconnecting" && !cur.t1 && p.beforeReconnect) pushPhase(run, p.beforeReconnect);
+      renderBar();
       return;
     }
     if (ev.type === "end" || ev.type === "gone") {
+      run.reconnecting = false;
       if (d.status === "error" || ev.type === "gone") setProgress(run, "error", { message: ev.type === "gone" ? "The rig no longer has this run." : (p.message || "Something went wrong") });
-      else hideStage(run);
+      renderBar();
     }
   }
-  let stageTick = 0;
-  function ensureStageTick() {
-    if (stageTick) return;
-    stageTick = setInterval(() => {
-      let any = false;
-      for (const r of runs.values()) if (isActive(r) && r.prog) { any = true; if (r.prog.source !== "helper") r.prog.text = deriveProgressText(r); paintStage(r); }
-      if (!any) { clearInterval(stageTick); stageTick = 0; }
-    }, 1000);
+
+  // -- the bar --
+  const barUi = { open: null, built: false, tlSig: "" };
+  const esc2 = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  const clock = (t) => new Date(t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
+  const modelLabel = (key) => state.models.find((m) => m.key === key)?.name || key || "";
+  // The text parts of one timeline entry: { label, meta } (meta carries the counters: tokens, tok/s, percent, attempt).
+  function entryParts(e, now) {
+    const live = !e.t1, dur = fmtDur((e.t1 || now) - e.t0);
+    const num = (n) => Number(n).toLocaleString("en-US");
+    const bits = [];
+    let label = e.label;
+    if (e.k === "retry") label = `Retrying${e.attempt ? ` (attempt ${e.attempt}/${e.of || 3})` : ""}`;
+    if (e.k === "loading") { if (e.detail) bits.push(e.detail); if (e.pct != null) bits.push(e.pct + "%"); }
+    else if (e.k === "prompt") { if (e.detail) bits.push(e.detail); if (e.pct != null) bits.push(e.pct + "%"); }
+    else if (e.k === "thinking") { if (e.rt) bits.push(`${num(e.rt)} reasoning token${e.rt === 1 ? "" : "s"}`); }
+    else if (e.k === "writing") { if (e.tok) bits.push(`${num(e.tok)} token${e.tok === 1 ? "" : "s"}`); if (e.tps) bits.push(`${e.tps} tok/s`); }
+    else if (e.detail) bits.push(e.detail);
+    return { label, meta: bits.join(" · "), dur, live };
   }
+  function ensureBar() {
+    const el = $("#run-bar");
+    if (!el || barUi.built) return el;
+    barUi.built = true;
+    el.innerHTML = `<div class="rb-card"><div class="rb-row">
+        <span class="rb-dot" aria-hidden="true"></span>
+        <ol class="rb-pips" aria-hidden="true"><li data-g="think"><i></i><span>Thinking</span></li><li data-g="work"><i></i><span>Working</span></li><li data-g="review"><i></i><span>Reviewing</span></li></ol>
+        <div class="rb-cur"><span class="rb-label" role="status" aria-live="polite" aria-atomic="true"></span><span class="rb-meta"></span></div>
+        <button class="rb-others hidden" type="button"></button>
+        <span class="rb-elapsed" title="Time since the run started"></span>
+        <button class="rb-jump hidden btn sm" type="button">Review</button>
+        <button class="rb-retry hidden btn sm" type="button">Retry</button>
+        <button class="rb-stop hidden btn sm" type="button" aria-label="Stop"><span aria-hidden="true">■</span><span class="rb-stop-t"> Stop</span></button>
+        <button class="rb-toggle" type="button" aria-expanded="false" aria-controls="rb-tl" title="Show every step"><span class="rb-toggle-t">Steps</span><b class="rb-n"></b><span class="rb-chev" aria-hidden="true">▾</span></button>
+      </div><div class="rb-trail" aria-hidden="true"></div></div>
+      <ol id="rb-tl" class="rb-tl hidden" aria-label="Steps so far"></ol>`;
+    const q = (s) => el.querySelector(s);
+    q(".rb-toggle").onclick = () => { barUi.open = !barUi.open; barUi.tlSig = ""; renderBar(); };
+    q(".rb-stop").addEventListener("click", () => { const r = barRun(); if (r && isActive(r)) { try { r.stop?.(); } catch {} } });
+    q(".rb-jump").addEventListener("click", () => {
+      const r = barRun();
+      const b = r?.pane?.querySelector(".tc-ok:not([disabled])");
+      const card = b?.closest(".tool-card, .tcard, .card") || b;
+      card?.scrollIntoView({ block: "center", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+      b?.focus({ preventScroll: true });
+    });
+    q(".rb-retry").addEventListener("click", () => {
+      const r = barRun();
+      const b = (r?.pane || state.pane)?.querySelector(".retry-btn:not([disabled])");
+      if (b) b.click(); else toast("Use Retry on the failed message, or send it again.");
+    });
+    q(".rb-others").addEventListener("click", () => { const o = otherRuns(); const t = o.find((x) => x.waiting) || o[0]; if (t) { const c = state.conversations.find((x) => x.id === t.id); if (c && (c.mode === "agent" ? "agent" : "chat") !== state.mode) setMode(c.mode === "agent" ? "agent" : "chat"); openConversation(t.id); } });
+    document.addEventListener("keydown", (e) => { if (e.key === "Escape" && barUi.open) { barUi.open = false; renderBar(); } });
+    document.addEventListener("pointerdown", (e) => { if (barUi.open && !e.target.closest("#run-bar")) { barUi.open = false; renderBar(); } }, true);
+    return el;
+  }
+  function barRun() {
+    const cur = currentRun();
+    if (cur?.prog && (isActive(cur) || cur.prog.ended)) return cur;
+    if (state.sideRun && state.sideRun.id === state.currentId && state.sideRun.prog) return state.sideRun;
+    const r = state.currentId ? runs.get(state.currentId) : null;
+    if (r?.prog && (isActive(r) || r.prog.ended)) return r;
+    return null;
+  }
+  function otherRuns() {
+    const out = [], seen = new Set();
+    for (const c of state.conversations) {
+      seen.add(c.id);
+      if (c.id === state.currentId) continue;
+      const d = convDot(c.id);
+      if (d === RUN_DOT.running || d === RUN_DOT.waiting) out.push({ id: c.id, waiting: d === RUN_DOT.waiting });
+    }
+    for (const r of runs.values()) if (r.id && !seen.has(r.id) && r.id !== state.currentId && isActive(r)) out.push({ id: r.id, waiting: r.status === "waiting" });
+    return out;
+  }
+  function renderBar() {
+    const el = ensureBar();
+    if (!el || el.closest(".hidden")) return;
+    const q = (s) => el.querySelector(s);
+    const now = Date.now();
+    const run = barRun(), p = run?.prog || null;
+    const last = !run && state.currentId ? lastRuns.get(state.currentId) : null;
+    let st = "idle", label = "Ready", meta = "", elapsed = "", entries = [], group = "", cur = null, stoppable = false, retryable = false, jump = false;
+    const doneGroups = new Set();
+    if (run && p) {
+      entries = p.tl; cur = curPhase(p);
+      syncCounters(run);
+      const active = isActive(run) && !p.ended;
+      if (p.ended) {
+        const status = p.endStatus;
+        st = status;
+        const ms = p.endMs ?? (p.endAt - p.startedAt);
+        const act = p.tl.filter((e) => e.k === "thinking" || e.k === "writing").reduce((a, e) => a + Math.max(0, (e.t1 || now) - e.t0), 0);
+        const out = p.usageOut || p.tl.reduce((a, e) => a + (e.tok || 0) + (e.rt || 0), 0);
+        const tps = out && act > 500 ? Math.round(out / (act / 1000)) : 0;
+        label = status === "done" ? "Done" : status === "stopped" ? "Stopped" : "Error";
+        meta = status === "done" ? [`in ${fmtElapsed(ms)}`, out ? `${out.toLocaleString("en-US")} token${out === 1 ? "" : "s"}` : "", tps ? `${tps} tok/s` : ""].filter(Boolean).join(" · ")
+          : status === "stopped" ? `after ${fmtElapsed(ms)}` : (p.message || "Something went wrong").slice(0, 140);
+        elapsed = fmtElapsed(ms);
+        retryable = status === "error";
+        if (status === "done") ["think", "work", "review"].forEach((g) => doneGroups.add(g));
+      } else if (cur) {
+        const parts = entryParts(cur, now);
+        st = cur.k === "approval" || run.status === "waiting" ? "waiting" : cur.k === "reconnecting" ? "reconnecting" : "running";
+        label = parts.label;
+        const pm = [parts.meta, ["loading", "prompt", "thinking", "queued", "compacting", "retry", "history", "memory"].includes(cur.k) ? parts.dur : ""].filter(Boolean).join(" · ");
+        meta = (run.kind === "agent" && p.step && !["queued", "reconnecting"].includes(cur.k) ? `step ${p.step}${p.maxSteps ? "/" + p.maxSteps : ""} · ` : "") + pm;
+        elapsed = fmtElapsed(now - p.startedAt);
+        stoppable = isActive(run) && !!run.stop;
+        jump = cur.k === "approval" && isShown(run.pane);
+        let g = PHASES().groupOf(cur.k);
+        if (cur.k === "reconnecting" && p.beforeReconnect) g = PHASES().groupOf(p.beforeReconnect.kind);
+        if (g === "think" && p.toolsDone) g = "review";
+        group = g || "";
+        if (g === "work") doneGroups.add("think"); else if (g === "review") { doneGroups.add("think"); doneGroups.add("work"); }
+      } else {
+        st = "running"; label = "Queued"; meta = ""; elapsed = fmtElapsed(now - p.startedAt); stoppable = isActive(run) && !!run.stop; group = "think";
+      }
+      void active;
+    } else if (last) {
+      entries = last.tl; st = last.status; label = last.status === "done" ? "Done" : last.status === "stopped" ? "Stopped" : "Error";
+      meta = last.status === "done" ? [`in ${fmtElapsed(last.ms)}`, last.out ? `${last.out.toLocaleString("en-US")} token${last.out === 1 ? "" : "s"}` : "", last.tps ? `${last.tps} tok/s` : ""].filter(Boolean).join(" · ")
+        : last.status === "stopped" ? `after ${fmtElapsed(last.ms)}` : (last.message || "Something went wrong").slice(0, 140);
+      elapsed = fmtElapsed(last.ms);
+      retryable = last.status === "error" && !!(state.pane?.querySelector(".retry-btn:not([disabled])"));
+      if (last.status === "done") ["think", "work", "review"].forEach((g) => doneGroups.add(g));
+    } else {
+      const mk = state.model, name = modelLabel(mk);
+      meta = name || mk || (state.models.length ? "pick a model to start" : "connect your rig in Settings");
+      if (state.mode === "chat") {
+        const la = [...(state.messages || [])].reverse().find((m) => m.role === "assistant" && m.meta?.tokens);
+        if (la) meta += ` · last reply ${la.meta.est ? "~" : ""}${Number(la.meta.tokens).toLocaleString("en-US")} tokens${la.meta.tps ? ` · ${la.meta.tps} tok/s` : ""}`;
+      }
+    }
+    // Paint (touch the DOM only when something changed).
+    const set = (n, v) => { if (n.textContent !== v) n.textContent = v; };
+    const show2 = (n, on) => n.classList.toggle("hidden", !on);
+    el.dataset.state = st;
+    set(q(".rb-label"), label);
+    set(q(".rb-meta"), meta);
+    set(q(".rb-elapsed"), elapsed);
+    el.querySelectorAll(".rb-pips li").forEach((li) => { li.classList.toggle("on", li.dataset.g === group); li.classList.toggle("done", doneGroups.has(li.dataset.g)); });
+    show2(q(".rb-stop"), stoppable); show2(q(".rb-jump"), jump); show2(q(".rb-retry"), retryable);
+    const oth = otherRuns();
+    const ob = q(".rb-others");
+    show2(ob, oth.length > 0);
+    if (oth.length) { const w = oth.filter((o) => o.waiting).length; set(ob, `${oth.length} other${w ? ` · ${w} need${w === 1 ? "s" : ""} you` : " running"}`); ob.classList.toggle("warn", w > 0); ob.title = "Switch to " + (oth.length === 1 ? "it" : "one of them"); }
+    const n = entries.length;
+    const nEl = q(".rb-n"); set(nEl, n ? String(n) : "");
+    const tg = q(".rb-toggle"); tg.setAttribute("aria-expanded", barUi.open ? "true" : "false"); tg.classList.toggle("open", !!barUi.open);
+    // Trail (desktop): the last few steps as chips.
+    const trail = q(".rb-trail");
+    const tsig = entries.map((e) => e.k + (e.t1 ? "1" : "0") + e.label).slice(-7).join("|") + (entries.length ? Math.floor(((entries[entries.length - 1].t1 || now) - entries[entries.length - 1].t0) / 1000) : "");
+    if (trail._sig !== tsig) {
+      trail._sig = tsig;
+      const tail = entries.slice(-6);
+      trail.innerHTML = tail.length ? (entries.length > tail.length ? `<span class="rb-more">+${entries.length - tail.length}</span>` : "") + tail.map((e) => { const x = entryParts(e, now); return `<span class="rb-chip k-${e.k}${e.t1 ? "" : " live"}"><i></i>${esc2(x.label.replace(/^Calling tool /, ""))}${FINAL_KINDS.includes(e.k) ? "" : `<small>${esc2(x.dur)}</small>`}</span>`; }).join("")
+        : `<span class="rb-empty">${st === "idle" ? "Steps show up here while a reply is being made." : ""}</span>`;
+    }
+    // Full timeline.
+    const tl = q("#rb-tl");
+    const open = !!barUi.open && entries.length > 0;
+    show2(tl, open);
+    if (open) {
+      const lis = tl.children;
+      if (lis.length !== entries.length || tl._run !== (run || last)) {
+        tl._run = run || last;
+        const stick = tl.scrollTop + tl.clientHeight >= tl.scrollHeight - 30;
+        tl.innerHTML = entries.map(() => `<li class="rb-ev"><span class="rb-ev-t"></span><i></i><span class="rb-ev-l"></span><span class="rb-ev-m"></span><span class="rb-ev-d"></span></li>`).join("");
+        if (stick || !lis.length) tl.scrollTop = tl.scrollHeight;
+      }
+      entries.forEach((e, i) => {
+        const li = lis[i]; if (!li) return;
+        const x = entryParts(e, now), sig = x.label + "|" + x.meta + "|" + x.dur + "|" + (e.t1 ? 1 : 0);
+        if (li._s === sig) return;
+        li._s = sig; li.className = `rb-ev k-${e.k}${e.t1 ? "" : " live"}`;
+        li.children[0].textContent = clock(e.t0); li.children[2].textContent = x.label; li.children[3].textContent = x.meta; li.children[4].textContent = x.live ? x.dur + " …" : (FINAL_KINDS.includes(e.k) ? "" : x.dur);
+      });
+    }
+  }
+  setInterval(() => { if (!document.hidden) renderBar(); }, 1000);
 
   // Panes: each view (and each run) renders into its own container inside #messages.
   function newPane() { const d = document.createElement("div"); d.className = "conv-pane"; return d; }
@@ -988,7 +1237,7 @@ function startApp() {
     const base = helperBase();
     if (!base || !isHelperPassthrough()) { rig.ok = false; rig.base = base; return false; }
     if (!force && rig.base === base && Date.now() - rig.checkedAt < 60000) return rig.ok;
-    try { const { json } = await probeJson(base + "/health", "", 6000); rig.ok = !!(json && json.runs); rig.longchat = !!(json && json.longchat); }
+    try { const { json } = await probeJson(base + "/health", "", 6000); rig.ok = !!(json && json.runs); rig.longchat = !!(json && json.longchat); rig.phases = !!(json && json.phases); }
     catch { if (rig.base !== base) rig.ok = false; } // keep the last answer through a network blip
     rig.base = base; rig.checkedAt = Date.now();
     return rig.ok;
@@ -1266,7 +1515,7 @@ function startApp() {
     if (s.kind === "agent") return window.Agent?.attachRemote?.(c, s, pane);
     const run = { id: s.convId, kind: "chat", status: s.status, pane, messages: [], model: s.model, usage: null, remote: true };
     if (visible) { state.chatRun = run; state.messages = run.messages; show("#empty", false); }
-    if (s.progress || s.stage) { initProg(run); if (s.progress) { run.prog.source = "helper"; Object.assign(run.prog, s.progress); run.prog.stage = s.progress.stage || s.stage; run.prog.text = s.progress.text || ""; } else run.prog.stage = s.stage; }
+    if (s.progress || s.stage) { initProg(run); if (s.progress) { run.prog.source = "helper"; Object.assign(run.prog, s.progress); run.prog.stage = s.progress.stage || s.stage; run.prog.text = s.progress.text || ""; } else run.prog.stage = s.stage; run.prog.phaseSeen = !!rig.phases; if (s.createdAt) run.prog.startedAt = s.createdAt; }
     registerRun(run);
     bindChatRun(run, s.id, { replay: true });
     updateSend();
@@ -1357,6 +1606,7 @@ function startApp() {
   }
   let renaming = false;
   function renderSidebar() {
+    queueMicrotask(renderBar);
     if (renaming) return updateRunIndicators(); // don't wipe a rename in progress; re-rendered when it ends
     const list = $("#conv-list");
     list.innerHTML = "";
@@ -1718,6 +1968,7 @@ function startApp() {
         for (let attempt = 0; ; attempt++) {
           try {
             calls = [];
+            notePrompt(run, msgs, model);
             usage = await streamChat(msgs, model, ctrl.signal, ({ content: c, reasoning: r }) => {
               if ((r || c) && !tFirst) tFirst = Date.now();
               if (r) { reasoning += r; thinkOpen = true; }
@@ -1740,7 +1991,7 @@ function startApp() {
       if (C && names.length) {
         const res = await C.chatToolRounds({
           messages: history, mode, names, callOnce,
-          exec: (n, a) => window.LMWLong.execTool(convId, messages.filter((m) => m !== asst), n, a),
+          exec: (n, a) => { noteRunEvent(run, { type: "tool", data: { name: n, args: a } }); return window.LMWLong.execTool(convId, messages.filter((m) => m !== asst), n, a); },
           onTool: (t) => { toolLog.push({ name: t.name, label: t.label, ok: t.result.ok }); window.LMWLong.addChip(row, t.label); },
         });
         content = res.content;
@@ -2086,6 +2337,7 @@ function startApp() {
 
   // ---------- Chat / Agent mode ----------
   function setMode(mode) {
+    queueMicrotask(renderBar);
     leaveCurrent();
     state.mode = mode;
     safeStorage.setItem("lmw-mode", mode);
@@ -2111,10 +2363,10 @@ function startApp() {
     normalizeRigUrl, probeRig, migrateRigSettings, displayRigUrl, isHelperPassthrough, fillSettingsForm,
     updateConversation, bumpConversation, renderSidebar, updateSend, openSettings, openModelMenu, closeSidebar,
     runs, isActive, setRunStatus, registerRun, updateRunIndicators, mountPane, newPane, isShown,
-    noteRunEvent, setProgress, paintStage, hideStage, initProg, toolProgressLabel,
+    noteRunEvent, setProgress, paintStage, hideStage, initProg, toolProgressLabel, notePrompt, renderBar, pushPhase,
     renderModelList, setModel, loadModelPlain: loadModel, rigRunsUsable, detectRigRuns, rigApi, rigRunSettled, addRetryButton, sessionPayload, attachRunStream, markSeen, pollSoon,
     send, submitPrompt, renderMessages, get rigLongchat() { return !!rig.longchat; }, get currentRun() { return currentRun(); }, openConversation, loadMessages, copyText, downloadText, decorateCode, messageRow, replyMeta, estTok, CONTINUE_PROMPT,
-    get rigBase() { return helperBase(); },
+    get rigBase() { return helperBase(); }, get rigPhases() { return !!rig.phases; },
     get currentModel() { return state.models.find((m) => m.key === state.model) || null; },
   };
 

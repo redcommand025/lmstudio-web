@@ -219,7 +219,7 @@ In Agent settings → **Approvals** you can auto-approve read-only tools (on by 
 
 ### Prompts keep running when you close the page (helper v1.2.0+)
 With helper **v1.2.0 or newer**, chat replies and agent tasks run **on the rig**, not in your browser tab. You can close the tab, lose Wi-Fi or let your phone sleep, and the prompt keeps going.
-- **While it runs:** a stepper at the top of the chat (Chat and Agent) shows **Thinking**, **Working**, and **Reviewing**, with live progress such as `Thinking… 8s`, `Writing… 312 tokens · 24 tok/s`, or `Step 3/25 · Running terminal: npm test`. Approvals show as Waiting (amber) and errors in red. Helper v1.2.1+ sends these stages with the run, so a reload mid-prompt still shows the right one.
+- **While it runs:** a persistent progress bar sits above the composer (Chat and Agent). See *Run progress bar* below.
 - **Coming back:** the finished reply is already in the chat. The sidebar shows a **blue dot** for "finished, not seen yet", a **green** pulsing dot while it is still running, an **amber** dot when an agent task is waiting for your approval, and a **red** dot for an error. These marks sync through Supabase, so another device or browser shows them too. A chat that is still running re-attaches live when you open it, and the Stop button works.
 - **Approvals wait for you.** If an agent task needs approval while you're away, it pauses on the rig (amber dot) until you open it and click Approve or Reject. Your auto-approve rules still apply on the rig, and dangerous commands always ask.
 - **Saving:** the helper saves results to your history as **you**, using the short-lived login token the page gives it. It never gets your password or refresh token. If that token expires during a very long absence, the result waits in `~/.lmstudio-agent/runs/` and the page saves it the next time you open the site.
@@ -375,3 +375,15 @@ Long conversations no longer grow every request until they overflow the model's 
   the same logic (shared `agent-server/context-core.js`) runs in the tab.
 
 Needs helper **1.2.4** (restart it). Tests: `node agent-server/test/compaction.mjs`.
+
+## Run progress bar
+
+One bar, pinned above the composer in Chat and Agent mode. It never disappears; it follows the chat you are looking at.
+
+- **Idle:** `Ready · model` (plus the last reply's tokens and speed). After a run it keeps the result until the next one: `Done in 42s · 1,240 tokens · 18 tok/s`, `Stopped`, or `Error` with a **Retry** button.
+- **Running:** the Thinking → Working → Reviewing stepper, the live step with its counters, elapsed time and a **Stop** button. `N other running` shows runs in other chats (click to jump; amber when one needs you). A run that waits for approval shows **Review**, which scrolls to and focuses the Approve button.
+- **Steps** (expand with *Steps ▾*; a chip trail shows the last few on desktop, the list starts collapsed on phones) with a time and duration for each: Queued · Loading model (only when LM Studio doesn't have the model in memory; a percentage if LM Studio reports one) · Processing prompt (~tokens; a percentage if reported) · Compacting context · Reading memory · Searching / Reading history · Thinking (elapsed and a reasoning-token count, never the text) · Writing (tokens, tok/s) · Calling tool *name* + short args · Running command · Editing file *path* · MCP call · Waiting for your approval · Retrying (attempt n/3) · Switched to text tools · Reconnecting · Reviewing · Done / Stopped / Error.
+- Only real events: helper 1.2.5 sends a `phase` event for each step (replayed from the start when you reopen the page, so a run started earlier shows its whole timeline and original elapsed time); in-tab runs derive the same steps from the tab's own events. Older helpers still work (the steps are derived from their stage events).
+- The model's reasoning text is not shown on the bar; it stays in the chat's *Thought process* block. The current step is an `aria-live="polite"` region; animation stops with *reduce motion*.
+
+Needs helper **1.2.5** (restart it) for rig-side detail; in-tab runs need only the site. Tests: `node agent-server/test/runs.mjs` (phase events), `recover.mjs`, `compaction.mjs`.

@@ -9,6 +9,7 @@ import crypto from "node:crypto";
 import { cleanEffort, applyEffort, stripRejectedEffort } from "./effort.js";
 import { longFetch, describeUpstreamError } from "./http-agent.js";
 import * as C from "./context-core.js";
+import { toolPhase } from "./phases.js";
 import { isPegError, retryTemp, isGptOss, withReplayReasoning, stripReplayReasoning, PEG_CHAT_MSG, PEG_AGENT_MSG } from "./recovery.js";
 
 const MAX_ACTIVE = 4;                 // concurrent running/waiting runs
@@ -330,7 +331,7 @@ export class RunEngine {
       id: r.id, convId: r.convId, kind: r.kind, status: r.status, model: r.model,
       createdAt: r.createdAt, updatedAt: r.updatedAt, endedAt: r.endedAt, seq: r.seq,
       unsynced: r.pendingSave.length + (r.pendingCkpts?.length || 0), waitingFor: [...r.approvals.keys()],
-      stage: r.stage || null, progress: r.progress || null,
+      stage: r.stage || null, progress: r.progress || null, phase: r.phase || null,
     };
   }
   list(userId) {
@@ -377,6 +378,7 @@ export class RunEngine {
     this.runs.set(r.id, r);
     this._emit(r, "init", { kind, convId: r.convId, model: r.model, startedAt: r.createdAt, history: init.history, stage: "thinking" });
     this._emit(r, "status", { status: "running" });
+    this._phase(r, "queued", "Queued", { detail: "accepted by the rig" });
     this._stage(r, "thinking");
     this._startStageTick(r);
     this._patchConv(r, { run_status: "running", unseen: false }).catch(() => {});
@@ -455,6 +457,55 @@ export class RunEngine {
     r.lastStageEv = { stage: payload.stage, text: payload.text };
     this._emit(r, "stage", payload);
   }
+  // Real, discrete things the run is doing (see phases.js). Sent as "phase" events (replayed on reconnect); counters live in "stage" events.
+  _phase(r, kind, label, extra = {}) {
+    const cur = r.phase, detail = extra.detail ?? "";
+    const same = cur && cur.kind === kind && cur.label === label && (cur.callId || null) === (extra.callId || null);
+    if (same) {
+      if (cur.detail === detail && cur.pct === extra.pct && cur.attempt === extra.attempt) return;
+      const now = Date.now();
+      const jump = cur.attempt !== extra.attempt || (extra.pct != null && (cur.pct == null || Math.abs(extra.pct - cur.pct) >= 5));
+      if (!jump && now - (r.phaseAt || 0) < 400) return; // coalesce rapid detail/percent updates
+      r.phaseAt = now; r.phase = { ...cur, ...extra, detail };
+      return this._emit(r, "phase", { ...r.phase, update: true });
+    }
+    r.phaseAt = Date.now();
+    r.phase = { kind, label, ...extra, detail };
+    this._emit(r, "phase", { ...r.phase });
+  }
+  _toolPhase(r, name, args, callId) { const t = toolPhase(name, args); this._phase(r, t.kind, t.label, { detail: t.detail, callId, tool: name }); }
+  // Is the model loaded in LM Studio? null when unknown (then nothing is claimed).
+  async _modelLoaded(model) {
+    const base = this.cfg.lmstudioUrl.replace(/\/+$/, ""), headers = {};
+    if (this.cfg.lmstudioToken) headers.Authorization = "Bearer " + this.cfg.lmstudioToken;
+    for (const p of ["/api/v1/models", "/api/v0/models"]) {
+      try {
+        const res = await longFetch(base + p, { headers, signal: AbortSignal.timeout(2500) });
+        if (!res.ok) continue;
+        const j = await res.json();
+        const list = j.models || j.data || [];
+        const m = list.find((x) => (x.key || x.id) === model);
+        if (!m) continue;
+        if (Array.isArray(m.loaded_instances)) return m.loaded_instances.length > 0;
+        if (typeof m.state === "string") return m.state === "loaded";
+      } catch {}
+    }
+    return null;
+  }
+  // Called as a model request goes out: Loading model (when LM Studio doesn't have it in memory yet) or Processing prompt.
+  async _announceCall(r, body) {
+    if (r.stopRequested) return;
+    const tok = Math.round((JSON.stringify(body.messages || []).length + JSON.stringify(body.tools || []).length) / 4);
+    r.promptTokens = tok;
+    if (r.retryInfo && (r.phase?.kind === "retry" || r.phase?.kind === "texttools")) return; // keep showing the retry until output arrives
+    if (!r.modelChecked) {
+      r.modelChecked = true;
+      if (await this._modelLoaded(r.model) === false) r.loadingModel = true;
+    }
+    if (r.stopRequested) return;
+    if (r.loadingModel) this._phase(r, "loading", "Loading model", { detail: r.model });
+    else this._phase(r, "prompt", "Processing prompt", { detail: `~${tok.toLocaleString("en-US")} tokens`, tokens: tok });
+  }
   _trackDelta(r, content, reasoning) {
     const g = r.gen || (r.gen = { content: "", reasoning: "", contentAt: 0 });
     if (reasoning) g.reasoning += reasoning;
@@ -463,6 +514,9 @@ export class RunEngine {
     const dt = g.contentAt ? (Date.now() - g.contentAt) / 1000 : 0;
     const tps = tokens && dt > 0.4 ? Math.max(1, Math.round(tokens / dt)) : 0;
     const extra = { tokens, reasoningTokens, tps };
+    if (content || reasoning) r.retryInfo = null;
+    if (content) this._phase(r, "writing", "Writing");
+    else if (reasoning && r.phase?.kind !== "writing") this._phase(r, "thinking", "Thinking");
     if (content) this._stage(r, "working", { ...extra, toolLabel: "" });
     else if (reasoning && r.stage === "thinking") this._stage(r, "thinking", extra);
     else if (reasoning && r.stage === "reviewing") this._stage(r, "reviewing", extra);
@@ -488,6 +542,7 @@ export class RunEngine {
     // Save the conversation flags before announcing the end, so a watching site can clear "unseen" after.
     await this._patchConv(r, { run_status: runStatus, unseen: status === "done" || status === "error" }).catch(() => {});
     r.status = status;
+    this._phase(r, status === "done" ? "done" : status === "stopped" ? "stopped" : "error", status === "done" ? "Done" : status === "stopped" ? "Stopped" : "Error", { detail: status === "error" ? String(r.stageExtra?.message || "").slice(0, 160) : "", ms: r.endedAt - (r.createdAt || r.endedAt) });
     this._emit(r, "status", { status });
     this._emit(r, "end", { status, unsynced: r.pendingSave.length });
     r.subs.clear();
@@ -499,6 +554,7 @@ export class RunEngine {
     const ctrl = new AbortController();
     r.ctrl = ctrl;
     if (r.stopRequested) ctrl.abort();
+    if (!body._effortRetried && !body._replayRetried) await this._announceCall(r, body);
     const headers = { "Content-Type": "application/json" };
     if (this.cfg.lmstudioToken) headers.Authorization = "Bearer " + this.cfg.lmstudioToken;
     let res;
@@ -557,6 +613,11 @@ export class RunEngine {
             throw new Error(em);
           }
           if (j.usage) usage = j.usage;
+          if (j.choices?.length) r.loadingModel = false;
+          // Progress LM Studio / llama.cpp may report while loading or reading the prompt (shown as a percentage when present).
+          const pp = j.prompt_progress, lp = j.load_progress ?? j.model_load_progress;
+          if (pp && Number(pp.total) > 0 && (r.phase?.kind === "prompt" || r.phase?.kind === "loading")) this._phase(r, "prompt", "Processing prompt", { detail: `~${(r.promptTokens || pp.total).toLocaleString("en-US")} tokens`, tokens: r.promptTokens || pp.total, pct: Math.min(100, Math.round(100 * Number(pp.processed ?? pp.cache ?? 0) / Number(pp.total))) });
+          else if (lp != null && r.phase?.kind === "loading") this._phase(r, "loading", "Loading model", { detail: r.model, pct: Math.min(100, Math.round(Number(lp) <= 1 ? Number(lp) * 100 : Number(lp))) });
           onDelta(j.choices?.[0]?.delta || {});
         }
       }
@@ -645,6 +706,7 @@ export class RunEngine {
     const full = (reasoning ? `<think>${reasoning}</think>\n\n` : "") + C.stripToolCalls(content);
     if (full.trim()) {
       this._stage(r, "reviewing", { reviewText: "Saving reply…" });
+      this._phase(r, "reviewing", "Saving reply");
       const msg = { role: "assistant", content: full };
       if (log.length) msg.meta = { tools: log };
       const row = await this._save(r, msg);
@@ -700,13 +762,14 @@ export class RunEngine {
     if (agent) await this._ctxLoad(r);
     const mem = x.memoryOn ? C.memoryBlock(x.memories, x.settings.memoryCap) : { text: "", tokens: 0 };
     const sysT = C.est(base);
+    if (x.memoryOn && mem.tokens) this._phase(r, "memory", "Reading memory", { detail: `~${mem.tokens} tokens of saved facts` });
     const res = await C.prepare({
       msgs, checkpoints: x.checkpoints, ctxLen: x.len, settings: x.settings, agent, model: r.model,
       fixedFor: (cp) => sysT + mem.tokens + C.est(C.summaryBlock(cp)) + toolsTokens,
       io: {
         complete: (m, mt) => this._complete(r, m, mt),
         save: (cp) => this._saveCheckpoint(r, cp),
-        onStage: (t) => this._stage(r, "compacting", { reviewText: t }),
+        onStage: (t) => { this._stage(r, "compacting", { reviewText: t }); this._phase(r, "compacting", "Compacting context", { detail: String(t || "").replace(/…$/, "") }); },
         onCompact: (c) => this._onCompact(r, c),
         onNotice: (t) => this._emit(r, "notice", { kind: "context", text: t }),
       },
@@ -775,6 +838,7 @@ export class RunEngine {
   }
   async _ctxTool(r, name, args) {
     const msgs = r.kind === "agent" ? (r.history || []) : (r.thread || []);
+    { const t = toolPhase(name, args); this._phase(r, t.kind, t.label, { detail: t.detail, tool: name }); }
     return C.execTool(name, args, { msgs, memories: r.ctx?.memories || [], memoryIO: this._memoryIO(r) });
   }
 
@@ -844,7 +908,10 @@ export class RunEngine {
     let last;
     for (let i = 0; i < plan.length; i++) {
       const a = plan[i];
-      if (i > 0) this._retryNote(r, i, a.text ? "LM Studio couldn't read the model's tool-call format. Switching this run to text-mode tool calling…" : "LM Studio couldn't read the model's output. Retrying…");
+      if (i > 0) {
+        this._retryNote(r, i, a.text ? "LM Studio couldn't read the model's tool-call format. Switching this run to text-mode tool calling…" : "LM Studio couldn't read the model's output. Retrying…");
+        if (a.text) this._phase(r, "texttools", "Switched to text tools", { detail: "LM Studio couldn't read native tool calls" });
+      }
       try {
         const resp = await this._callModelOnce(r, a);
         if (a.text) { r.textMode = true; this._emit(r, "toolmode", { model: r.model, mode: "text", why: "peg-native" }); this.log.info?.(`[runs] ${r.id} ${r.model}: continuing in text-mode tool calling after LM Studio's output-format error`); }
@@ -861,6 +928,8 @@ export class RunEngine {
     r.partial = { content: "", reasoning: "" };
     r.gen = { content: "", reasoning: "", contentAt: 0 };
     this._emit(r, "retry", { attempt, text, reset: true });
+    r.retryInfo = { attempt };
+    this._phase(r, "retry", "Retrying", { attempt: attempt + 1, of: 3, detail: text });
     this._stage(r, r.stage === "reviewing" ? "reviewing" : "thinking", { tokens: 0, reasoningTokens: 0, tps: 0 });
   }
   async _callModelOnce(r, att = {}) {
@@ -939,7 +1008,7 @@ export class RunEngine {
       r.gen = { content: "", reasoning: "", contentAt: 0 };
       r.stageExtra = { ...(r.stageExtra || {}), step, maxSteps, tokens: 0, tps: 0, toolLabel: "" };
       const toolsSoFar = r.history.filter((m) => m.role === "tool").length;
-      if (toolsSoFar) this._stage(r, "reviewing", { step, maxSteps, reviewText: `Reviewing results of ${toolsSoFar} tool call${toolsSoFar === 1 ? "" : "s"}…` });
+      if (toolsSoFar) { this._stage(r, "reviewing", { step, maxSteps, reviewText: `Reviewing results of ${toolsSoFar} tool call${toolsSoFar === 1 ? "" : "s"}…` }); this._phase(r, "reviewing", `Reviewing ${toolsSoFar} tool result${toolsSoFar === 1 ? "" : "s"}`, { detail: `step ${step}` }); }
       else this._stage(r, "thinking", { step, maxSteps });
       if (r.ctx) {
         const textMode = this._textMode(r);
@@ -973,6 +1042,7 @@ export class RunEngine {
       this._emit(r, "amsg", { msg: amsg });
       if (!resp.toolCalls.length) {
         this._stage(r, "reviewing", { step, maxSteps, reviewText: "Finishing…" });
+        this._phase(r, "reviewing", "Finishing");
         break;
       }
 
@@ -982,6 +1052,7 @@ export class RunEngine {
         const args = safeParse(call.function.arguments);
         this._emit(r, "tool", { call, args });
         this._stage(r, "working", { step, maxSteps, toolLabel: toolLabel(name, args) });
+        this._toolPhase(r, name, args, call.id);
         const finish = async (status, content, display, extra = {}) => {
           const tmsg = { role: "tool", tool_call_id: call.id, name, content, meta: { status, args, display: slimDisplay(display), ...extra } };
           r.history.push(tmsg);
@@ -1011,12 +1082,13 @@ export class RunEngine {
             r.approvals.set(call.id, resolve);
             this._emit(r, "approval", { callId: call.id, name });
             this._stage(r, "waiting", { step, maxSteps, toolLabel: toolLabel(name, args) });
+            { const t = toolPhase(name, args); this._phase(r, "approval", "Waiting for your approval", { detail: `${t.label}${t.detail ? " · " + t.detail : ""}`, callId: call.id, tool: name }); }
             this._setStatus(r, "waiting");
             this._patchConv(r, { run_status: "waiting" }).catch(() => {});
           });
           r.approvals.delete(call.id);
           this._emit(r, "approval_done", { callId: call.id, ok: ans.ok, always: !!ans.always });
-          if (!r.stopRequested) { this._setStatus(r, "running"); this._stage(r, "working", { step, maxSteps, toolLabel: toolLabel(name, args) }); this._patchConv(r, { run_status: "running" }).catch(() => {}); }
+          if (!r.stopRequested) { this._setStatus(r, "running"); this._stage(r, "working", { step, maxSteps, toolLabel: toolLabel(name, args) }); this._toolPhase(r, name, args, call.id); this._patchConv(r, { run_status: "running" }).catch(() => {}); }
           if (ans.ok && ans.always) { o.autoApprove ||= {}; o.autoApprove.tools = [...new Set([...(o.autoApprove.tools || []), name])]; }
           if (!ans.ok) {
             await finish(r.stopRequested ? "skipped" : "rejected", r.stopRequested ? "Skipped: the run was stopped." : "The user rejected this action. Do not retry it; ask the user how they would like to proceed.");

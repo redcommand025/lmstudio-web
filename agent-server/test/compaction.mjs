@@ -118,7 +118,7 @@ const ctxTools = C.openAiDefs(C.toolNames({ history: true, memory: true }));
 
 try {
   const h = (await api("/health")).json;
-  ok(h.version === "1.2.4" && h.longchat, "helper 1.2.4 advertises longchat");
+  ok(/^1\.2\.[4-9]$/.test(h.version) && h.longchat, "helper 1.2.4 advertises longchat");
 
   // ---- A) long agent run, no subscriber attached (browser closed), crosses the threshold several times ----
   const conv = uuid(); db.conversations.push({ id: conv, user_id: user });
@@ -156,6 +156,12 @@ try {
   ok(saved.filter((m) => m.role === "tool" && m.name === "run_command").every((m) => m.content.length > 3000), "full tool output stays saved (shrinking only affects what is sent)");
   const evs = await events(st.json.run.id);
   ok(evs.some((e) => e.type === "stage" && e.data.stage === "compacting"), "a Compacting… stage was emitted");
+  { const ph = evs.filter((e) => e.type === "phase").map((e) => e.data);
+    ok(ph.some((x) => x.kind === "compacting" && x.label === "Compacting context"), "phase events include Compacting context");
+    ok(ph.some((x) => x.kind === "memory" && x.label === "Reading memory"), "phase events include Reading memory");
+    const hs = ph.find((x) => x.kind === "history");
+    ok(hs && /Searching history/.test(hs.label) && /alpha-marker/.test(hs.detail || ""), "phase events include Searching history with the query", hs);
+    ok(ph.some((x) => x.kind === "memory" && /Saving to memory/.test(x.label)), "phase events include Saving to memory (remember tool)"); }
   ok(evs.filter((e) => e.type === "compact").length >= 2 && evs.some((e) => e.type === "memory"), "compact + memory events are replayable when a tab reconnects");
   ok(saved.some((m) => m.role === "assistant" && /Long task finished/.test(m.content)), "the run's final answer is saved");
 

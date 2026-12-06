@@ -398,7 +398,7 @@ window.__startAgent = () => {
     const plan = [{ temp: t0 }, { temp: R.retryTemp(t0, 1) }, canText ? { temp: R.retryTemp(t0, 2), text: true } : { temp: R.retryTemp(t0, 2), dropEffort: true }];
     for (let i = 0; i < plan.length; i++) {
       const a = plan[i];
-      if (i > 0) { onReset(a.text ? R.TEXT_NOTE : R.NOTE); L.noteRunEvent(ctx, { type: "retry", data: { attempt: i, reset: true, text: a.text ? R.TEXT_NOTE : R.NOTE } }); }
+      if (i > 0) { onReset(a.text ? R.TEXT_NOTE : R.NOTE); L.noteRunEvent(ctx, { type: "retry", data: { attempt: i, reset: true, textMode: !!a.text, text: a.text ? R.TEXT_NOTE : R.NOTE } }); }
       try {
         const resp = await callModelOnce(ctx, onUpdate, a);
         if (a.text) { ctx.textMode = true; rememberTextTools(ctx.model, true); noticeRow(ctx, `<span>Switched <b>${esc(ctx.model || "this model")}</b> to text-mode tool calling (LM Studio couldn't read its native tool calls). You can change this in Agent settings → Instructions → Tool calling.</span>`); }
@@ -426,6 +426,7 @@ window.__startAgent = () => {
     ctx.abort = ctrl;
     if (ctx.stopRequested) ctrl.abort();
     const doFetch = (b) => window.LMWModels ? window.LMWModels.chatFetch(b, ctrl.signal, att.dropEffort ? null : ctx.effortReq) : L.rigFetch("/v1/chat/completions", { method: "POST", body: JSON.stringify(b), signal: ctrl.signal });
+    L.notePrompt?.(ctx, [...body.messages, ...(body.tools || [])], ctx.model);
     let res = await doFetch(body);
     if (!res.ok) {
       const em = await L.readError(res);
@@ -1827,7 +1828,7 @@ window.__startAgent = () => {
       ctx.model = s.model || state.model;
       ctx.skillOverrides = { ...(conv?.agent_settings?.skills || {}) };
       ctx.status = s.status; ctx.remote = true;
-      if (s.progress || s.stage) { L.initProg(ctx); if (s.progress) { ctx.prog.source = "helper"; Object.assign(ctx.prog, s.progress); ctx.prog.stage = s.progress.stage || s.stage; ctx.prog.text = s.progress.text || ""; } else ctx.prog.stage = s.stage; }
+      if (s.progress || s.stage) { L.initProg(ctx); if (s.progress) { ctx.prog.source = "helper"; Object.assign(ctx.prog, s.progress); ctx.prog.stage = s.progress.stage || s.stage; ctx.prog.text = s.progress.text || ""; } else ctx.prog.stage = s.stage; ctx.prog.phaseSeen = !!L.rigPhases; if (s.createdAt) ctx.prog.startedAt = s.createdAt; }
       if (L.isShown(pane)) A.cur = ctx;
       L.registerRun(ctx);
       bindAgentRun(ctx, s.id, true);

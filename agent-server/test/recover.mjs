@@ -99,7 +99,7 @@ const of = (evs, t) => evs.filter((e) => e.type === t);
 try {
   for (let i = 0; i < 50; i++) { try { if ((await fetch(`http://127.0.0.1:${port}/health`)).ok) break; } catch {} await sleep(100); }
   const h = await (await fetch(`http://127.0.0.1:${port}/health`)).json();
-  ok(h.version === "1.2.4" && h.recover === true, "health reports 1.2.4 with recover");
+  ok(/^1\.2\.[4-9]$/.test(h.version) && h.recover === true, "health reports 1.2.4 with recover");
 
   // unit
   ok(isPegError("Engine protocol predict stream returned an error: {\"code\":500,\"message\":\"The model produced output that does not match the expected peg-native format\"}") && isPegError(new Error("x does not match the expected y")) && !isPegError("out of memory"), "isPegError matches the real error text only");
@@ -138,6 +138,10 @@ try {
   evs = await agent();
   const tm = of(evs, "toolmode");
   ok(of(evs, "retry").length === 2 && tm.length === 1 && tm[0].data.mode === "text" && tm[0].data.model === "openai/gpt-oss-20b", "agent, fails twice (HTTP 500): switches the run to text-mode tools and says so");
+  { const ph = of(evs, "phase").map((e) => e.data.kind);
+    ok(ph.includes("retry") && ph.includes("texttools") && ph.indexOf("texttools") > ph.indexOf("retry"), `phase events mark the retries and the switch to text tools (${ph.join(">")})`);
+    const rt = of(evs, "phase").filter((e) => e.data.kind === "retry");
+    ok(rt.length === 2 && rt[0].data.attempt === 2 && rt[1].data.attempt === 3 && rt.every((e) => e.data.of === 3), "retry phases carry attempt n of 3"); }
   ok(!S.reqs[2].tools && /XML-SYS/.test(S.reqs[2].messages[0].content) && of(evs, "tmsg")[0]?.data.msg.meta.status === "done" && evs.at(-1).data.status === "done", "agent text mode: no `tools` field, tools described in the prompt, tool call parsed and run");
   ok(!S.reqs.at(-1).tools && S.reqs.at(-1).messages.some((m) => m.role === "user" && /<tool_result/.test(m.content)) && !S.reqs.at(-1).messages.some((m) => m.tool_calls || m.role === "tool"), "agent text mode: earlier calls/results replayed as plain text");
   ok(of(evs, "approval").length === 0, "tool approvals unaffected (auto-approved here, none invented)");

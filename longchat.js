@@ -310,7 +310,7 @@ window.__startLong = () => {
     if (!C || !t?.convId || !t.msgs.length) return toast("Nothing to compact yet.");
     if (L.isActive(L.currentRun) || t.ctx?.busy) return toast("Wait for the current reply to finish, then compact.");
     const st = prefs(), memOn = memoryOn(t.convId);
-    const fake = { id: t.convId, kind: t.agent ? "agent" : "chat", status: "running", pane: t.pane };
+    const fake = { id: t.convId, kind: t.agent ? "agent" : "chat", status: "running", pane: t.pane, fake: true };
     compactBtn.disabled = true;
     L.setProgress(fake, "compacting", { text: "Summarizing earlier messages…", reviewText: "Summarizing earlier messages…" });
     try {
