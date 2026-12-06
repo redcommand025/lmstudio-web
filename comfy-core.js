@@ -1,0 +1,179 @@
+// LM Studio Web — ComfyUI core. Pure ES module (site: window.LMWComfyCore; tests import it in Node).
+// Builds the bundled txt2img / img2img workflow (API format), reads /object_info, finds the editable inputs of an
+// imported API-format workflow, maps executing nodes to progress phases, and parses /history and preview frames.
+
+export const SIZE_PRESETS = [
+  { label: "Square 512", w: 512, h: 512 }, { label: "Portrait 512×768", w: 512, h: 768 }, { label: "Landscape 768×512", w: 768, h: 512 },
+  { label: "Square 1024", w: 1024, h: 1024 }, { label: "Portrait 832×1216", w: 832, h: 1216 }, { label: "Landscape 1216×832", w: 1216, h: 832 },
+  { label: "Wide 1344×768", w: 1344, h: 768 }, { label: "Tall 768×1344", w: 768, h: 1344 },
+];
+export const DEFAULT_PARAMS = Object.freeze({ positive: "", negative: "blurry, low quality, watermark, text", ckpt: "", sampler: "euler", scheduler: "normal", steps: 20, cfg: 7, seed: -1, seedMode: "random", width: 1024, height: 1024, batch: 1, loras: [], init: null, denoise: 0.75, prefix: "LMStudioWeb" });
+export const MAX_SEED = 2 ** 48;
+export const randomSeed = (rng = Math.random) => Math.floor(rng() * MAX_SEED);
+const list = (v) => (Array.isArray(v) && Array.isArray(v[0]) ? v[0] : Array.isArray(v?.[1]?.options) ? v[1].options : Array.isArray(v) && v[0] === "COMBO" && Array.isArray(v[1]?.options) ? v[1].options : []);
+
+export function parseObjectInfo(info = {}) {
+  const req = (n) => info[n]?.input?.required || {};
+  const ks = req("KSampler");
+  return {
+    checkpoints: list(req("CheckpointLoaderSimple").ckpt_name),
+    samplers: list(ks.sampler_name),
+    schedulers: list(ks.scheduler),
+    loras: list(req("LoraLoader").lora_name),
+    hasLora: !!info.LoraLoader,
+    hasImg2img: !!(info.LoadImage && info.VAEEncode),
+    nodeCount: Object.keys(info).length,
+  };
+}
+
+// The bundled workflow: Checkpoint → (LoRAs) → CLIP encode ± → KSampler(Empty latent | LoadImage→VAEEncode) → VAEDecode → SaveImage.
+export function defaultWorkflow(p = {}) {
+  p = { ...DEFAULT_PARAMS, ...p };
+  const seed = Number(p.seed) >= 0 ? Math.floor(Number(p.seed)) : randomSeed();
+  const wf = {
+    "4": { class_type: "CheckpointLoaderSimple", inputs: { ckpt_name: p.ckpt }, _meta: { title: "Load Checkpoint" } },
+    "6": { class_type: "CLIPTextEncode", inputs: { text: p.positive, clip: ["4", 1] }, _meta: { title: "Positive prompt" } },
+    "7": { class_type: "CLIPTextEncode", inputs: { text: p.negative || "", clip: ["4", 1] }, _meta: { title: "Negative prompt" } },
+    "3": { class_type: "KSampler", inputs: { seed, steps: Math.max(1, Math.round(Number(p.steps) || 20)), cfg: Number(p.cfg) || 7, sampler_name: p.sampler, scheduler: p.scheduler, denoise: 1, model: ["4", 0], positive: ["6", 0], negative: ["7", 0], latent_image: ["5", 0] }, _meta: { title: "KSampler" } },
+    "8": { class_type: "VAEDecode", inputs: { samples: ["3", 0], vae: ["4", 2] }, _meta: { title: "VAE Decode" } },
+    "9": { class_type: "SaveImage", inputs: { filename_prefix: p.prefix || "LMStudioWeb", images: ["8", 0] }, _meta: { title: "Save Image" } },
+  };
+  if (p.init && p.init.name) {
+    wf["12"] = { class_type: "LoadImage", inputs: { image: p.init.subfolder ? `${p.init.subfolder}/${p.init.name}` : p.init.name }, _meta: { title: "Load Image" } };
+    wf["13"] = { class_type: "VAEEncode", inputs: { pixels: ["12", 0], vae: ["4", 2] }, _meta: { title: "VAE Encode" } };
+    wf["3"].inputs.latent_image = ["13", 0];
+    wf["3"].inputs.denoise = Math.max(0.01, Math.min(1, Number(p.denoise) || 0.75));
+    if ((Number(p.batch) || 1) > 1) { wf["14"] = { class_type: "RepeatLatentBatch", inputs: { samples: ["13", 0], amount: Math.min(8, Math.round(p.batch)) } }; wf["3"].inputs.latent_image = ["14", 0]; }
+  } else {
+    wf["5"] = { class_type: "EmptyLatentImage", inputs: { width: Math.round(Number(p.width) || 1024), height: Math.round(Number(p.height) || 1024), batch_size: Math.max(1, Math.min(8, Math.round(Number(p.batch) || 1))) }, _meta: { title: "Empty Latent Image" } };
+  }
+  // LoRA chain between the checkpoint and everything that uses MODEL / CLIP.
+  let model = ["4", 0], clip = ["4", 1], nid = 20;
+  for (const l of (p.loras || []).filter((x) => x && x.name)) {
+    const id = String(nid++);
+    const s = Number(l.strength ?? 1);
+    wf[id] = { class_type: "LoraLoader", inputs: { lora_name: l.name, strength_model: s, strength_clip: Number(l.clipStrength ?? s), model, clip }, _meta: { title: "LoRA " + l.name } };
+    model = [id, 0]; clip = [id, 1];
+  }
+  wf["3"].inputs.model = model; wf["6"].inputs.clip = clip; wf["7"].inputs.clip = clip;
+  return { workflow: wf, seed };
+}
+export const usesImg2img = (wf) => Object.values(wf || {}).some((n) => n.class_type === "LoadImage");
+
+// ---------- imported workflows ----------
+export function isApiWorkflow(obj) {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return false;
+  if (obj.nodes && obj.links) return false; // UI-format save (needs "Export (API)")
+  const vals = Object.values(obj);
+  return vals.length > 0 && vals.every((n) => n && typeof n === "object" && typeof n.class_type === "string" && n.inputs && typeof n.inputs === "object");
+}
+const isLink = (v) => Array.isArray(v) && v.length === 2 && typeof v[0] === "string" && Number.isInteger(v[1]);
+const SAMPLERS = /^(KSampler|KSamplerAdvanced|SamplerCustom|SamplerCustomAdvanced)$/;
+// Find the editable inputs. Prompts are labelled Positive/Negative by following the sampler's links.
+export function detectFields(wf) {
+  if (!isApiWorkflow(wf)) throw new Error("This isn't a ComfyUI API-format workflow. In ComfyUI use Workflow → Export (API) (enable Dev mode options in older versions) and import that file.");
+  const fields = [];
+  const role = {};
+  const follow = (link, tag, depth = 0) => {
+    if (!isLink(link) || depth > 6) return;
+    const n = wf[link[0]]; if (!n) return;
+    if (typeof n.inputs.text === "string" || typeof n.inputs.text_g === "string" || typeof n.inputs.prompt === "string") { role[link[0]] ||= tag; return; }
+    for (const v of Object.values(n.inputs)) if (isLink(v)) follow(v, tag, depth + 1);
+  };
+  for (const [, n] of Object.entries(wf)) if (SAMPLERS.test(n.class_type) || n.class_type === "CFGGuider" || n.class_type === "BasicGuider") { follow(n.inputs.positive, "positive"); follow(n.inputs.negative, "negative"); follow(n.inputs.conditioning, "positive"); }
+  const title = (id, n) => n._meta?.title || n.class_type;
+  const order = (id) => (Number(id) || 0);
+  for (const [id, n] of Object.entries(wf).sort((a, b) => order(a[0]) - order(b[0]))) {
+    const inp = n.inputs, t = title(id, n);
+    for (const k of ["text", "text_g", "text_l", "prompt"]) if (typeof inp[k] === "string") {
+      const r = role[id] || (/neg/i.test(t) ? "negative" : "prompt");
+      fields.push({ key: `${id}.${k}`, node: id, input: k, kind: "text", role: r, label: r === "positive" ? "Positive prompt" : r === "negative" ? "Negative prompt" : `${t} · ${k}`, value: inp[k] });
+    }
+    for (const k of ["seed", "noise_seed"]) if (typeof inp[k] === "number") fields.push({ key: `${id}.${k}`, node: id, input: k, kind: "seed", label: `Seed (${t})`, value: inp[k] });
+    if (SAMPLERS.test(n.class_type) || n.class_type === "BasicScheduler") {
+      if (typeof inp.steps === "number") fields.push({ key: `${id}.steps`, node: id, input: "steps", kind: "steps", label: `Steps (${t})`, value: inp.steps });
+      if (typeof inp.cfg === "number") fields.push({ key: `${id}.cfg`, node: id, input: "cfg", kind: "cfg", label: `CFG (${t})`, value: inp.cfg });
+      if (typeof inp.denoise === "number") fields.push({ key: `${id}.denoise`, node: id, input: "denoise", kind: "denoise", label: `Denoise (${t})`, value: inp.denoise });
+      if (typeof inp.sampler_name === "string") fields.push({ key: `${id}.sampler_name`, node: id, input: "sampler_name", kind: "sampler", label: `Sampler (${t})`, value: inp.sampler_name });
+      if (typeof inp.scheduler === "string") fields.push({ key: `${id}.scheduler`, node: id, input: "scheduler", kind: "scheduler", label: `Scheduler (${t})`, value: inp.scheduler });
+    }
+    if (n.class_type === "CFGGuider" && typeof inp.cfg === "number") fields.push({ key: `${id}.cfg`, node: id, input: "cfg", kind: "cfg", label: `CFG (${t})`, value: inp.cfg });
+    if (/LoadImage/.test(n.class_type) && typeof inp.image === "string") fields.push({ key: `${id}.image`, node: id, input: "image", kind: "image", label: `Image (${t})`, value: inp.image });
+    if (/EmptyLatentImage|EmptySD3LatentImage|EmptyHunyuanLatent/.test(n.class_type)) {
+      for (const k of ["width", "height", "batch_size"]) if (typeof inp[k] === "number") fields.push({ key: `${id}.${k}`, node: id, input: k, kind: k === "batch_size" ? "batch" : k, label: `${k === "batch_size" ? "Batch size" : k[0].toUpperCase() + k.slice(1)} (${t})`, value: inp[k] });
+    }
+    if (typeof inp.ckpt_name === "string") fields.push({ key: `${id}.ckpt_name`, node: id, input: "ckpt_name", kind: "ckpt", label: `Checkpoint (${t})`, value: inp.ckpt_name });
+    if (typeof inp.lora_name === "string") fields.push({ key: `${id}.lora_name`, node: id, input: "lora_name", kind: "lora", label: `LoRA (${t})`, value: inp.lora_name });
+  }
+  return fields;
+}
+// values: { key: value }. Seeds with seedMode random get a new seed each run (returned in usedSeeds).
+export function applyFields(wf, values = {}, { randomizeSeeds = false, rng = Math.random } = {}) {
+  const out = JSON.parse(JSON.stringify(wf));
+  const usedSeeds = {};
+  for (const [key, v] of Object.entries(values)) {
+    const [node, input] = key.split(".");
+    if (!out[node] || !(input in out[node].inputs) || v === undefined || v === null || v === "") continue;
+    const cur = out[node].inputs[input];
+    out[node].inputs[input] = typeof cur === "number" ? Number(v) : v;
+  }
+  for (const [id, n] of Object.entries(out)) for (const k of ["seed", "noise_seed"]) if (typeof n.inputs[k] === "number") {
+    if (randomizeSeeds) n.inputs[k] = randomSeed(rng);
+    usedSeeds[`${id}.${k}`] = n.inputs[k];
+  }
+  return { workflow: out, usedSeeds };
+}
+export function summarizeWorkflow(wf) {
+  const f = (() => { try { return detectFields(wf); } catch { return []; } })();
+  const get = (kind) => f.find((x) => x.kind === kind)?.value;
+  return { positive: f.find((x) => x.role === "positive")?.value ?? get("text") ?? "", negative: f.find((x) => x.role === "negative")?.value ?? "", seed: get("seed"), steps: get("steps"), cfg: get("cfg"), sampler: get("sampler"), scheduler: get("scheduler"), ckpt: get("ckpt"), width: get("width"), height: get("height") };
+}
+
+// ---------- progress ----------
+export function phaseForNode(classType, title = "") {
+  const c = String(classType || "");
+  if (/Loader|LoadCheckpoint|UNETLoader|CLIPLoader|VAELoader|ControlNetLoader|UpscaleModelLoader/.test(c)) return { kind: "loading", label: "Loading model", detail: title && title !== c ? title : c.replace(/Loader.*$/, " loader") };
+  if (SAMPLERS.test(c) || /Sampler/.test(c)) return { kind: "sampling", label: "Sampling", detail: "" };
+  if (/VAEDecode/.test(c)) return { kind: "decoding", label: "Decoding", detail: "VAE decode" };
+  if (/VAEEncode/.test(c)) return { kind: "prompt", label: "Encoding image", detail: "" };
+  if (/SaveImage|PreviewImage|SaveAnimated|VHS_VideoCombine/.test(c)) return { kind: "saving", label: "Saving", detail: "" };
+  if (/CLIPTextEncode|TextEncode/.test(c)) return { kind: "prompt", label: "Encoding prompt", detail: "" };
+  if (/LoadImage/.test(c)) return { kind: "prompt", label: "Loading image", detail: "" };
+  if (/EmptyLatentImage|EmptySD3LatentImage|EmptyHunyuanLatent|RepeatLatentBatch/.test(c)) return { kind: "prompt", label: "Preparing latent", detail: "" };
+  if (/Upscale/.test(c)) return { kind: "sampling", label: "Upscaling", detail: "" };
+  return { kind: "tool", label: "Running " + (title || c || "node"), detail: "" };
+}
+export function parseHistoryEntry(h) {
+  if (!h) return { status: "pending", images: [] };
+  const images = [];
+  for (const [node, o] of Object.entries(h.outputs || {})) for (const im of o.images || o.gifs || []) if (im && im.filename) images.push({ filename: im.filename, subfolder: im.subfolder || "", type: im.type || "output", node });
+  const st = h.status || {};
+  const msgs = st.messages || [];
+  const err = msgs.find((m) => m[0] === "execution_error");
+  if (err) return { status: "error", images, error: err[1]?.exception_message || "ComfyUI reported an error" };
+  if (msgs.some((m) => m[0] === "execution_interrupted")) return { status: "interrupted", images };
+  if (st.completed || st.status_str === "success" || images.length) return { status: "done", images: images.filter((i) => i.type === "output").length ? images.filter((i) => i.type === "output") : images };
+  return { status: "error", images, error: st.status_str || "ComfyUI finished without images" };
+}
+// Binary websocket frame: 4-byte event (1 = preview image, 4 = preview image with metadata), then format / metadata, then image.
+export function parsePreviewFrame(buf) {
+  const u8 = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+  if (u8.length < 8) return null;
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  const ev = dv.getUint32(0);
+  if (ev === 1) { const f = dv.getUint32(4); return { mime: f === 2 ? "image/png" : "image/jpeg", bytes: u8.subarray(8) }; }
+  if (ev === 4) {
+    const ml = dv.getUint32(4); let meta = {};
+    try { meta = JSON.parse(new TextDecoder().decode(u8.subarray(8, 8 + ml))); } catch {}
+    return { mime: meta.image_type || "image/png", bytes: u8.subarray(8 + ml), meta };
+  }
+  return null;
+}
+export function errorText(j) {
+  if (!j) return "ComfyUI rejected the workflow.";
+  const parts = [];
+  if (j.error) parts.push(typeof j.error === "string" ? j.error : [j.error.message, j.error.details].filter(Boolean).join(": "));
+  for (const [id, ne] of Object.entries(j.node_errors || {})) for (const e of ne.errors || []) parts.push(`${ne.class_type || "node " + id}: ${e.details || e.message}`);
+  return parts.filter(Boolean).join(" · ") || "ComfyUI rejected the workflow.";
+}
+export const viewQuery = (im) => `filename=${encodeURIComponent(im.filename)}&subfolder=${encodeURIComponent(im.subfolder || "")}&type=${encodeURIComponent(im.type || "output")}`;
