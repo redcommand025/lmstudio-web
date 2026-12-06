@@ -72,7 +72,7 @@ window.__startComfy = () => {
       try { C.info = await L.rigApi("/api/comfyui", { timeout: 9000 }); C.infoKind = ""; C.infoErr = ""; }
       catch (e) { C.info = null; C.infoKind = e.status === 404 ? "old" : e.status === 401 ? "auth" : "down"; C.infoErr = e.message || String(e); }
       C.infoAt = Date.now(); C.probing = null;
-      menuStatus();
+      menuStatus(); L.renderBar();
       if (C.info?.ok) { connectWs(); loadObjectInfo(); reconcile(); }
       if (state.mode === "comfy") { paintStrip(); if (!C.conv) paintEmpty(); }
       return C.info;
@@ -838,7 +838,7 @@ window.__startComfy = () => {
   window.LMWComfy = {
     get current() { const id = state.currentId; const r = id && C.runs.get(id); return r || null; },
     idleMeta() {
-      if (!C.info) return base() ? "ComfyUI · checking…" : "ComfyUI · connect your helper in Settings";
+      if (!C.info) return !base() ? "ComfyUI · connect your helper in Settings" : C.infoKind === "old" ? "ComfyUI · restart the helper to get v1.3.0" : C.infoKind ? "ComfyUI · helper not reachable" : "ComfyUI · checking…";
       if (!C.info.ok) return "ComfyUI not detected";
       const P = prefs();
       if (P.useAdvanced && P.advanced?.workflow) return `ComfyUI ${C.info.version || ""} · ${P.advanced.name || "workflow"}`;
