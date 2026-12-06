@@ -1,7 +1,7 @@
 -- Agent mode additions (applied after schema.sql). Safe to re-run.
 alter table public.conversations add column if not exists mode text not null default 'chat';
 alter table public.conversations drop constraint if exists conversations_mode_check;
-alter table public.conversations add constraint conversations_mode_check check (mode in ('chat','agent'));
+alter table public.conversations add constraint conversations_mode_check check (mode in ('chat','agent','comfy')); -- 'comfy' added by migrations_modes.sql
 create index if not exists conversations_user_mode_updated_idx on public.conversations (user_id, mode, updated_at desc);
 
 alter table public.messages drop constraint if exists messages_role_check;
