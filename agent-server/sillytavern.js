@@ -1,4 +1,4 @@
-// The real SillyTavern (https://github.com/SillyTavern/SillyTavern, release branch), managed by the helper (1.3.0+).
+// The real SillyTavern (https://github.com/SillyTavern/SillyTavern, release branch), managed by the helper (1.3.0+; cookieless sessions + storage shim 1.3.1).
 //
 // · Install: git clone (or the release zip when git is missing) into ~/.lmstudio-agent/sillytavern, then npm install.
 // · Run: `node server.js` as a child process on 127.0.0.1:<port> (default 8000, never listening on the network),
@@ -17,6 +17,7 @@ import path from "node:path";
 import http from "node:http";
 import net from "node:net";
 import crypto from "node:crypto";
+import zlib from "node:zlib";
 import { spawn, spawnSync } from "node:child_process";
 
 export const ST_REPO = "https://github.com/SillyTavern/SillyTavern.git";
@@ -276,6 +277,7 @@ export function makeSillyTavern({ cfg, save, configDir, corsHeaders, log = conso
       git: hasGit(), pid: S.proc?.pid || null, port: c.port, gatewayPort: c.gatewayPort, publicPort: c.publicPort, autostart: !!c.autostart,
       uptime: S.readyAt ? Date.now() - S.readyAt : 0, lastError: S.lastError || "", preconfigured: !!c.preconfigured, lmstudioUrl: String(cfg.lmstudioUrl || "") + "/v1",
       gateway: gw.listening ? `http://127.0.0.1:${c.gatewayPort}` : null, gatewayError: gw.error || "",
+      cookielessSessions: [...sessions.values()].filter((x) => x.kind === "session").length,
       funnel: `tailscale funnel --bg --https=${c.publicPort} http://127.0.0.1:${c.gatewayPort}`,
       logSeq: S.logSeq,
     };
@@ -289,7 +291,7 @@ export function makeSillyTavern({ cfg, save, configDir, corsHeaders, log = conso
     if (b.gatewayPort != null) { if (!portOk(b.gatewayPort)) throw Object.assign(new Error("Gateway port must be 1024–65535"), { status: 400 }); c.gatewayPort = Number(b.gatewayPort); }
     if (b.publicPort != null) { if (![443, 8443, 10000].includes(Number(b.publicPort))) throw Object.assign(new Error("Tailscale Funnel only allows 443, 8443 or 10000"), { status: 400 }); c.publicPort = Number(b.publicPort); }
     if (b.autostart != null) c.autostart = !!b.autostart;
-    if (b.rotateCredentials) { c.username = stDefaults().username; c.password = rand(18); c.secret = rand(32); logLine("helper", "Gateway sign-in rotated: old links, cookies and passwords no longer work."); }
+    if (b.rotateCredentials) { c.username = stDefaults().username; c.password = rand(18); c.secret = rand(32); revokeAll(); logLine("helper", "Gateway sign-in rotated: old links, cookies, cookieless sessions and passwords no longer work."); }
     if (c.port === c.gatewayPort) throw Object.assign(new Error("SillyTavern's port and the gateway port must differ"), { status: 400 });
     save();
     if (c.gatewayPort !== wasGw) gw.restart();
@@ -300,72 +302,288 @@ export function makeSillyTavern({ cfg, save, configDir, corsHeaders, log = conso
 
   // ---- gateway ----
   const links = new Map(); // one-time sign-in tokens
+  const checks = new Map(); // one-time "did the sign-in cookie stick?" tokens
   function link() {
     for (const [k, v] of links) if (v < Date.now()) links.delete(k);
     const t = rand(24);
     links.set(t, Date.now() + 5 * 60_000);
     return { path: `/__lmw/login?t=${t}`, gatewayPort: conf().gatewayPort, publicPort: conf().publicPort, expiresIn: 300 };
   }
+  function newCheck() { for (const [k, v] of checks) if (v < Date.now()) checks.delete(k); const c = rand(24); checks.set(c, Date.now() + 120_000); return c; }
   const sign = (exp) => crypto.createHmac("sha256", conf().secret).update("st:" + exp).digest("base64url");
   const cookieValue = () => { const exp = Date.now() + 30 * 86400_000; return `${exp}.${sign(exp)}`; };
+  const setCookie = (req) => `${COOKIE}=${cookieValue()}; Path=/; Max-Age=${30 * 86400}; HttpOnly; SameSite=Lax${secure(req) ? "; Secure" : ""}`;
   const parseCookies = (h) => Object.fromEntries(String(h || "").split(/;\s*/).filter(Boolean).map((p) => { const i = p.indexOf("="); return i < 0 ? [p, ""] : [p.slice(0, i), p.slice(i + 1)]; }));
-  const fails = new Map();
-  function authed(req) {
-    const ip = req.socket.remoteAddress + "|" + (req.headers["x-forwarded-for"] || "");
-    const f = fails.get(ip);
-    if (f && f.n >= 20 && Date.now() - f.t < 60_000) return "ratelimited";
+  const same = (x, y) => { const a = Buffer.from(String(x)), b = Buffer.from(String(y)); return a.length === b.length && crypto.timingSafeEqual(a, b); };
+  function validCookie(req) {
     const v = parseCookies(req.headers.cookie)[COOKIE];
-    if (v) { const [exp, sig] = v.split("."); const a = Buffer.from(String(sig || "")), b = Buffer.from(sign(exp)); if (Number(exp) > Date.now() && a.length === b.length && crypto.timingSafeEqual(a, b)) return true; }
+    if (!v) return "";
+    const [exp, sig] = v.split(".");
+    return Number(exp) > Date.now() && same(sig || "", sign(exp)) ? v : "";
+  }
+
+  // ---- cookieless sessions (1.3.1) ----
+  // Browsers that keep no cookies at all (Safari/Chrome "Block all cookies", strict privacy modes) can't hold the sign-in
+  // cookie or SillyTavern's own session + CSRF cookies. The one-time link (or Basic auth) first checks whether a test cookie
+  // sticks; if it doesn't, the gateway makes a session instead and acts as the browser's cookie jar: SillyTavern's
+  // Set-Cookie values are kept per session here and sent upstream as Cookie. The session id (256-bit random) rides in the
+  // page URL (?__lmw_s=…, kept there for reloads), in an X-LMW-Session header the injected shim adds to fetch/XHR, and in
+  // the Referer of tag-loaded images/styles (GET/HEAD only). Only its SHA-256 is stored. Sessions expire after 30 idle
+  // days, are capped, rate-limited with the other sign-in failures, never logged, and dropped when credentials rotate.
+  // SillyTavern's own static frontend files (public/ scripts, styles, images, fonts; never /api, HTML or user data) are
+  // served without sign-in, because ES module imports and stylesheets can't carry a session.
+  const QP = "__lmw_s";
+  const SID_RE = /^[A-Za-z0-9_-]{43}$/;
+  const SESS_IDLE = 30 * 86400_000, SESS_MAX = 300, LS_MAX = 2 * 1024 * 1024;
+  const sessFile = path.join(configDir, "sillytavern-sessions.json");
+  const hid = (id) => crypto.createHash("sha256").update(String(id)).digest("base64url");
+  const fingerprint = () => hid("fp:" + conf().secret);
+  const sessions = new Map(); // hid → { kind: "session"|"cookie", created, seen, jar: {name: value}, ls: {…}|null }
+  try { const j = JSON.parse(fs.readFileSync(sessFile, "utf8")); if (j.fp === fingerprint()) for (const [k, v] of Object.entries(j.s || {})) if (v && Date.now() - v.seen < SESS_IDLE) sessions.set(k, { jar: {}, ls: null, ...v }); } catch {}
+  let saveT = null;
+  const writeSessions = () => { clearTimeout(saveT); saveT = null; try { fs.writeFileSync(sessFile, JSON.stringify({ v: 1, fp: fingerprint(), s: Object.fromEntries(sessions) }), { mode: 0o600 }); } catch (e) { logLine("helper", "Couldn't save the gateway sessions: " + e.message); } };
+  const saveSessions = () => { if (saveT) return; saveT = setTimeout(writeSessions, 1500); saveT.unref?.(); };
+  function prune() {
+    const now = Date.now();
+    for (const [k, v] of sessions) if (now - v.seen > SESS_IDLE) sessions.delete(k);
+    if (sessions.size >= SESS_MAX) [...sessions].sort((a, b) => a[1].seen - b[1].seen).slice(0, sessions.size - SESS_MAX + 1).forEach(([k]) => sessions.delete(k));
+  }
+  function newSession() { prune(); const id = rand(32); sessions.set(hid(id), { kind: "session", created: Date.now(), seen: Date.now(), jar: {}, ls: null }); saveSessions(); return id; }
+  function getSession(id) {
+    if (!SID_RE.test(String(id || ""))) return null;
+    const k = hid(id), s = sessions.get(k);
+    if (!s || s.kind !== "session") return null;
+    const now = Date.now();
+    if (now - s.seen > SESS_IDLE) { sessions.delete(k); saveSessions(); return null; }
+    if (now - s.seen > 3600_000) saveSessions();
+    s.seen = now;
+    return s;
+  }
+  // Cookies work but JS storage is blocked: the localStorage shim's data is kept per sign-in cookie.
+  function cookieStore(v, create) {
+    const k = hid("c:" + v);
+    let s = sessions.get(k);
+    if (!s && create) { prune(); s = { kind: "cookie", created: Date.now(), seen: Date.now(), jar: {}, ls: null }; sessions.set(k, s); }
+    if (s) s.seen = Date.now();
+    return s || null;
+  }
+  function revokeAll() { sessions.clear(); links.clear(); checks.clear(); writeSessions(); }
+  const jarCookie = (s) => Object.entries(s.jar || {}).map(([k, v]) => `${k}=${v}`).join("; ");
+  function jarStore(s, setCookies) {
+    let changed = false;
+    for (const line of [].concat(setCookies || [])) {
+      const m = /^\s*([^=;\s]+)=([^;]*)/.exec(line);
+      if (!m) continue;
+      const e = /;\s*expires=([^;]+)/i.exec(line);
+      const gone = /;\s*max-age=(0|-\d+)\s*(;|$)/i.test(line) || (e && Date.parse(e[1]) < Date.now());
+      if (gone) { if (m[1] in s.jar) { delete s.jar[m[1]]; changed = true; } }
+      else if (s.jar[m[1]] !== m[2] && (m[1] in s.jar || Object.keys(s.jar).length < 40)) { s.jar[m[1]] = m[2]; changed = true; }
+    }
+    if (changed) saveSessions();
+  }
+  const stripQP = (u) => String(u).replace(new RegExp(`([?&])${QP}=[^&#]*&?`), "$1").replace(/[?&](#|$)/, "$1");
+
+  const fails = new Map();
+  const clientKey = (req) => req.socket.remoteAddress + "|" + (req.headers["x-forwarded-for"] || "");
+  const noteFail = (req) => { const ip = clientKey(req), f = fails.get(ip); const cur = f && Date.now() - f.t < 60_000 ? f : { n: 0, t: Date.now() }; cur.n++; fails.set(ip, cur); if (fails.size > 5000) fails.clear(); };
+  // → false | "ratelimited" | { via: "session"|"referer"|"cookie"|"basic", sid?, sess?, cookie? }
+  function authed(req, url) {
+    const f = fails.get(clientKey(req));
+    if (f && f.n >= 20 && Date.now() - f.t < 60_000) return "ratelimited";
+    const sid = req.headers["x-lmw-session"] || url.searchParams.get(QP);
+    if (sid) { const s = getSession(sid); if (s) return { via: "session", sid: String(sid), sess: s }; noteFail(req); }
+    const cv = validCookie(req);
+    if (cv) return { via: "cookie", cookie: cv };
+    // Images, CSS backgrounds and <link>s of a cookieless page can't carry a header: their Referer has the page URL.
+    const site = req.headers["sec-fetch-site"];
+    if ((req.method === "GET" || req.method === "HEAD") && req.headers.referer && site !== "cross-site" && site !== "same-site") {
+      try {
+        const r = new URL(req.headers.referer), rs = r.searchParams.get(QP);
+        if (rs && r.host === req.headers.host) { const s = getSession(rs); if (s) return { via: "referer", sid: rs, sess: s }; noteFail(req); }
+      } catch {}
+    }
     const h = req.headers.authorization || "";
     if (h.startsWith("Basic ")) {
       const [u, ...rest] = Buffer.from(h.slice(6), "base64").toString("utf8").split(":");
       const c = conf();
-      const ok = (x, y) => { const a = Buffer.from(String(x)), b = Buffer.from(String(y)); return a.length === b.length && crypto.timingSafeEqual(a, b); };
-      if (ok(u, c.username) & ok(rest.join(":"), c.password)) return true;
-      const cur = f && Date.now() - f.t < 60_000 ? f : { n: 0, t: Date.now() }; cur.n++; fails.set(ip, cur);
+      if (same(u, c.username) & same(rest.join(":"), c.password)) return { via: "basic" };
+      noteFail(req);
     }
     return false;
   }
+  // SillyTavern's own frontend files on disk under public/ (and installed extensions' files): no secrets, served without
+  // sign-in so module imports work in cookieless browsers. Never HTML, /api, user.css, or anything under data/ but extensions.
+  const STATIC_EXT = /\.(m?js|css|map|json|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|otf|eot|mp3|ogg|wav)$/i;
+  const STATIC_TOP = new Set(["css", "img", "lib", "locales", "scripts", "sounds", "webfonts"]);
+  const STATIC_FILES = new Set(["lib.js", "script.js", "style.css", "favicon.ico", "manifest.json", "st.ico", "st-launcher.ico"]);
+  function staticPublic(req, url) {
+    if (req.method !== "GET" && req.method !== "HEAD") return false;
+    let p; try { p = decodeURIComponent(url.pathname); } catch { return false; }
+    if (p.includes("\0") || p.includes("\\") || !STATIC_EXT.test(p) || p === "/css/user.css") return false;
+    const segs = p.split("/").slice(1);
+    if (!segs.length || segs.some((x) => !x || x.startsWith(".") || x.includes(":"))) return false;
+    const isFile = (root, rel) => { const r = path.resolve(root), f = path.resolve(r, ...rel); if (!f.startsWith(r + path.sep)) return false; try { return fs.statSync(f).isFile(); } catch { return false; } };
+    if (segs[0] === "scripts" && segs[1] === "extensions" && segs[2] === "third-party") {
+      const rel = segs.slice(3);
+      if (rel.length < 2) return false;
+      if (isFile(path.join(dir(), "public", "scripts", "extensions", "third-party"), rel)) return true;
+      try { for (const u of fs.readdirSync(path.join(dir(), "data"))) if (!u.startsWith(".") && isFile(path.join(dir(), "data", u, "extensions"), rel)) return true; } catch {}
+      return false;
+    }
+    if (segs.length === 1 ? !STATIC_FILES.has(segs[0]) : !STATIC_TOP.has(segs[0])) return false;
+    return isFile(path.join(dir(), "public"), segs);
+  }
   const secure = (req) => String(req.headers["x-forwarded-proto"] || "").includes("https") || /\.ts\.net(:\d+)?$/i.test(req.headers.host || "");
   const page = (res, code, title, body, extra = {}) => {
-    res.writeHead(code, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-Robots-Tag": "noindex", ...extra });
+    res.writeHead(code, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-Robots-Tag": "noindex", "Referrer-Policy": "no-referrer", ...extra });
     res.end(`<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title><body style="font-family:system-ui,sans-serif;background:#0f1013;color:#ececf1;display:grid;place-items:center;min-height:90vh;margin:0"><div style="max-width:460px;padding:24px;border:1px solid #2a2d37;border-radius:14px;background:#16171c"><h2 style="margin-top:0">${title}</h2>${body}</div></body>`);
   };
-  const STRIP = new Set(["authorization", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-forwarded-port", "x-real-ip", "forwarded", "cf-connecting-ip", "true-client-ip", "connection", "keep-alive", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade"]);
-  function fwdHeaders(req) {
+  const STRIP = new Set(["authorization", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-forwarded-port", "x-real-ip", "forwarded", "cf-connecting-ip", "true-client-ip", "connection", "keep-alive", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade", "x-lmw-session"]);
+  function fwdHeaders(req, sess) {
     const h = {};
     for (const [k, v] of Object.entries(req.headers)) { const lk = k.toLowerCase(); if (STRIP.has(lk) || lk.startsWith("tailscale-")) continue; h[k] = v; }
-    const ck = Object.entries(parseCookies(req.headers.cookie)).filter(([k]) => k !== COOKIE).map(([k, v]) => `${k}=${v}`).join("; ");
+    const ck = sess ? jarCookie(sess) : Object.entries(parseCookies(req.headers.cookie)).filter(([k]) => k !== COOKIE).map(([k, v]) => `${k}=${v}`).join("; ");
     if (ck) h.cookie = ck; else delete h.cookie;
     h.host = `127.0.0.1:${conf().port}`;
     return h;
+  }
+  // The storage shim (+ in-memory IndexedDB, loaded only when needed), injected first into SillyTavern's HTML.
+  const asset = (f) => { try { return fs.readFileSync(new URL("./" + f, import.meta.url)); } catch { return Buffer.from(`console.error("LMStudio-Web helper: ${f} is missing")`); } };
+  const ASSETS = { "/__lmw/st-shim.js": asset("sillytavern-shim.browser.js"), "/__lmw/st-idb.js": asset("sillytavern-idb.browser.js") };
+  const SHIM_V = crypto.createHash("sha256").update(ASSETS["/__lmw/st-shim.js"]).update(ASSETS["/__lmw/st-idb.js"]).digest("hex").slice(0, 10);
+  const isDocument = (req) => { const d = req.headers["sec-fetch-dest"]; return d ? d === "document" || d === "iframe" || d === "frame" : /text\/html/.test(req.headers.accept || ""); };
+  function addNonce(csp, n) {
+    const parts = String(csp).split(";").map((s) => s.trim()).filter(Boolean);
+    const at = (name) => parts.findIndex((p) => p.split(/\s+/)[0].toLowerCase() === name);
+    const add = (i) => { parts[i] = parts[i].replace(/\s'none'/, "") + ` 'nonce-${n}'`; };
+    const idx = ["script-src-elem", "script-src"].map(at).filter((i) => i >= 0);
+    if (idx.length) idx.forEach(add); else if (at("default-src") >= 0) add(at("default-src"));
+    return parts.join("; ");
+  }
+  function injectShim(html, a, nonce) {
+    const store = a.sess || (a.via === "cookie" ? cookieStore(a.cookie, false) : null);
+    const c = { v: SHIM_V, sid: a.sid || "", persist: !!(a.sess || a.via === "cookie"), ls: store?.ls || null };
+    const json = JSON.stringify(c).replace(/</g, "\\u003c").replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
+    const na = nonce ? ` nonce="${nonce}"` : "";
+    const tag = `<script${na}>window.__LMW_ST=${json};</script><script${na} src="/__lmw/st-shim.js?v=${SHIM_V}"></script>`;
+    // SillyTavern has <base href="/">. With the session in the page URL, "#tab" links would then resolve to a different
+    // URL than the page, and jQuery UI tabs would fetch "/" as remote tab content (re-running jQuery, breaking startup).
+    // A base with the same query keeps "#…" links local; path-relative URLs ("script.js", "api/…") resolve as before.
+    if (a.sid) html = html.replace(/<base\s+href=(["'])\/\1/i, `<base href="/?${QP}=${a.sid}"`);
+    const m = /<head(\s[^>]*)?>/i.exec(html);
+    return m ? html.slice(0, m.index + m[0].length) + tag + html.slice(m.index + m[0].length) : tag + html;
+  }
+  function saveLs(req, res, a) {
+    let size = 0; const chunks = [];
+    req.on("data", (d) => { size += d.length; if (size <= LS_MAX) chunks.push(d); });
+    req.on("end", () => {
+      const done = (code) => { res.writeHead(code, { "Cache-Control": "no-store" }); res.end(); };
+      if (size > LS_MAX) return done(413);
+      let j; try { j = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { return done(400); }
+      if (!j || typeof j !== "object" || Array.isArray(j)) return done(400);
+      const store = a.sess || (a.via === "cookie" ? cookieStore(a.cookie, true) : null);
+      if (!store) return done(204);
+      store.ls = Object.fromEntries(Object.entries(j).map(([k, v]) => [k, String(v)]));
+      saveSessions();
+      done(204);
+    });
   }
   function handle(req, res) {
     const url = new URL(req.url, "http://x");
     if (url.pathname === "/__lmw/ping") {
       const cors = corsHeaders(req) || {};
       res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store", ...cors });
-      return res.end(JSON.stringify({ ok: true, gateway: "lmstudio-web", st: S.state }));
+      return res.end(JSON.stringify({ ok: true, gateway: "lmstudio-web", st: S.state, cookieless: true }));
+    }
+    if (ASSETS[url.pathname] && (req.method === "GET" || req.method === "HEAD")) {
+      res.writeHead(200, { "Content-Type": "text/javascript; charset=utf-8", "Cache-Control": url.searchParams.get("v") === SHIM_V ? "public, max-age=604800, immutable" : "no-cache", "X-Content-Type-Options": "nosniff" });
+      return res.end(req.method === "HEAD" ? undefined : ASSETS[url.pathname]);
     }
     if (url.pathname === "/__lmw/login") {
       const t = url.searchParams.get("t") || "";
       const exp = links.get(t);
       links.delete(t);
       if (!exp || exp < Date.now()) return page(res, 401, "Sign-in link expired", "<p>This link was already used or is older than 5 minutes. Open SillyTavern again from LMStudio-Web.</p>");
-      res.writeHead(302, { Location: "/", "Cache-Control": "no-store", "Set-Cookie": `${COOKIE}=${cookieValue()}; Path=/; Max-Age=${30 * 86400}; HttpOnly; SameSite=Lax${secure(req) ? "; Secure" : ""}` });
+      // Set the cookie, then check on the next request whether the browser kept it.
+      res.writeHead(302, { Location: `/__lmw/check?c=${newCheck()}`, "Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "Set-Cookie": setCookie(req) });
       return res.end();
     }
-    if (url.pathname === "/__lmw/logout") { res.writeHead(302, { Location: "/__lmw/signed-out", "Set-Cookie": `${COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax` }); return res.end(); }
+    if (url.pathname === "/__lmw/check") {
+      const c = url.searchParams.get("c") || "";
+      const exp = checks.get(c);
+      checks.delete(c);
+      if (!exp || exp < Date.now()) return page(res, 401, "Sign-in link expired", "<p>This sign-in step was already used or took too long. Open SillyTavern again from LMStudio-Web.</p>");
+      if (validCookie(req)) { res.writeHead(302, { Location: "/", "Cache-Control": "no-store" }); return res.end(); }
+      // No cookies in this browser: sign in with a cookieless session instead.
+      const id = newSession();
+      logLine("helper", "A browser that keeps no cookies signed in to SillyTavern (cookieless gateway session).");
+      res.writeHead(302, { Location: `/?${QP}=${id}`, "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" });
+      return res.end();
+    }
+    if (url.pathname === "/__lmw/logout") {
+      const sid = req.headers["x-lmw-session"] || url.searchParams.get(QP) || (() => { try { return new URL(req.headers.referer).searchParams.get(QP); } catch { return ""; } })();
+      if (SID_RE.test(sid || "") && sessions.delete(hid(sid))) saveSessions();
+      res.writeHead(302, { Location: "/__lmw/signed-out", "Referrer-Policy": "no-referrer", "Set-Cookie": `${COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax` });
+      return res.end();
+    }
     if (url.pathname === "/__lmw/signed-out") return page(res, 200, "Signed out", "<p>Open SillyTavern from LMStudio-Web to sign in again.</p>");
-    const a = authed(req);
+    const a = authed(req, url);
     if (a === "ratelimited") return page(res, 429, "Too many attempts", "<p>Try again in a minute.</p>");
-    if (!a) return page(res, 401, "SillyTavern (LMStudio-Web)", "<p>Open SillyTavern from <b>LMStudio-Web → SillyTavern → Open SillyTavern</b> to sign in automatically, or sign in with the gateway username and password shown in its settings.</p>", { "WWW-Authenticate": 'Basic realm="SillyTavern (LMStudio-Web)", charset="UTF-8"' });
+    if (!a) {
+      if (S.proc && staticPublic(req, url)) return forward(req, res, url, null);
+      return page(res, 401, "SillyTavern (LMStudio-Web)", "<p>Open SillyTavern from <b>LMStudio-Web → SillyTavern → Open SillyTavern</b> to sign in automatically, or sign in with the gateway username and password shown in its settings.</p>", { "WWW-Authenticate": 'Basic realm="SillyTavern (LMStudio-Web)", charset="UTF-8"' });
+    }
+    if (url.pathname === "/__lmw/ls" && req.method === "POST") return saveLs(req, res, a);
+    // A page opened without the session in its URL (e.g. location.href = "/"): put it back before the HTML loads, so
+    // the browser's preload scanner already sends the session in the Referer of the page's styles and images.
+    if (a.via === "referer" && req.method === "GET" && isDocument(req)) {
+      const u = stripQP(req.url);
+      res.writeHead(302, { Location: u + (u.includes("?") ? "&" : "?") + `${QP}=${a.sid}`, "Cache-Control": "no-store", "Referrer-Policy": "same-origin" });
+      return res.end();
+    }
+    // Basic auth in a browser: check once whether cookies stick (a browser without cookies gets a session instead).
+    if (a.via === "basic" && req.method === "GET" && url.pathname === "/" && isDocument(req)) {
+      res.writeHead(302, { Location: `/__lmw/check?c=${newCheck()}`, "Cache-Control": "no-store", "Set-Cookie": setCookie(req) });
+      return res.end();
+    }
     if (!S.proc || !["running", "starting"].includes(S.state)) return page(res, 503, "SillyTavern isn't running", `<p>State: <b>${S.state}</b>. Start it from LMStudio-Web → SillyTavern, then reload this page.</p>`, { "Retry-After": "5" });
-    const up = http.request({ host: "127.0.0.1", port: conf().port, method: req.method, path: req.url, headers: fwdHeaders(req), timeout: 0 }, (ur) => {
+    forward(req, res, url, a);
+  }
+  function forward(req, res, url, a) {
+    const sess = a?.sess || null;
+    const headers = fwdHeaders(req, sess);
+    const doc = !!a && req.method === "GET" && isDocument(req);
+    if (doc) { headers["accept-encoding"] = "identity"; delete headers["if-none-match"]; delete headers["if-modified-since"]; }
+    const up = http.request({ host: "127.0.0.1", port: conf().port, method: req.method, path: url.searchParams.has(QP) ? stripQP(req.url) : req.url, headers, timeout: 0 }, (ur) => {
       const h = { ...ur.headers };
       delete h.connection; delete h["keep-alive"]; delete h["transfer-encoding"];
-      if (h.location) h.location = String(h.location).replace(/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\]):\d+/i, "");
+      if (h.location) {
+        h.location = String(h.location).replace(/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\]):\d+/i, "");
+        if (sess && a.sid && /^\/(?!\/)/.test(h.location) && !h.location.includes(QP + "=")) h.location += (h.location.includes("?") ? "&" : "?") + `${QP}=${a.sid}`;
+      }
+      if (sess && h["set-cookie"]) { jarStore(sess, h["set-cookie"]); delete h["set-cookie"]; }
       if (/^text\/event-stream/.test(h["content-type"] || "")) h["x-accel-buffering"] = "no";
+      if (doc && /^text\/html/i.test(h["content-type"] || "") && (ur.statusCode || 200) === 200) {
+        const chunks = [];
+        ur.on("data", (d) => chunks.push(d));
+        ur.on("error", () => res.destroy());
+        ur.on("end", () => {
+          let body = Buffer.concat(chunks);
+          const enc = String(h["content-encoding"] || "").toLowerCase();
+          try { if (enc === "gzip") body = zlib.gunzipSync(body); else if (enc === "br") body = zlib.brotliDecompressSync(body); else if (enc === "deflate") body = zlib.inflateSync(body); } catch {}
+          let nonce = "";
+          for (const k of ["content-security-policy", "content-security-policy-report-only"]) if (h[k]) { nonce ||= rand(16); h[k] = addNonce(h[k], nonce); }
+          const out = Buffer.from(injectShim(body.toString("utf8"), a, nonce), "utf8");
+          delete h["content-encoding"]; delete h.etag; delete h["last-modified"];
+          h["content-length"] = String(out.length);
+          h["cache-control"] = "no-store";
+          // Cookieless pages: same-origin requests must keep the page URL (with the session) in their Referer.
+          if (sess) h["referrer-policy"] = "same-origin";
+          res.writeHead(200, h);
+          res.end(out);
+        });
+        return;
+      }
       res.writeHead(ur.statusCode || 502, h);
       ur.pipe(res);
     });
@@ -374,11 +592,13 @@ export function makeSillyTavern({ cfg, save, configDir, corsHeaders, log = conso
     req.pipe(up);
   }
   function upgrade(req, socket, head) {
-    if (!authed(req) || !S.proc) { socket.end("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"); return; }
+    const url = new URL(req.url, "http://x");
+    const a = authed(req, url);
+    if (!a || a === "ratelimited" || !S.proc) { socket.end("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"); return; }
     const up = net.connect({ host: "127.0.0.1", port: conf().port });
     up.once("connect", () => {
-      const h = fwdHeaders(req);
-      const lines = [`${req.method} ${req.url} HTTP/1.1`, ...Object.entries(h).map(([k, v]) => `${k}: ${v}`), "Connection: Upgrade", `Upgrade: ${req.headers.upgrade}`];
+      const h = fwdHeaders(req, a.sess || null);
+      const lines = [`${req.method} ${url.searchParams.has(QP) ? stripQP(req.url) : req.url} HTTP/1.1`, ...Object.entries(h).map(([k, v]) => `${k}: ${v}`), "Connection: Upgrade", `Upgrade: ${req.headers.upgrade}`];
       up.write(lines.join("\r\n") + "\r\n\r\n"); if (head?.length) up.write(head);
       up.pipe(socket); socket.pipe(up);
     });
@@ -401,7 +621,7 @@ export function makeSillyTavern({ cfg, save, configDir, corsHeaders, log = conso
   async function boot(force) {
     if ((force || conf().autostart) && installed()) { logLine("helper", "Autostart is on: starting SillyTavern"); startNow().catch((e) => logLine("helper", e.message)); }
   }
-  async function shutdown() { try { gw.server?.close(); } catch {} await stopNow(); }
+  async function shutdown() { try { gw.server?.close(); } catch {} if (saveT) writeSessions(); await stopNow(); }
 
   const preset = async () => { await preconfigure(true); return status(); };
   return { status, logs, install, update, start, stop: stopNow, restart, setConfig, credentials, link, preset, boot, shutdown, conf };

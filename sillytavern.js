@@ -132,7 +132,7 @@ window.__startST = () => {
     let main = "";
     if (st.state === "not_installed") main = `<p>SillyTavern isn't installed on your PC yet. Install downloads it (${st.git ? "with git" : "as a zip"}) into <code>${esc(st.dir)}</code>, runs <code>npm install</code> and starts it. Takes a few minutes the first time.</p><div class="row-btns">${btn("install", "Install SillyTavern", "primary")}</div>`;
     else if (busy) main = `<p class="st-busy"><span class="spinner sm"></span> ${esc((STATE_TXT[st.state] || [])[1] || st.state)}${st.job === "install" ? " This can take a few minutes (npm install)." : ""}</p><p class="st-lastline muted mono"></p>`;
-    else if (st.state === "running") main = `<div class="row-btns st-open-row"><button type="button" class="btn primary big" data-a="open">Open SillyTavern ↗</button>${btn("restart", "Restart")}${btn("stop", "Stop")}</div><a class="st-fallback hidden" target="_blank" rel="noopener noreferrer"></a>`;
+    else if (st.state === "running") main = `<div class="row-btns st-open-row"><button type="button" class="btn primary big" data-a="open">Open SillyTavern ↗</button>${btn("restart", "Restart")}${btn("stop", "Stop")}</div><a class="st-fallback hidden" target="_blank" rel="noopener noreferrer"></a>${st.cookielessSessions === undefined ? `<p class="muted small">Restart the helper on your PC (<code>${HELPER_CMD}</code>) to get v1.3.1: SillyTavern then also opens in browsers that block cookies and storage, instead of a white screen.</p>` : ""}`;
     else main = `${st.lastError ? `<p class="msg error">${esc(st.lastError)}</p>` : `<p>SillyTavern is installed but not running.</p>`}<div class="row-btns">${btn("start", "Start SillyTavern", "primary")}${st.state === "error" || st.state === "crashed" ? `<button type="button" class="btn" data-a="showlogs">Show logs</button>` : ""}</div>`;
     const pub = publicBase(st);
     const local = /^http:\/\/(localhost|127\.)/.test(pub);
@@ -145,7 +145,7 @@ window.__startST = () => {
         <div class="st-url"><code>${esc(pub)}/</code><button type="button" class="btn sm" data-a="check">Check</button>${reach}</div>
         ${local ? "" : `<p class="muted">Run this once on your PC (in a terminal) to publish the gateway with Tailscale Funnel. It keeps working after reboots:</p>
         <div class="st-cmd-row"><pre class="st-cmd"><code>${esc(st.funnel)}</code></pre><button type="button" class="btn sm" data-a="copyfunnel">Copy</button></div>
-        <p class="muted small">Your helper keeps its own funnel on port 443. Only signed-in visitors get through the gateway: Open SillyTavern signs you in automatically (for 30 days on that browser); elsewhere use the user name and password below.</p>`}
+        <p class="muted small">Your helper keeps its own funnel on port 443. Only signed-in visitors get through the gateway: Open SillyTavern signs you in automatically (for 30 days on that browser, even one that blocks cookies and storage); elsewhere use the user name and password below.</p>`}
       </div>
       <div class="st-card"><h3>Gateway sign-in</h3>
         <div class="st-cred"><span class="muted">User</span><code>${cred ? esc(cred.username) : "••••••"}</code><span class="muted">Password</span><code>${cred ? esc(cred.password) : "••••••••••••"}</code></div>
