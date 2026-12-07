@@ -189,7 +189,9 @@ window.__startComfy = () => {
     if (!base() || (C.ws && C.ws.readyState <= 1) || C.wsConnecting) return;
     // Helper 1.4.0+: a one-time ticket keeps the main token out of the websocket URL.
     let auth = "&token=" + encodeURIComponent(tok());
-    if (C.vault) { C.wsConnecting = true; try { const r = await L.rigApi("/api/comfyui/ws-ticket", { method: "POST", body: "{}", timeout: 8000 }); if (r.ticket) auth = "&ticket=" + encodeURIComponent(r.ticket); } catch {} C.wsConnecting = false; if (C.ws && C.ws.readyState <= 1) return; }
+    // Ask for a ticket unless we know the helper predates 1.4.0 (vault endpoint 404 → C.vault === null); C.vault can still be
+    // undefined (not read yet) on the first connect, which used to put the main token in the URL.
+    if (C.vault !== null) { C.wsConnecting = true; try { const r = await L.rigApi("/api/comfyui/ws-ticket", { method: "POST", body: "{}", timeout: 8000 }); if (r.ticket) auth = "&ticket=" + encodeURIComponent(r.ticket); } catch {} C.wsConnecting = false; if (C.ws && C.ws.readyState <= 1) return; }
     const url = base().replace(/^http/i, "ws") + "/comfyui/ws?clientId=" + encodeURIComponent(clientId) + auth;
     let ws;
     try { ws = new WebSocket(url); } catch (e) { console.warn("ComfyUI ws:", e); return; }

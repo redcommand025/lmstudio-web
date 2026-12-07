@@ -640,7 +640,12 @@ window.__startAgent = () => {
     el.querySelector(".tc-out-wrap").classList.toggle("hidden", !showOut || !text);
     if (display?.diff) el.querySelector(".tc-diff").innerHTML = renderDiff(display.diff);
     renderSignInHelp(el, text);
-    if (display?.image?.data) el.querySelector(".tc-img").innerHTML = `<img alt="Tool screenshot" src="data:${esc(display.image.mime || "image/png")};base64,${display.image.data}" />`;
+    // Tool/MCP output is untrusted: only a real image mime and plain base64 go into the data: URL (a crafted value used to be able to break out of src="…").
+    if (display?.image?.data && typeof display.image.data === "string" && /^[A-Za-z0-9+/=\s]+$/.test(display.image.data)) {
+      const mime = /^image\/[a-z0-9.+-]+$/i.test(display.image.mime || "") ? display.image.mime : "image/png";
+      const img = document.createElement("img"); img.alt = "Tool screenshot"; img.src = `data:${mime};base64,${display.image.data.replace(/\s+/g, "")}`;
+      el.querySelector(".tc-img").replaceChildren(img);
+    }
   }
 
   // When an MCP tool replies "sign in at this URL" (e.g. Google Workspace), show a button and a way to finish
