@@ -10,6 +10,13 @@ import { FileOAuthProvider } from "./oauth.js";
 import { validateAndSanitizeServer } from "./secrets.js";
 import { longFetch } from "./http-agent.js";
 
+// Merge request headers (plain object, array or Headers) with the server's configured headers.
+export function mergeHeaders(base, extra) {
+  const h = new Headers(base || {});
+  for (const [k, v] of Object.entries(extra || {})) if (v != null) h.set(k, String(v));
+  return h;
+}
+
 const clean = (s) => String(s).replace(/[^a-zA-Z0-9_-]/g, "_");
 export function mcpToolName(server, tool) {
   let n = `mcp__${clean(server)}__${clean(tool)}`;
@@ -116,7 +123,9 @@ export class McpManager {
       } else if (config.url) {
         const url = new URL(config.url);
         const requestInit = { headers: config.headers || {} };
-        const mcpFetch = (u, init = {}) => longFetch(u, { ...init, headers: { ...(init.headers || {}), ...(config.headers || {}) } });
+        // The SDK passes a Headers instance (Accept, Content-Type, mcp-session-id, OAuth Authorization...).
+        // Spreading a Headers object yields {}, so merge through Headers to keep them.
+        const mcpFetch = (u, init = {}) => longFetch(u, { ...init, headers: mergeHeaders(init.headers, config.headers) });
         const type = (config.type || config.transport || "").toLowerCase();
         if (this.wantsOAuth(config)) {
           const authProvider = this.provider(name, config);

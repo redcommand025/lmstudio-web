@@ -14,7 +14,7 @@ import {
   MASK, maskServer, unmaskServer, unmaskServers, stillMasked,
   sanitizeSecret, sanitizeAuthHeader, validateAndSanitizeServer,
 } from "../secrets.js";
-import { McpManager } from "../mcp.js";
+import { McpManager, mergeHeaders } from "../mcp.js";
 
 const GOOD = "github_pat_abcdefghijklmnopqrstuvwxyz0123456789ABCD";
 const failed = [];
@@ -110,6 +110,15 @@ async function helperApi(base, token, method, p, body) {
 async function main() {
   const cat = loadCatalog();
   const gh = cat.PRESETS.find((p) => p.id === "github");
+
+  // ---- the SDK's own headers survive custom headers (regression: spreading a Headers object dropped Accept etc.) ----
+  {
+    const h = mergeHeaders(new Headers({ accept: "application/json, text/event-stream", "content-type": "application/json", "mcp-session-id": "s1", "mcp-protocol-version": "2025-06-18", authorization: "Bearer oauth" }), { "X-Custom": "1" });
+    check("merge keeps SDK Accept + session headers", h.get("accept") === "application/json, text/event-stream" && h.get("mcp-session-id") === "s1" && h.get("mcp-protocol-version") === "2025-06-18" && h.get("x-custom") === "1");
+    check("merge keeps OAuth Authorization when no custom one", h.get("authorization") === "Bearer oauth");
+    check("configured Authorization wins over the SDK's", mergeHeaders(new Headers({ authorization: "Bearer a" }), { Authorization: "Bearer b" }).get("authorization") === "Bearer b");
+    check("merge accepts plain objects and arrays", mergeHeaders({ a: "1" }, { b: "2" }).get("a") === "1" && mergeHeaders([["a", "1"]], null).get("a") === "1");
+  }
 
   // ---- sanitizeSecret / catalog ----
   check("trim spaces and newlines", cat.sanitizeSecret("  " + GOOD + " \n\r") === GOOD);
