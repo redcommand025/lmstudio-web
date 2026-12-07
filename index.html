@@ -6,11 +6,11 @@
   <title>LMStudio-Web</title>
   <meta name="theme-color" content="#0f1013" />
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' rx='14' fill='%236d5efc'/><text x='50%25' y='56%25' font-size='30' text-anchor='middle' fill='white' font-family='Arial' font-weight='700' dominant-baseline='middle'>LM</text></svg>" />
-  <link rel="stylesheet" href="styles.css?v=20261206e" />
+  <link rel="stylesheet" href="styles.css?v=20261206f" />
   <script src="vendor/supabase.min.js?v=2.119.2"></script>
   <script src="vendor/marked.umd.min.js?v=18.3.0"></script>
   <script src="vendor/purify.min.js?v=3.5.0"></script>
-  <script src="config.js?v=20261206e"></script>
+  <script src="config.js?v=20261206f"></script>
 </head>
 <body>
   <!-- Loading -->
@@ -81,10 +81,38 @@
       </div>
       <button id="new-chat" class="btn new-chat" type="button"><span>＋</span> New chat</button>
       <input id="chat-search" class="search" type="search" placeholder="Search chats" />
+      <div id="side-tabs" class="side-tabs hidden" role="tablist" aria-label="Sidebar">
+        <button type="button" role="tab" id="side-tab-chats" data-tab="chats" aria-controls="conv-list" aria-selected="true">Chats</button>
+        <button type="button" role="tab" id="side-tab-gallery" data-tab="gallery" aria-controls="gallery-list" aria-selected="false">Gallery</button>
+      </div>
       <div id="conv-filter" class="conv-filter" role="group" aria-label="Show chats from">
         <button type="button" data-f="all">All</button><button type="button" data-f="chat" title="Chats">💬<span> Chat</span></button><button type="button" data-f="agent" title="Agent tasks">⚡<span> Agent</span></button><button type="button" data-f="comfy" title="Image sessions">🎨<span> Images</span></button>
       </div>
+      <div id="gallery-tools" class="gallery-tools hidden">
+        <input id="gallery-search" class="search" type="search" placeholder="Search prompts" aria-label="Search prompts" />
+        <div class="gal-filters">
+          <select id="gallery-scope" aria-label="Chat filter" title="Chat filter">
+            <option value="all">All chats</option>
+            <option value="current">This chat</option>
+          </select>
+          <select id="gallery-ckpt" aria-label="Checkpoint" title="Checkpoint"><option value="">All checkpoints</option></select>
+          <button type="button" id="gallery-fav" class="gal-chip" aria-pressed="false" title="Favorites only">★</button>
+          <select id="gallery-sort" aria-label="Sort" title="Sort">
+            <option value="newest">Newest</option>
+            <option value="oldest">Oldest</option>
+          </select>
+          <button type="button" id="gallery-select" class="gal-chip" aria-pressed="false">Select</button>
+        </div>
+        <div id="gallery-bulk" class="gal-bulk hidden">
+          <span id="gallery-bulk-n">0 selected</span>
+          <button type="button" class="link" data-g="download">Download</button>
+          <button type="button" class="link" data-g="delete">Delete</button>
+          <button type="button" class="link" data-g="cancel">Cancel</button>
+        </div>
+        <div id="gallery-note" class="gal-note hidden"></div>
+      </div>
       <nav id="conv-list" class="conv-list"></nav>
+      <nav id="gallery-list" class="gallery-list hidden" aria-label="Image gallery"></nav>
       <div class="side-bottom">
         <button id="open-settings" class="side-link" type="button">⚙ Settings &amp; rig connection</button>
         <button id="open-agent-settings" class="side-link" type="button">⚡ Agent settings &amp; tools</button>
@@ -408,16 +436,16 @@
   <div id="toast" class="toast hidden"></div>
   <div id="mode-scrim" class="ma-scrim hidden"></div>
   <div id="mode-menu" class="mode-menu hidden" role="listbox" aria-label="Mode"></div>
-  <script type="module">import * as C from "./agent-server/context-core.js?v=20261206e"; window.LMWContext = C; import * as P from "./agent-server/phases.js?v=20261206e"; window.LMWPhases = P; import * as CC from "./comfy-core.js?v=20261206e"; window.LMWComfyCore = CC;</script>
-  <script src="recover.js?v=20261206e"></script>
-  <script src="app.js?v=20261206e"></script>
-  <script src="mcp-catalog.js?v=20261206e"></script>
-  <script src="skills-catalog.js?v=20261206e"></script>
-  <script src="models.js?v=20261206e"></script>
-  <script src="actions.js?v=20261206e"></script>
-  <script src="longchat.js?v=20261206e"></script>
-  <script src="agent.js?v=20261206e"></script>
-  <script src="comfy.js?v=20261206e"></script>
-  <script src="sillytavern.js?v=20261206e"></script>
+  <script type="module">import * as C from "./agent-server/context-core.js?v=20261206f"; window.LMWContext = C; import * as P from "./agent-server/phases.js?v=20261206f"; window.LMWPhases = P; import * as CC from "./comfy-core.js?v=20261206f"; window.LMWComfyCore = CC;</script>
+  <script src="recover.js?v=20261206f"></script>
+  <script src="app.js?v=20261206f"></script>
+  <script src="mcp-catalog.js?v=20261206f"></script>
+  <script src="skills-catalog.js?v=20261206f"></script>
+  <script src="models.js?v=20261206f"></script>
+  <script src="actions.js?v=20261206f"></script>
+  <script src="longchat.js?v=20261206f"></script>
+  <script src="agent.js?v=20261206f"></script>
+  <script src="comfy.js?v=20261206f"></script>
+  <script src="sillytavern.js?v=20261206f"></script>
 </body>
 </html>

@@ -40,7 +40,7 @@ window.__startComfy = () => {
   function prefs() {
     if (!C.prefs) {
       const p = state.settings.comfy_prefs || {};
-      C.prefs = { params: { ...K().DEFAULT_PARAMS, ...(p.params || {}) }, useAdvanced: !!p.useAdvanced, advanced: p.advanced || null, helper: p.helper !== false };
+      C.prefs = { params: { ...K().DEFAULT_PARAMS, ...(p.params || {}) }, useAdvanced: !!p.useAdvanced, advanced: p.advanced || null, helper: p.helper !== false, galleryTab: p.galleryTab === "gallery" ? "gallery" : "chats" };
       C.prefs.params.loras = Array.isArray(C.prefs.params.loras) ? C.prefs.params.loras : [];
     }
     return C.prefs;
@@ -48,7 +48,7 @@ window.__startComfy = () => {
   let saveT = null;
   function savePrefs() {
     clearTimeout(saveT);
-    saveT = setTimeout(() => { const p = prefs(); L.saveSettings({ comfy_prefs: { params: { ...p.params, positive: "" }, useAdvanced: p.useAdvanced, advanced: p.advanced, helper: p.helper } }).catch((e) => console.warn("ComfyUI prefs:", e)); }, 700);
+    saveT = setTimeout(() => { const p = prefs(); L.saveSettings({ comfy_prefs: { params: { ...p.params, positive: "" }, useAdvanced: p.useAdvanced, advanced: p.advanced, helper: p.helper, galleryTab: p.galleryTab || "chats" } }).catch((e) => console.warn("ComfyUI prefs:", e)); }, 700);
     paintStrip();
   }
 
@@ -63,6 +63,7 @@ window.__startComfy = () => {
     const n = [...C.gens.values()].filter((g) => PENDING.includes(g.status)).length;
     if (n && s) s = { cls: "green pulse", text: `${n} image job${n === 1 ? "" : "s"} running` };
     L.setModeStatus("comfy", s);
+    galUpdateNote();
   }
   async function probe(force = false) {
     if (!base()) { C.info = null; C.infoKind = "nohelper"; menuStatus(); return null; }
@@ -275,7 +276,9 @@ window.__startComfy = () => {
   async function imageUrl(im) {
     const key = K().viewQuery(im);
     if (C.blobs.has(key)) return C.blobs.get(key);
+    if (G.missing.has(key)) { const e = new Error("missing on PC"); e.missing = true; throw e; }
     const r = await cfetch("/view?" + key, { timeout: 60000 });
+    if (r.status === 404) { G.missing.add(key); const e = new Error("missing on PC"); e.missing = true; throw e; }
     if (!r.ok) throw new Error("ComfyUI couldn't send the image (" + r.status + ")");
     const u = URL.createObjectURL(await r.blob());
     C.blobs.set(key, u);
@@ -377,6 +380,7 @@ window.__startComfy = () => {
     if (error) { toast(error.message, true); return false; }
     const g = addGen(row);
     if (C.conv?.id === convId) { hideEmptyCard(); C.pane.appendChild(cardEl(g)); scrollEnd(); }
+    galNotify(g);
     startRun(g);
     try {
       const j = await cjson("/prompt", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ prompt: built.workflow, client_id: clientId }), timeout: 30000 });
@@ -462,7 +466,7 @@ window.__startComfy = () => {
     paintEmpty();
     probe();
   }
-  async function open(c, pane) {
+  async function open(c, pane, opts = {}) {
     C.conv = c; C.pane = pane;
     pane.classList.add("comfy-pane"); wirePane(pane);
     $("#empty")?.classList.add("hidden");
@@ -477,7 +481,11 @@ window.__startComfy = () => {
     for (const row of data || []) { const g = addGen(row); pane.appendChild(cardEl(g)); if (PENDING.includes(g.status) && g.prompt_id && !L.isActive(C.runs.get(c.id))) { startRun(g); checkHistory(g); } }
     if (!data?.length) paintEmpty(true);
     else if (C.info && !C.info.ok) paintEmpty(true);
-    scrollEnd();
+    if (opts.highlight) {
+      const el = pane.querySelector(`.cf-card[data-id="${opts.highlight}"]`);
+      if (el) { el.scrollIntoView({ block: "center" }); el.classList.add("cf-flash"); }
+      else scrollEnd();
+    } else scrollEnd();
     L.markSeen(c.id);
     L.updateRunIndicators();
   }
@@ -506,6 +514,7 @@ window.__startComfy = () => {
     bar.style.width = (g.live.kind === "sampling" && g.live.pct != null ? g.live.pct : g.status === "running" ? 4 : 0) + "%";
     const pv = live.querySelector(".cf-preview");
     if (g.live.preview) { pv.src = g.live.preview; pv.classList.remove("hidden"); }
+    galPaintTile(g);
   }
   function paintCard(g) {
     const el = g.el;
@@ -531,8 +540,14 @@ window.__startComfy = () => {
     // Full images from ComfyUI (thumbnail from the database first, so it shows even when ComfyUI is off).
     imgs.forEach((im, i) => {
       const img = el.querySelector(`.cf-fig[data-i="${i}"] img`);
-      imageUrl(im).then((u) => { if (img.isConnected || !el.isConnected) img.src = u; }).catch(() => { if (!img.getAttribute("src")) { img.closest(".cf-fig").classList.add("missing"); img.alt = "Image not available (is ComfyUI running?)"; } });
+      imageUrl(im).then((u) => { if (img.isConnected || !el.isConnected) img.src = u; }).catch((err) => {
+        const fig = img.closest(".cf-fig");
+        fig.classList.add(err?.missing ? "missing" : "offline");
+        if (err?.missing) { img.alt = "Missing on PC"; fig.title = "Missing on PC"; }
+        else if (!img.getAttribute("src")) { img.alt = "Image not available (is ComfyUI running?)"; }
+      });
     });
+    galPaintTile(g);
   }
   function genOf(target) { const id = target.closest(".cf-card")?.dataset.id; return id ? C.gens.get(id) : null; }
   function wirePane(pane) {
@@ -566,28 +581,19 @@ window.__startComfy = () => {
     if (!quiet) { const inp = $("#input"); inp.value = p.positive || ""; L.autosize(); inp.focus(); toast("Settings loaded (seed fixed). Press 🎨 to run."); }
     savePrefs(); if (C.panel) paintPanel();
   }
-  async function delGen(g) {
-    if (!confirm("Delete this generation from the chat? (The files stay in ComfyUI's output folder.)")) return;
+  async function delGen(g, opts = {}) {
+    if (opts.confirm !== false && !confirm("Delete this generation from the chat? (The files stay in ComfyUI's output folder.)")) return false;
     if (PENDING.includes(g.status)) await cancelGen(g);
     const { error } = await sb.from("comfy_generations").delete().eq("id", g.id);
-    if (error) return toast(error.message, true);
+    if (error) { toast(error.message, true); return false; }
     g.el?.remove(); C.gens.delete(g.id); if (g.prompt_id) C.byPrompt.delete(g.prompt_id);
     if (g.prompt_id) cfetch("/history", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ delete: [g.prompt_id] }) }).catch(() => {});
-    toast("Deleted");
+    galOnDelete(g);
+    if (opts.quiet !== true) toast("Deleted");
+    return true;
   }
-  function lightbox(g, i) {
-    const ims = g.images || [];
-    const ov = document.createElement("div");
-    ov.className = "cf-lightbox"; ov.setAttribute("role", "dialog"); ov.setAttribute("aria-label", "Image");
-    ov.innerHTML = `<button type="button" class="icon-btn cf-lb-close" aria-label="Close">✕</button>${ims.length > 1 ? `<button type="button" class="icon-btn cf-lb-prev" aria-label="Previous">‹</button><button type="button" class="icon-btn cf-lb-next" aria-label="Next">›</button>` : ""}<img alt=""/><div class="cf-lb-cap"></div>`;
-    const show = async () => { const im = ims[i]; ov.querySelector(".cf-lb-cap").textContent = `${i + 1}/${ims.length} · ${im.filename}`; try { ov.querySelector("img").src = await imageUrl(im); } catch {} };
-    const close = () => { ov.remove(); document.removeEventListener("keydown", key, true); };
-    const key = (e) => { if (e.key === "Escape") { e.stopPropagation(); close(); } else if (e.key === "ArrowRight") { i = (i + 1) % ims.length; show(); } else if (e.key === "ArrowLeft") { i = (i - 1 + ims.length) % ims.length; show(); } };
-    ov.addEventListener("click", (e) => { if (e.target === ov || e.target.closest(".cf-lb-close")) close(); else if (e.target.closest(".cf-lb-next")) { i = (i + 1) % ims.length; show(); } else if (e.target.closest(".cf-lb-prev")) { i = (i - 1 + ims.length) % ims.length; show(); } });
-    document.addEventListener("keydown", key, true);
-    document.body.appendChild(ov); show(); ov.querySelector(".cf-lb-close").focus();
-  }
-  async function saveUrl(u) {
+  function lightbox(g, i, opts = {}) { openLightbox(g, i, opts); }
+    async function saveUrl(u) {
     try { const r = await L.rigApi("/api/comfyui/config", { method: "POST", body: JSON.stringify({ url: u }) }); C.info = r.health || null; toast("ComfyUI address saved"); }
     catch (e) { toast(e.message || String(e), true); }
     C.obj = null; await probe(true); paintEmpty(true); if (C.panel) paintPanel();
@@ -834,6 +840,599 @@ window.__startComfy = () => {
     } else if (a === "wfdel") { if (!confirm("Delete this saved workflow?")) return; await sb.from("comfy_workflows").delete().eq("id", P.advanced.savedId); delete P.advanced.savedId; savePrefs(); await loadWorkflows(); paintPanel(); }
   }
 
+  // ---------- sidebar gallery ----------
+  const PAGE = 48;
+  const G = {
+    tab: "chats", rows: [], done: false, loading: false, offset: 0, req: 0,
+    q: "", scope: "all", ckpt: "", favOnly: false, sort: "newest",
+    selectOn: false, selected: new Set(), missing: new Set(),
+    ckpts: [], wired: false, observer: null,
+  };
+  function galKey(g, i) { return g.id + "#" + i; }
+  function galDay(iso) {
+    const dt = new Date(iso), now = new Date();
+    const days = Math.floor((new Date(now.toDateString()) - new Date(dt.toDateString())) / 86400000);
+    if (days <= 0) return "Today";
+    if (days === 1) return "Yesterday";
+    const opts = { weekday: "short", month: "short", day: "numeric" };
+    if (dt.getFullYear() !== now.getFullYear()) opts.year = "numeric";
+    return dt.toLocaleDateString(undefined, opts);
+  }
+  function galCkptName(c) { return String(c || "").replace(/\.(safetensors|ckpt|pt)$/i, ""); }
+  function galOffline() { return !base() || !!C.infoKind || (C.info && !C.info.ok); }
+  function galUpdateNote() {
+    const note = $("#gallery-note");
+    if (!note) return;
+    if (G.tab !== "gallery") { note.classList.add("hidden"); note.textContent = ""; return; }
+    if (galOffline()) {
+      note.classList.remove("hidden");
+      note.textContent = C.infoKind || !base()
+        ? "Can't reach the helper. Thumbnails stay here; full-size images need the PC."
+        : "ComfyUI isn't reachable. Showing saved thumbnails. Full-size images need the PC.";
+    } else { note.classList.add("hidden"); note.textContent = ""; }
+  }
+  function setSideTab(tab, persist = true) {
+    G.tab = tab === "gallery" ? "gallery" : "chats";
+    if (persist) { prefs().galleryTab = G.tab; savePrefs(); }
+    const on = state.mode === "comfy" && G.tab === "gallery";
+    document.body.classList.toggle("gallery-on", on);
+    document.body.classList.toggle("gal-selecting", on && G.selectOn);
+    const tabs = $("#side-tabs");
+    if (tabs) {
+      tabs.classList.toggle("hidden", state.mode !== "comfy");
+      tabs.querySelectorAll("[data-tab]").forEach((b) => b.setAttribute("aria-selected", b.dataset.tab === G.tab ? "true" : "false"));
+    }
+    $("#gallery-tools")?.classList.toggle("hidden", !on);
+    $("#gallery-list")?.classList.toggle("hidden", !on);
+    if (on) { galReset(); galLoad(true); } else galUpdateNote();
+  }
+  function galActivate() {
+    galWire();
+    setSideTab(prefs().galleryTab || "chats", false);
+  }
+  function galDeactivate() {
+    document.body.classList.remove("gallery-on", "gal-selecting");
+    $("#side-tabs")?.classList.add("hidden");
+    $("#gallery-tools")?.classList.add("hidden");
+    $("#gallery-list")?.classList.add("hidden");
+  }
+  function galOnSidebar() {
+    if (state.mode === "comfy") {
+      $("#side-tabs")?.classList.remove("hidden");
+      if (G.tab === "gallery") {
+        document.body.classList.add("gallery-on");
+        $("#gallery-tools")?.classList.remove("hidden");
+        $("#gallery-list")?.classList.remove("hidden");
+        galPaintCkpts();
+      }
+    } else galDeactivate();
+  }
+  function galWire() {
+    if (G.wired) return;
+    G.wired = true;
+    $("#side-tabs")?.addEventListener("click", (e) => {
+      const b = e.target.closest("[data-tab]"); if (!b) return;
+      setSideTab(b.dataset.tab);
+    });
+    let qT = null;
+    $("#gallery-search")?.addEventListener("input", (e) => { G.q = e.target.value; clearTimeout(qT); qT = setTimeout(() => galLoad(true), 200); });
+    $("#gallery-scope")?.addEventListener("change", (e) => { G.scope = e.target.value; galLoad(true); });
+    $("#gallery-ckpt")?.addEventListener("change", (e) => { G.ckpt = e.target.value; galLoad(true); });
+    $("#gallery-sort")?.addEventListener("change", (e) => { G.sort = e.target.value; galLoad(true); });
+    $("#gallery-fav")?.addEventListener("click", () => {
+      G.favOnly = !G.favOnly;
+      $("#gallery-fav").setAttribute("aria-pressed", G.favOnly ? "true" : "false");
+      galLoad(true);
+    });
+    $("#gallery-select")?.addEventListener("click", () => galSetSelect(!G.selectOn));
+    $("#gallery-bulk")?.addEventListener("click", (e) => {
+      const a = e.target.closest("[data-g]")?.dataset.g;
+      if (a === "download") galBulkDownload();
+      else if (a === "delete") galBulkDelete();
+      else if (a === "cancel") galSetSelect(false);
+    });
+    $("#gallery-list")?.addEventListener("scroll", () => {
+      const el = $("#gallery-list");
+      if (!el || G.tab !== "gallery") return;
+      if (el.scrollTop + el.clientHeight > el.scrollHeight - 240) galLoad(false);
+    });
+    $("#gallery-list")?.addEventListener("click", onGalClick);
+    document.addEventListener("visibilitychange", () => { if (!document.hidden && G.tab === "gallery" && state.mode === "comfy") galLoad(true); });
+  }
+  function galSetSelect(on) {
+    G.selectOn = !!on;
+    if (!on) G.selected.clear();
+    $("#gallery-select")?.setAttribute("aria-pressed", on ? "true" : "false");
+    $("#gallery-bulk")?.classList.toggle("hidden", !on);
+    document.body.classList.toggle("gal-selecting", G.tab === "gallery" && on);
+    galPaintSelected();
+  }
+  function galPaintSelected() {
+    const n = G.selected.size;
+    const lab = $("#gallery-bulk-n"); if (lab) lab.textContent = n + " selected";
+    $("#gallery-list")?.querySelectorAll(".gal-tile").forEach((t) => t.classList.toggle("sel", G.selected.has(t.dataset.k)));
+  }
+  function galReset() {
+    G.offset = 0; G.done = false; G.rows = []; G.req++;
+    const list = $("#gallery-list");
+    if (list) list.innerHTML = `<div class="gal-empty"><div class="spinner"></div></div>`;
+  }
+  function galMatch(g) {
+    if (G.favOnly && !g.favorited) return false;
+    if (G.scope === "current") {
+      if (!state.currentId) return false;
+      if (g.conversation_id !== state.currentId) return false;
+    }
+    if (G.ckpt && (g.params?.ckpt || "") !== G.ckpt) return false;
+    const q = G.q.trim().toLowerCase();
+    if (q && !(g.params?.positive || "").toLowerCase().includes(q)) return false;
+    return true;
+  }
+  function galSorted(rows) {
+    const dir = G.sort === "oldest" ? 1 : -1;
+    return [...rows].sort((a, b) => {
+      const da = new Date(a.created_at).getTime(), db = new Date(b.created_at).getTime();
+      return da === db ? (a.id < b.id ? -dir : dir) : (da - db) * dir;
+    });
+  }
+  async function galLoad(reset) {
+    if (G.tab !== "gallery") return;
+    if (reset) galReset();
+    if (G.loading || (!reset && G.done)) return;
+    const req = G.req;
+    G.loading = true;
+    let q = sb.from("comfy_generations")
+      .select("id,conversation_id,status,params,images,thumb,error,favorited,created_at,updated_at,prompt_id")
+      .order("created_at", { ascending: G.sort === "oldest" })
+      .range(G.offset, G.offset + PAGE - 1);
+    if (G.favOnly) q = q.eq("favorited", true);
+    if (G.scope === "current") {
+      if (!state.currentId) { G.loading = false; G.done = true; galRender(); return; }
+      q = q.eq("conversation_id", state.currentId);
+    }
+    if (G.q.trim()) q = q.filter("params->>positive", "ilike", "%" + G.q.trim().replace(/%/g, "\\%") + "%");
+    if (G.ckpt) q = q.filter("params->>ckpt", "eq", G.ckpt);
+    const { data, error } = await q;
+    if (req !== G.req) { G.loading = false; return; }
+    if (error) { G.loading = false; const list = $("#gallery-list"); if (list) list.innerHTML = `<div class="gal-empty">${esc(error.message)}</div>`; toast(error.message, true); return; }
+    const rows = data || [];
+    G.offset += rows.length;
+    if (rows.length < PAGE) G.done = true;
+    const seen = new Set(G.rows.map((r) => r.id));
+    for (const row of rows) {
+      const g = addGen(row);
+      if (!seen.has(g.id)) { G.rows.push(g); seen.add(g.id); }
+    }
+    for (const g of C.gens.values()) {
+      if (seen.has(g.id) || !galMatch(g)) continue;
+      if (PENDING.includes(g.status) || (reset && G.offset <= PAGE)) { G.rows.push(g); seen.add(g.id); }
+    }
+    G.rows = galSorted(G.rows.filter((g, i, a) => a.findIndex((x) => x.id === g.id) === i));
+    G.loading = false;
+    galCollectCkpts();
+    galRender();
+  }
+  async function galCollectCkpts() {
+    try {
+      const { data } = await sb.from("comfy_generations").select("params->ckpt").limit(500);
+      const set = new Set(G.ckpts);
+      for (const r of data || []) {
+        const c = r?.ckpt || r?.params?.ckpt;
+        if (c) set.add(c);
+      }
+      for (const g of C.gens.values()) if (g.params?.ckpt) set.add(g.params.ckpt);
+      G.ckpts = [...set].sort((a, b) => galCkptName(a).localeCompare(galCkptName(b)));
+      galPaintCkpts();
+    } catch {}
+  }
+  function galPaintCkpts() {
+    const sel = $("#gallery-ckpt"); if (!sel) return;
+    const cur = G.ckpt;
+    const opts = [`<option value="">All checkpoints</option>`].concat(G.ckpts.map((c) => `<option value="${esc(c)}"${c === cur ? " selected" : ""}>${esc(galCkptName(c))}</option>`));
+    if (cur && !G.ckpts.includes(cur)) opts.push(`<option value="${esc(cur)}" selected>${esc(galCkptName(cur))}</option>`);
+    sel.innerHTML = opts.join("");
+  }
+  function galItems(rows) {
+    const out = [];
+    for (const g of galSorted(rows.filter(galMatch))) {
+      if (PENDING.includes(g.status) || g.status === "error" || g.status === "interrupted") {
+        if (!(g.images || []).length) out.push({ g, i: 0, pending: PENDING.includes(g.status) });
+      }
+      (g.images || []).forEach((im, i) => out.push({ g, i, im }));
+    }
+    return out;
+  }
+  function galRender() {
+    const list = $("#gallery-list"); if (!list) return;
+    galUpdateNote();
+    const items = galItems(G.rows);
+    if (!items.length && !G.loading) {
+      let msg = "No images yet. Describe an image and press 🎨.";
+      if (G.q || G.ckpt || G.favOnly) msg = "No matches.";
+      else if (G.scope === "current" && !state.currentId) msg = "Open an image session to filter to it, or switch to All chats.";
+      else if (G.scope === "current") msg = "No images in this chat yet.";
+      list.innerHTML = `<div class="gal-empty">${msg}</div>`;
+      return;
+    }
+    const parts = [];
+    let last = "", n = 0;
+    for (const it of items) {
+      const day = galDay(it.g.created_at);
+      if (day !== last) {
+        if (n) parts.push("</div>");
+        parts.push(`<div class="gal-day">${esc(day)}</div><div class="gal-grid">`);
+        last = day; n++;
+      }
+      parts.push(galTileHtml(it));
+    }
+    if (n) parts.push("</div>");
+    if (G.loading) parts.push(`<div class="gal-more"><div class="spinner sm"></div></div>`);
+    else if (!G.done) parts.push(`<div class="gal-more muted">Scroll for more</div>`);
+    list.innerHTML = parts.join("");
+    list.querySelectorAll(".gal-tile img[data-fill]").forEach((img) => galObserve(img));
+    galPaintSelected();
+    galWatch();
+  }
+  function galTileHtml(it) {
+    const { g, i, im, pending } = it;
+    const k = galKey(g, i);
+    const p = g.params || {};
+    const alt = esc((p.positive || "Generated image").slice(0, 80));
+    const cls = ["gal-tile"];
+    if (pending) cls.push("pending");
+    if (im && G.missing.has(K().viewQuery(im))) cls.push("missing");
+    if (G.selected.has(k)) cls.push("sel");
+    const live = pending ? (liveText(g) || "Queued") : "";
+    const pct = pending && g.live?.kind === "sampling" && g.live.pct != null ? g.live.pct : (pending && g.status === "running" ? 4 : 0);
+    const src = pending && g.live?.preview ? g.live.preview : (i === 0 && g.thumb ? g.thumb : "");
+    const n = (g.images || []).length;
+    return `<button type="button" class="${cls.join(" ")}" data-k="${esc(k)}" data-id="${esc(g.id)}" data-i="${i}" title="${alt}" aria-label="${alt}">
+      ${src ? `<img alt="${alt}" src="${esc(src)}" ${src.startsWith("data:") || src.startsWith("blob:") ? "" : `data-fill="1"`} loading="lazy"/>` : (im ? `<img alt="${alt}" data-fill="1" loading="lazy"/>` : "")}
+      ${pending ? `<div class="gal-pending">${g.live?.preview ? "" : `<span class="spinner sm"></span>`}<span class="gal-pl">${esc(live)}</span></div><div class="gal-prog"><i style="width:${pct}%"></i></div>` : ""}
+      ${!pending && im && G.missing.has(K().viewQuery(im)) ? `<div class="gal-miss">Missing on PC</div>` : ""}
+      ${g.favorited ? `<span class="gal-star" title="Favorite">★</span>` : ""}
+      ${n > 1 && !pending ? `<span class="gal-badge">×${n}</span>` : ""}
+      <span class="gal-check" aria-hidden="true">✓</span>
+    </button>`;
+  }
+  function galWatch() {
+    if (G.observer) return;
+    G.observer = new IntersectionObserver((ents) => {
+      for (const e of ents) if (e.isIntersecting) { G.observer.unobserve(e.target); galFillImg(e.target); }
+    }, { root: $("#gallery-list"), rootMargin: "80px" });
+  }
+  function galObserve(img) {
+    galWatch();
+    if (img.getAttribute("src") && !img.dataset.fill) return;
+    G.observer.observe(img);
+  }
+  async function galFillImg(img) {
+    const tile = img.closest(".gal-tile"); if (!tile) return;
+    const g = C.gens.get(tile.dataset.id) || G.rows.find((x) => x.id === tile.dataset.id);
+    const i = Number(tile.dataset.i) || 0;
+    const im = g?.images?.[i];
+    if (!g || !im) return;
+    if (i === 0 && g.thumb && !img.getAttribute("src")) img.src = g.thumb;
+    const key = K().viewQuery(im);
+    if (G.missing.has(key)) { tile.classList.add("missing"); if (!tile.querySelector(".gal-miss")) galMarkMissing(tile); return; }
+    if (galOffline()) {
+      if (!img.getAttribute("src") && g.thumb && i === 0) img.src = g.thumb;
+      else if (!img.getAttribute("src")) galMarkMissing(tile, "offline");
+      return;
+    }
+    try {
+      const r = await cfetch("/view?" + key + "&preview=" + encodeURIComponent("jpeg;70"), { timeout: 20000 });
+      if (r.status === 404) { G.missing.add(key); galMarkMissing(tile); return; }
+      if (!r.ok) throw new Error("view " + r.status);
+      const u = URL.createObjectURL(await r.blob());
+      if (img.isConnected) img.src = u;
+    } catch (err) {
+      try { const u = await imageUrl(im); if (img.isConnected) img.src = u; }
+      catch (e) { galMarkMissing(tile, e.missing ? "missing" : "offline"); }
+    }
+  }
+  function galMarkMissing(tile, kind = "missing") {
+    tile.classList.add(kind === "missing" ? "missing" : "offline");
+    if (!tile.querySelector(".gal-miss")) {
+      const d = document.createElement("div");
+      d.className = "gal-miss";
+      d.textContent = kind === "missing" ? "Missing on PC" : "Needs the PC";
+      tile.appendChild(d);
+    }
+  }
+  function galNotify(g) {
+    if (!g) return;
+    if (!G.rows.some((x) => x.id === g.id)) G.rows.unshift(g);
+    if (g.params?.ckpt && !G.ckpts.includes(g.params.ckpt)) { G.ckpts.push(g.params.ckpt); galPaintCkpts(); }
+    if (G.tab === "gallery") galRender();
+  }
+  function galPaintTile(g) {
+    if (!g || G.tab !== "gallery") return;
+    const tiles = $("#gallery-list")?.querySelectorAll(`.gal-tile[data-id="${g.id}"]`);
+    if (!tiles?.length) { if (galMatch(g)) galNotify(g); return; }
+    if (!PENDING.includes(g.status) || (g.images || []).length) return galNotify(g);
+    tiles.forEach((tile) => {
+      const lab = tile.querySelector(".gal-pl"); if (lab) lab.textContent = liveText(g) || "Queued";
+      const bar = tile.querySelector(".gal-prog i"); if (bar) bar.style.width = (g.live?.kind === "sampling" && g.live.pct != null ? g.live.pct : g.status === "running" ? 4 : 0) + "%";
+      if (g.live?.preview) {
+        let img = tile.querySelector("img");
+        if (!img) { img = document.createElement("img"); img.alt = ""; tile.prepend(img); }
+        img.src = g.live.preview;
+      }
+    });
+  }
+  function galOnDelete(g) {
+    G.rows = G.rows.filter((x) => x.id !== g.id);
+    for (const k of [...G.selected]) if (k.startsWith(g.id + "#")) G.selected.delete(k);
+    if (G.lb?.g?.id === g.id) closeLightbox();
+    if (G.tab === "gallery") galRender();
+  }
+  function onGalClick(e) {
+    const tile = e.target.closest(".gal-tile"); if (!tile) return;
+    const g = C.gens.get(tile.dataset.id) || G.rows.find((x) => x.id === tile.dataset.id);
+    if (!g) return;
+    const i = Number(tile.dataset.i) || 0;
+    const k = tile.dataset.k;
+    if (G.selectOn) {
+      if (G.selected.has(k)) G.selected.delete(k); else G.selected.add(k);
+      galPaintSelected();
+      return;
+    }
+    openLightbox(g, i, { list: galItems(G.rows).filter((x) => !x.pending || x.g.id === g.id) });
+  }
+  async function toggleFav(g, on) {
+    const v = on == null ? !g.favorited : !!on;
+    const prev = !!g.favorited;
+    g.favorited = v;
+    const { error } = await sb.from("comfy_generations").update({ favorited: v, updated_at: new Date().toISOString() }).eq("id", g.id);
+    if (error) { g.favorited = prev; toast(error.message, true); return false; }
+    if (G.tab === "gallery") { if (G.favOnly && !v) galRender(); else galPaintTile(g); }
+    return true;
+  }
+  async function galGoTo(g) {
+    closeLightbox();
+    setSideTab("chats");
+    if (state.currentId === g.conversation_id && C.pane?.isConnected) {
+      const el = C.pane.querySelector(`.cf-card[data-id="${g.id}"]`);
+      el?.scrollIntoView({ block: "center" }); el?.classList.add("cf-flash");
+      L.closeSidebar?.();
+      return;
+    }
+    await L.openConversation(g.conversation_id);
+    const el = C.pane?.querySelector(`.cf-card[data-id="${g.id}"]`);
+    el?.scrollIntoView({ block: "center" }); el?.classList.add("cf-flash");
+  }
+
+  function closeLightbox() {
+    if (!G.lb) return;
+    G.lb.ov.remove();
+    document.removeEventListener("keydown", G.lb.key, true);
+    G.lb = null;
+  }
+  function openLightbox(g, i, opts = {}) {
+    closeLightbox();
+    const list = (opts.list && opts.list.length) ? opts.list : (g.images || []).map((im, j) => ({ g, i: j, im }));
+    let idx = Math.max(0, list.findIndex((x) => x.g.id === g.id && x.i === i));
+    if (idx < 0) idx = 0;
+    const ov = document.createElement("div");
+    ov.className = "cf-lightbox gal-lb"; ov.setAttribute("role", "dialog"); ov.setAttribute("aria-modal", "true"); ov.setAttribute("aria-label", "Image");
+    ov.innerHTML = `<button type="button" class="icon-btn cf-lb-close" aria-label="Close">✕</button>
+      <button type="button" class="icon-btn cf-lb-prev" aria-label="Previous">‹</button>
+      <button type="button" class="icon-btn cf-lb-next" aria-label="Next">›</button>
+      <div class="gal-lb-stage"><img alt=""/><div class="gal-miss hidden">Missing on PC</div></div>
+      <div class="gal-lb-meta"></div>`;
+    const stage = ov.querySelector(".gal-lb-stage");
+    const img = ov.querySelector(".gal-lb-stage img");
+    const miss = ov.querySelector(".gal-lb-stage .gal-miss");
+    const meta = ov.querySelector(".gal-lb-meta");
+    const navBtns = () => {
+      const many = list.length > 1;
+      ov.querySelector(".cf-lb-prev").style.display = many ? "" : "none";
+      ov.querySelector(".cf-lb-next").style.display = many ? "" : "none";
+    };
+    const cur = () => list[idx];
+    const paintMeta = () => {
+      const { g: gg, i: ii, im } = cur();
+      const p = gg.params || {};
+      const bits = [];
+      const add = (label, v) => { if (v != null && v !== "") bits.push(`<span><strong>${label}</strong> ${esc(String(v))}</span>`); };
+      add("Seed", p.seed);
+      add("Steps", p.steps);
+      add("CFG", p.cfg);
+      add("Sampler", p.sampler ? p.sampler + (p.scheduler ? "/" + p.scheduler : "") : "");
+      add("Size", p.width && p.height ? `${p.width}×${p.height}` : "");
+      add("Checkpoint", galCkptName(p.ckpt));
+      if (p.loras?.length) add("LoRAs", p.loras.map((l) => `${galCkptName(l.name)} ${l.strength}`).join(", "));
+      add("Workflow", p.workflowName || (p.mode === "advanced" ? "custom workflow" : ""));
+      add("Date", gg.created_at ? new Date(gg.created_at).toLocaleString() : "");
+      const n = list.length;
+      meta.innerHTML = `
+        <p class="gal-lb-prompt">${esc(p.positive || "(no prompt)")}</p>
+        ${p.negative ? `<p class="muted small">Negative: ${esc(p.negative)}</p>` : ""}
+        <div class="gal-lb-kv">${bits.join("")}${n ? `<span>${im ? (ii + 1) : "1"} / ${n}${im?.filename ? " · " + esc(im.filename) : ""}</span>` : ""}</div>
+        <div class="gal-lb-acts">
+          <button type="button" class="btn sm" data-lb="download">Download</button>
+          <button type="button" class="btn sm" data-lb="copyprompt">Copy prompt</button>
+          ${p.seed != null ? `<button type="button" class="btn sm" data-lb="copyseed">Copy seed</button>` : ""}
+          <button type="button" class="btn sm" data-lb="reuse">Reuse settings</button>
+          ${im ? `<button type="button" class="btn sm" data-lb="img2img">Send to img2img</button>` : ""}
+          <button type="button" class="btn sm" data-lb="goto">Go to chat</button>
+          <button type="button" class="btn sm gal-lb-fav" data-lb="fav" aria-pressed="${gg.favorited ? "true" : "false"}">${gg.favorited ? "★ Favorited" : "☆ Favorite"}</button>
+          <button type="button" class="btn sm danger" data-lb="delete">Delete</button>
+        </div>`;
+    };
+    const paintImg = async () => {
+      const { g: gg, i: ii, im, pending } = cur();
+      miss.style.position = ""; miss.style.bottom = ""; miss.style.inset = ""; miss.style.flex = "";
+      navBtns();
+      paintMeta();
+      miss.classList.add("hidden"); img.classList.remove("hidden"); img.removeAttribute("src");
+      if (pending && !im) {
+        if (gg.live?.preview) img.src = gg.live.preview;
+        else if (gg.thumb) img.src = gg.thumb;
+        else { img.classList.add("hidden"); miss.classList.remove("hidden"); miss.textContent = liveText(gg) || "Generating…"; }
+        return;
+      }
+      if (!im) { img.classList.add("hidden"); miss.classList.remove("hidden"); miss.textContent = "No image"; return; }
+      const key = K().viewQuery(im);
+      const offline = galOffline();
+      try {
+        if (G.missing.has(key)) throw Object.assign(new Error("missing on PC"), { missing: true });
+        if (offline) throw Object.assign(new Error("offline"), { offline: true });
+        img.src = await imageUrl(im);
+      } catch (e) {
+        if (e.missing) {
+          G.missing.add(key);
+          if (gg.thumb && ii === 0) { img.src = gg.thumb; miss.classList.remove("hidden"); miss.textContent = "Missing on PC"; miss.style.position = "absolute"; miss.style.inset = "auto 8px 8px 8px"; miss.style.flex = "none"; }
+          else { img.classList.add("hidden"); miss.classList.remove("hidden"); miss.textContent = "Missing on PC"; }
+        } else if (gg.thumb && ii === 0) {
+          img.src = gg.thumb;
+          miss.classList.remove("hidden");
+          miss.textContent = "Full-size image needs the PC";
+          miss.style.position = "absolute"; miss.style.inset = "auto 8px 8px 8px"; miss.style.flex = "none";
+        } else { img.classList.add("hidden"); miss.classList.remove("hidden"); miss.textContent = "Full-size image needs the PC"; }
+      }
+    };
+    const go = (d) => { if (list.length < 2) return; idx = (idx + d + list.length) % list.length; paintImg(); };
+    const key = (e) => {
+      if (e.key === "Escape") { e.stopPropagation(); closeLightbox(); }
+      else if (e.key === "ArrowRight") { e.preventDefault(); go(1); }
+      else if (e.key === "ArrowLeft") { e.preventDefault(); go(-1); }
+    };
+    let sx = 0, sy = 0, tracking = false;
+    stage.addEventListener("pointerdown", (e) => { if (e.button) return; tracking = true; sx = e.clientX; sy = e.clientY; try { stage.setPointerCapture(e.pointerId); } catch {} });
+    stage.addEventListener("pointerup", (e) => {
+      if (!tracking) return; tracking = false;
+      const dx = e.clientX - sx, dy = e.clientY - sy;
+      if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy) * 1.2) go(dx < 0 ? 1 : -1);
+    });
+    ov.addEventListener("click", async (e) => {
+      if (e.target === ov || e.target.closest(".cf-lb-close")) return closeLightbox();
+      if (e.target.closest(".cf-lb-next")) return go(1);
+      if (e.target.closest(".cf-lb-prev")) return go(-1);
+      const a = e.target.closest("[data-lb]")?.dataset.lb; if (!a) return;
+      const { g: gg, i: ii, im } = cur();
+      const p = gg.params || {};
+      try {
+        if (a === "download" && im) {
+          const u = await imageUrl(im);
+          const x = document.createElement("a"); x.href = u; x.download = im.filename || "image.png"; document.body.appendChild(x); x.click(); x.remove();
+        } else if (a === "copyprompt") { await L.copyText(p.positive || ""); toast("Prompt copied"); }
+        else if (a === "copyseed") { await L.copyText(String(p.seed ?? "")); toast("Seed copied"); }
+        else if (a === "reuse") { reuse(gg); closeLightbox(); L.closeSidebar?.(); }
+        else if (a === "img2img" && im) { const blob = await (await fetch(await imageUrl(im))).blob(); await setInit(blob, im.filename); closeLightbox(); L.closeSidebar?.(); }
+        else if (a === "goto") await galGoTo(gg);
+        else if (a === "fav") { await toggleFav(gg); paintMeta(); }
+        else if (a === "delete") { if (await delGen(gg)) closeLightbox(); }
+      } catch (err) { toast(err.message || String(err), true); }
+    });
+    document.addEventListener("keydown", key, true);
+    document.body.appendChild(ov);
+    G.lb = { ov, key, g, get idx() { return idx; } };
+    paintImg();
+    ov.querySelector(".cf-lb-close").focus();
+  }
+
+  async function galBulkDownload() {
+    const items = [...G.selected].map((k) => {
+      const cut = k.lastIndexOf("#");
+      const id = k.slice(0, cut), i = Number(k.slice(cut + 1));
+      const g = C.gens.get(id) || G.rows.find((x) => x.id === id);
+      return g?.images?.[i] ? { g, i, im: g.images[i] } : null;
+    }).filter(Boolean);
+    if (!items.length) return toast("Nothing selected");
+    const files = [];
+    for (const it of items) {
+      try {
+        const u = await imageUrl(it.im);
+        const blob = await (await fetch(u)).blob();
+        const base = (it.im.filename || "image.png").replace(/[^\w.-]+/g, "_");
+        files.push({ name: `${it.g.id.slice(0, 8)}-${it.i}-${base}`, blob });
+      } catch (e) { toast((it.im.filename || "image") + ": " + (e.message || e), true); }
+    }
+    if (!files.length) return;
+    try {
+      const zip = await zipBlobs(files);
+      const u = URL.createObjectURL(zip);
+      const a = document.createElement("a"); a.href = u; a.download = "comfy-gallery.zip"; document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(u), 4000);
+      toast(`Downloaded ${files.length} image${files.length === 1 ? "" : "s"}`);
+    } catch (e) {
+      for (const f of files) {
+        const u = URL.createObjectURL(f.blob);
+        const a = document.createElement("a"); a.href = u; a.download = f.name; document.body.appendChild(a); a.click(); a.remove();
+        await new Promise((r) => setTimeout(r, 250));
+      }
+    }
+  }
+  async function galBulkDelete() {
+    const ids = [...new Set([...G.selected].map((k) => k.slice(0, k.lastIndexOf("#"))))];
+    if (!ids.length) return;
+    if (!confirm(`Delete ${ids.length} generation${ids.length === 1 ? "" : "s"} from the gallery and their chats? The files stay in ComfyUI's output folder.`)) return;
+    let n = 0;
+    for (const id of ids) {
+      const g = C.gens.get(id) || G.rows.find((x) => x.id === id);
+      if (g && await delGen(g, { confirm: false, quiet: true })) n++;
+    }
+    galSetSelect(false);
+    toast(n ? `Deleted ${n}` : "Nothing deleted");
+  }
+
+  function crc32(buf) {
+    let t = crc32.t;
+    if (!t) {
+      t = crc32.t = new Uint32Array(256);
+      for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1); t[n] = c; }
+    }
+    let c = 0xffffffff;
+    for (let i = 0; i < buf.length; i++) c = t[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+  }
+  async function zipBlobs(files) {
+    const enc = new TextEncoder();
+    const locals = [], centrals = [];
+    let offset = 0;
+    for (const f of files) {
+      const name = enc.encode(f.name);
+      const data = new Uint8Array(await f.blob.arrayBuffer());
+      const crc = crc32(data);
+      const loc = new Uint8Array(30 + name.length);
+      const v = new DataView(loc.buffer);
+      v.setUint32(0, 0x04034b50, true);
+      v.setUint16(4, 20, true);
+      v.setUint32(14, crc, true);
+      v.setUint32(18, data.length, true);
+      v.setUint32(22, data.length, true);
+      v.setUint16(26, name.length, true);
+      loc.set(name, 30);
+      locals.push(loc, data);
+      const cen = new Uint8Array(46 + name.length);
+      const w = new DataView(cen.buffer);
+      w.setUint32(0, 0x02014b50, true);
+      w.setUint16(4, 20, true);
+      w.setUint16(6, 20, true);
+      w.setUint32(16, crc, true);
+      w.setUint32(20, data.length, true);
+      w.setUint32(24, data.length, true);
+      w.setUint16(28, name.length, true);
+      w.setUint32(42, offset, true);
+      cen.set(name, 46);
+      centrals.push(cen);
+      offset += loc.length + data.length;
+    }
+    const centralStart = offset;
+    let clen = 0; for (const c of centrals) clen += c.length;
+    const end = new Uint8Array(22);
+    const e = new DataView(end.buffer);
+    e.setUint32(0, 0x06054b50, true);
+    e.setUint16(8, files.length, true);
+    e.setUint16(10, files.length, true);
+    e.setUint32(12, clen, true);
+    e.setUint32(16, centralStart, true);
+    return new Blob([...locals, ...centrals, end], { type: "application/zip" });
+  }
+
+
   // ---------- module API ----------
   window.LMWComfy = {
     get current() { const id = state.currentId; const r = id && C.runs.get(id); return r || null; },
@@ -844,9 +1443,10 @@ window.__startComfy = () => {
       if (P.useAdvanced && P.advanced?.workflow) return `ComfyUI ${C.info.version || ""} · ${P.advanced.name || "workflow"}`;
       return `ComfyUI ${C.info.version || ""} · ${(P.params.ckpt || "no checkpoint").replace(/\.(safetensors|ckpt|pt)$/i, "")}`;
     },
-    activate() { prefs(); paintStrip(); probe(true); $("#empty")?.classList.add("hidden"); },
-    deactivate() { closePanel(); closeQueue(); paintStrip(); },
+    activate() { prefs(); paintStrip(); probe(true); $("#empty")?.classList.add("hidden"); galActivate(); },
+    deactivate() { closePanel(); closeQueue(); closeLightbox(); paintStrip(); galDeactivate(); },
     reset, open, submit, probe: () => probe(false),
+    onSidebar: galOnSidebar, goToGen: galGoTo,
     get state() { return C; },
   };
   // Pick up jobs that finished while every tab was closed, even before the user opens ComfyUI mode (for the sidebar dots).

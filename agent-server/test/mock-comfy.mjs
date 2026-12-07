@@ -146,7 +146,13 @@ export function startMockComfy(port = 0) {
       const key = (url.searchParams.get("type") || "output") + "/" + (url.searchParams.get("subfolder") ? url.searchParams.get("subfolder") + "/" : "") + url.searchParams.get("filename");
       const f = st.files.get(key);
       if (!f) { res.writeHead(404); return res.end("not found"); }
+      // preview=jpeg|webp is accepted (same bytes: tests only need the query to succeed)
       res.writeHead(200, { "Content-Type": "image/png", "Content-Length": f.length }); return res.end(f);
+    }
+    if (p === "/__forget") {
+      const key = (url.searchParams.get("type") || "output") + "/" + (url.searchParams.get("subfolder") ? url.searchParams.get("subfolder") + "/" : "") + url.searchParams.get("filename");
+      const ok = st.files.delete(key);
+      return json(res, 200, { ok, key });
     }
     if (p === "/upload/image" && req.method === "POST") {
       const ct = req.headers["content-type"] || "";

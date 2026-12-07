@@ -1641,6 +1641,7 @@ function startApp() {
       list.appendChild(el);
     }
     updateRunIndicators();
+    window.LMWComfy?.onSidebar?.();
   }
   function startRename(el, c) {
     const titleEl = el.querySelector(".title");
@@ -1712,7 +1713,7 @@ function startApp() {
     markSeen(id);
     renderSidebar();
     closeSidebar();
-    if (convMode(c) === "comfy") { window.LMWComfy?.open(c, r?.pane || mountPane(newPane())); updateSend(); return; }
+    if (convMode(c) === "comfy") { await window.LMWComfy?.open(c, r?.pane || mountPane(newPane())); updateSend(); return; }
     const known = rig.known.get(id);
     if ((!r || !r.pane) && known && ACTIVE_ST(known.status) && rigRunsUsable()) {
       // Still running on the rig (started before a reload, or on another device): re-attach live.
