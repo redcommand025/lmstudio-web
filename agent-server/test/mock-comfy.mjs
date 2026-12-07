@@ -27,7 +27,7 @@ export function startMockComfy(port = 0, opts = {}) {
   const fput = (key, buf) => { if (!D) return st.files.set(key, buf); const [t, ...rest] = key.split("/"); const f = path.join(D[t], ...rest); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, buf); };
   const fget = (key) => { if (!D) return st.files.get(key); const [t, ...rest] = key.split("/"); if (!D[t]) return null; try { return fs.readFileSync(path.join(D[t], ...rest)); } catch { return null; } };
   let st;
-  const reset = () => { st = { n: 0, queue: [], running: null, history: {}, files: new Map(), uploads: [], prompts: [], interrupts: 0, originRejects: 0, clients: new Map() }; };
+  const reset = () => { st = { n: 0, queue: [], running: null, history: {}, files: new Map(), uploads: [], prompts: [], interrupts: 0, originRejects: 0, clients: new Map(), loaded: null, loadMs: 300, loads: 0, frees: [], freeFlag: false, memGB: 5.9 }; };
   reset();
   const OBJECT_INFO = {
     CheckpointLoaderSimple: { input: { required: { ckpt_name: [["sd_xl_base_1.0.safetensors", "dreamshaper_8.safetensors"]] } }, output: ["MODEL", "CLIP", "VAE"], category: "loaders" },
@@ -72,6 +72,7 @@ export function startMockComfy(port = 0, opts = {}) {
     toClient(cid, { type: "execution_cached", data: { nodes: [], prompt_id: id } });
     const exec = async (node) => { toClient(cid, { type: "executing", data: { node, display_node: node, prompt_id: id } }); await sleep(60); };
     try {
+      { const ck = nodes.find(([, n]) => n.class_type === "CheckpointLoaderSimple"); if (ck) { if (st.loaded !== ck[1].inputs.ckpt_name) { await sleep(st.loadMs); st.loads++; } st.loaded = ck[1].inputs.ckpt_name; } }
       for (const k of [...find("CheckpointLoaderSimple"), ...find("LoraLoader"), ...find("LoadImage"), ...find("CLIPTextEncode"), ...find("EmptyLatentImage"), ...find("VAEEncode")]) { if (job.interrupted) throw new Error("interrupted"); await exec(k); }
       if (ks) {
         await exec(ks[0]);
@@ -117,7 +118,9 @@ export function startMockComfy(port = 0, opts = {}) {
       toClient(cid, { type: "executing", data: { node: null, prompt_id: id } });
     }
     st.running = null; status();
+    applyFree();
   }
+  function applyFree() { if (st.running || !st.freeFlag) return; st.freeFlag = false; st.loaded = null; }
   async function pump() { if (st.running) return; const j = st.queue.shift(); if (!j) return; await execute(j); pump(); }
 
   const readBody = (req) => new Promise((res) => { const c = []; req.on("data", (d) => c.push(d)); req.on("end", () => res(Buffer.concat(c))); });
@@ -126,11 +129,24 @@ export function startMockComfy(port = 0, opts = {}) {
     const url = new URL(req.url, "http://x");
     const p = url.pathname;
     if (p === "/__reset") { reset(); return json(res, 200, { ok: true }); }
-    if (p === "/__state") return json(res, 200, { prompts: st.prompts, uploads: st.uploads, interrupts: st.interrupts, originRejects: st.originRejects, queue: st.queue.length, running: !!st.running, history: Object.keys(st.history) });
+    if (p === "/__state") return json(res, 200, { prompts: st.prompts, uploads: st.uploads, interrupts: st.interrupts, loaded: st.loaded, loads: st.loads, frees: st.frees, originRejects: st.originRejects, queue: st.queue.length, running: !!st.running, history: Object.keys(st.history) });
     // ComfyUI rejects requests whose Origin doesn't match Host (CSRF protection); the helper must not forward the site's Origin.
     if (req.headers.origin) { try { if (new URL(req.headers.origin).host !== req.headers.host) { st.originRejects++; res.writeHead(403); return res.end("Forbidden"); } } catch {} }
     const body = await readBody(req);
-    if (p === "/system_stats") return json(res, 200, { system: { os: "posix", comfyui_version: "0.3.99-mock", python_version: "3.12.0", argv: D ? ["main.py", "--listen", "127.0.0.1", "--output-directory", D.output, "--temp-directory", D.temp, "--input-directory", D.input] : ["main.py"] }, devices: [{ name: "cuda:0 NVIDIA GeForce RTX 4090 : cudaMallocAsync", type: "cuda", vram_total: 25757220864, vram_free: 20000000000 }] });
+    if (p === "/system_stats") {
+      // VRAM numbers move like real ComfyUI's: loading a checkpoint reserves memory in torch, /free gives it back (the CUDA context stays).
+      const total = 25757220864, ctx = 600e6, torchTotal = st.loaded ? Math.round((st.memGB + 0.5) * 1e9) : 0, torchFree = st.loaded ? 0.5e9 : 0;
+      return json(res, 200, { system: { os: "posix", comfyui_version: "0.3.99-mock", python_version: "3.12.0", argv: D ? ["main.py", "--listen", "127.0.0.1", "--output-directory", D.output, "--temp-directory", D.temp, "--input-directory", D.input] : ["main.py"] }, devices: [{ name: "cuda:0 NVIDIA GeForce RTX 4090 : cudaMallocAsync", type: "cuda", index: 0, vram_total: total, vram_free: Math.round(total - ctx - torchTotal - (opts.otherVram || 0)), torch_vram_total: torchTotal, torch_vram_free: torchFree }] });
+    }
+    if (p === "/free" && req.method === "POST") {
+      let j = {}; try { j = JSON.parse(body.toString() || "{}"); } catch {}
+      st.frees.push(j);
+      // ComfyUI only sets flags; its worker applies them between prompts.
+      if (j.unload_models || j.free_memory) st.freeFlag = true;
+      setTimeout(applyFree, 250);
+      return json(res, 200, {});
+    }
+    if (p === "/__cfg") { for (const [k, v] of url.searchParams) st[k] = Number(v); return json(res, 200, { loadMs: st.loadMs, memGB: st.memGB }); }
     if (p === "/object_info") return json(res, 200, OBJECT_INFO);
     if (p.startsWith("/object_info/")) { const k = decodeURIComponent(p.slice(13)); return json(res, 200, OBJECT_INFO[k] ? { [k]: OBJECT_INFO[k] } : {}); }
     if (p === "/prompt" && req.method === "POST") {
@@ -201,5 +217,6 @@ export function startMockComfy(port = 0, opts = {}) {
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const port = Number(process.argv[2] || 8188);
+  if (process.env.MOCK_COMFY_START_MS) await new Promise((r) => setTimeout(r, Number(process.env.MOCK_COMFY_START_MS)));
   startMockComfy(port, { dir: process.argv[3] || process.env.MOCK_COMFY_DIR || undefined }).then((m) => console.log(`mock ComfyUI on http://127.0.0.1:${m.port}`));
 }

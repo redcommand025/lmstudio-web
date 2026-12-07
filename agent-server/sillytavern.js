@@ -35,6 +35,8 @@ export function stDefaults() {
 
 export function makeSillyTavern({ cfg, save, configDir, corsHeaders, log = console, stVault: stVaultIn = null }) {
   let stVault = stVaultIn;
+  // GPU sharing (1.5.0): requests that make an image or ask LM Studio for text wait here until the GPU is ready.
+  let gpu = null, gpuLm = null;
   const conf = () => {
     cfg.sillytavern ||= {};
     const d = stDefaults();
@@ -348,6 +350,49 @@ export function makeSillyTavern({ cfg, save, configDir, corsHeaders, log = conso
   let saveT = null;
   const writeSessions = () => { clearTimeout(saveT); saveT = null; try { fs.writeFileSync(sessFile, JSON.stringify({ v: 1, fp: fingerprint(), s: Object.fromEntries(sessions) }), { mode: 0o600 }); } catch (e) { logLine("helper", "Couldn't save the gateway sessions: " + e.message); } };
   const saveSessions = () => { if (saveT) return; saveT = setTimeout(writeSessions, 1500); saveT.unref?.(); };
+
+  // ---- browser-side preferences (localStorage shim), one helper-wide store (1.5.0) ----
+  // Used by every signed-in browser, cookie or cookieless, so a new sign-in link never resets SillyTavern's browser prefs.
+  // The browser sends only diffs ({set, del}); keys merge last-write-wins. Plain JSON in the config folder (0600), written
+  // atomically and debounced. SillyTavern's real data (chats, characters, settings) is server-side already and not part of this.
+  const lsFile = path.join(configDir, "sillytavern-ls.json");
+  const LS_TOTAL = 4 * 1024 * 1024;
+  const lsData = new Map();
+  let lsSize = 0;
+  const lsBytes = () => { let n = 0; for (const [k, v] of lsData) n += k.length + v.length; return n; };
+  try {
+    const j = JSON.parse(fs.readFileSync(lsFile, "utf8"));
+    for (const [k, v] of Object.entries(j.ls || {})) if (typeof v === "string") lsData.set(k, v);
+  } catch (e) {
+    // First run with this version: carry over the most recently used per-session store.
+    let best = null;
+    for (const v of sessions.values()) if (v?.ls && Object.keys(v.ls).length && (!best || (v.seen || 0) > (best.seen || 0))) best = v;
+    if (best) { for (const [k, v] of Object.entries(best.ls)) lsData.set(String(k), String(v)); logLine("helper", `Moved SillyTavern's saved browser preferences (${lsData.size}) into the shared store.`); }
+  }
+  for (const v of sessions.values()) if (v && v.ls) v.ls = null;
+  lsSize = lsBytes();
+  let lsT = null;
+  const writeLs = () => {
+    clearTimeout(lsT); lsT = null;
+    try { const tmp = lsFile + ".tmp"; fs.writeFileSync(tmp, JSON.stringify({ v: 1, ls: Object.fromEntries(lsData) }), { mode: 0o600 }); fs.renameSync(tmp, lsFile); }
+    catch (e) { logLine("helper", "Couldn't save SillyTavern's browser preferences: " + e.message); }
+  };
+  const scheduleLs = () => { if (!lsT) { lsT = setTimeout(writeLs, 800); lsT.unref?.(); } };
+  writeLs();
+  saveSessions();
+  function lsApply(j) {
+    // {set:{k:v}, del:[k]} diff; a flat {k:v} object (older shim) only sets.
+    const set = j.set && typeof j.set === "object" && !Array.isArray(j.set) ? j.set : (j.del === undefined && j.set === undefined ? j : {});
+    const del = Array.isArray(j.del) ? j.del : [];
+    const next = new Map(lsData);
+    for (const k of del) next.delete(String(k));
+    for (const [k, v] of Object.entries(set)) { if (k.length > 1024) continue; next.set(k, String(v)); }
+    let n = 0; for (const [k, v] of next) n += k.length + v.length;
+    if (n > LS_TOTAL) return false;
+    lsData.clear(); for (const [k, v] of next) lsData.set(k, v);
+    lsSize = n; scheduleLs();
+    return true;
+  }
   function prune() {
     const now = Date.now();
     for (const [k, v] of sessions) if (now - v.seen > SESS_IDLE) sessions.delete(k);
@@ -457,7 +502,7 @@ export function makeSillyTavern({ cfg, save, configDir, corsHeaders, log = conso
   // The storage shim + diagnostics and the lazy in-memory IndexedDB are inlined as the first scripts of SillyTavern's
   // page (1.3.2): nothing extra to load, so they run even when every other request fails or a cookie is missing.
   const inlineJs = (f) => { let t; try { t = fs.readFileSync(new URL("./" + f, import.meta.url), "utf8"); } catch { t = `console.error("LMStudio-Web helper: ${f} is missing")`; } return t.replace(/<\/(script)/gi, "<\\/$1").replace(/<!--/g, "<\\!--"); };
-  const SHIM_JS = inlineJs("sillytavern-shim.browser.js"), IDB_JS = inlineJs("sillytavern-idb.browser.js"), VAULT_JS = inlineJs("sillytavern-vault.browser.js");
+  const SHIM_JS = inlineJs("sillytavern-shim.browser.js"), IDB_JS = inlineJs("sillytavern-idb.browser.js"), VAULT_JS = inlineJs("sillytavern-vault.browser.js"), GPU_JS = inlineJs("sillytavern-gpu.browser.js");
   const SHIM_V = crypto.createHash("sha256").update(SHIM_JS).update(IDB_JS).digest("hex").slice(0, 10);
   const NS = "lmw-nostorage", NS_COOKIE = "lmw_ns";
   const forced = (req, a) => !!(conf().forceNoStorage || a?.sess?.force || parseCookies(req.headers.cookie)[NS_COOKIE] === "1");
@@ -498,10 +543,10 @@ export function makeSillyTavern({ cfg, save, configDir, corsHeaders, log = conso
   }
   function injectShim(html, a, nonce, req) {
     const store = a.sess || (a.via === "cookie" ? cookieStore(a.cookie, false) : null);
-    const c = { v: SHIM_V, sid: a.sid || "", auth: a.via, force: forced(req, a), persist: !!(a.sess || a.via === "cookie"), ls: store?.ls || null };
+    const c = { v: SHIM_V, sid: a.sid || "", auth: a.via, force: forced(req, a), persist: true, ls: Object.fromEntries(lsData) };
     const json = JSON.stringify(c).replace(/</g, "\\u003c").replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
     const na = nonce ? ` nonce="${nonce}"` : "";
-    const tag = `<script${na}>window.__LMW_ST=${json};</script><script${na}>${IDB_JS}</script><script${na}>${SHIM_JS}</script>${stVault?.hasKeys() ? `<script${na}>${VAULT_JS}</script>` : ""}`;
+    const tag = `<script${na}>window.__LMW_ST=${json};</script><script${na}>${IDB_JS}</script><script${na}>${SHIM_JS}</script>${stVault?.hasKeys() ? `<script${na}>${VAULT_JS}</script>` : ""}${gpu ? `<script${na}>${GPU_JS}</script>` : ""}`;
     // SillyTavern has <base href="/">. With the session in the page URL, "#tab" links would then resolve to a different
     // URL than the page, and jQuery UI tabs would fetch "/" as remote tab content (re-running jQuery, breaking startup).
     // A base equal to the page URL keeps "#…" links local; path-relative URLs ("script.js", "api/…") resolve as before.
@@ -520,10 +565,7 @@ export function makeSillyTavern({ cfg, save, configDir, corsHeaders, log = conso
       if (size > LS_MAX) return done(413);
       let j; try { j = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { return done(400); }
       if (!j || typeof j !== "object" || Array.isArray(j)) return done(400);
-      const store = a.sess || (a.via === "cookie" ? cookieStore(a.cookie, true) : null);
-      if (!store) return done(204);
-      store.ls = Object.fromEntries(Object.entries(j).map(([k, v]) => [k, String(v)]));
-      saveSessions();
+      if (!lsApply(j)) return done(413);
       done(204);
     });
   }
@@ -573,6 +615,7 @@ export function makeSillyTavern({ cfg, save, configDir, corsHeaders, log = conso
     if (url.pathname === "/__lmw/ls" && req.method === "POST") return saveLs(req, res, a);
     if (url.pathname === "/__lmw/diag" && req.method === "POST") return saveDiag(req, res, a);
     if (url.pathname.startsWith("/__lmw/vault")) return vaultPage(req, res, url, a);
+    if (url.pathname === "/__lmw/gpu/activity") return sendJ(res, 200, { activity: gpu ? gpu.current() : null });
     // ?lmw-nostorage=1 / =0 on a page ("Try no-storage mode"): remember it for this session or browser, then drop it from
     // the URL (SillyTavern's <base> must match the page URL).
     if (url.searchParams.has(NS) && req.method === "GET" && isDocument(req)) {
@@ -598,8 +641,39 @@ export function makeSillyTavern({ cfg, save, configDir, corsHeaders, log = conso
       return res.end();
     }
     if (!S.proc || !["running", "starting"].includes(S.state)) return page(res, 503, "SillyTavern isn't running", `<p>State: <b>${S.state}</b>. Start it from LMStudio-Web → SillyTavern, then reload this page.</p>`, { "Retry-After": "5" });
+    if (gpu && req.method === "POST" && gpuIntercept(req, res, url, a)) return;
     if (stVault?.hasKeys() && vaultIntercept(req, res, url, a)) return;
     forward(req, res, url, a);
+  }
+
+  // ---- GPU sharing (1.5.0) ----
+  // Verified against SillyTavern 1.19.1: image generation POSTs /api/sd/comfy/generate (ST's server then calls ComfyUI's /prompt itself);
+  // its other /api/sd/comfy/* calls only list things, and ST makes them at startup, so they never start ComfyUI (they count as activity).
+  // Text goes to /api/backends/chat-completions/generate or /api/backends/text-completions/generate (a /status check at startup never reloads).
+  const ST_IMG = "/api/sd/comfy/generate", ST_TXT = new Set(["/api/backends/chat-completions/generate", "/api/backends/text-completions/generate"]);
+  function gpuIntercept(req, res, url, a) {
+    const p = url.pathname;
+    if (/^\/api\/sd\/comfy\//.test(p) && p !== ST_IMG) { gpu.noteActivity("st"); return false; }
+    if (p !== ST_IMG && !ST_TXT.has(p)) return false;
+    const image = p === ST_IMG;
+    (async () => {
+      let body;
+      try { body = await readBody(req, 200 * 1024 * 1024); } catch (e) { return sendJ(res, e.status || 400, { error: "Request body could not be read." }); }
+      let end = null;
+      if (!image && gpuLm) { end = gpuLm.lmBegin(); res.on("close", end); }
+      try {
+        if (image) {
+          const r = await gpu.beforeImage("st");
+          if (r && r.ok === false) { logLine("helper", "Image request held and failed: " + r.error); return sendJ(res, r.timeout ? 504 : 503, { error: r.error }, { "X-LMW-GPU": "failed" }); }
+        } else {
+          let model = ""; try { model = String(JSON.parse(body.toString("utf8")).model || ""); } catch {}
+          await gpu.beforeLm({ model, kind: "chat", src: "st" });
+        }
+      } catch (e) { logLine("helper", "GPU step failed: " + e.message); }
+      if (res.destroyed || res.writableEnded) return;
+      forward(req, res, url, a, body);
+    })();
+    return true;
   }
 
   // ---- protected images (1.4.0, st-vault.js) ----
@@ -815,8 +889,8 @@ m.style.color="#ff8a8a";m.textContent=x[1].retryAfter?("Too many wrong tries. Wa
   async function boot(force) {
     if ((force || conf().autostart) && installed()) { logLine("helper", "Autostart is on: starting SillyTavern"); startNow().catch((e) => logLine("helper", e.message)); }
   }
-  async function shutdown() { try { gw.server?.close(); } catch {} if (saveT) writeSessions(); await stopNow(); }
+  async function shutdown() { try { gw.server?.close(); } catch {} if (saveT) writeSessions(); if (lsT) writeLs(); await stopNow(); }
 
   const preset = async () => { await preconfigure(true); return status(); };
-  return { status, logs, install, update, start, stop: stopNow, restart, setConfig, credentials, link, preset, boot, shutdown, conf, dir, setVault: (v) => { stVault = v; } };
+  return { status, logs, install, update, start, stop: stopNow, restart, setConfig, credentials, link, preset, boot, shutdown, conf, dir, setVault: (v) => { stVault = v; }, setGpu: (g, lmx) => { gpu = g; gpuLm = lmx || null; } };
 }

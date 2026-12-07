@@ -1379,3 +1379,37 @@ body.gal-selecting .gal-check, .gal-tile.sel .gal-check { display: flex; }
 .cf-modal form { display: flex; flex-direction: column; gap: 10px; }
 .cf-modal input[type="password"], .cf-modal input[type="text"] { font-size: 15px; }
 .cf-modal .spacer, .cf-panel .row-btns .spacer { flex: 1; }
+
+/* ---- GPU memory (helper 1.5.0) ---- */
+.cf-gpu-line { display: flex; align-items: center; gap: 8px; padding: 5px 14px 0; font-size: 12.5px; color: var(--text); }
+.cf-gpu-spin { width: 11px; height: 11px; border-radius: 50%; border: 2px solid var(--border); border-top-color: var(--accent); animation: gx-spin 0.9s linear infinite; flex: none; }
+@keyframes gx-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .cf-gpu-spin { animation: none; border-top-color: var(--accent); } }
+.cf-chip.gpu-unload { border-color: color-mix(in srgb, var(--green) 55%, var(--border)); }
+.cf-chip.gpu-load { border-color: color-mix(in srgb, var(--accent) 55%, var(--border)); }
+.cf-chip:disabled { opacity: 0.65; cursor: default; }
+.mo-act-slot { display: block; }
+.mo-act-slot:empty { display: none; }
+.mo-act { margin-top: 6px; background: var(--panel-2, var(--panel)); border: 1px solid var(--border); color: var(--text); border-radius: 8px; padding: 5px 10px; font-size: 12.5px; cursor: pointer; }
+.mo-act:hover:not(:disabled) { border-color: var(--accent); }
+.mo-act:disabled { opacity: 0.55; cursor: default; }
+.gx .gx-status { display: flex; align-items: center; gap: 7px; margin: 0 0 8px; }
+.gx-vram { margin: 6px 0 4px; }
+.gx-bar { display: flex; height: 12px; border-radius: 999px; overflow: hidden; background: var(--panel-2, var(--border)); border: 1px solid var(--border); }
+.gx-comfy { background: var(--accent); }
+.gx-other { background: color-mix(in srgb, var(--muted) 60%, transparent); }
+.gx-nums { display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; font-size: 12.5px; margin-top: 5px; }
+.gx-leg { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--muted); margin-top: 3px; }
+.gx-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 5px; }
+.gx-dot.c { background: var(--accent); }
+.gx-dot.o { background: color-mix(in srgb, var(--muted) 60%, transparent); }
+.gx-btns { margin: 8px 0 4px; }
+.gx-btns .btn { white-space: normal; text-align: left; }
+.gx-sub { margin-left: 22px; }
+.gx-lm, .gx-last { margin: 6px 0; }
+.gx .cf-sec { margin-top: 14px; }
+.gx .cf-inline { display: flex; gap: 8px; margin: 6px 0; }
+.gx .cf-inline input { flex: 1; min-width: 0; }
+.gx-logs { margin-top: 8px; }
+.gx-logs .st-log-pre { max-height: 180px; overflow: auto; font-size: 11.5px; white-space: pre-wrap; }
+.st-gpu .gx-btns { margin-bottom: 10px; }

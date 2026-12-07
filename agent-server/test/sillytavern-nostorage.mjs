@@ -202,6 +202,34 @@ try {
     await ctx.close();
   }
 
+  // ---- preferences are shared by every sign-in (helper 1.5.0: one store, not per gateway session) ----
+  if (want("strict") && want("cookies")) {
+    const c1 = await strictContext(); const p1 = await c1.newPage();
+    await p1.goto(await link()); await stReady(p1);
+    const sid2 = new URL(p1.url()).searchParams.get("__lmw_s") || "";
+    ok(sid2 && sid2 !== strictSid, "fresh one-time link in a cookieless browser → a NEW gateway session");
+    ok(await p1.evaluate(() => localStorage.getItem("lmw-e2e")) !== null, "cookieless: the preference set in the previous sign-in is still there");
+    await p1.evaluate(() => { localStorage.setItem("lmw-e2e-new", "from-session-2"); localStorage.removeItem("lmw-e2e"); }); await sleep(2500);
+    await c1.close();
+    const c2 = await strictContext(); const p2 = await c2.newPage();
+    await p2.goto(await link()); await stReady(p2);
+    const got = await p2.evaluate(() => ({ n: localStorage.getItem("lmw-e2e-new"), old: localStorage.getItem("lmw-e2e"), c: localStorage.getItem("lmw-e2e2") }));
+    ok(got.n === "from-session-2" && got.old === null, "cookieless: a third sign-in sees the new key, and the removed key stays removed", JSON.stringify(got));
+    ok(got.c === "cookie-kept", "the cookie-mode preference is in the same shared store", JSON.stringify(got));
+    // two tabs write different keys at once: both survive (merged by key)
+    const c3 = await strictContext(); const pa = await c3.newPage(), pb = await c3.newPage();
+    await pa.goto(await link()); await stReady(pa); await pb.goto(await link()); await stReady(pb);
+    await pa.evaluate(() => localStorage.setItem("lmw-tab-a", "A")); await pb.evaluate(() => localStorage.setItem("lmw-tab-b", "B")); await sleep(2500);
+    await c3.close();
+    const c4 = await browser.newContext({ viewport: { width: 1280, height: 860 } }); await c4.addInitScript(THROW_STORAGE(["localStorage", "sessionStorage", "indexedDB"]));
+    const pc = await c4.newPage(); await pc.goto(await link()); await stReady(pc);
+    const tabs = await pc.evaluate(() => [localStorage.getItem("lmw-tab-a"), localStorage.getItem("lmw-tab-b")]);
+    ok(tabs[0] === "A" && tabs[1] === "B", "two concurrent tabs: both writes kept (merge by key)", JSON.stringify(tabs));
+    await c4.close();
+    const lsf = path.join(home, "sillytavern-ls.json");
+    ok(fs.existsSync(lsf) && JSON.parse(fs.readFileSync(lsf, "utf8")).ls["lmw-tab-a"] === "A" && (fs.statSync(lsf).mode & 0o077) === 0, "stored in sillytavern-ls.json in the helper's folder (0600)");
+  }
+
   // ---- Basic auth, no cookies ----
   const creds = (await api("/api/sillytavern/credentials"))[1];
   if (want("basic")) {

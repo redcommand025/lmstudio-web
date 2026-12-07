@@ -72,9 +72,23 @@ export function makeComfy({ cfg, save, corsHeaders, tokenOk, vault = null, log =
     res.end(buf);
   }
 
+  // GPU manager (1.5.0): a prompt through the proxy is activity, may start ComfyUI and may unload LM Studio first.
+  let gpu = null;
+  const setGpu = (g) => { gpu = g; };
+
   // Plain HTTP proxy (streams both ways, so uploads and big images aren't buffered).
   function proxy(req, res, cors, rest) {
     const rel = String(rest || "").split("?")[0].replace(/^\/+|\/+$/g, "");
+    if (gpu && req.method === "POST" && rel === "prompt") {
+      gpu.beforeImage("site").then((r) => {
+        if (r && r.ok === false) { res.writeHead(503, { "Content-Type": "application/json", ...cors }); return res.end(JSON.stringify({ error: r.error || "ComfyUI isn't ready.", comfyDown: true })); }
+        return proxyNow(req, res, cors, rest, rel);
+      }, () => proxyNow(req, res, cors, rest, rel));
+      return;
+    }
+    return proxyNow(req, res, cors, rest, rel);
+  }
+  function proxyNow(req, res, cors, rest, rel) {
     if (vault?.active() && req.method === "POST" && (rel === "prompt" || rel === "upload/image")) {
       const t = new URL(base() + "/" + rel); return hooked(req, res, cors, rel, t);
     }
@@ -134,5 +148,5 @@ export function makeComfy({ cfg, save, corsHeaders, tokenOk, vault = null, log =
     return true;
   }
 
-  return { health, setUrl, proxy, upgrade, base };
+  return { health, setUrl, proxy, upgrade, base, setGpu };
 }

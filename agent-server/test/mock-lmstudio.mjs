@@ -15,7 +15,7 @@ const MODELS = [
   { key: "mistral/mistral-nemo", name: "Mistral Nemo (guardrail test)", arch: "mistral", params: "12B", size: 7e9, ctx: 131072, guardrailAbove: 8192 },
 ];
 
-export function createMock({ loadDelayMs = 150, dir = "/tmp" } = {}) {
+export function createMock({ loadDelayMs = 150, dir = "/tmp", unloadDelayMs = 0 } = {}) {
   const loaded = new Map(); // instance id -> config
   const state = { requests: [], chats: [], loads: [], unloads: [], guardrailsOff: false, peg: { fails: 0, mode: "stream", when: "any" }, summaries: [], long: null, failSummary: false };
   const LOAD_KEYS = new Set(["model", "context_length", "eval_batch_size", "flash_attention", "num_experts", "offload_kv_cache_to_gpu", "echo_load_config"]);
@@ -54,6 +54,7 @@ export function createMock({ loadDelayMs = 150, dir = "/tmp" } = {}) {
       }
       if (req.url === "/api/v1/models/unload") {
         state.unloads.push(j.instance_id);
+        if (unloadDelayMs) await new Promise((r) => setTimeout(r, unloadDelayMs));
         if (!loaded.has(j.instance_id)) return json(404, { error: { message: "Model instance not found" } });
         loaded.delete(j.instance_id); return json(200, { instance_id: j.instance_id });
       }
@@ -144,7 +145,7 @@ export function createMock({ loadDelayMs = 150, dir = "/tmp" } = {}) {
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const port = Number(process.argv[2] || 1234);
-  const m = createMock({ loadDelayMs: Number(process.env.MOCK_LOAD_MS || 600) });
+  const m = createMock({ loadDelayMs: Number(process.env.MOCK_LOAD_MS || 600), unloadDelayMs: Number(process.env.MOCK_UNLOAD_MS || 0) });
   m.loaded.set("qwen/qwen3-8b", { context_length: 8192, eval_batch_size: 512, parallel: 4, flash_attention: true, offload_kv_cache_to_gpu: true });
   m.server.listen(port, () => console.log("mock LM Studio on", port));
 }

@@ -191,6 +191,7 @@ window.__startST = () => {
         <div class="row-btns"><button type="button" class="btn sm" data-a="reveal">${cred ? "Hide" : "Reveal"}</button>${cred ? `<button type="button" class="btn sm" data-a="copypw">Copy password</button>` : ""}<button type="button" class="btn sm" data-a="rotate">Rotate…</button></div>
         <p class="muted small">Stored only on your PC in <code>.lmstudio-agent/config.json</code>. Rotating signs out every browser.</p>
       </div>
+      ${window.LMWGpu ? window.LMWGpu.cardHtml() : ""}
       ${privacyCard(st)}
       <div class="st-card"><h3>Settings</h3>
         <label class="row-check"><input type="checkbox" data-a="autostart" ${st.autostart ? "checked" : ""}/> Start SillyTavern with the helper</label>
@@ -222,6 +223,7 @@ window.__startST = () => {
     if (focusSel) pane.querySelector(`[data-a="${focusSel}"]`)?.focus();
   }
   function onClick(e) {
+    const gx = e.target.closest("[data-gx]"); if (gx) return window.LMWGpu?.click(gx, e);
     const b = e.target.closest("[data-a]");
     if (!b || b.tagName === "INPUT") return;
     const a = b.dataset.a;
@@ -245,6 +247,7 @@ window.__startST = () => {
     else if (a === "saveports") { const port = Number(S.pane.querySelector(".st-port").value), pub = Number(S.pane.querySelector(".st-pub").value); saveCfg({ port, publicPort: pub }, "Saved"); }
   }
   function onChange(e) {
+    if (e.target.dataset.gxk) return window.LMWGpu?.input(e.target);
     if (e.target.dataset.a === "nostorage") saveCfg({ forceNoStorage: e.target.checked }, e.target.checked ? "No-storage mode on: reload SillyTavern" : "No-storage mode off: reload SillyTavern");
     if (e.target.dataset.a === "stvimg") stvSet({ stImages: e.target.checked }, e.target.checked ? "New SillyTavern images will be encrypted" : "SillyTavern images: protection off for new images");
     if (e.target.dataset.a === "stvextra") stvSet({ stExtra: e.target.checked }, e.target.checked ? "Backgrounds and persona avatars too" : "Only generated images");
@@ -255,9 +258,10 @@ window.__startST = () => {
       S.pane = pane; pane.classList.add("st-pane");
       $("#empty")?.classList.add("hidden");
       if (!pane._stWired) { pane._stWired = true; pane.addEventListener("click", onClick); pane.addEventListener("change", onChange); }
-      paint(); refresh(true);
+      paint(); refresh(true); window.LMWGpu?.refresh?.(true);
     },
-    activate() { $("#empty")?.classList.add("hidden"); refresh(true); },
+    repaint() { const pane = S.pane; if (!pane || !pane.isConnected || state.mode !== "st") return; const y = pane.scrollTop, py = pane.parentElement?.scrollTop; paint(); pane.scrollTop = y; if (pane.parentElement && py != null) pane.parentElement.scrollTop = py; },
+    activate() { $("#empty")?.classList.add("hidden"); refresh(true); window.LMWGpu?.refresh?.(true); },
     deactivate() { S.revealed = null; schedule(); },
     refresh: () => refresh(false),
     get status() { return S.st; },

@@ -15,6 +15,8 @@ import { RunEngine } from "./runs.js";
 import { ModelJobs } from "./modeljobs.js";
 import { longFetch, applyServerTimeouts, describeUpstreamError } from "./http-agent.js";
 import { makeComfy } from "./comfy.js";
+import { makeComfyGpu } from "./comfygpu.js";
+import { makeComfyProc } from "./comfyproc.js";
 import { makeVault } from "./vault.js";
 import { makeSillyTavern } from "./sillytavern.js";
 import { makeStVault } from "./st-vault.js";
@@ -22,7 +24,7 @@ import { maskServers, unmaskServer, unmaskServers, stillMasked, validateAndSanit
 import fs from "node:fs";
 import path from "node:path";
 
-const VERSION = "1.4.0";
+const VERSION = "1.5.0";
 const args = parseArgs(process.argv.slice(2));
 
 if (args.help) {
@@ -164,6 +166,20 @@ const sillyTavern = makeSillyTavern({ cfg, save, configDir: path.dirname(CONFIG_
 const stVault = makeStVault({ vault, stDir: () => sillyTavern.dir(), log: { info: (m) => console.log(m), warn: (m) => console.warn(m) } });
 sillyTavern.setVault(stVault);
 
+// ---------- GPU sharing (1.5.0): ComfyUI load/unload, auto-free, make room with LM Studio, helper-managed ComfyUI ----------
+const gpuLog = { info: (m) => console.log(m), warn: (m) => console.warn(m) };
+let lmInflight = 0;
+const comfyProc = makeComfyProc({ cfg, save, comfyUrl: () => comfy.base(), log: gpuLog });
+const gpu = makeComfyGpu({
+  cfg, save, comfyBase: () => comfy.base(), proc: comfyProc, dir: path.dirname(CONFIG_FILE), log: gpuLog,
+  lm: { get: (p) => modelJobs._get(p), post: (p, b) => modelJobs._post(p, b) },
+  lmBusy: () => lmInflight + runEngine.activeCount(),
+});
+comfy.setGpu(gpu);
+sillyTavern.setGpu(gpu, { lmBegin: () => { lmInflight++; let done = false; return () => { if (!done) { done = true; lmInflight--; } }; } });
+runEngine.hooks = { beforeLm: (o) => gpu.beforeLm(o) };
+modelJobs.hooks = { beforeLoad: (job) => gpu.beforeLm({ model: job.model, kind: "load", src: "load" }) };
+
 // ---------- ComfyUI image vault ----------
 // Every route already passed the helper token. Reading images, prompts or deleting needs the vault session too
 // (X-LMW-Vault header) when the vault is password protected.
@@ -277,6 +293,14 @@ async function proxyLmStudio(req, res, cors, rest) {
     hb = setInterval(() => { if (Date.now() - last >= 14000) { try { res.write(": hb\n\n"); last = Date.now(); } catch {} } }, 5000);
   };
   if (streamHint) startSse();
+  // Make room automatically (1.5.0): free ComfyUI / reload the remembered LM Studio model before this request goes out.
+  let lmEnd = null;
+  const gk = /(^|\/)(v1\/chat\/completions|v1\/completions|v1\/responses|api\/v1\/chat)$/i.test(rest.split("?")[0]) ? "chat" : /(^|\/)api\/v1\/models\/load$/i.test(rest.split("?")[0]) ? "load" : null;
+  if (gk && req.method === "POST") {
+    if (gk === "chat") { lmInflight++; let d = false; lmEnd = () => { if (!d) { d = true; lmInflight--; } }; res.on("close", lmEnd); }
+    let model = ""; try { model = String(JSON.parse(bodyBuf?.toString("utf8") || "{}").model || ""); } catch {}
+    try { await gpu.beforeLm({ model, kind: gk, src: "site" }); } catch (e) { console.warn("[gpu] " + e.message); }
+  }
   try {
     const up = await longFetch(target, { method: req.method, headers, body: bodyBuf || undefined, signal: ctrl.signal });
     if (streamHint) {
@@ -322,7 +346,7 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://x");
   const p = url.pathname.replace(/\/+$/, "") || "/";
   try {
-    if (p === "/health" || p === "/") return send(res, 200, { ok: true, name: "lmstudio-web-agent", version: VERSION, runs: true, stages: true, phases: true, modelJobs: true, effort: true, recover: true, longchat: true, comfyui: true, comfyVault: true, sillytavern: true }, cors);
+    if (p === "/health" || p === "/") return send(res, 200, { ok: true, name: "lmstudio-web-agent", version: VERSION, runs: true, stages: true, phases: true, modelJobs: true, effort: true, recover: true, longchat: true, comfyui: true, comfyVault: true, comfyGpu: true, sillytavern: true }, cors);
     if (p === "/oauth/callback" && req.method === "GET") {
       // Browser redirect from an OAuth provider. Validated by the one-time "state" value, not the helper token.
       const code = url.searchParams.get("code"), state = url.searchParams.get("state"), err = url.searchParams.get("error");
@@ -338,7 +362,32 @@ const server = http.createServer(async (req, res) => {
     if (!auth) return send(res, 401, { error: "Missing or invalid helper token." }, cors);
 
     if (p.startsWith("/lmstudio/") || p === "/lmstudio") return await proxyLmStudio(req, res, cors, req.url.replace(/^\/lmstudio\/?/, ""));
-    if (p === "/api/comfyui" && req.method === "GET") return send(res, 200, await comfy.health(), cors);
+    if (p === "/api/comfyui" && req.method === "GET") {
+      const [h, g] = await Promise.all([comfy.health(), gpu.status({ fresh: url.searchParams.get("fresh") === "1" })]);
+      return send(res, 200, { ...h, gpu: g, proc: comfyProc.status() }, { ...cors, "Cache-Control": "no-store" });
+    }
+    if (p === "/api/comfyui/gpu" && req.method === "GET") return send(res, 200, { gpu: await gpu.status({ fresh: url.searchParams.get("fresh") === "1" }), proc: comfyProc.status() }, { ...cors, "Cache-Control": "no-store" });
+    if (p.startsWith("/api/comfyui/gpu/") && req.method === "POST") {
+      const nc = { ...cors, "Cache-Control": "no-store" };
+      try {
+        const b = await readJson(req), sub = p.slice("/api/comfyui/gpu/".length);
+        if (sub === "free") return send(res, 200, await gpu.free({ interrupt: !!b.interrupt, why: "manual" }), nc);
+        if (sub === "load") return send(res, 200, await gpu.load({ ckpt: b.ckpt, loras: Array.isArray(b.loras) ? b.loras.slice(0, 16) : [] }), nc);
+        if (sub === "config") { gpu.setConfig(b); return send(res, 200, { gpu: await gpu.status(), proc: comfyProc.status() }, nc); }
+        return send(res, 404, { error: "Not found" }, nc);
+      } catch (e) { return send(res, e.status || 500, { error: e.message || String(e), busy: !!e.busy }, nc); }
+    }
+    if (p === "/api/comfyui/proc/logs" && req.method === "GET") return send(res, 200, comfyProc.logs(Number(url.searchParams.get("since")) || 0), { ...cors, "Cache-Control": "no-store" });
+    if (p.startsWith("/api/comfyui/proc") && ["GET", "POST"].includes(req.method)) {
+      const nc = { ...cors, "Cache-Control": "no-store" };
+      try {
+        const sub = p.slice("/api/comfyui/proc".length).replace(/^\//, "");
+        if (!sub && req.method === "GET") return send(res, 200, comfyProc.status(), nc);
+        const b = req.method === "POST" ? await readJson(req) : {};
+        const r = sub === "config" ? comfyProc.setConfig(b) : sub === "detect" ? comfyProc.detect(b) : sub === "start" ? await comfyProc.start() : sub === "stop" ? await comfyProc.stop() : sub === "restart" ? await comfyProc.restart() : null;
+        return r ? send(res, 200, r, nc) : send(res, 404, { error: "Not found" }, nc);
+      } catch (e) { return send(res, e.status || 500, { error: e.message || String(e) }, nc); }
+    }
     if (p === "/api/comfyui/config" && req.method === "POST") {
       try { const b = await readJson(req); return send(res, 200, await comfy.setUrl(b.url), cors); }
       catch (e) { return send(res, 400, { error: e.message }, cors); }
@@ -393,7 +442,7 @@ const server = http.createServer(async (req, res) => {
         mcp: mcp.status().map((s) => ({ name: s.name, status: s.status, error: s.error, toolCount: s.tools.length })),
         configFile: CONFIG_FILE,
         prereqs: { node: process.version, npx: hasExe("npx"), uvx: hasExe("uvx"), docker: hasExe("docker") },
-        features: ["mcp-test", "mcp-oauth", "mcp-mask", "mcp-patch", "workspace-scan", "runs", "stages", "model-load", "effort", "longchat", "comfyui", "comfy-vault", "sillytavern"],
+        features: ["mcp-test", "mcp-oauth", "mcp-mask", "mcp-patch", "workspace-scan", "runs", "stages", "model-load", "effort", "longchat", "comfyui", "comfy-vault", "comfy-gpu", "sillytavern"],
       }, cors);
     }
     if (p === "/api/session" && req.method === "POST") {
@@ -567,16 +616,18 @@ server.listen(cfg.port, cfg.host, async () => {
   console.log(` Allowed sites: ${cfg.allowedOrigins.join(", ")}`);
   console.log(` LM Studio    : ${cfg.proxyLmStudio ? `proxied at /lmstudio → ${cfg.lmstudioUrl}` : "proxy off"}`);
   console.log(` ComfyUI      : proxied at /comfyui → ${comfy.base()}`);
+  { const g = gpu.conf(), pr = comfyProc.status(); console.log(` GPU memory   : ${g.autoFreeMin ? `free ComfyUI after ${g.autoFreeMin} min idle` : "auto-free off"} · make room with LM Studio ${g.makeRoom.enabled ? "ON" : "off"} · ComfyUI launch: ${pr.launch ? pr.launch.label : pr.mode === "manual" ? "manual" : "not set"}`); }
   { const vs = vault.status(""); console.log(` Image vault  : ${vs.active ? (vs.mode === "password" ? "password protected (locked until you unlock it on the site)" : "encrypted") + ` · ${vs.count} image${vs.count === 1 ? "" : "s"}${vs.allPrompts ? " · all ComfyUI prompts" : ""}${vs.stImages ? " · SillyTavern images" : ""}` : "off"}`); }
   console.log(` SillyTavern  : ${sillyTavern.status().installed ? "installed" : "not installed"} · gateway http://127.0.0.1:${sillyTavern.conf().gatewayPort}${sillyTavern.conf().autostart ? " · autostart on" : ""}`);
   console.log(` Config file  : ${CONFIG_FILE}${created ? "  (created)" : ""}`);
   console.log(`${line}\n Next: expose this port with a stable https URL (Tailscale Funnel is recommended):\n   tailscale funnel --bg ${cfg.port}\n or a tunnel such as cloudflared. Then paste the https address and this access token\n into the site → Settings → Rig address.\n${line}\n`);
   sillyTavern.boot();
+  comfyProc.boot().catch(() => {});
   vault.boot();
   stVault.refresh();
   await mcp.syncAll(cfg.mcpServers);
 });
 
-const shutdown = async () => { try { runEngine.closeAll(); } catch {} try { await sillyTavern.shutdown(); } catch {} await mcp.closeAll(); process.exit(0); };
+const shutdown = async () => { try { runEngine.closeAll(); } catch {} try { await sillyTavern.shutdown(); } catch {} try { await comfyProc.shutdown(); } catch {} await mcp.closeAll(); process.exit(0); };
 process.on("SIGINT", shutdown);
 process.on("SIGTERM", shutdown);

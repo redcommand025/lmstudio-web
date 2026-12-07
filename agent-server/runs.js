@@ -626,7 +626,15 @@ export class RunEngine {
   }
 
   // ---------- chat ----------
+  // GPU sharing (1.5.0): before the first request to LM Studio, make room / reload the model (Make room automatically).
+  async _gpuReady(r) {
+    const h = this.hooks?.beforeLm; if (!h) return;
+    try { await h({ model: r.model, kind: "chat", src: "run", onStep: (label, detail) => this._phase(r, "loading", label, { detail: detail || "" }) }); }
+    catch (e) { this.log.warn?.(`[runs] ${r.id} GPU step failed: ${e.message}`); }
+  }
+  activeCount() { let n = 0; for (const r of this.runs.values()) if (ACTIVE.has(r.status)) n++; return n; }
   async _runChat(r) {
+    await this._gpuReady(r);
     const o = r.opts;
     let content = "", reasoning = "", usage = null, err = null, log = [];
     r.partial = { content: "", reasoning: "" };
@@ -996,6 +1004,7 @@ export class RunEngine {
     } finally { r.ctrl = null; }
   }
   async _runAgent(r) {
+    await this._gpuReady(r);
     const o = r.opts;
     r.history = (o.history || []).map((m) => ({ id: m.id || null, created_at: m.created_at || null, role: m.role, content: m.content || "", tool_calls: m.tool_calls || null, tool_call_id: m.tool_call_id || null, name: m.name || null, meta: m.meta || null }));
     const allowed = new Set(Array.isArray(o.allowed) ? o.allowed : (o.tools || []).map((t) => t.function?.name).filter(Boolean));

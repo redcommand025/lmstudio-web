@@ -56,9 +56,20 @@ export class ModelJobs {
     if (!res.ok) throw Object.assign(new Error(json?.error?.message || json?.error || json?.message || text || `HTTP ${res.status}`), { status: res.status });
     return json || {};
   }
+  async _get(path) {
+    const url = this.cfg.lmstudioUrl.replace(/\/+$/, "") + path;
+    let res;
+    const h = {}; if (this.cfg.lmstudioToken) h.Authorization = "Bearer " + this.cfg.lmstudioToken;
+    try { res = await longFetch(url, { method: "GET", headers: h }); }
+    catch (e) { throw new Error(`The helper couldn't reach LM Studio at ${this.cfg.lmstudioUrl}: ${describeUpstreamError(e) || e.message}`); }
+    const text = await res.text().catch(() => "");
+    let json = null; try { json = JSON.parse(text); } catch {}
+    if (!res.ok) throw Object.assign(new Error(json?.error?.message || json?.error || text || `HTTP ${res.status}`), { status: res.status });
+    return json || {};
+  }
   start(body) {
     if (!body || typeof body.model !== "string" || !body.model) throw Object.assign(new Error("model is required"), { status: 400 });
-    for (const j of this.jobs.values()) if (j.model === body.model && (j.phase === "unloading" || j.phase === "loading")) throw Object.assign(new Error("That model is already being loaded."), { status: 409 });
+    for (const j of this.jobs.values()) if (j.model === body.model && (j.phase === "freeing" || j.phase === "unloading" || j.phase === "loading")) throw Object.assign(new Error("That model is already being loaded."), { status: 409 });
     const job = {
       id: crypto.randomUUID(), model: body.model, phase: "queued", startedAt: Date.now(), endedAt: null,
       config: cleanLoadConfig(body.config), previous: cleanLoadConfig(body.previousConfig),
@@ -79,6 +90,10 @@ export class ModelJobs {
   }
   async _run(job) {
     try {
+      if (this.hooks?.beforeLoad) {
+        job.phase = "freeing";
+        try { await this.hooks.beforeLoad(job); } catch (e) { this.log.warn?.(`[models] make-room step failed: ${e.message}`); }
+      }
       if (job.instanceIds.length) {
         job.phase = "unloading";
         for (const id of job.instanceIds) {

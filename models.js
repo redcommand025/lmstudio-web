@@ -504,7 +504,7 @@ window.__startModels = function () {
       go.textContent = reload ? "Reloading…" : "Loading…";
       setMsg("Starting…", "");
       const t0 = Date.now();
-      const phase = (ph, ms) => { const s = Math.round((ms ?? Date.now() - t0) / 1000); setMsg(`${ph === "unloading" ? "Unloading the current copy" : "Loading into memory"}… ${s}s. Big models can take a while; you can close this page, the rig keeps going.`, ""); };
+      const phase = (ph, ms) => { const s = Math.round((ms ?? Date.now() - t0) / 1000); setMsg(`${ph === "freeing" ? "Freeing GPU memory from ComfyUI" : ph === "unloading" ? "Unloading the current copy" : "Loading into memory"}… ${s}s. Big models can take a while; you can close this page, the rig keeps going.`, ""); };
       const key = m.key;
       state.busyModels.add(key); L.renderModelList?.(); L.setModel?.(state.model, false);
       let ok = false;

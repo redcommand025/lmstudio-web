@@ -145,6 +145,7 @@ window.__startComfy = () => {
     else s = { cls: "grey", text: "ComfyUI not detected" };
     const n = [...C.gens.values()].filter((g) => PENDING.includes(g.status)).length;
     if (n && s) s = { cls: "green pulse", text: `${n} image job${n === 1 ? "" : "s"} running` };
+    else if (s && C.info?.ok) { const gm = window.LMWGpu?.summary?.(); if (gm && gm.cls) s = { ...s, text: gm.text + (window.LMWGpu.menuText?.() || "") }; }
     L.setModeStatus("comfy", s);
     galUpdateNote();
   }
@@ -477,7 +478,11 @@ window.__startComfy = () => {
   }
   async function submit(text, opts = {}) {
     if (!base()) { toast("Connect the rig helper first (Settings)", true); L.openSettings(); return false; }
-    const info = await probe(true);
+    let info = await probe(true);
+    if (!info?.ok && C.infoKind !== "old" && window.LMWGpu) {
+      // ComfyUI is off: start it when the helper manages it (setting: start when I make an image), then carry on.
+      if (await window.LMWGpu?.ensureStarted?.()) info = await probe(true);
+    }
     if (!info?.ok) { toast(C.infoKind === "old" ? "Restart the helper to version 1.3.0 for ComfyUI" : "ComfyUI isn't reachable. See the steps on screen.", true); paintEmpty(true); return false; }
     await loadObjectInfo();
     const P = prefs();
@@ -764,16 +769,18 @@ window.__startComfy = () => {
       if (p.batch > 1) parts.push(chip("panel-batch", `×${p.batch}`, "Batch"));
       if (p.loras.filter((l) => l.name).length) parts.push(chip("panel-lora", `LoRA ×${p.loras.filter((l) => l.name).length}`, "LoRAs"));
     }
+    { const gc = window.LMWGpu?.chipHtml?.(); if (gc) parts.push(gc); }
     parts.push(chip("panel", "⚙ Settings", "All image settings"));
     if (P.helper) parts.push(chip("expand", "✨ Expand idea", "Turn a short idea into a detailed prompt with your LM Studio model"));
     parts.push(chip("queue", `Queue${nq ? ` <b>${nq}</b>` : ""}`, "ComfyUI's queue"));
-    el.innerHTML = `<div class="cf-strip-in">${parts.join("")}</div>`;
+    el.innerHTML = `${window.LMWGpu?.lineHtml?.() || ""}<div class="cf-strip-in">${parts.join("")}</div>`;
   }
   $("#comfy-strip")?.addEventListener("click", (e) => {
     const b = e.target.closest("[data-a]"); if (!b) return;
     const a = b.dataset.a;
     if (a === "expand") return expandIdea(b);
     if (a === "queue") return openQueue(b);
+    if (a === "gpu") return window.LMWGpu?.chipClick?.();
     if (a.startsWith("panel")) openPanel(a.split("-")[1] || "");
   });
 
@@ -845,9 +852,12 @@ window.__startComfy = () => {
     pop.setAttribute("role", "dialog"); pop.setAttribute("aria-label", "Image settings");
     const scrim = document.createElement("div"); scrim.className = "ma-scrim cf-scrim"; scrim.addEventListener("click", closePanel);
     document.body.appendChild(scrim); document.body.appendChild(pop);
-    C.panel = { pop, scrim, tab: focus === "advanced" || (prefs().useAdvanced && !focus) ? "advanced" : focus === "conn" ? "conn" : focus === "privacy" ? "privacy" : "simple", focus };
+    C.panel = { pop, scrim, tab: focus === "advanced" || (prefs().useAdvanced && !focus) ? "advanced" : focus === "conn" ? "conn" : focus === "privacy" ? "privacy" : focus === "gpu" ? "gpu" : "simple", focus };
+    if (C.panel.tab === "gpu") window.LMWGpu?.refresh?.(true);
     if (C.panel.tab === "privacy") loadVault().then(() => C.panel && paintPanel());
     pop.addEventListener("input", onPanelInput); pop.addEventListener("change", onPanelInput); pop.addEventListener("click", onPanelClick);
+    pop.addEventListener("click", (e) => { const g = e.target.closest("[data-gx]"); if (g) window.LMWGpu?.click(g, e); });
+    pop.addEventListener("change", (e) => { if (e.target?.dataset?.gxk) window.LMWGpu?.input(e.target); });
     pop.addEventListener("keydown", (e) => { if (e.key === "Escape") { e.preventDefault(); closePanel(); $("#input").focus(); } });
     loadObjectInfo();
     paintPanel();
@@ -908,6 +918,8 @@ window.__startComfy = () => {
           ${fields.length ? fields.map(fieldHtml).join("") : `<p class="muted">No editable inputs found; it runs as is.</p>`}
           ${pos ? "" : `<p class="msg error small">No prompt input found: the message box text won't be used.</p>`}
           <div class="row-btns"><input type="text" class="cf-wf-name" placeholder="Name" value="${esc(adv.name || "")}"/><button type="button" class="btn sm" data-p="wfsave">Save to my workflows</button>${adv.savedId ? `<button type="button" class="btn sm" data-p="wfdel">Delete saved</button>` : ""}<button type="button" class="btn sm" data-p="wfclear">Remove</button></div></div>` : ""}`;
+    } else if (tab === "gpu") {
+      body = window.LMWGpu ? window.LMWGpu.panelHtml() : "";
     } else if (tab === "privacy") {
       body = privacyHtml();
     } else {
@@ -916,7 +928,7 @@ window.__startComfy = () => {
         <p class="muted small">Start ComfyUI with <code>${START_CMD}</code>. The helper reaches it on your PC and proxies it to this site, signed in with your helper token.</p>
         <label class="row-check"><input type="checkbox" data-p="helpertoggle" ${P.helper ? "checked" : ""}/> Show ✨ Expand idea (uses your LM Studio model)</label>`;
     }
-    pn.pop.innerHTML = `<div class="cf-panel-head"><div class="as-tabs cf-tabs" role="tablist">${[["simple", "Simple"], ["advanced", "Advanced"], ["conn", "Connection"], ["privacy", protOn() ? "🔒 Privacy" : "Privacy"]].map(([k, n]) => `<button type="button" class="as-tab ${tab === k ? "active" : ""}" role="tab" aria-selected="${tab === k}" data-p="tab" data-t="${k}">${n}</button>`).join("")}</div><button type="button" class="icon-btn" data-p="close" aria-label="Close">✕</button></div>
+    pn.pop.innerHTML = `<div class="cf-panel-head"><div class="as-tabs cf-tabs" role="tablist">${[["simple", "Simple"], ["advanced", "Advanced"], ["conn", "Connection"], ["gpu", "GPU"], ["privacy", protOn() ? "🔒 Privacy" : "Privacy"]].map(([k, n]) => `<button type="button" class="as-tab ${tab === k ? "active" : ""}" role="tab" aria-selected="${tab === k}" data-p="tab" data-t="${k}">${n}</button>`).join("")}</div><button type="button" class="icon-btn" data-p="close" aria-label="Close">✕</button></div>
       <div class="cf-panel-body">${body}</div>
       <div class="cf-panel-foot"><span class="muted small">${P.useAdvanced && P.advanced?.workflow ? "Using: " + esc(P.advanced.name || "imported workflow") : "Using: simple mode"}</span><button type="button" class="btn primary sm" data-p="close">Done</button></div>`;
     if (!sheet()) placePanel();
@@ -1921,6 +1933,26 @@ window.__startComfy = () => {
     activate() { prefs(); paintStrip(); probe(true); $("#empty")?.classList.add("hidden"); galActivate(); },
     deactivate() { closePanel(); closeQueue(); closeLightbox(); paintStrip(); galDeactivate(); },
     reset, open, submit, probe: () => probe(false),
+    // GPU memory (comfygpu.js): what to warm up, and repaint hooks.
+    loadSpec() {
+      const P = prefs();
+      if (P.useAdvanced && P.advanced?.workflow) {
+        const wf = P.advanced.workflow, v = P.advanced.values || {};
+        let ckpt = "", loras = [];
+        for (const [id, n] of Object.entries(wf)) {
+          if (n?.class_type === "CheckpointLoaderSimple" && !ckpt) ckpt = String(v[`${id}.ckpt_name`] ?? n.inputs?.ckpt_name ?? "");
+          else if (/^LoraLoader/.test(n?.class_type || "") && typeof (v[`${id}.lora_name`] ?? n.inputs?.lora_name) === "string") loras.push({ name: v[`${id}.lora_name`] ?? n.inputs.lora_name, strength: Number(v[`${id}.strength_model`] ?? n.inputs.strength_model ?? 1), clipStrength: Number(v[`${id}.strength_clip`] ?? n.inputs.strength_clip ?? 1) });
+        }
+        return { ckpt, loras };
+      }
+      return { ckpt: P.params.ckpt || "", loras: (P.params.loras || []).filter((l) => l.name).map((l) => ({ name: l.name, strength: Number(l.strength ?? 1), clipStrength: Number(l.clipStrength ?? l.strength ?? 1) })) };
+    },
+    loadObj: (f) => loadObjectInfo(f),
+    gpuChanged() {
+      menuStatus();
+      if (state.mode === "comfy") paintStrip();
+      if (C.panel?.tab === "gpu") { const b = C.panel.pop.querySelector(".cf-panel-body"), y = b ? b.scrollTop : 0, ae = document.activeElement; const key = ae?.dataset?.gxk; paintPanel(); const nb = C.panel?.pop.querySelector(".cf-panel-body"); if (nb) nb.scrollTop = y; if (key) C.panel?.pop.querySelector(`[data-gxk="${key}"]`)?.focus?.(); }
+    },
     onSidebar: galOnSidebar, goToGen: galGoTo,
     get state() { return C; },
   };

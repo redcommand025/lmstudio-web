@@ -4,7 +4,7 @@
  * strict modes, Android WebViews with DOM storage off, kiosk/managed profiles, quota-0 or ephemeral profiles) the storage
  * APIs are missing (null), throw, fail on write, or never answer (IndexedDB), and SillyTavern's start-up crashes or waits
  * forever. This script tests each one and ONLY where it's broken (or always, in no-storage mode) puts an in-memory
- * replacement in its place; localStorage is saved per sign-in on the helper. IndexedDB that fails or hangs later is
+ * replacement in its place; localStorage is saved on the helper in one shared store. IndexedDB that fails or hangs later is
  * switched to the in-memory one transparently. With a cookieless gateway session it also tags same-origin requests.
  * If SillyTavern isn't up after ~12 s it shows a diagnostics panel (with "Send report to my PC") instead of a blank page.
  * Plain ES5-style so it runs on old engines too; every part is isolated so one failure can't stop the rest.
@@ -90,13 +90,21 @@
     try { var ok = s.getItem(k) === "1"; s.removeItem(k); return ok ? "ok" : "doesn't keep data"; } catch (e) { return "read fails (" + errName(e) + ")"; }
   }
   var nativeFetch = window.fetch;
-  var saveTimer = 0, pending = null, lastSent = "";
+  var saveTimer = 0, pending = null, synced = {};
+  // Only changes go to the helper ({ set: {key: value}, del: [key] }); it merges them by key into one store shared by every sign-in.
+  (function () { var o = C.ls || {}; for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) synced[k] = String(o[k]); })();
+  function diff(data) {
+    var set = {}, del = [], n = 0, k;
+    for (k in data) if (Object.prototype.hasOwnProperty.call(data, k) && synced[k] !== data[k]) { set[k] = data[k]; n++; }
+    for (k in synced) if (Object.prototype.hasOwnProperty.call(synced, k) && !Object.prototype.hasOwnProperty.call(data, k)) { del.push(k); n++; }
+    return n ? { set: set, del: del } : null;
+  }
   function flush(beacon) {
     if (!pending) return;
-    var body; try { body = JSON.stringify(pending); } catch (e) { return; }
-    pending = null;
-    if (body === lastSent) return;
-    lastSent = body;
+    var d = diff(pending), data = pending; pending = null;
+    if (!d) return;
+    var body; try { body = JSON.stringify(d); } catch (e) { return; }
+    var next = {}; for (var k in data) if (Object.prototype.hasOwnProperty.call(data, k)) next[k] = data[k]; synced = next;
     var headers = { "Content-Type": "application/json" };
     if (SID) headers[HDR] = SID;
     try { nativeFetch.call(window, "/__lmw/ls", { method: "POST", headers: headers, body: body, credentials: "same-origin", keepalive: !!beacon && body.length < 60000 }).catch(function () {}); } catch (e) {}

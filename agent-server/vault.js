@@ -420,6 +420,7 @@ export function makeVault({ cfg, save, dir, comfyBase, log = console }) {
       if (t && Date.now() - t.at > 30_000) { delete pending.prompts[pid]; savePending(); }
       return { state: t ? "pending" : "unknown" };
     }
+    if (String(e?.prompt?.[3]?.client_id || "").startsWith("lmw-helper-")) { await deleteHistory([pid]); return { state: "plain", helper: true }; }  // GPU warm-up prompts: never vaulted, never listed
     const tracked = pending.prompts[pid];
     const started = (e.status?.messages || []).find((m) => m[0] === "execution_start")?.[1]?.timestamp || 0;
     const ours = !!tracked || vaultOld || (started && started >= (conf().enabledAt || Infinity));

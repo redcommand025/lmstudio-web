@@ -2398,6 +2398,7 @@ function startApp() {
       o.classList.toggle("current", m === state.mode);
       const st = o.querySelector(".mo-status");
       st.innerHTML = l ? `<span class="run-dot sm ${esc(l.cls || "")}"></span>${esc(l.text || "")}` : "";
+      const slot = o.querySelector(".mo-act-slot"); if (slot) slot.innerHTML = m === "comfy" ? (window.LMWGpu?.menuAction?.() || "") : "";
     });
   }
   const isPhoneUi = () => window.matchMedia("(max-width: 820px)").matches;
@@ -2414,12 +2415,12 @@ function startApp() {
       menu.dataset.built = "1";
       menu.innerHTML = `<div class="mm-head">Mode</div>` + MODE_ORDER.map((m) => `<div class="mode-opt" role="option" tabindex="-1" data-mode="${m}" id="mode-opt-${m}">
           <span class="mo-ic" aria-hidden="true">${MODES[m].icon}</span>
-          <span class="mo-body"><span class="mo-name">${MODES[m].name}</span><span class="mo-desc">${esc(MODES[m].desc)}</span><span class="mo-status"></span></span>
+          <span class="mo-body"><span class="mo-name">${MODES[m].name}</span><span class="mo-desc">${esc(MODES[m].desc)}</span><span class="mo-status"></span><span class="mo-act-slot"></span></span>
           <span class="mo-check" aria-hidden="true">✓</span></div>`).join("");
-      menu.addEventListener("click", (e) => { const o = e.target.closest(".mode-opt"); if (o) pickMode(o.dataset.mode); });
+      menu.addEventListener("click", (e) => { const g = e.target.closest("[data-gact]"); if (g) { e.stopPropagation(); window.LMWGpu?.menuClick?.(g.dataset.gact); return; } const o = e.target.closest(".mode-opt"); if (o) pickMode(o.dataset.mode); });
       menu.addEventListener("keydown", modeMenuKeys);
     }
-    window.LMWComfy?.probe?.(); window.LMWST?.refresh?.();
+    window.LMWComfy?.probe?.(); window.LMWST?.refresh?.(); window.LMWGpu?.refresh?.(true);
     paintModeMenu(menu);
     const sheet = isPhoneUi();
     menu.classList.toggle("sheet", sheet);
@@ -2430,6 +2431,7 @@ function startApp() {
     (menu.querySelector(`.mode-opt[data-mode="${state.mode}"]`) || menu.querySelector(".mode-opt")).focus();
   }
   function modeMenuKeys(e) {
+    if ((e.key === "Enter" || e.key === " ") && e.target.closest?.("[data-gact]")) return;
     const opts = [...$("#mode-menu").querySelectorAll(".mode-opt")];
     const i = opts.indexOf(document.activeElement);
     const go = (j) => { e.preventDefault(); opts[(j + opts.length) % opts.length].focus(); };
@@ -2536,6 +2538,7 @@ function startApp() {
   try { window.__startLong?.(); } catch (e) { console.error("Long-chat tools failed to start:", e); }
   try { window.__startAgent?.(); } catch (e) { console.error("Agent mode failed to start:", e); }
   try { window.__startComfy?.(); } catch (e) { console.error("ComfyUI mode failed to start:", e); }
+  try { window.__startGpu?.(); } catch (e) { console.error("GPU controls failed to start:", e); }
   try { window.__startST?.(); } catch (e) { console.error("SillyTavern mode failed to start:", e); }
 
   let currentUserId = null;
