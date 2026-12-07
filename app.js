@@ -587,6 +587,11 @@ function startApp() {
     btn.disabled = true;
     setMsg($("#auth-msg"), "");
     try {
+      // While Google isn't enabled in Supabase, its authorize page is a bare JSON error ("provider is not enabled") that
+      // strands you off the site. Ask Supabase first and explain it here instead.
+      const enabled = await fetch(cfg.SUPABASE_URL + "/auth/v1/settings", { headers: { apikey: cfg.SUPABASE_PUBLISHABLE_KEY }, signal: AbortSignal.timeout?.(6000) })
+        .then((r) => (r.ok ? r.json() : null)).then((j) => (j && j.external ? j.external.google !== false : true)).catch(() => true);
+      if (!enabled) throw new Error("provider is not enabled");
       const { error } = await sb.auth.signInWithOAuth({
         provider: "google",
         options: { redirectTo: SITE_URL },
