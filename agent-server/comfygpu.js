@@ -53,7 +53,24 @@ export function parseStats(j) {
   return { devices, held, allocated, loaded: allocated === null ? null : allocated > LOADED_MIN };
 }
 
-export function makeComfyGpu({ cfg, save, comfyBase, lm, proc, dir, log = console, lmBusy = () => 0, isVaultActive = () => false }) {
+// Compact measured numbers (gpumem.js) for before/after reports.
+export function memBrief(m) {
+  if (!m || !m.ok) return null;
+  const d = m.device;
+  return { gpuUsed: d?.used ?? null, gpuTotal: d?.total ?? null, comfyVram: m.comfy?.vram ?? null, comfyShared: m.comfy?.shared ?? null, comfyRam: m.comfy?.ram ?? null, lmVram: m.lm?.vram ?? null, lmRam: m.lm?.ram ?? null };
+}
+const GiB = 1024 ** 3;
+// What's still held after /free, and what to tell the user about it.
+export function residualNote(after, { owned = false } = {}) {
+  const v = after?.comfyVram, r = after?.comfyRam, bits = [];
+  if (v != null && v > 0.9 * GiB) bits.push(`${(v / GiB).toFixed(1)} GB of GPU memory`);
+  if (r != null && r > 2.5 * GiB) bits.push(`${(r / GiB).toFixed(1)} GB of RAM`);
+  if (!bits.length) return null;
+  return `ComfyUI still holds ${bits.join(" and ")} after unloading (its CUDA context, cached and pinned memory, and Python's own heap don't go back while it runs). ${owned ? "Stop ComfyUI to release all of it." : "Close ComfyUI (or let the helper start it, then use Stop) to release all of it."}`;
+}
+
+export function makeComfyGpu({ cfg, save, comfyBase, lm, proc, dir, log = console, lmBusy = () => 0, isVaultActive = () => false, meter = null }) {
+  const memNow = async (fresh = false) => { if (!meter) return null; try { return await meter.measure(fresh); } catch { return null; } };
   const conf = () => {
     cfg.comfyGpu ||= {};
     const d = gpuDefaults(); let ch = false;
@@ -187,18 +204,26 @@ export function makeComfyGpu({ cfg, save, comfyBase, lm, proc, dir, log = consol
       }
       return step(onStep, "free", "Unloading ComfyUI from the GPU…", "", async () => {
         const before = await stats(true);
+        const mBefore = memBrief(await memNow(true));
         await cj("/free", { method: "POST", body: JSON.stringify({ unload_models: true, free_memory: true }), timeout: 15000 });
         let after = before;
         for (let i = 0; i < 20; i++) { await sleep(i < 4 ? 250 : 500); after = await stats(true); if (after.loaded === false || (after.loaded === null && i >= 3)) break; }
         A.freedAt = Date.now(); A.needsFree = false;
-        const freed = Math.max(0, (before.held ?? before.devices.reduce((a, d) => a + d.used, 0)) - (after.held ?? after.devices.reduce((a, d) => a + d.used, 0)));
-        log.info?.(`[gpu] freed ComfyUI (${why}): ${(freed / 1e9).toFixed(1)} GB`);
-        return { ok: true, why, before: brief(before), after: brief(after), freedBytes: freed };
+        // ComfyUI handles the flags right away when idle (gc.collect + empty_cache); give the OS a moment to show it.
+        let mAfter = null;
+        if (mBefore) { await sleep(800); mAfter = memBrief(await memNow(true)); }
+        const reportedFreed = Math.max(0, (before.held ?? before.devices.reduce((a, d) => a + d.used, 0)) - (after.held ?? after.devices.reduce((a, d) => a + d.used, 0)));
+        const measuredFreed = mBefore?.comfyVram != null && mAfter?.comfyVram != null ? Math.max(0, mBefore.comfyVram - mAfter.comfyVram) : null;
+        const ramFreed = mBefore?.comfyRam != null && mAfter?.comfyRam != null ? Math.max(0, mBefore.comfyRam - mAfter.comfyRam) : null;
+        const freed = measuredFreed ?? reportedFreed;
+        const residual = residualNote(mAfter, { owned: !!proc?.owned?.() });
+        log.info?.(`[gpu] freed ComfyUI (${why}): ${(freed / 1e9).toFixed(1)} GB VRAM${ramFreed != null ? `, ${(ramFreed / 1e9).toFixed(1)} GB RAM` : ""}${residual ? " · " + residual : ""}`);
+        return { ok: true, why, before: brief(before, mBefore), after: brief(after, mAfter), freedBytes: freed, freedRamBytes: ramFreed, measured: measuredFreed != null, residual };
       });
     })().finally(() => { freeing = null; });
     return freeing;
   }
-  const brief = (s) => ({ held: s.held, loaded: s.loaded, devices: s.devices.map((d) => ({ name: d.name, total: d.total, free: d.free, used: d.used })) });
+  const brief = (s, m = null) => ({ held: s.held, loaded: s.loaded, devices: s.devices.map((d) => ({ name: d.name, total: d.total, free: d.free, used: d.used })), mem: m });
   // Free ComfyUI the configured idle way: stop the process if the helper owns it and you chose stop, else /free.
   async function release(why, onStep) {
     if (conf().idleAction === "stop" && proc?.owned()) { return step(onStep, "free", "Stopping ComfyUI…", "", async () => { await proc.stop(); A.freedAt = Date.now(); A.needsFree = false; A.stats = null; return { ok: true, stopped: true, why }; }); }
@@ -221,6 +246,7 @@ export function makeComfyGpu({ cfg, save, comfyBase, lm, proc, dir, log = consol
       const q = await queueInfo();
       if (q.running || q.pending) throw Object.assign(new Error("ComfyUI is busy making an image. Try again when it's done."), { status: 409, busy: true });
       const before = await stats(true);
+      const mBefore = memBrief(await memNow(true));
       const wf = warmupWorkflow(ckpt, loras);
       return step(onStep, "load", "Loading model…", ckpt.replace(/\.(safetensors|ckpt|pt)$/i, ""), async (h) => {
         const t0 = Date.now();
@@ -244,7 +270,8 @@ export function makeComfyGpu({ cfg, save, comfyBase, lm, proc, dir, log = consol
         }
         noteActivity("load"); A.needsFree = true; A.warm = { ckpt, at: Date.now() };
         const after = await stats(true);
-        return { ok: true, ms: Date.now() - t0, ckpt, before: brief(before), after: brief(after) };
+        const mAfter = mBefore ? memBrief(await memNow(true)) : null;
+        return { ok: true, ms: Date.now() - t0, ckpt, before: brief(before, mBefore), after: brief(after, mAfter) };
       });
     })().finally(() => { loading = null; A.busy = false; });
     return loading;
@@ -361,10 +388,10 @@ export function makeComfyGpu({ cfg, save, comfyBase, lm, proc, dir, log = consol
   }
   async function status({ fresh = false } = {}) {
     if (fresh) await tick().catch(() => {});
-    const [s, lmi] = await Promise.all([stats(fresh), lmInfo(fresh)]);
+    const [s, lmi, mem] = await Promise.all([stats(fresh), lmInfo(fresh), memNow(fresh)]);
     const c = conf(), idleMs = Date.now() - A.lastAt;
     return {
-      reachable: s.ok, loaded: s.loaded, held: s.held, devices: s.devices.map((d) => ({ name: d.name, total: d.total, free: d.free, used: d.used })),
+      reachable: s.ok, loaded: s.loaded, held: s.held, allocated: s.allocated, mem, devices: s.devices.map((d) => ({ name: d.name, total: d.total, free: d.free, used: d.used })),
       busy: A.busy && !loading, lastActivityAt: A.lastAt, idleSec: Math.round(idleMs / 1000), lastFreeAt: A.freedAt || null,
       freeInSec: c.autoFreeMin > 0 && A.needsFree && s.loaded !== false && !A.busy ? Math.max(0, Math.round(c.autoFreeMin * 60 - idleMs / 1000)) : null,
       warm: A.warm, config: { autoFreeMin: c.autoFreeMin, idleAction: c.idleAction, startOnGenerate: c.startOnGenerate, makeRoom: { ...c.makeRoom } },

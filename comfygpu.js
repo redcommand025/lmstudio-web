@@ -14,6 +14,10 @@ window.__startGpu = () => {
   const dev = () => (G.gpu?.devices || [])[0] || null;
   const ready = () => !!(base() && G.gpu && !G.old);
   const GEAR = "⚙";
+  // Helper 1.5.1+: measured per-process memory (nvidia-smi / Windows GPU counters / RAM). null on older helpers.
+  const meas = () => (G.gpu?.mem && G.gpu.mem.ok ? G.gpu.mem : null);
+  const comfyVram = () => meas()?.comfy?.vram ?? G.gpu?.held ?? null;
+  const devM = () => { const m = meas()?.device; if (m && m.total) return { name: m.name, total: m.total, used: m.used, free: m.free }; return dev(); };
 
   // ---------- state ----------
   async function refresh(fresh = false) {
@@ -44,7 +48,7 @@ window.__startGpu = () => {
     const a = G.gpu?.activity, r = window.LMWComfy?.current;
     if (a && r && L.isActive(r)) { try { L.pushPhase(r, { kind: "loading", label: a.label, detail: a.detail || "" }); L.renderBar(); } catch {} }
   }
-  function sigOf() { const g = G.gpu, p = G.proc; return JSON.stringify([!!g, G.old, G.down, G.pend, g?.reachable, g?.loaded, g?.held, g?.busy, (g?.devices || []).map((d) => d.used), g?.activity && [g.activity.label, g.activity.detail], g?.config, g?.freeInSec != null, g?.lm?.models?.map((m) => m.key), g?.lm?.saved?.map((m) => m.key), p?.state, p?.owned, p?.launch?.label, p?.lastError, p?.mode, G.last?.at, G.detectNote]); }
+  function sigOf() { const g = G.gpu, p = G.proc; return JSON.stringify([!!g, G.old, G.down, G.pend, g?.reachable, g?.loaded, g?.held, g?.busy, (g?.devices || []).map((d) => d.used), g?.mem && [g.mem.device?.used, g.mem.comfy?.vram, g.mem.comfy?.shared, g.mem.comfy?.ram, g.mem.lm?.vram, g.mem.lm?.ram, g.mem.other, (g.mem.notes || []).join("|")].map((x) => (typeof x === "number" ? Math.round(x / 1e7) : x)), g?.activity && [g.activity.label, g.activity.detail], g?.config, g?.freeInSec != null, g?.lm?.models?.map((m) => m.key), g?.lm?.saved?.map((m) => m.key), p?.state, p?.owned, p?.launch?.label, p?.lastError, p?.mode, G.last?.at, G.detectNote]); }
   function changed() {
     const s = sigOf(); if (s === G.sig) return; G.sig = s;
     try { window.LMWComfy?.gpuChanged?.(); } catch (e) { console.warn(e); }
@@ -58,14 +62,18 @@ window.__startGpu = () => {
     if (!G.gpu) return null;
     if (!G.gpu.reachable) return { cls: "grey", text: G.proc?.canStart ? "ComfyUI off · starts when needed" : "ComfyUI off" };
     if (G.gpu.loaded === false) return { cls: "grey", text: "Unloaded" };
-    if (G.gpu.loaded === true) return { cls: "green", text: `Models loaded · ${gb(G.gpu.held)}` };
-    const d = dev(); return { cls: "", text: d ? `GPU ${gb(d.used)} used` : "GPU memory unknown" };
+    if (G.gpu.loaded === true) return { cls: "green", text: `Models loaded · ${gb(comfyVram())}${meas()?.comfy?.ram != null ? ` GPU · ${gb(meas().comfy.ram)} RAM` : ""}` };
+    const d = devM(); return { cls: "", text: d ? `GPU ${gb(d.used)} used` : "GPU memory unknown" };
   }
-  function menuText() { const d = dev(); if (!ready() || !G.gpu.reachable || !d) return ""; return ` · GPU ${gb(d.used)} / ${gb(d.total)}`; }
+  function menuText() {
+    const d = devM(); if (!ready() || !G.gpu.reachable || !d) return "";
+    const c = G.gpu.loaded === true ? null : meas()?.comfy;   // the status text already has ComfyUI's numbers when loaded
+    return ` · GPU ${gb(d.used)} / ${gb(d.total)}${c && (c.vram != null || c.ram != null) ? ` · ComfyUI ${c.vram != null ? gb(c.vram) + " GPU" : ""}${c.vram != null && c.ram != null ? " + " : ""}${c.ram != null ? gb(c.ram) + " RAM" : ""}` : ""}`;
+  }
   function menuAction() {
     if (!ready() || !G.gpu.reachable) return "";
     if (G.gpu.loaded === false) return "";
-    return `<button type="button" class="mo-act" data-gact="free" ${G.pend || G.gpu.busy ? "disabled" : ""} title="Give ComfyUI's models back to the GPU (about ${esc(gb(G.gpu.held))})">⏏ Unload from GPU</button>`;
+    return `<button type="button" class="mo-act" data-gact="free" ${G.pend || G.gpu.busy ? "disabled" : ""} title="Give ComfyUI's models back to the GPU (it holds about ${esc(gb(comfyVram()))})">⏏ Unload from GPU</button>`;
   }
   async function menuClick(a) { if (a === "free") { await doFree(false); window.LMW.closeModeMenu?.(); } }
   function lineHtml() {
@@ -80,7 +88,7 @@ window.__startGpu = () => {
     if (G.pend === "free" || g.activity?.kind === "free") return `<button type="button" class="cf-chip" data-a="gpu" disabled>⏳ Unloading…</button>`;
     if (!g.reachable) return `<button type="button" class="cf-chip" data-a="gpu" title="${esc(G.proc?.canStart ? "Start ComfyUI and load the selected model" : "ComfyUI isn't running")}">⚡ ${G.proc?.canStart ? "Start & load" : "ComfyUI off"}</button>`;
     if (g.loaded === false) return `<button type="button" class="cf-chip gpu-load" data-a="gpu" title="Load the selected checkpoint into GPU memory now, so the first image is fast">⚡ Load model</button>`;
-    return `<button type="button" class="cf-chip gpu-unload" data-a="gpu" title="Models take ${esc(gb(g.held))} of GPU memory. Press to unload them.">⏏ Unload · ${esc(gb(g.held))}</button>`;
+    return `<button type="button" class="cf-chip gpu-unload" data-a="gpu" title="ComfyUI holds ${esc(gb(comfyVram()))} of GPU memory${meas()?.comfy?.ram != null ? ` and ${esc(gb(meas().comfy.ram))} of RAM` : ""}. Press to unload its models.">⏏ Unload · ${esc(gb(comfyVram()))}</button>`;
   }
   async function chipClick() {
     if (!ready() || G.pend) return;
@@ -89,15 +97,20 @@ window.__startGpu = () => {
   }
 
   // ---------- actions ----------
-  const vline = (b) => (b ? `${gb(b.devices?.[0]?.used)} / ${gb(b.devices?.[0]?.total)} used` : "?");
+  const vline = (b) => {
+    if (!b) return "?";
+    const m = b.mem;
+    if (m && (m.comfyVram != null || m.comfyRam != null)) return `ComfyUI ${m.comfyVram != null ? gb(m.comfyVram) + " GPU" : ""}${m.comfyVram != null && m.comfyRam != null ? ", " : ""}${m.comfyRam != null ? gb(m.comfyRam) + " RAM" : ""}${m.gpuUsed != null ? ` · GPU ${gb(m.gpuUsed)} / ${gb(m.gpuTotal)} used` : ""}`;
+    return `${gb(b.devices?.[0]?.used)} / ${gb(b.devices?.[0]?.total)} used`;
+  };
   async function doFree(interrupt) {
     if (G.pend) return;
     if (!interrupt && G.gpu?.busy) { if (!confirm("ComfyUI is making an image. Stop it, clear its queue and unload?")) return; interrupt = true; }
     G.pend = "free"; changed(); schedule();
     try {
       const r = await post("/api/comfyui/gpu/free", { interrupt });
-      G.last = { kind: "free", at: Date.now(), before: r.before, after: r.after, freed: r.freedBytes };
-      toast(`Unloaded · freed ${gb(r.freedBytes)} (${vline(r.after)})`);
+      G.last = { kind: "free", at: Date.now(), before: r.before, after: r.after, freed: r.freedBytes, freedRam: r.freedRamBytes, residual: r.residual || "" };
+      toast(`Unloaded · freed ${gb(r.freedBytes)} GPU${r.freedRamBytes != null ? ` + ${gb(r.freedRamBytes)} RAM` : ""} (${vline(r.after)})`);
     } catch (e) { toast(e.message || String(e), true); }
     G.pend = ""; await refresh(true);
   }
@@ -147,16 +160,36 @@ window.__startGpu = () => {
 
   // ---------- views ----------
   function vramHtml(compact = false) {
-    const g = G.gpu, d = dev();
+    const g = G.gpu, m = meas(), d = devM();
     if (!g.reachable) return `<p class="muted small">ComfyUI isn't running${G.proc?.canStart ? ", so it uses no GPU memory. The helper starts it when you make an image." : "."}</p>${lmHtml()}`;
-    if (!d) return `<p class="muted small">ComfyUI didn't report a GPU (running on CPU?).</p>`;
-    const comfy = Math.min(d.total, g.held ?? 0), other = Math.max(0, d.used - comfy);
+    if (!d) return `<p class="muted small">ComfyUI didn't report a GPU (running on CPU?).</p>${m?.comfy?.ram != null ? `<p class="small">ComfyUI uses <b>${esc(gb(m.comfy.ram))}</b> of RAM <span class="muted">(measured)</span>.</p>` : ""}`;
+    const mc = m?.comfy, ml = m?.lm;
+    const comfy = Math.min(d.total, mc?.vram ?? g.held ?? 0);
+    const lmV = Math.min(Math.max(0, d.total - comfy), ml?.vram ?? 0);
+    const other = m && m.other != null ? m.other : Math.max(0, (d.used || 0) - comfy - lmV);
     const pc = (n) => Math.max(0, Math.min(100, (n / d.total) * 100)).toFixed(1);
+    const src = mc?.vramSource === "windows-gpu-counters" ? "Windows GPU counters" : mc?.vramSource === "nvidia-smi" ? "nvidia-smi" : "";
+    const row = (dot, name, x, tag) => `<div class="gx-row"><span class="gx-n">${dot ? `<i class="gx-dot ${dot}"></i>` : ""}${name}${tag ? ` <span class="gx-tag">${tag}</span>` : ""}</span><span class="gx-v">${x}</span></div>`;
+    const parts = (o) => [o.vram != null ? `<b>${esc(gb(o.vram))}</b> GPU` : "GPU ?", o.shared ? `${esc(gb(o.shared))} shared GPU` : "", o.ram != null ? `<b>${esc(gb(o.ram))}</b> RAM` : ""].filter(Boolean).join(" · ");
+    const rows = [];
+    if (mc) rows.push(row("c", "ComfyUI", parts(mc), "measured" + (src ? " · " + src : "")));
+    else rows.push(row("c", "ComfyUI", g.held == null ? "can't tell" : `<b>${esc(gb(g.held))}</b> GPU`, "reported by ComfyUI"));
+    if (ml) rows.push(row("l", "LM Studio", parts(ml), "measured"));
+    rows.push(row("o", m ? "Other apps on the GPU" : "Everything else", esc(gb(other)), m?.other != null ? "measured" : ""));
+    if (mc && g.held != null) rows.push(row("", `<span class="muted">ComfyUI's own report</span>`, `<span class="muted">PyTorch reserved ${esc(gb(g.held))}${g.allocated != null ? `, in use ${esc(gb(g.allocated))}` : ""}</span>`, "reported by ComfyUI"));
+    const notes = m?.notes || [];
     return `<div class="gx-vram" role="img" aria-label="GPU memory: ${esc(gb(d.used))} of ${esc(gb(d.total))} used">
-      <div class="gx-bar"><span class="gx-comfy" style="width:${pc(comfy)}%"></span><span class="gx-other" style="width:${pc(other)}%"></span></div>
+      <div class="gx-bar"><span class="gx-comfy" style="width:${pc(comfy)}%"></span><span class="gx-lmseg" style="width:${pc(lmV)}%"></span><span class="gx-other" style="width:${pc(other)}%"></span></div>
       <div class="gx-nums"><span><b>${esc(gb(d.used))}</b> of ${esc(gb(d.total))} used · <b>${esc(gb(d.free))}</b> free</span><span class="muted">${esc(d.name)}</span></div>
-      <div class="gx-leg"><span><i class="gx-dot c"></i>ComfyUI ${g.held == null ? "(can't tell)" : esc(gb(g.held))}</span><span><i class="gx-dot o"></i>Everything else ${esc(gb(other))}</span></div></div>
-      ${compact ? "" : lmHtml()}${G.last ? `<p class="small gx-last">${G.last.kind === "free" ? `Last unload: ${esc(vline(G.last.before))} → <b>${esc(vline(G.last.after))}</b>` : `Last load (${esc(String(G.last.ckpt || "").replace(/\.(safetensors|ckpt|pt)$/i, ""))}): ${esc(vline(G.last.before))} → <b>${esc(vline(G.last.after))}</b> in ${(G.last.ms / 1000).toFixed(1)}s`}</p>` : ""}`;
+      <div class="gx-rows">${rows.join("")}</div>
+      ${!m ? `<p class="muted small">ComfyUI's number is what PyTorch reserved; the real total is higher (CUDA context, workspaces, models kept in RAM). Restart the helper (1.5.1+) to see measured numbers.</p>` : ""}
+      ${notes.length ? `<p class="muted small gx-notes">${notes.map(esc).join(" ")}</p>` : ""}</div>
+      ${compact ? "" : lmHtml()}${lastHtml()}`;
+  }
+  function lastHtml() {
+    const l = G.last; if (!l) return "";
+    const head = l.kind === "free" ? "Last unload" : `Last load (${esc(String(l.ckpt || "").replace(/\.(safetensors|ckpt|pt)$/i, ""))})`;
+    return `<p class="small gx-last">${head}: ${esc(vline(l.before))} → <b>${esc(vline(l.after))}</b>${l.kind === "load" && l.ms ? ` in ${(l.ms / 1000).toFixed(1)}s` : ""}</p>${l.residual ? `<p class="small msg gx-resid">${esc(l.residual)}${G.proc?.owned ? ` <button type="button" class="btn sm" data-gx="pstop">Stop ComfyUI</button>` : ""}</p>` : ""}`;
   }
   function lmHtml() {
     const lm = G.gpu?.lm; if (!lm) return "";

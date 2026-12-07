@@ -17,6 +17,7 @@ import { longFetch, applyServerTimeouts, describeUpstreamError } from "./http-ag
 import { makeComfy } from "./comfy.js";
 import { makeComfyGpu } from "./comfygpu.js";
 import { makeComfyProc } from "./comfyproc.js";
+import { makeGpuMeter, fixtureRunner } from "./gpumem.js";
 import { makeVault } from "./vault.js";
 import { makeSillyTavern } from "./sillytavern.js";
 import { makeStVault } from "./st-vault.js";
@@ -24,7 +25,7 @@ import { maskServers, unmaskServer, unmaskServers, stillMasked, validateAndSanit
 import fs from "node:fs";
 import path from "node:path";
 
-const VERSION = "1.5.0";
+const VERSION = "1.5.1";
 const args = parseArgs(process.argv.slice(2));
 
 if (args.help) {
@@ -174,6 +175,11 @@ const gpu = makeComfyGpu({
   cfg, save, comfyBase: () => comfy.base(), proc: comfyProc, dir: path.dirname(CONFIG_FILE), log: gpuLog,
   lm: { get: (p) => modelJobs._get(p), post: (p, b) => modelJobs._post(p, b) },
   lmBusy: () => lmInflight + runEngine.activeCount(),
+  // Measured per-process memory (nvidia-smi / Windows GPU counters / RSS). LMW_GPUMEM_FIXTURE is for tests only.
+  meter: makeGpuMeter({
+    comfyUrl: () => comfy.base(), comfyPid: () => comfyProc.status().pid, log: gpuLog,
+    ...(process.env.LMW_GPUMEM_FIXTURE ? { run: fixtureRunner(JSON.parse(fs.readFileSync(process.env.LMW_GPUMEM_FIXTURE, "utf8"))), platform: JSON.parse(fs.readFileSync(process.env.LMW_GPUMEM_FIXTURE, "utf8")).platform || process.platform } : {}),
+  }),
 });
 comfy.setGpu(gpu);
 sillyTavern.setGpu(gpu, { lmBegin: () => { lmInflight++; let done = false; return () => { if (!done) { done = true; lmInflight--; } }; } });
