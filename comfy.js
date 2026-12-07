@@ -123,7 +123,7 @@ window.__startComfy = () => {
   function prefs() {
     if (!C.prefs) {
       const p = state.settings.comfy_prefs || {};
-      C.prefs = { params: { ...K().DEFAULT_PARAMS, ...(p.params || {}) }, useAdvanced: !!p.useAdvanced, advanced: p.advanced || null, helper: p.helper !== false, galleryTab: p.galleryTab === "gallery" ? "gallery" : "chats" };
+      C.prefs = { params: { ...K().DEFAULT_PARAMS, ...(p.params || {}) }, useAdvanced: !!p.useAdvanced, advanced: p.advanced || null, helper: p.helper !== false, galleryTab: p.galleryTab === "gallery" ? "gallery" : "chats", expandModel: p.expandModel || "", expandSys: typeof p.expandSys === "string" ? p.expandSys : "", expandNeg: !!p.expandNeg };
       C.prefs.params.loras = Array.isArray(C.prefs.params.loras) ? C.prefs.params.loras : [];
     }
     return C.prefs;
@@ -131,7 +131,7 @@ window.__startComfy = () => {
   let saveT = null;
   function savePrefs() {
     clearTimeout(saveT);
-    saveT = setTimeout(() => { const p = prefs(); L.saveSettings({ comfy_prefs: { params: { ...p.params, positive: "", init: protOn() ? null : p.params.init }, useAdvanced: p.useAdvanced, advanced: p.advanced, helper: p.helper, galleryTab: p.galleryTab || "chats" } }).catch((e) => console.warn("ComfyUI prefs:", e)); }, 700);
+    saveT = setTimeout(() => { const p = prefs(); L.saveSettings({ comfy_prefs: { params: { ...p.params, positive: "", init: protOn() ? null : p.params.init }, useAdvanced: p.useAdvanced, advanced: p.advanced, helper: p.helper, galleryTab: p.galleryTab || "chats", expandModel: p.expandModel || "", expandSys: p.expandSys || "", expandNeg: !!p.expandNeg } }).catch((e) => console.warn("ComfyUI prefs:", e)); }, 700);
     paintStrip();
   }
 
@@ -773,7 +773,9 @@ window.__startComfy = () => {
     }
     { const gc = window.LMWGpu?.chipHtml?.(); if (gc) parts.push(gc); }
     parts.push(chip("panel", "⚙ Settings", "All image settings"));
-    if (P.helper) parts.push(chip("expand", "✨ Expand idea", "Turn a short idea into a detailed prompt with your LM Studio model"));
+    if (P.helper) parts.push(C.expanding
+      ? `<button type="button" class="cf-chip" disabled aria-busy="true">✨ Writing…</button>`
+      : chip("expand", "✨ Expand idea", "Turn a short idea into a detailed prompt with your LM Studio model"));
     parts.push(chip("queue", `Queue${nq ? ` <b>${nq}</b>` : ""}`, "ComfyUI's queue"));
     el.innerHTML = `${window.LMWGpu?.lineHtml?.() || ""}<div class="cf-strip-in">${parts.join("")}</div>`;
   }
@@ -787,29 +789,144 @@ window.__startComfy = () => {
   });
 
   // ---------- prompt helper (LM Studio) ----------
-  const HELPER_SYS = "You write prompts for Stable Diffusion / SDXL / Flux image models. Rewrite the user's idea as ONE detailed image prompt: subject, setting, composition, lighting, style, camera or medium, quality tags. Comma-separated phrases, under 75 words. Reply with the prompt only: no quotes, no explanations.";
-  async function expandIdea(btn) {
-    const inp = $("#input"), idea = inp.value.trim();
-    if (!idea) { toast("Type a short idea first, then press ✨"); inp.focus(); return; }
-    if (!state.model) { toast("Pick an LM Studio model (top bar) for the prompt helper", true); L.openModelMenu(); return; }
-    btn.disabled = true; const old = btn.innerHTML; btn.innerHTML = "✨ Writing…";
-    try {
-      const res = await L.rigFetch("/v1/chat/completions", { method: "POST", body: JSON.stringify({ model: state.model, messages: [{ role: "system", content: HELPER_SYS }, { role: "user", content: idea }], temperature: 0.7, max_tokens: 600, stream: false }), timeout: 120000 });
-      if (!res.ok) throw new Error(await L.readError(res));
+  function expandModelKey() {
+    const want = prefs().expandModel;
+    const valid = (k) => k && state.models.some((m) => m.key === k);
+    if (valid(want)) return want;
+    if (valid(state.model)) return state.model;
+    return state.models.find((m) => m.loaded)?.key || "";
+  }
+  function expandEffort(model) {
+    const M = window.LMWModels;
+    if (!M?.requestFor) return { reasoning_effort: "low" };
+    return M.requestFor(model, "off") || M.requestFor(model, "low") || null;
+  }
+  function toastAction(label, fn, { error = false, ms = 0 } = {}) {
+    const t = $("#toast");
+    if (!t) return;
+    if (ms) { clearTimeout(window.__lmwToastTimer); const hide = () => t.classList.add("hidden"); window.__lmwToastTimer = setTimeout(hide, ms); }
+    const u = document.createElement("button"); u.type = "button"; u.className = "link toast-undo"; u.textContent = label;
+    u.addEventListener("click", () => { t.classList.add("hidden"); fn(); });
+    t.appendChild(document.createTextNode(" ")); t.appendChild(u);
+  }
+  function expandErrText(e) {
+    const m = String(e?.message || e || "");
+    if (e?.peg || window.LMWRecover?.isPeg(e) || window.LMWRecover?.isPeg(m)) return window.LMWRecover.CHAT_MSG;
+    if (e?.name === "TimeoutError" || /timed out|didn't answer|did not answer|too long/i.test(m)) return "The model took too long. Press Retry, or pick a faster model.";
+    if (/returned nothing|only returned thinking|no visible content/i.test(m)) return "The model only returned thinking, not a prompt. Press Retry — thinking is turned down for this button.";
+    return m || "Something went wrong";
+  }
+  async function readExpandStream(res, onText, onChunk) {
+    const ctype = (res.headers.get("content-type") || "").toLowerCase();
+    const isSse = /event-stream|text\/event/.test(ctype);
+    if (!isSse) {
       const j = await res.json();
-      let out = L.stripThink(j.choices?.[0]?.message?.content || "").trim().replace(/^["'`]+|["'`]+$/g, "").replace(/^prompt:\s*/i, "");
-      if (!out) throw new Error("The model returned nothing");
-      inp.value = out; L.autosize(); inp.focus();
+      const msg = j.choices?.[0]?.message || j;
+      const text = K().finalizeExpand(msg);
+      if (text) onText(text);
+      return { text, finish: j.choices?.[0]?.finish_reason || "" };
+    }
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "", content = "", reasoning = "", finish = "";
+    const emit = () => { const text = K().finalizeExpand({ content, reasoning_content: reasoning }); if (text) onText(text); };
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      onChunk?.();
+      buf += dec.decode(value, { stream: true });
+      let idx;
+      while ((idx = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (!line || line.startsWith(":")) continue;
+        if (!line.startsWith("data:")) continue;
+        const data = line.slice(5).trim();
+        if (!data || data === "[DONE]") continue;
+        if (data[0] !== "{" && window.LMWRecover?.isPeg(data)) throw window.LMWRecover.pegError(data);
+        let j; try { j = JSON.parse(data); } catch { continue; }
+        const inBand = j.error || (Number(j.code) >= 400 && j.message ? j : null);
+        if (inBand) {
+          const raw = JSON.stringify(inBand);
+          if (window.LMWRecover?.isPeg(raw)) throw window.LMWRecover.pegError(raw);
+          throw new Error(inBand.message || String(inBand));
+        }
+        if (j.choices?.[0]?.finish_reason) finish = j.choices[0].finish_reason;
+        const d = j.choices?.[0]?.delta || {}, msg = j.choices?.[0]?.message;
+        if (msg?.content) content = msg.content;
+        if (msg?.reasoning_content || msg?.reasoning) reasoning = msg.reasoning_content || msg.reasoning;
+        if (d.content) content += d.content;
+        if (d.reasoning_content || d.reasoning) reasoning += d.reasoning_content || d.reasoning;
+        emit();
+      }
+    }
+    emit();
+    return { text: K().finalizeExpand({ content, reasoning_content: reasoning }), finish };
+  }
+  async function postExpand(body, signal) {
+    const M = window.LMWModels;
+    let res = M?.chatFetch ? await M.chatFetch(body, signal, null) : await L.rigFetch("/v1/chat/completions", { method: "POST", body: JSON.stringify(body), signal });
+    if (res.ok) return res;
+    const em = await L.readError(res.clone ? res.clone() : res);
+    if (window.LMWRecover?.isPeg(em)) throw window.LMWRecover.pegError(em);
+    if (body.chat_template_kwargs && /chat_template|enable_thinking|unrecognized|unknown parameter/i.test(em)) {
+      const next = { ...body }; delete next.chat_template_kwargs;
+      res = await L.rigFetch("/v1/chat/completions", { method: "POST", body: JSON.stringify(next), signal });
+      if (res.ok) return res;
+      const em2 = await L.readError(res);
+      if (window.LMWRecover?.isPeg(em2)) throw window.LMWRecover.pegError(em2);
+      throw new Error(em2);
+    }
+    throw new Error(em);
+  }
+  async function expandIdea() {
+    if (C.expanding) return;
+    const inp = $("#input"), idea = (inp?.value || "").trim();
+    if (!idea) { toast("Type a short idea first, then press ✨"); inp?.focus(); return; }
+    const model = expandModelKey();
+    if (!model) { toast("Pick an LM Studio model (top bar) for the prompt helper", true); L.openModelMenu(); return; }
+    const P = prefs();
+    const ctrl = new AbortController();
+    let last = Date.now(), timedOut = false;
+    const idle = setInterval(() => { if (Date.now() - last > 300000) { timedOut = true; ctrl.abort(); } }, 2000);
+    const hard = setTimeout(() => { timedOut = true; ctrl.abort(); }, 600000);
+    C.expanding = true; C.expandCtrl = ctrl; paintStrip();
+    try {
+      let attempt = 0, result = null;
+      for (;;) {
+        try {
+          const body = K().expandChatBody({ model, idea, sys: P.expandSys, suggestNegative: P.expandNeg, effort: expandEffort(model) });
+          if (attempt) body.temperature = window.LMWRecover?.retryTemp(0.7, attempt) ?? 0.4;
+          const res = await postExpand(body, ctrl.signal);
+          result = await readExpandStream(res, (text) => { inp.value = text; L.autosize(); }, () => { last = Date.now(); });
+          break;
+        } catch (e) {
+          if (e?.name === "AbortError") throw e;
+          if (window.LMWRecover?.isPeg(e) && attempt < 2) { toast(window.LMWRecover.NOTE); attempt++; last = Date.now(); continue; }
+          throw e;
+        }
+      }
+      const text = result?.text || "";
+      if (!text) throw new Error("The model only returned thinking, not a prompt");
+      const parts = K().splitExpandResult(text);
+      inp.value = parts.positive; L.autosize(); inp.focus();
+      if (P.expandNeg && parts.negative) { P.params.negative = parts.negative; savePrefs(); if (C.panel) paintPanel(); }
       showUndo(idea);
-    } catch (e) { toast("Prompt helper: " + (e.message || e), true); }
-    btn.disabled = false; btn.innerHTML = old;
+    } catch (e) {
+      if (e?.name === "AbortError" && !timedOut) { inp.value = idea; L.autosize(); return; }
+      inp.value = idea; L.autosize();
+      const msg = timedOut || e?.name === "TimeoutError" ? "The model took too long. Press Retry, or pick a faster model." : expandErrText(e);
+      toast("Prompt helper: " + msg, true, 15000);
+      toastAction("Retry", () => expandIdea());
+    } finally {
+      clearInterval(idle); clearTimeout(hard);
+      C.expanding = false; C.expandCtrl = null; paintStrip();
+    }
   }
   function showUndo(prev) {
     const t = $("#toast");
     toast("Prompt expanded");
-    const u = document.createElement("button"); u.type = "button"; u.className = "link toast-undo"; u.textContent = "Undo";
-    u.addEventListener("click", () => { const inp = $("#input"); inp.value = prev; L.autosize(); t.classList.add("hidden"); });
-    t.appendChild(document.createTextNode(" ")); t.appendChild(u);
+    toastAction("Undo", () => { const inp = $("#input"); inp.value = prev; L.autosize(); });
   }
 
   // ---------- queue popover ----------
@@ -928,7 +1045,14 @@ window.__startComfy = () => {
       body = `<label class="cf-l">ComfyUI address (as seen from your PC)<span class="cf-inline"><input type="url" class="cf-url" value="${esc(C.info?.url || "http://127.0.0.1:8188")}"/><button type="button" class="btn sm" data-p="saveurl">Save</button></span></label>
         <p class="small">${C.info?.ok ? `✓ Connected · ComfyUI ${esc(C.info.version || "")}${C.info.devices?.[0]?.name ? " · " + esc(String(C.info.devices[0].name).replace(/^cuda:\d+\s*/, "").replace(/\s*:.*$/, "")) : ""}` : `✗ ${esc(C.info?.error || C.infoErr || "Not detected")}`}</p>
         <p class="muted small">Start ComfyUI with <code>${START_CMD}</code>. The helper reaches it on your PC and proxies it to this site, signed in with your helper token.</p>
-        <label class="row-check"><input type="checkbox" data-p="helpertoggle" ${P.helper ? "checked" : ""}/> Show ✨ Expand idea (uses your LM Studio model)</label>`;
+        <div class="cf-sec"><div class="cf-sec-h">✨ Expand idea</div>
+        <label class="row-check"><input type="checkbox" data-p="helpertoggle" ${P.helper ? "checked" : ""}/> Show ✨ Expand idea (uses your LM Studio model)</label>
+        <p class="muted small">Turns a short idea in the message box into a detailed image prompt. Thinking models (Qwen3, gpt-oss) have thinking turned down so the prompt isn't eaten by reasoning.</p>
+        <label class="cf-l">Prompt model<select data-p="expandmodel"><option value="" ${!P.expandModel ? "selected" : ""}>Auto — currently loaded or last used chat model</option>${state.models.filter((m) => m.type !== "embedding").map((m) => `<option value="${esc(m.key)}" ${P.expandModel === m.key ? "selected" : ""}>${esc(m.name || m.key)}${m.loaded ? " (loaded)" : ""}</option>`).join("")}</select></label>
+        <label class="cf-l">Instruction<textarea rows="5" data-p="expandsys" placeholder="${esc(K().DEFAULT_EXPAND_SYS)}">${esc(P.expandSys || K().DEFAULT_EXPAND_SYS)}</textarea></label>
+        <div class="row-btns"><button type="button" class="btn sm" data-p="expandreset">Reset instruction</button></div>
+        <label class="row-check"><input type="checkbox" data-p="expandneg" ${P.expandNeg ? "checked" : ""}/> Also suggest a negative prompt</label>
+        </div>`;
     }
     pn.pop.innerHTML = `<div class="cf-panel-head"><div class="as-tabs cf-tabs" role="tablist">${[["simple", "Simple"], ["advanced", "Advanced"], ["conn", "Connection"], ["gpu", "GPU"], ["privacy", protOn() ? "🔒 Privacy" : "Privacy"]].map(([k, n]) => `<button type="button" class="as-tab ${tab === k ? "active" : ""}" role="tab" aria-selected="${tab === k}" data-p="tab" data-t="${k}">${n}</button>`).join("")}</div><button type="button" class="icon-btn" data-p="close" aria-label="Close">✕</button></div>
       <div class="cf-panel-body">${body}</div>
@@ -955,7 +1079,10 @@ window.__startComfy = () => {
     }
     if (t.dataset.lk) { const i = Number(t.closest(".cf-lora").dataset.i); p.loras[i] = { ...p.loras[i], [t.dataset.lk]: t.dataset.lk === "strength" ? parseFloat(t.value) || 0 : t.value }; return savePrefs(); }
     if (t.dataset.fk) { const adv = P.advanced; adv.values = { ...(adv.values || {}), [t.dataset.fk]: t.value }; return savePrefs(); }
+    if (t.dataset.p === "expandsys") { P.expandSys = t.value; return savePrefs(); }
     if (e.type !== "change") return;
+    if (t.dataset.p === "expandmodel") { P.expandModel = t.value; return savePrefs(); }
+    if (t.dataset.p === "expandneg") { P.expandNeg = t.checked; return savePrefs(); }
     if (t.dataset.p === "vchoice") { C.pv = { ...(C.pv || {}), choice: t.value }; return paintPanel(); }
     if (t.dataset.p === "vhide") return privacySet({ hidePrompts: t.checked });
     if (t.dataset.p === "vpreview") return privacySet({ usePreview: t.checked });
@@ -992,6 +1119,7 @@ window.__startComfy = () => {
     const P = prefs(), p = P.params, a = b.dataset.p;
     if (a === "close") { closePanel(); return; }
     if (a === "tab") { C.panel.tab = b.dataset.t; if (b.dataset.t === "advanced" && !C.workflows) loadWorkflows(); if (b.dataset.t === "privacy") loadVault().then(() => C.panel && paintPanel()); paintPanel(); return; }
+    if (a === "expandreset") { P.expandSys = ""; savePrefs(); paintPanel(); toast("Instruction reset to the default"); return; }
     if (a.startsWith("v")) return privacyClick(a, b);
     if (a === "dice") { p.seed = K().randomSeed(); p.seedMode = "fixed"; savePrefs(); paintPanel(); }
     else if (a === "addlora") { p.loras.push({ name: C.obj?.loras?.[0] || "", strength: 1 }); savePrefs(); paintPanel(); }

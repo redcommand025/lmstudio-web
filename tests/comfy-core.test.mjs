@@ -37,5 +37,29 @@ const fr = new Uint8Array(12); new DataView(fr.buffer).setUint32(0, 1); new Data
 const pf = K.parsePreviewFrame(fr.buffer);
 ok(pf.mime === "image/png" && pf.bytes.length === 4, "preview frame (type 1, PNG)");
 ok(/CheckpointLoaderSimple: Value not in list/.test(K.errorText({ error: { message: "Prompt outputs failed validation" }, node_errors: { 4: { class_type: "CheckpointLoaderSimple", errors: [{ message: "x", details: "Value not in list" }] } } })), "validation errors are readable");
+
+// ✨ Expand idea: extract + clean
+const fin = (m) => K.cleanExpandedPrompt(K.extractExpandedText(m));
+ok(fin({ content: "a red fox in snow, cinematic lighting, 35mm" }) === "a red fox in snow, cinematic lighting, 35mm", "plain content kept");
+ok(fin({ content: "<think>I will add details</think>\nA red fox in snow, cinematic lighting" }) === "A red fox in snow, cinematic lighting", "text after </think>");
+ok(fin({ content: "<think>still thinking, used up the budget" }) === "", "unclosed think is empty, not used as the prompt");
+ok(fin({ content: "", reasoning_content: "long chain of thought, no prompt" }) === "", "reasoning_content alone is not the prompt");
+ok(fin({ content: "<|channel|>analysis<|message|>plan the shot<|channel|>final<|message|>A red fox in snow, rim light<|end|>" }) === "A red fox in snow, rim light", "Harmony final channel");
+ok(fin({ content: "", reasoning_content: "<|channel|>final<|message|>A lantern in fog, oil painting" }) === "A lantern in fog, oil painting", "Harmony final inside reasoning_content");
+ok(fin({ content: "\"A lantern in fog, oil painting\"" }) === "A lantern in fog, oil painting", "wrapped in quotes");
+ok(fin({ content: "Here is your prompt:\n\nA lantern in fog, oil painting" }) === "A lantern in fog, oil painting", "Here is your prompt preamble");
+ok(fin({ content: "```\nA lantern in fog, oil painting\n```" }) === "A lantern in fog, oil painting", "markdown fence");
+ok(fin({ content: "Prompt: a cat, studio lighting" }) === "a cat, studio lighting", "Prompt: prefix");
+const split = K.splitExpandResult("a cat, studio lighting\nNegative prompt: blurry, extra fingers");
+ok(split.positive === "a cat, studio lighting" && split.negative === "blurry, extra fingers", "splits a trailing Negative prompt line");
+const bodyOff = K.expandChatBody({ model: "qwen/qwen3-8b", idea: "a fox", effort: { soft_off: true, reasoning_effort: "off" } });
+ok(bodyOff.max_tokens >= 4096 && bodyOff.stream === true && bodyOff.messages[1].content.endsWith("/no_think") && bodyOff.reasoning_effort === "off" && bodyOff.chat_template_kwargs?.enable_thinking === false, "off effort: /no_think, enable_thinking false, generous max_tokens");
+const bodyLow = K.expandChatBody({ model: "openai/gpt-oss-20b", idea: "a fox", effort: { reasoning_effort: "low" } });
+ok(bodyLow.reasoning_effort === "low" && bodyLow.max_tokens >= 4096 && !bodyLow.chat_template_kwargs, "gpt-oss low effort, generous max_tokens, no force-off kwargs");
+const bodyMax = K.expandChatBody({ model: "m", idea: "x", effort: { max_tokens: -1 } });
+ok(bodyMax.max_tokens === -1, "max token budget of -1 is kept");
+ok(K.expandChatBody({ model: "m", idea: "x", sys: "Custom instruction." }).messages[0].content === "Custom instruction.", "custom instruction template");
+ok(K.finalizeExpand({ content: "Here is your prompt: \"a fox, rim light\"" }) === "a fox, rim light", "finalizeExpand composes extract + clean");
+
 console.log(fails ? `${fails} FAILED` : "ALL PASS");
 process.exit(fails ? 1 : 0);

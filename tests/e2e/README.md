@@ -8,3 +8,4 @@ Needs the test servers from the modes harness (site on :8096, mock LM Studio :12
   keys, swipe). Regression for big images covering the controls.
 - `node tests/e2e/gpu-memory.cjs desktop|mobile` — GPU tab with measured numbers. Start the helper with
   `LMW_GPUMEM_FIXTURE=tests/e2e/gpumem-win.json` (a Windows/WDDM nvidia-smi + PowerShell fixture).
+- `node tests/e2e/expand-idea.cjs desktop|mobile|desktop nostorage` — ComfyUI ✨ Expand idea: think tags, Harmony, quotes/preamble, reasoning-only error + Retry, peg-native retry, Undo, Make room on, and the Connection-tab settings.

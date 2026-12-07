@@ -15,9 +15,51 @@ const MODELS = [
   { key: "mistral/mistral-nemo", name: "Mistral Nemo (guardrail test)", arch: "mistral", params: "12B", size: 7e9, ctx: 131072, guardrailAbove: 8192 },
 ];
 
+
+const PEG_ERR = { code: 500, message: "The model produced output that does not match the expected peg-native format", type: "server_error" };
+const EXPAND_OK = "a red fox standing in fresh snow at dusk, cinematic rim light, shallow depth of field, 35mm, highly detailed";
+function fixtureChunks(kind, last = "") {
+  const idea = String(last).replace(/^EXPAND:\w+\s*/i, "").replace(/\n\/no_think\s*$/, "").trim() || "a fox";
+  switch (String(kind || "").toLowerCase()) {
+    case "reason-only":
+    case "reasononly":
+      return { chunks: [{ reasoning_content: "I will turn this into a long image prompt, adding lighting, lens and style. " }, { reasoning_content: "Still thinking, no visible content." }], finish: "length" };
+    case "think":
+    case "think-tags":
+      return { chunks: [{ content: "<think>plan the shot, pick a lens, describe the light</think>\n" + EXPAND_OK }] };
+    case "unclosed":
+      return { chunks: [{ content: "<think>I am composing a detailed prompt about " + idea + " and I never close the tag" }], finish: "length" };
+    case "quoted":
+      return { chunks: [{ content: '"' + EXPAND_OK + '"' }] };
+    case "preamble":
+      return { chunks: [{ content: "Here is your prompt:\n\n" + EXPAND_OK }] };
+    case "harmony":
+      return { chunks: [{ content: "<|channel|>analysis<|message|>think about composition<|channel|>final<|message|>" + EXPAND_OK + "<|end|>" }] };
+    case "neg":
+      return { chunks: [{ content: EXPAND_OK + "\nNegative prompt: blurry, extra limbs, watermark, text" }] };
+    case "peg":
+      return { error: PEG_ERR, status: 500, mode: "http" };
+    case "ok":
+      return { chunks: [{ content: EXPAND_OK }] };
+    default:
+      return null;
+  }
+}
+function pickScripted(state, last) {
+  const queued = state.script.shift();
+  if (queued) {
+    if (typeof queued === "string") return fixtureChunks(queued, last);
+    if (queued.kind) return { ...fixtureChunks(queued.kind, last), ...queued };
+    if (queued.error || queued.chunks) return queued;
+  }
+  const m = String(last || "").match(/^EXPAND:([A-Z0-9-]+)\b/i);
+  if (m) return fixtureChunks(m[1], last);
+  return null;
+}
+
 export function createMock({ loadDelayMs = 150, dir = "/tmp", unloadDelayMs = 0 } = {}) {
   const loaded = new Map(); // instance id -> config
-  const state = { requests: [], chats: [], loads: [], unloads: [], guardrailsOff: false, peg: { fails: 0, mode: "stream", when: "any" }, summaries: [], long: null, failSummary: false };
+  const state = { requests: [], chats: [], loads: [], unloads: [], guardrailsOff: false, peg: { fails: 0, mode: "stream", when: "any" }, summaries: [], long: null, failSummary: false, script: [], jitMs: 0 };
   const LOAD_KEYS = new Set(["model", "context_length", "eval_batch_size", "flash_attention", "num_experts", "offload_kv_cache_to_gpu", "echo_load_config"]);
   const server = http.createServer((req, res) => {
     res.setHeader("Access-Control-Allow-Origin", "*"); res.setHeader("Access-Control-Allow-Headers", "*");
@@ -62,7 +104,9 @@ export function createMock({ loadDelayMs = 150, dir = "/tmp", unloadDelayMs = 0 
         state.chats.push(j);
         try { fs.writeFileSync(dir + "/lms-mock-last.json", JSON.stringify(j, null, 2)); } catch {}
         if (j.model === "test/rejects-effort" && "reasoning_effort" in j) return json(400, { error: { message: "Unknown parameter: reasoning_effort" } });
+        if (j.chat_template_kwargs && state.rejectKwargs) return json(400, { error: { message: "Unknown parameter: chat_template_kwargs" } });
         const last = [...j.messages].reverse().find((m) => m.role === "user")?.content || "";
+        if (state.jitMs && !loaded.has(j.model)) await new Promise((r) => setTimeout(r, state.jitMs));
         const send = (chunks, tail = true) => {
           res.writeHead(200, { "Content-Type": "text/event-stream" });
           let i = 0;
@@ -117,22 +161,40 @@ export function createMock({ loadDelayMs = 150, dir = "/tmp", unloadDelayMs = 0 
         }
         const tag = `EFFORT[re=${j.reasoning_effort ?? "-"} mt=${j.max_tokens ?? "-"} nt=${/\/no_think\s*$/.test(String(last))}]`;
         const slow = /slow/.test(last);
+        const scripted = pickScripted(state, last);
+        const finish = (chunks, extra = {}) => {
+          if (j.stream === false) {
+            const msg = { role: "assistant", content: "", reasoning_content: "" };
+            for (const c of chunks) {
+              if (c.content) msg.content += c.content;
+              if (c.reasoning_content) msg.reasoning_content += c.reasoning_content;
+              if (c.reasoning) msg.reasoning_content += c.reasoning;
+            }
+            return json(200, { choices: [{ index: 0, message: msg, finish_reason: extra.finish || "stop" }], usage: { prompt_tokens: 20, completion_tokens: 8, total_tokens: 28 } });
+          }
+          res.writeHead(200, { "Content-Type": "text/event-stream" });
+          let i = 0;
+          const t = setInterval(() => {
+            if (i < chunks.length) res.write("data: " + JSON.stringify({ choices: [{ index: 0, delta: chunks[i++] }] }) + "\n\n");
+            else { res.write("data: " + JSON.stringify({ choices: [], usage: { prompt_tokens: 20, completion_tokens: 8, total_tokens: 28 } }) + "\n\n"); res.write("data: [DONE]\n\n"); res.end(); clearInterval(t); }
+          }, extra.ms ?? (slow ? 250 : 30));
+          res.on("close", () => clearInterval(t));
+        };
+        if (scripted) {
+          if (scripted.error) return scripted.mode === "http" || j.stream === false ? json(scripted.status || 500, { error: scripted.error }) : send([{ content: "garbled " }, { error: scripted.error }], false);
+          return finish(scripted.chunks, scripted);
+        }
         const chunks = [{ reasoning_content: "Thinking it through. " }, ...Array.from({ length: slow ? 14 : 2 }, (_, i) => ({ content: `w${i} ` })), { content: tag }];
-        res.writeHead(200, { "Content-Type": "text/event-stream" });
-        let i = 0;
-        const t = setInterval(() => {
-          if (i < chunks.length) res.write("data: " + JSON.stringify({ choices: [{ index: 0, delta: chunks[i++] }] }) + "\n\n");
-          else { res.write("data: " + JSON.stringify({ choices: [], usage: { prompt_tokens: 20, completion_tokens: 8, total_tokens: 28 } }) + "\n\n"); res.write("data: [DONE]\n\n"); res.end(); clearInterval(t); }
-        }, slow ? 250 : 30);
-        res.on("close", () => clearInterval(t));
-        return;
+        return finish(chunks);
       }
       if (req.url === "/__test/peg" && req.method === "POST") {
         state.peg = { fails: Number(j.fails) || 0, mode: j.mode === "http" ? "http" : "stream", when: j.when === "tools" ? "tools" : "any" };
         return json(200, { ok: true, peg: state.peg });
       }
       if (req.url === "/__test/long" && req.method === "POST") { state.long = j.steps ? { steps: Number(j.steps), calls: 0 } : null; state.failSummary = !!j.failSummary; return json(200, { ok: true }); }
-      if (req.url === "/__test/stats" && req.method === "GET") return json(200, { chats: state.chats.length, summaries: state.summaries.length, long: state.long, prompts: state.chats.map((c) => ({ chars: JSON.stringify(c.messages).length, tools: !!c.tools, stream: c.stream !== false, sys: String(c.messages[0]?.content || "").slice(0, 4000), n: c.messages.length, first: c.messages[1]?.role })) });
+      if (req.url === "/__test/stats" && req.method === "GET") return json(200, { chats: state.chats.length, summaries: state.summaries.length, long: state.long, prompts: state.chats.map((c) => ({ chars: JSON.stringify(c.messages).length, tools: !!c.tools, stream: c.stream !== false, sys: String(c.messages[0]?.content || "").slice(0, 4000), n: c.messages.length, first: c.messages[1]?.role, model: c.model, reasoning_effort: c.reasoning_effort, max_tokens: c.max_tokens, kwargs: c.chat_template_kwargs || null, last: String((c.messages || []).slice().reverse().find((m) => m.role === "user")?.content || "").slice(0, 400) })) });
+      if (req.url === "/__test/script" && req.method === "POST") { state.script = Array.isArray(j.responses) ? j.responses.slice() : (j.next ? [j.next] : []); state.rejectKwargs = !!j.rejectKwargs; return json(200, { ok: true, n: state.script.length }); }
+      if (req.url === "/__test/jit" && req.method === "POST") { state.jitMs = Number(j.ms) || 0; return json(200, { ok: true, jitMs: state.jitMs }); }
       if (req.url === "/__test/guardrails" && req.method === "POST") {
         state.guardrailsOff = !!j.off;
         return json(200, { ok: true, guardrailsOff: state.guardrailsOff });

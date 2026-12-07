@@ -152,13 +152,13 @@ function startApp() {
   // ---------- Utilities ----------
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   let toastTimer;
-  function toast(text, isError = false) {
+  function toast(text, isError = false, ms) {
     const t = $("#toast");
     if (!t) return;
     t.textContent = text;
     t.className = "toast" + (isError ? " error" : "");
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => t.classList.add("hidden"), isError ? 6000 : 2600);
+    toastTimer = setTimeout(() => t.classList.add("hidden"), ms ?? (isError ? 6000 : 2600));
   }
   function show(el, on = true) { (typeof el === "string" ? $(el) : el).classList.toggle("hidden", !on); }
   function setMsg(el, text, kind) { el.textContent = text; el.className = "msg " + (kind || ""); show(el, !!text); }

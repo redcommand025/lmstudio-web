@@ -255,6 +255,7 @@ window.__startModels = function () {
       let changed = false;
       if ("reasoning_effort" in next && /reasoning|effort/i.test(msg)) { delete next.reasoning_effort; changed = true; }
       if ("max_tokens" in next && /max_tokens|max tokens|maximum/i.test(msg)) { delete next.max_tokens; changed = true; }
+      if ("chat_template_kwargs" in next && /chat_template|enable_thinking|unrecognized|unknown parameter/i.test(msg)) { delete next.chat_template_kwargs; changed = true; }
       if (changed) {
         toast("This model didn't accept the effort setting, so it ran at its default.");
         res = await L.rigFetch("/v1/chat/completions", { method: "POST", body: JSON.stringify(next), signal });

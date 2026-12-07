@@ -169,6 +169,95 @@ export function parsePreviewFrame(buf) {
   }
   return null;
 }
+
+/* ---------- ✨ Expand idea (prompt helper) ----------
+ * Pure helpers so tests can cover reasoning-only replies, <think> / Harmony wrappers,
+ * quotes, markdown, and "Here is your prompt:" preambles without a browser.
+ */
+export const DEFAULT_EXPAND_SYS = "You write prompts for Stable Diffusion / SDXL / Flux image models. Rewrite the user's idea as ONE detailed image prompt: subject, setting, composition, lighting, style, camera or medium, quality tags. Comma-separated phrases, under 75 words. Reply with the prompt only: no quotes, no explanations.";
+export const DEFAULT_EXPAND_SYS_NEG = DEFAULT_EXPAND_SYS + " If a negative prompt would help, add a final line starting with exactly \"Negative prompt:\" followed by comma-separated terms to avoid.";
+export const EXPAND_MIN_TOKENS = 4096;
+
+export function expandChatBody({ model, idea, sys, suggestNegative, effort } = {}) {
+  const instruction = String(sys || "").trim() || (suggestNegative ? DEFAULT_EXPAND_SYS_NEG : DEFAULT_EXPAND_SYS);
+  let user = String(idea || "");
+  if (effort?.soft_off && !/\/no_think\s*$/.test(user)) user += "\n/no_think";
+  const body = { model, messages: [{ role: "system", content: instruction }, { role: "user", content: user }], temperature: 0.7, max_tokens: EXPAND_MIN_TOKENS, stream: true };
+  if (effort?.reasoning_effort) body.reasoning_effort = effort.reasoning_effort;
+  if (effort?.max_tokens === -1 || (Number(effort?.max_tokens) >= EXPAND_MIN_TOKENS)) body.max_tokens = effort.max_tokens;
+  if (effort?.soft_off || effort?.reasoning_effort === "off") body.chat_template_kwargs = { enable_thinking: false };
+  return body;
+}
+
+export function extractExpandedText(msg) {
+  if (msg == null) return "";
+  if (typeof msg === "string") return fromContent(msg);
+  const content = firstString(msg.content, msg.text, msg.message?.content);
+  const fromMain = fromContent(content);
+  if (fromMain) return fromMain;
+  const harmony = fromHarmony(content);
+  if (harmony) return harmony;
+  // reasoning_content is thinking, not the prompt — only use it if it itself contains a closed think-block with a tail,
+  // or a Harmony final channel (some servers put the whole transcript there).
+  const reasoning = firstString(msg.reasoning_content, msg.reasoning, msg.message?.reasoning_content, msg.message?.reasoning);
+  const fromReason = fromHarmony(reasoning) || afterThink(reasoning);
+  return fromReason || "";
+}
+
+function firstString(...xs) {
+  for (const x of xs) if (typeof x === "string" && x) return x;
+  return "";
+}
+function afterThink(s) {
+  const raw = String(s || "");
+  const parts = raw.split(/<\/think>/i);
+  if (parts.length > 1) return parts.pop().trim();
+  return "";
+}
+function fromContent(s) {
+  const raw = String(s || "");
+  const tail = afterThink(raw);
+  if (tail) return tail;
+  if (/<think>/i.test(raw)) return ""; // unclosed think: nothing usable yet
+  const harmony = fromHarmony(raw);
+  if (harmony) return harmony;
+  return raw.trim();
+}
+function fromHarmony(s) {
+  const raw = String(s || "");
+  const m = raw.match(/<\|channel\|>\s*final\s*<\|message\|>([\s\S]*?)(?=<\|(?:end|start|channel)\|>|$)/i);
+  return m ? m[1].trim() : "";
+}
+
+export function cleanExpandedPrompt(text) {
+  let s = String(text || "").replace(/^\uFEFF/, "").trim();
+  if (!s) return "";
+  // Whole-string (or leading/trailing) markdown fence.
+  s = s.replace(/^```(?:[\w-]+)?\s*\n?([\s\S]*?)\n?```$/u, "$1").trim();
+  s = s.replace(/^```(?:[\w-]+)?\s*\n?/, "").replace(/\n?```$/, "").trim();
+  s = s.replace(/^(?:sure[,.]?\s+|of course[,.]?\s+|here you go[:.\s]+)+/i, "");
+  s = s.replace(/^(?:here(?:'s| is)(?: your)?(?: the)?(?: expanded| detailed| image)? prompt|the (?:expanded|detailed|image) prompt(?: is)?|image prompt|prompt)\s*[:\-–—]\s*/i, "");
+  // Surrounding quotes or a single wrapped line.
+  if (/^["'“”‘’`][\s\S]*["'“”‘’`]$/.test(s)) s = s.slice(1, -1).trim();
+  s = s.replace(/^["'“”‘’`]+|["'“”‘’`]+$/g, "").trim();
+  const paras = s.split(/\n\s*\n/);
+  if (paras.length > 1 && /^(?:i hope|let me know|this prompt|note:|explanation:|hope this helps)/i.test(paras[paras.length - 1].trim())) {
+    s = paras.slice(0, -1).join("\n\n").trim();
+  }
+  return s;
+}
+
+export function splitExpandResult(text) {
+  const s = String(text || "").trim();
+  const m = s.match(/\n\s*(?:negative prompt|negative)\s*:\s*([\s\S]+)$/i);
+  if (!m) return { positive: s, negative: "" };
+  return { positive: s.slice(0, m.index).trim(), negative: m[1].replace(/\s+/g, " ").trim() };
+}
+
+export function finalizeExpand(msg) {
+  return cleanExpandedPrompt(extractExpandedText(msg));
+}
+
 export function errorText(j) {
   if (!j) return "ComfyUI rejected the workflow.";
   const parts = [];
