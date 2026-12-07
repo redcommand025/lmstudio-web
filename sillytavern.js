@@ -113,7 +113,7 @@ window.__startST = () => {
     S.reachAt = Date.now(); paint();
   }
   async function saveCfg(patch, msg) {
-    try { S.st = await api("/api/sillytavern/config", { method: "POST", body: JSON.stringify(patch) }); if (msg) toast(msg); }
+    try { const v = S.st?.vault; S.st = await api("/api/sillytavern/config", { method: "POST", body: JSON.stringify(patch) }); if (!S.st.vault && v) S.st.vault = v; if (msg) toast(msg); }
     catch (e) { toast(e.message || String(e), true); }
     paint();
   }
@@ -127,6 +127,40 @@ window.__startST = () => {
     return `<span class="st-pill" data-state="${esc(st.state)}"><span class="run-dot sm ${t[0]}"></span>${esc(t[1])}</span>`;
   }
   const btn = (a, label, cls = "") => `<button type="button" class="btn ${cls}" data-a="${a}" ${S.busy ? "disabled" : ""}>${S.busy === a ? "…" : label}</button>`;
+  // Privacy (helper 1.4.0): SillyTavern's images in the same vault as ComfyUI's.
+  function privacyCard(st) {
+    const v = st.vault;
+    if (v === undefined) return `<div class="st-card"><h3>Privacy</h3><p class="muted small">Restart the helper on your PC (<code>${HELPER_CMD}</code>) to get v1.4.0: it can encrypt SillyTavern's images with your ComfyUI Privacy password.</p></div>`;
+    const m = v.migration;
+    const prog = m ? (m.state === "running" ? `<p class="small">Protecting… ${m.done}/${m.total}</p>` : m.state === "done" ? `<p class="small ok-text">✓ Done: ${m.protected} image${m.protected === 1 ? "" : "s"} protected${m.already ? `, ${m.already} already were` : ""}${m.orphans ? `, ${m.orphans} leftover${m.orphans === 1 ? "" : "s"} removed` : ""}.</p>` : `<p class="msg error small">${esc(m.error || "Stopped")}</p>`) : "";
+    if (!v.available) return `<div class="st-card"><h3>Privacy</h3>
+      <p class="muted">SillyTavern's images are plain files on your PC (<code>data/…/user/images</code>).</p>
+      <p class="small">To encrypt them, first turn on <b>Password protected</b> in ComfyUI mode → ⚙ → Privacy. The same password then protects SillyTavern's images too.</p></div>`;
+    return `<div class="st-card st-privacy"><h3>Privacy</h3>
+      <label class="row-check"><input type="checkbox" data-a="stvimg" ${v.stImages ? "checked" : ""}/> Protect SillyTavern images (${v.mode === "password" ? "password" : "encrypted"}, same vault as ComfyUI)</label>
+      <p class="muted small">New images SillyTavern saves (Image Generation, Gallery uploads, pictures added to chats) are encrypted before they reach its folder; it keeps a lock picture under the same name. They show in SillyTavern only in a browser you unlock with the 🔒 pill there${v.mode === "password" ? " (per browser, locks itself when idle and when the helper restarts)" : ""}.</p>
+      <label class="row-check"><input type="checkbox" data-a="stvextra" ${v.stExtra ? "checked" : ""} ${v.stImages ? "" : "disabled"}/> Also backgrounds and persona avatars</label>
+      <div class="row-btns"><button type="button" class="btn sm" data-a="stvmigrate" ${v.stImages && !(m && m.state === "running") ? "" : "disabled"}>Protect existing SillyTavern images</button></div>
+      ${prog}${v.lastError ? `<p class="msg error small">${esc(v.lastError)}</p>` : ""}
+      <details class="small"><summary>What this covers</summary><p class="muted small">Character cards are never changed (their data lives inside the PNG). Videos and non-image file attachments aren't encrypted. While locked, SillyTavern features that read an image (captioning, sending it to a vision model) get the lock picture. Prompts SillyTavern writes into chats stay in its chat files.</p></details>
+    </div>`;
+  }
+  async function stvMigrate() {
+    const sess = window.LMWComfy?.state?.vsess || "";
+    try { const m = await api("/api/sillytavern/vault/migrate", { method: "POST", body: "{}", headers: sess ? { "X-LMW-Vault": sess } : {} }); if (S.st) S.st.vault = { ...(S.st.vault || {}), migration: m }; paint(); }
+    catch (e) { return toast(e.message || String(e), true); }
+    for (let i = 0; i < 600; i++) {
+      await new Promise((r) => setTimeout(r, 1000));
+      let v; try { v = await api("/api/sillytavern/vault"); } catch { continue; }
+      if (S.st) S.st.vault = v; paint();
+      if (v.migration?.state !== "running") { toast(v.migration?.state === "done" ? "SillyTavern images protected" : "Protecting stopped", v.migration?.state !== "done"); break; }
+    }
+  }
+  async function stvSet(patch, msg) {
+    try { const v = await api("/api/sillytavern/vault/config", { method: "POST", body: JSON.stringify(patch) }); if (S.st) S.st.vault = v; toast(msg); }
+    catch (e) { toast(e.message || String(e), true); }
+    paint();
+  }
   function body() {
     if (!base() || S.errKind === "nohelper") return `<div class="st-card"><h3>Connect your rig helper first</h3><p>SillyTavern is installed and run on your PC by the rig helper. Start the helper on your PC (<code>${HELPER_CMD}</code>), then add its address in Settings.</p><div class="row-btns"><button type="button" class="btn primary" data-a="settings">Open Settings</button></div></div>`;
     if (S.errKind === "old") return `<div class="st-card"><h3>Restart your helper to get SillyTavern</h3><p>Your rig helper is older than version 1.3.0. On your PC, stop it (<kbd>Ctrl</kbd>+<kbd>C</kbd> in its window) and run it again:</p><pre class="st-cmd"><code>${HELPER_CMD}</code></pre><p class="muted">Then come back here and press Install.</p><div class="row-btns"><button type="button" class="btn" data-a="refresh">Check again</button></div></div>`;
@@ -157,6 +191,7 @@ window.__startST = () => {
         <div class="row-btns"><button type="button" class="btn sm" data-a="reveal">${cred ? "Hide" : "Reveal"}</button>${cred ? `<button type="button" class="btn sm" data-a="copypw">Copy password</button>` : ""}<button type="button" class="btn sm" data-a="rotate">Rotate…</button></div>
         <p class="muted small">Stored only on your PC in <code>.lmstudio-agent/config.json</code>. Rotating signs out every browser.</p>
       </div>
+      ${privacyCard(st)}
       <div class="st-card"><h3>Settings</h3>
         <label class="row-check"><input type="checkbox" data-a="autostart" ${st.autostart ? "checked" : ""}/> Start SillyTavern with the helper</label>
         ${st.forceNoStorage === undefined ? "" : `<label class="row-check"><input type="checkbox" data-a="nostorage" ${st.forceNoStorage ? "checked" : ""}/> Always use no-storage mode</label>
@@ -200,6 +235,7 @@ window.__startST = () => {
     else if (a === "openhere") openHere();
     else if (a === "check") checkReach();
     else if (a === "refresh") refresh(true);
+    else if (a === "stvmigrate") { if (confirm("Encrypt every image already in SillyTavern's images folder" + (S.st?.vault?.stExtra ? ", backgrounds and persona avatars" : "") + "? Each file is replaced by a lock picture with the same name; SillyTavern shows the real image only in an unlocked browser.")) stvMigrate(); }
     else if (a === "settings") L.openSettings();
     else if (a === "showlogs") { const d = S.pane.querySelector(".st-logs"); d.open = true; d.scrollIntoView({ block: "nearest" }); }
     else if (a === "copyfunnel") L.copyText(S.st.funnel).then((ok) => toast(ok ? "Command copied" : "Couldn't copy", !ok));
@@ -210,6 +246,8 @@ window.__startST = () => {
   }
   function onChange(e) {
     if (e.target.dataset.a === "nostorage") saveCfg({ forceNoStorage: e.target.checked }, e.target.checked ? "No-storage mode on: reload SillyTavern" : "No-storage mode off: reload SillyTavern");
+    if (e.target.dataset.a === "stvimg") stvSet({ stImages: e.target.checked }, e.target.checked ? "New SillyTavern images will be encrypted" : "SillyTavern images: protection off for new images");
+    if (e.target.dataset.a === "stvextra") stvSet({ stExtra: e.target.checked }, e.target.checked ? "Backgrounds and persona avatars too" : "Only generated images");
     if (e.target.dataset.a === "autostart") saveCfg({ autostart: e.target.checked }, e.target.checked ? "SillyTavern will start with the helper" : "Autostart off");
   }
   window.LMWST = {

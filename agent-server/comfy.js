@@ -26,7 +26,7 @@ export function normComfyUrl(u) {
 
 const HOP = new Set(["connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade", "host", "authorization", "origin", "referer", "cookie"]);
 
-export function makeComfy({ cfg, save, corsHeaders, tokenOk, log = console }) {
+export function makeComfy({ cfg, save, corsHeaders, tokenOk, vault = null, log = console }) {
   const base = () => normComfyUrl(cfg.comfyuiUrl || DEFAULT_COMFY_URL);
 
   async function health() {
@@ -55,8 +55,29 @@ export function makeComfy({ cfg, save, corsHeaders, tokenOk, log = console }) {
     return health();
   }
 
+  // With the image vault on, POST /prompt and /upload/image are buffered so the helper learns each prompt_id (to vault
+  // its outputs the moment it finishes) and each uploaded img2img input (to wipe it after use). Bodies are never logged.
+  async function hooked(req, res, cors, rel, target) {
+    const chunks = []; let n = 0;
+    for await (const c of req) { n += c.length; if (n > 64 * 1024 * 1024) { res.writeHead(413, { "Content-Type": "application/json", ...cors }); return res.end(JSON.stringify({ error: "Body too large" })); } chunks.push(c); }
+    let body = Buffer.concat(chunks), meta = null;
+    if (rel === "prompt") ({ body, meta } = vault.beforePrompt(body));
+    const headers = { "content-type": req.headers["content-type"] || "application/json" };
+    let r;
+    try { r = await fetch(target, { method: "POST", headers, body }); }
+    catch (e) { res.writeHead(502, { "Content-Type": "application/json", ...cors }); return res.end(JSON.stringify({ error: `The helper couldn't reach ComfyUI at ${base()} (${e.cause?.code || e.message}). ${START_HINT}`, comfyDown: true })); }
+    const buf = Buffer.from(await r.arrayBuffer());
+    if (r.ok) { try { const j = JSON.parse(buf.toString("utf8")); if (rel === "prompt") vault.afterPrompt(j.prompt_id, meta); else vault.afterUpload(j); } catch {} }
+    res.writeHead(r.status, { "Content-Type": r.headers.get("content-type") || "application/json", "Cache-Control": "no-store", ...cors });
+    res.end(buf);
+  }
+
   // Plain HTTP proxy (streams both ways, so uploads and big images aren't buffered).
   function proxy(req, res, cors, rest) {
+    const rel = String(rest || "").split("?")[0].replace(/^\/+|\/+$/g, "");
+    if (vault?.active() && req.method === "POST" && (rel === "prompt" || rel === "upload/image")) {
+      const t = new URL(base() + "/" + rel); return hooked(req, res, cors, rel, t);
+    }
     const target = new URL(base() + "/" + String(rest || "").replace(/^\/+/, ""));
     target.searchParams.delete("token");
     const headers = {};
@@ -85,11 +106,13 @@ export function makeComfy({ cfg, save, corsHeaders, tokenOk, log = console }) {
     if (!/^\/comfyui\/ws\/?$/.test(url.pathname)) return false;
     const fail = (code, msg) => { try { socket.end(`HTTP/1.1 ${code} ${msg}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`); } catch {} };
     if (req.headers.origin && corsHeaders(req) === null) { fail(403, "Forbidden"); return true; }
+    // A short-lived single-use ticket (POST /api/comfyui/ws-ticket) keeps the main token out of websocket URLs.
+    const ticket = url.searchParams.get("ticket");
     const tok = url.searchParams.get("token") || "";
-    const ok = tokenOk(tok, req);
+    const ok = ticket && vault ? vault.consumeTicket(ticket) : tokenOk(tok, req);
     if (ok === "ratelimited") { fail(429, "Too Many Requests"); return true; }
     if (!ok) { fail(401, "Unauthorized"); return true; }
-    url.searchParams.delete("token");
+    url.searchParams.delete("token"); url.searchParams.delete("ticket");
     const target = new URL(base());
     const port = Number(target.port) || (target.protocol === "https:" ? 443 : 80);
     const path = (target.pathname.replace(/\/+$/, "") || "") + "/ws" + (url.search || "");

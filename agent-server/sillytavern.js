@@ -19,10 +19,12 @@ import net from "node:net";
 import crypto from "node:crypto";
 import zlib from "node:zlib";
 import { spawn, spawnSync } from "node:child_process";
+import * as V from "./vault-crypto.js";
 
 export const ST_REPO = "https://github.com/SillyTavern/SillyTavern.git";
 export const ST_ZIP = "https://github.com/SillyTavern/SillyTavern/archive/refs/heads/release.zip";
 const COOKIE = "lmw_st";
+const VCOOKIE = "lmw_vs"; // the image vault session of this browser (1.4.0): memory-only on the helper, never sent to SillyTavern
 const rand = (n = 18) => crypto.randomBytes(n).toString("base64url");
 const isWin = process.platform === "win32";
 const stripAnsi = (s) => String(s).replace(/\x1b\[[0-9;]*[A-Za-z]/g, "");
@@ -31,7 +33,8 @@ export function stDefaults() {
   return { port: 8000, gatewayPort: 8766, publicPort: 8443, autostart: false, username: "st-" + rand(4).toLowerCase().replace(/[^a-z0-9]/g, "x"), password: rand(18), secret: rand(32), preconfigured: false, dir: "" };
 }
 
-export function makeSillyTavern({ cfg, save, configDir, corsHeaders, log = console }) {
+export function makeSillyTavern({ cfg, save, configDir, corsHeaders, log = console, stVault: stVaultIn = null }) {
+  let stVault = stVaultIn;
   const conf = () => {
     cfg.sillytavern ||= {};
     const d = stDefaults();
@@ -444,7 +447,7 @@ export function makeSillyTavern({ cfg, save, configDir, corsHeaders, log = conso
   function fwdHeaders(req, sess) {
     const h = {};
     for (const [k, v] of Object.entries(req.headers)) { const lk = k.toLowerCase(); if (STRIP.has(lk) || lk.startsWith("tailscale-")) continue; h[k] = v; }
-    const ck = sess ? jarCookie(sess) : Object.entries(parseCookies(req.headers.cookie)).filter(([k]) => k !== COOKIE).map(([k, v]) => `${k}=${v}`).join("; ");
+    const ck = sess ? jarCookie(sess) : Object.entries(parseCookies(req.headers.cookie)).filter(([k]) => k !== COOKIE && k !== VCOOKIE).map(([k, v]) => `${k}=${v}`).join("; ");
     if (ck) h.cookie = ck; else delete h.cookie;
     h.host = `127.0.0.1:${conf().port}`;
     return h;
@@ -454,7 +457,7 @@ export function makeSillyTavern({ cfg, save, configDir, corsHeaders, log = conso
   // The storage shim + diagnostics and the lazy in-memory IndexedDB are inlined as the first scripts of SillyTavern's
   // page (1.3.2): nothing extra to load, so they run even when every other request fails or a cookie is missing.
   const inlineJs = (f) => { let t; try { t = fs.readFileSync(new URL("./" + f, import.meta.url), "utf8"); } catch { t = `console.error("LMStudio-Web helper: ${f} is missing")`; } return t.replace(/<\/(script)/gi, "<\\/$1").replace(/<!--/g, "<\\!--"); };
-  const SHIM_JS = inlineJs("sillytavern-shim.browser.js"), IDB_JS = inlineJs("sillytavern-idb.browser.js");
+  const SHIM_JS = inlineJs("sillytavern-shim.browser.js"), IDB_JS = inlineJs("sillytavern-idb.browser.js"), VAULT_JS = inlineJs("sillytavern-vault.browser.js");
   const SHIM_V = crypto.createHash("sha256").update(SHIM_JS).update(IDB_JS).digest("hex").slice(0, 10);
   const NS = "lmw-nostorage", NS_COOKIE = "lmw_ns";
   const forced = (req, a) => !!(conf().forceNoStorage || a?.sess?.force || parseCookies(req.headers.cookie)[NS_COOKIE] === "1");
@@ -498,7 +501,7 @@ export function makeSillyTavern({ cfg, save, configDir, corsHeaders, log = conso
     const c = { v: SHIM_V, sid: a.sid || "", auth: a.via, force: forced(req, a), persist: !!(a.sess || a.via === "cookie"), ls: store?.ls || null };
     const json = JSON.stringify(c).replace(/</g, "\\u003c").replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
     const na = nonce ? ` nonce="${nonce}"` : "";
-    const tag = `<script${na}>window.__LMW_ST=${json};</script><script${na}>${IDB_JS}</script><script${na}>${SHIM_JS}</script>`;
+    const tag = `<script${na}>window.__LMW_ST=${json};</script><script${na}>${IDB_JS}</script><script${na}>${SHIM_JS}</script>${stVault?.hasKeys() ? `<script${na}>${VAULT_JS}</script>` : ""}`;
     // SillyTavern has <base href="/">. With the session in the page URL, "#tab" links would then resolve to a different
     // URL than the page, and jQuery UI tabs would fetch "/" as remote tab content (re-running jQuery, breaking startup).
     // A base equal to the page URL keeps "#…" links local; path-relative URLs ("script.js", "api/…") resolve as before.
@@ -569,6 +572,7 @@ export function makeSillyTavern({ cfg, save, configDir, corsHeaders, log = conso
     }
     if (url.pathname === "/__lmw/ls" && req.method === "POST") return saveLs(req, res, a);
     if (url.pathname === "/__lmw/diag" && req.method === "POST") return saveDiag(req, res, a);
+    if (url.pathname.startsWith("/__lmw/vault")) return vaultPage(req, res, url, a);
     // ?lmw-nostorage=1 / =0 on a page ("Try no-storage mode"): remember it for this session or browser, then drop it from
     // the URL (SillyTavern's <base> must match the page URL).
     if (url.searchParams.has(NS) && req.method === "GET" && isDocument(req)) {
@@ -594,11 +598,154 @@ export function makeSillyTavern({ cfg, save, configDir, corsHeaders, log = conso
       return res.end();
     }
     if (!S.proc || !["running", "starting"].includes(S.state)) return page(res, 503, "SillyTavern isn't running", `<p>State: <b>${S.state}</b>. Start it from LMStudio-Web → SillyTavern, then reload this page.</p>`, { "Retry-After": "5" });
+    if (stVault?.hasKeys() && vaultIntercept(req, res, url, a)) return;
     forward(req, res, url, a);
   }
-  function forward(req, res, url, a) {
+
+  // ---- protected images (1.4.0, st-vault.js) ----
+  // The vault session of this browser: an HttpOnly cookie, or for cookieless gateway sessions a memory-only map entry.
+  const vsByGw = new Map(); // hid(gateway session id) → vault session secret
+  function vaultSecret(req, a) {
+    if (a?.sid) return vsByGw.get(hid(a.sid)) || "";
+    const v = parseCookies(req.headers.cookie)[VCOOKIE] || "";
+    return /^[A-Za-z0-9_-]{20,64}$/.test(v) ? v : "";
+  }
+  const vCookie = (req, v) => `${VCOOKIE}=${v || ""}; Path=/; HttpOnly; SameSite=Strict${v ? "" : "; Max-Age=0"}${secure(req) ? "; Secure" : ""}`;
+  const sendJ = (res, code, j, extra = {}) => { res.writeHead(code, { "Content-Type": "application/json", "Cache-Control": "no-store", ...extra }); res.end(JSON.stringify(j)); };
+  function readBody(req, max) {
+    return new Promise((resolve, reject) => {
+      const chunks = []; let n = 0;
+      req.on("data", (d) => { n += d.length; if (n > max) { reject(Object.assign(new Error("too big"), { status: 413 })); req.destroy(); } else chunks.push(d); });
+      req.on("end", () => resolve(Buffer.concat(chunks))); req.on("error", reject);
+    });
+  }
+  const safeBack = (b) => (typeof b === "string" && /^\/(?![\/\\])/.test(b) && !b.startsWith("/__lmw/") ? b : "/");
+  async function vaultPage(req, res, url, a) {
+    if (!stVault) return sendJ(res, 404, { error: "not available" });
+    const p = url.pathname, secret = vaultSecret(req, a);
+    try {
+      if (p === "/__lmw/vault/status") {
+        const unlocked = stVault.hasKeys() && (!stVault.needsSession() || stVault.session(secret));
+        if (secret && !unlocked && a?.sid) vsByGw.delete(hid(a.sid));
+        return sendJ(res, 200, { protect: stVault.hasKeys() && stVault.needsSession(), keys: stVault.hasKeys(), unlocked: !!unlocked, enabled: stVault.enabled(), retryAfter: stVault.retryAfter() });
+      }
+      if (p === "/__lmw/vault/unlock" && req.method === "POST") {
+        let b; try { b = JSON.parse((await readBody(req, 16384)).toString("utf8")); } catch { return sendJ(res, 400, { error: "Bad request" }); }
+        try {
+          const r = await stVault.unlock({ password: b.password ? String(b.password) : "", recoveryKey: b.recoveryKey ? String(b.recoveryKey) : "", idleMinutes: b.idleMinutes });
+          if (secret) stVault.lock(secret);
+          const extra = {};
+          if (a?.sid) { vsByGw.set(hid(a.sid), r.session); while (vsByGw.size > 300) vsByGw.delete(vsByGw.keys().next().value); }
+          else extra["Set-Cookie"] = vCookie(req, r.session);
+          logLine("helper", "A browser unlocked SillyTavern's protected images through the gateway.");
+          return sendJ(res, 200, { ok: true, idleMinutes: r.idleMinutes }, extra);
+        } catch (e) { return sendJ(res, e.status || 500, { error: e.message, wrong: !!e.wrong, retryAfter: e.retryAfter || 0 }); }
+      }
+      if (p === "/__lmw/vault/lock" && req.method === "POST") {
+        if (secret) stVault.lock(secret);
+        if (a?.sid) vsByGw.delete(hid(a.sid));
+        return sendJ(res, 200, { ok: true }, a?.sid ? {} : { "Set-Cookie": vCookie(req, "") });
+      }
+      if (p === "/__lmw/vault" && req.method === "GET") {
+        const back = safeBack(url.searchParams.get("back"));
+        const sid = a?.sid || "";
+        const esc = (x) => String(x).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+        const body = !stVault.hasKeys() ? `<p>Image protection isn't set up. Turn it on in LMStudio-Web → ComfyUI → ⚙ → Privacy.</p><p><a style="color:#9ab4ff" href="${esc(back)}">Back to SillyTavern</a></p>`
+          : `<p style="color:#b9bcc8">SillyTavern's images are encrypted on the PC. Enter your vault password (the same one as ComfyUI's Privacy) to see them in <b>this browser</b> only.</p>
+<form id="f" autocomplete="off"><input id="pw" type="password" placeholder="Vault password" autocomplete="current-password" style="width:100%;box-sizing:border-box;padding:10px;border-radius:8px;border:1px solid #3a3d48;background:#0f1013;color:#ececf1;font-size:16px">
+<details style="margin:8px 0;color:#b9bcc8"><summary>Use the recovery key instead</summary><input id="rk" placeholder="XXXX-XXXX-…" style="width:100%;box-sizing:border-box;margin-top:6px;padding:10px;border-radius:8px;border:1px solid #3a3d48;background:#0f1013;color:#ececf1"></details>
+<label style="display:block;margin:10px 0;color:#b9bcc8">Lock again after <select id="idle" style="background:#0f1013;color:#ececf1;border:1px solid #3a3d48;border-radius:6px;padding:4px"><option value="15">15 minutes idle</option><option value="60">1 hour idle</option><option value="480">8 hours idle</option><option value="0">helper restart</option></select></label>
+<button id="go" style="padding:10px 16px;border-radius:8px;border:0;background:#5b7cfa;color:#fff;font-size:15px;cursor:pointer">Unlock</button> <a style="color:#9ab4ff;margin-left:10px" href="${esc(back)}">Cancel</a>
+<p id="msg" role="alert" style="color:#ff8a8a;min-height:1.2em"></p></form>
+<script>(function(){var sid=${JSON.stringify(sid)},back=${JSON.stringify(back)};var H={"Content-Type":"application/json"};if(sid)H["X-LMW-Session"]=sid;
+var w=function(u){return sid?u+(u.indexOf("?")<0?"?":"&")+"__lmw_s="+encodeURIComponent(sid):u};
+document.getElementById("f").addEventListener("submit",function(e){e.preventDefault();var m=document.getElementById("msg"),b=document.getElementById("go");b.disabled=true;m.textContent="Unlocking…";m.style.color="#b9bcc8";
+fetch(w("/__lmw/vault/unlock"),{method:"POST",headers:H,credentials:"same-origin",body:JSON.stringify({password:document.getElementById("pw").value,recoveryKey:document.getElementById("rk").value,idleMinutes:Number(document.getElementById("idle").value)})}).then(function(r){return r.json().then(function(j){return[r.status,j]})}).then(function(x){
+if(x[0]===200){m.textContent="Unlocked";location.replace(w(back));return}
+m.style.color="#ff8a8a";m.textContent=x[1].retryAfter?("Too many wrong tries. Wait "+x[1].retryAfter+" s."):(x[1].wrong?"Wrong password.":(x[1].error||"Couldn't unlock"));b.disabled=false;document.getElementById("pw").value=""}).catch(function(){m.textContent="Couldn't reach the PC";b.disabled=false})});})();</script>`;
+        return page(res, 200, "🔒 Unlock images", body, { "Referrer-Policy": "same-origin" });
+      }
+      return sendJ(res, 404, { error: "Not found" });
+    } catch (e) { return sendJ(res, 500, { error: e.message }); }
+  }
+  const IMG_PATH = /^\/(user\/images|backgrounds|User%20Avatars)\/./;
+  // Fetch from SillyTavern without streaming (images only). → { status, headers, body }
+  function fetchSt(req, pathQ, a) {
+    return new Promise((resolve, reject) => {
+      const headers = fwdHeaders(req, a?.sess || null);
+      headers["accept-encoding"] = "identity"; delete headers["if-none-match"]; delete headers["if-modified-since"]; delete headers.range; delete headers["content-length"];
+      const up = http.request({ host: "127.0.0.1", port: conf().port, method: "GET", path: pathQ, headers, timeout: 30000 }, (ur) => {
+        const chunks = []; let n = 0;
+        ur.on("data", (d) => { n += d.length; if (n > 80 * 1024 * 1024) { up.destroy(); reject(new Error("too big")); } else chunks.push(d); });
+        ur.on("end", () => resolve({ status: ur.statusCode || 502, headers: ur.headers, body: Buffer.concat(chunks) }));
+        ur.on("error", reject);
+      });
+      up.on("error", reject); up.on("timeout", () => up.destroy(new Error("timeout"))); up.end();
+    });
+  }
+  const NOSTORE = { "Cache-Control": "private, no-store", "Pragma": "no-cache", "X-Content-Type-Options": "nosniff" };
+  async function serveProtected(req, res, a, r) {
+    const id = V.placeholderId(r.body);
+    if (!id) return false;
+    try {
+      const it = await stVault.open(id, vaultSecret(req, a));
+      res.writeHead(200, { ...NOSTORE, "Content-Type": it.mime, "Content-Length": it.body.length, "X-LMW-Vault": "open" });
+      res.end(req.method === "HEAD" ? undefined : it.body);
+    } catch (e) {
+      res.writeHead(200, { ...NOSTORE, "Content-Type": "image/png", "Content-Length": r.body.length, "X-LMW-Vault": e.status === 404 || e.missing ? "missing" : "locked" });
+      res.end(req.method === "HEAD" ? undefined : r.body);
+    }
+    return true;
+  }
+  function vaultIntercept(req, res, url, a) {
+    const pq = url.searchParams.has(QP) ? stripQP(req.url) : req.url;
+    let p; try { p = decodeURI(url.pathname); } catch { p = url.pathname; }
+    void p;
+    if ((req.method === "GET" || req.method === "HEAD") && IMG_PATH.test(url.pathname)) {
+      (async () => {
+        let r; try { r = await fetchSt(req, pq, a); } catch { return page(res, 502, "SillyTavern didn't answer", "<p>Reload in a few seconds.</p>"); }
+        if (r.status === 200 && await serveProtected(req, res, a, r)) return;
+        const h = { ...r.headers }; delete h.connection; delete h["keep-alive"]; delete h["transfer-encoding"];
+        if (a?.sess && h["set-cookie"]) { jarStore(a.sess, h["set-cookie"]); delete h["set-cookie"]; }
+        h["content-length"] = String(r.body.length);
+        res.writeHead(r.status, h); res.end(req.method === "HEAD" ? undefined : r.body);
+      })().catch(() => { try { res.destroy(); } catch {} });
+      return true;
+    }
+    // Thumbnails of backgrounds / persona avatars: when this browser is unlocked and the original is protected, send the
+    // original (SillyTavern made the cached thumbnail from the placeholder, i.e. the lock picture).
+    if (req.method === "GET" && url.pathname === "/thumbnail" && ["bg", "persona"].includes(url.searchParams.get("type")) && url.searchParams.get("file")) {
+      const secret = vaultSecret(req, a);
+      if (!stVault.needsSession() || stVault.session(secret)) {
+        (async () => {
+          const f = url.searchParams.get("file");
+          const orig = (url.searchParams.get("type") === "bg" ? "/backgrounds/" : "/User%20Avatars/") + encodeURIComponent(f);
+          let r = null; try { r = await fetchSt(req, orig, a); } catch {}
+          if (r && r.status === 200 && await serveProtected(req, res, a, r)) return;
+          forward(req, res, url, a);
+        })().catch(() => { try { res.destroy(); } catch {} });
+        return true;
+      }
+      return false;
+    }
+    // New images saved through SillyTavern's /api/images/upload: seal, and hand SillyTavern the placeholder instead.
+    if (req.method === "POST" && url.pathname === "/api/images/upload" && stVault.enabled()) {
+      (async () => {
+        let body;
+        try { body = await readBody(req, 200 * 1024 * 1024); } catch (e) { return sendJ(res, e.status || 400, { error: "Upload too big" }); }
+        let out;
+        try { out = await stVault.sealUpload(body); } catch (e) { body.fill(0); return sendJ(res, 500, { error: "Couldn't protect the image: " + (e.message || e) }); }
+        if (out !== body) body.fill(0);
+        forward(req, res, url, a, out);
+      })().catch(() => { try { res.destroy(); } catch {} });
+      return true;
+    }
+    return false;
+  }
+  function forward(req, res, url, a, body = null) {
     const sess = a?.sess || null;
     const headers = fwdHeaders(req, sess);
+    if (body) { headers["content-length"] = String(body.length); delete headers["transfer-encoding"]; }
     const doc = !!a && req.method === "GET" && isDocument(req);
     if (doc) { headers["accept-encoding"] = "identity"; delete headers["if-none-match"]; delete headers["if-modified-since"]; }
     const up = http.request({ host: "127.0.0.1", port: conf().port, method: req.method, path: url.searchParams.has(QP) ? stripQP(req.url) : req.url, headers, timeout: 0 }, (ur) => {
@@ -636,7 +783,7 @@ export function makeSillyTavern({ cfg, save, configDir, corsHeaders, log = conso
     });
     up.on("error", (e) => { if (!res.headersSent) page(res, 502, "SillyTavern didn't answer", `<p>${e.code || e.message}. It may still be starting; reload in a few seconds.</p>`); else res.end(); });
     res.on("close", () => { if (!res.writableFinished) up.destroy(); });
-    req.pipe(up);
+    if (body) up.end(body); else req.pipe(up);
   }
   function upgrade(req, socket, head) {
     const url = new URL(req.url, "http://x");
@@ -671,5 +818,5 @@ export function makeSillyTavern({ cfg, save, configDir, corsHeaders, log = conso
   async function shutdown() { try { gw.server?.close(); } catch {} if (saveT) writeSessions(); await stopNow(); }
 
   const preset = async () => { await preconfigure(true); return status(); };
-  return { status, logs, install, update, start, stop: stopNow, restart, setConfig, credentials, link, preset, boot, shutdown, conf };
+  return { status, logs, install, update, start, stop: stopNow, restart, setConfig, credentials, link, preset, boot, shutdown, conf, dir, setVault: (v) => { stVault = v; } };
 }

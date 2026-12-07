@@ -4,6 +4,8 @@
 import http from "node:http";
 import crypto from "node:crypto";
 import zlib from "node:zlib";
+import fs from "node:fs";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const CRC = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
@@ -17,7 +19,13 @@ export function solidPng(w, h, [r, g, b]) {
 }
 const colorOf = (seed) => { const h = crypto.createHash("md5").update(String(seed)).digest(); return [h[0], h[1], h[2]]; };
 
-export function startMockComfy(port = 0) {
+// opts.dir: write images to <dir>/output, <dir>/temp and <dir>/input on disk like real ComfyUI (and read /view from disk),
+// and report the folders in /system_stats argv.
+export function startMockComfy(port = 0, opts = {}) {
+  const D = opts.dir ? { output: path.join(opts.dir, "output"), temp: path.join(opts.dir, "temp"), input: path.join(opts.dir, "input") } : null;
+  if (D) for (const d of Object.values(D)) fs.mkdirSync(d, { recursive: true });
+  const fput = (key, buf) => { if (!D) return st.files.set(key, buf); const [t, ...rest] = key.split("/"); const f = path.join(D[t], ...rest); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, buf); };
+  const fget = (key) => { if (!D) return st.files.get(key); const [t, ...rest] = key.split("/"); if (!D[t]) return null; try { return fs.readFileSync(path.join(D[t], ...rest)); } catch { return null; } };
   let st;
   const reset = () => { st = { n: 0, queue: [], running: null, history: {}, files: new Map(), uploads: [], prompts: [], interrupts: 0, originRejects: 0, clients: new Map() }; };
   reset();
@@ -31,6 +39,7 @@ export function startMockComfy(port = 0) {
     VAEEncode: { input: { required: { pixels: ["IMAGE"], vae: ["VAE"] } } },
     LoadImage: { input: { required: { image: [["example.png"], { image_upload: true }] } } },
     SaveImage: { input: { required: { images: ["IMAGE"], filename_prefix: ["STRING", { default: "ComfyUI" }] } } },
+    PreviewImage: { input: { required: { images: ["IMAGE"] } } },
     RepeatLatentBatch: { input: { required: { samples: ["LATENT"], amount: ["INT", { default: 1 }] } } },
   };
   const wsSend = (sock, data, bin = false) => {
@@ -58,7 +67,8 @@ export function startMockComfy(port = 0) {
     const steps = Math.max(1, Math.min(200, Number(ks?.[1].inputs.steps) || 20));
     const texts = nodes.filter(([, n]) => n.class_type === "CLIPTextEncode").map(([, n]) => String(n.inputs.text || "")).join(" ");
     const per = /\bslow\b/.test(texts) ? 450 : /\bfail\b/.test(texts) ? 30 : 40;
-    toClient(cid, { type: "execution_start", data: { prompt_id: id, timestamp: Date.now() } });
+    const t0 = Date.now();
+    toClient(cid, { type: "execution_start", data: { prompt_id: id, timestamp: t0 } });
     toClient(cid, { type: "execution_cached", data: { nodes: [], prompt_id: id } });
     const exec = async (node) => { toClient(cid, { type: "executing", data: { node, display_node: node, prompt_id: id } }); await sleep(60); };
     try {
@@ -77,22 +87,23 @@ export function startMockComfy(port = 0) {
       }
       for (const k of find("VAEDecode")) { if (job.interrupted) throw new Error("interrupted"); await exec(k); }
       const outputs = {};
-      for (const k of find("SaveImage")) {
+      for (const k of [...find("SaveImage"), ...find("PreviewImage")]) {
         await exec(k);
+        const temp = prompt[k].class_type === "PreviewImage";
         const el = nodes.find(([, n]) => n.class_type === "EmptyLatentImage")?.[1].inputs || {};
         const batch = Math.max(1, Math.min(8, Number(el.batch_size) || 1));
         const seed = ks?.[1].inputs.seed ?? 0;
         const images = [];
         for (let b = 0; b < batch; b++) {
           st.n++;
-          const filename = `${prompt[k].inputs.filename_prefix || "ComfyUI"}_${String(st.n).padStart(5, "0")}_.png`;
-          st.files.set("output/" + filename, solidPng(64, 64, colorOf(String(seed) + ":" + b)));
-          images.push({ filename, subfolder: "", type: "output" });
+          const filename = temp ? `ComfyUI_temp_${crypto.randomBytes(3).toString("hex")}_${String(st.n).padStart(5, "0")}_.png` : `${prompt[k].inputs.filename_prefix || "ComfyUI"}_${String(st.n).padStart(5, "0")}_.png`;
+          fput((temp ? "temp/" : "output/") + filename, solidPng(64, 64, colorOf(String(seed) + ":" + b)));
+          images.push({ filename, subfolder: "", type: temp ? "temp" : "output" });
         }
         outputs[k] = { images };
         toClient(cid, { type: "executed", data: { node: k, display_node: k, output: { images }, prompt_id: id } });
       }
-      st.history[id] = { prompt: [job.number, id, prompt, { client_id: cid }, Object.keys(outputs)], outputs, status: { status_str: "success", completed: true, messages: [["execution_success", { prompt_id: id }]] } };
+      st.history[id] = { prompt: [job.number, id, prompt, { client_id: cid }, Object.keys(outputs)], outputs, status: { status_str: "success", completed: true, messages: [["execution_start", { prompt_id: id, timestamp: t0 }], ["execution_success", { prompt_id: id, timestamp: Date.now() }]] } };
       toClient(cid, { type: "executing", data: { node: null, prompt_id: id } });
       toClient(cid, { type: "execution_success", data: { prompt_id: id, timestamp: Date.now() } });
     } catch (e) {
@@ -119,7 +130,7 @@ export function startMockComfy(port = 0) {
     // ComfyUI rejects requests whose Origin doesn't match Host (CSRF protection); the helper must not forward the site's Origin.
     if (req.headers.origin) { try { if (new URL(req.headers.origin).host !== req.headers.host) { st.originRejects++; res.writeHead(403); return res.end("Forbidden"); } } catch {} }
     const body = await readBody(req);
-    if (p === "/system_stats") return json(res, 200, { system: { os: "posix", comfyui_version: "0.3.99-mock", python_version: "3.12.0" }, devices: [{ name: "cuda:0 NVIDIA GeForce RTX 4090 : cudaMallocAsync", type: "cuda", vram_total: 25757220864, vram_free: 20000000000 }] });
+    if (p === "/system_stats") return json(res, 200, { system: { os: "posix", comfyui_version: "0.3.99-mock", python_version: "3.12.0", argv: D ? ["main.py", "--listen", "127.0.0.1", "--output-directory", D.output, "--temp-directory", D.temp, "--input-directory", D.input] : ["main.py"] }, devices: [{ name: "cuda:0 NVIDIA GeForce RTX 4090 : cudaMallocAsync", type: "cuda", vram_total: 25757220864, vram_free: 20000000000 }] });
     if (p === "/object_info") return json(res, 200, OBJECT_INFO);
     if (p.startsWith("/object_info/")) { const k = decodeURIComponent(p.slice(13)); return json(res, 200, OBJECT_INFO[k] ? { [k]: OBJECT_INFO[k] } : {}); }
     if (p === "/prompt" && req.method === "POST") {
@@ -144,7 +155,7 @@ export function startMockComfy(port = 0) {
     if (p.startsWith("/history/")) { const id = decodeURIComponent(p.slice(9)); return json(res, 200, st.history[id] ? { [id]: st.history[id] } : {}); }
     if (p === "/view") {
       const key = (url.searchParams.get("type") || "output") + "/" + (url.searchParams.get("subfolder") ? url.searchParams.get("subfolder") + "/" : "") + url.searchParams.get("filename");
-      const f = st.files.get(key);
+      const f = fget(key);
       if (!f) { res.writeHead(404); return res.end("not found"); }
       // preview=jpeg|webp is accepted (same bytes: tests only need the query to succeed)
       res.writeHead(200, { "Content-Type": "image/png", "Content-Length": f.length }); return res.end(f);
@@ -164,7 +175,7 @@ export function startMockComfy(port = 0) {
       const start = s.indexOf(m[0]) + m[0].length, end = s.indexOf("\r\n--" + bnd, start);
       const data = Buffer.from(s.slice(start, end), "latin1");
       const name = m[1].replace(/[^\w.-]/g, "_");
-      st.files.set("input/" + name, data); st.uploads.push({ name, bytes: data.length });
+      fput("input/" + name, data); st.uploads.push({ name, bytes: data.length });
       return json(res, 200, { name, subfolder: "", type: "input" });
     }
     res.writeHead(404); res.end("not found");
@@ -185,10 +196,10 @@ export function startMockComfy(port = 0) {
     const drop = () => st.clients.get(cid)?.delete(sock);
     sock.on("close", drop); sock.on("error", drop);
   });
-  return new Promise((resolve) => server.listen(port, "127.0.0.1", () => resolve({ server, port: server.address().port, state: () => st, reset })));
+  return new Promise((resolve) => server.listen(port, "127.0.0.1", () => resolve({ server, port: server.address().port, state: () => st, reset, dirs: D })));
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const port = Number(process.argv[2] || 8188);
-  startMockComfy(port).then((m) => console.log(`mock ComfyUI on http://127.0.0.1:${m.port}`));
+  startMockComfy(port, { dir: process.argv[3] || process.env.MOCK_COMFY_DIR || undefined }).then((m) => console.log(`mock ComfyUI on http://127.0.0.1:${m.port}`));
 }

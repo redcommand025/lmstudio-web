@@ -19,6 +19,10 @@ window.__startComfy = () => {
     executing: null,      // prompt_id ComfyUI is running for us
     pane: null, conv: null, panel: null, queuePop: null,
     blobs: new Map(), pollTimer: null, early: new Map(), reconciled: false, workflows: null,
+    vault: undefined,     // helper 1.4.0 image vault status (null = helper too old)
+    vsess: "",            // this browser's vault session secret (memory, and sessionStorage when available)
+    open: new Map(),      // generation id → decrypted { positive, negative, workflow } (memory only)
+    initBlob: null, fupBlobs: new Map(), mig: null,
   };
   const clientId = (() => { let id = ""; try { id = localStorage.getItem("lmw-comfy-client") || ""; } catch {} if (!id) { id = "lmw-" + (crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2)); try { localStorage.setItem("lmw-comfy-client", id); } catch {} } return id; })();
   const base = () => L.rigBase;
@@ -36,6 +40,85 @@ window.__startComfy = () => {
     return j;
   }
 
+  // ---------- image vault (helper 1.4.0) ----------
+  // Protection keeps ComfyUI's images encrypted on the PC. In Password mode each browser unlocks its own session:
+  // the helper needs the helper token AND this session secret to show anything.
+  const VS_KEY = "lmw-vault-sess";
+  try { C.vsess = sessionStorage.getItem(VS_KEY) || ""; } catch {}
+  function setSess(s) { C.vsess = s || ""; try { if (s) sessionStorage.setItem(VS_KEY, s); else sessionStorage.removeItem(VS_KEY); } catch {} }
+  const protOn = () => !!(C.vault && C.vault.active);
+  const pwMode = () => !!(C.vault && C.vault.needsSession);
+  const vLocked = () => pwMode() && !C.vault.unlocked;
+  const hidePrompts = () => protOn() && !!C.vault.hidePrompts;
+  const LOCK_SVG = `<svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path fill="currentColor" d="M12 2a5 5 0 0 0-5 5v3H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8a2 2 0 0 0-2-2h-1V7a5 5 0 0 0-5-5Zm-3 8V7a3 3 0 1 1 6 0v3H9Z"/></svg>`;
+  async function vraw(path, opts = {}) {
+    const { timeout = 30000, ...rest } = opts;
+    const ctrl = new AbortController(); const t = setTimeout(() => ctrl.abort(), timeout);
+    try { return await fetch(base() + "/api/comfyui/vault" + path, { ...rest, signal: ctrl.signal, headers: { Authorization: "Bearer " + tok(), ...(C.vsess ? { "X-LMW-Vault": C.vsess } : {}), ...(rest.headers || {}) } }); }
+    finally { clearTimeout(t); }
+  }
+  async function vapi(path, body = null, opts = {}) {
+    const r = await vraw(path, { method: body ? "POST" : "GET", headers: body ? { "Content-Type": "application/json" } : {}, body: body ? JSON.stringify(body) : undefined, ...opts });
+    let j = null; try { j = await r.json(); } catch {}
+    if (r.status === 423) onLocked();
+    if (!r.ok) { const e = new Error((j && j.error) || `Helper error ${r.status}`); Object.assign(e, { status: r.status, locked: r.status === 423, wrong: !!j?.wrong, retryAfter: j?.retryAfter || 0 }); throw e; }
+    return j;
+  }
+  async function loadVault() {
+    if (!base()) { C.vault = undefined; return null; }
+    try { C.vault = await vapi("/", null, { timeout: 9000 }); }
+    catch (e) { if (e.status === 404) C.vault = null; else if (C.vault === undefined) C.vault = undefined; }
+    if (C.vault && pwMode() && !C.vault.unlocked && C.vsess) setSess("");
+    if (C.vault?.unlocked && pwMode() && C.sessIdle == null) C.sessIdle = C.vault.idleMinutes;
+    return C.vault;
+  }
+  function dropVaultBlobs() {
+    for (const [k, u] of [...C.blobs]) if (k.startsWith("vault:")) { URL.revokeObjectURL(u); C.blobs.delete(k); }
+    C.open.clear();
+  }
+  function onLocked() {
+    if (!C.vault) return;
+    const was = C.vault.unlocked;
+    C.vault.unlocked = false; setSess(""); dropVaultBlobs();
+    if (was || true) repaintAll();
+  }
+  function repaintAll() {
+    for (const g of C.gens.values()) if (g.el?.isConnected) paintCard(g);
+    if (G.tab === "gallery" && state.mode === "comfy") galRender();
+    if (G.lb) G.lb.repaint?.();
+    if (C.panel?.tab === "privacy") paintPanel();
+  }
+  // Prompt text: generations saved with "hide prompts" keep it sealed in params.sealed; this tab decrypts it on demand.
+  function prm(g) {
+    const p = g?.params || {};
+    if (!p.sealed) return p;
+    const o = C.open.get(g.id);
+    return o ? { ...p, positive: o.positive || "", negative: o.negative || "" } : { ...p, hidden: true };
+  }
+  let openT = null;
+  function ensureOpen(gens) {
+    clearTimeout(openT);
+    openT = setTimeout(async () => {
+      if (vLocked() || !C.vault) return;
+      const list = [...(gens || C.gens.values())].filter((g) => g?.params?.sealed && !C.open.has(g.id));
+      for (let i = 0; i < list.length; i += 50) {
+        const part = list.slice(i, i + 50);
+        try {
+          const r = await vapi("/unseal", { items: part.map((g) => g.params.sealed) });
+          part.forEach((g, k) => { let o = null; try { o = JSON.parse(r.texts[k]); } catch {} C.open.set(g.id, o || { positive: "", negative: "" }); if (o?.workflow && !g.workflow) g.workflow = o.workflow; });
+        } catch { return; }
+      }
+      if (list.length) repaintAll();
+    }, 60);
+  }
+  const imKey = (im) => (im && im.vault ? "vault:" + im.vault : K().viewQuery(im || {}));
+  const outImages = (list) => { const a = (list || []).filter((x) => x.out); return (a.length ? a : list || []).map((x) => ({ vault: x.vault, w: x.w, h: x.h })); };
+  async function sealParams(params, workflow) {
+    const r = await vapi("/seal", { texts: [JSON.stringify({ positive: params.positive || "", negative: params.negative || "", workflow: workflow || null })] });
+    return { ...params, positive: "", negative: "", sealed: r.sealed[0] };
+  }
+  const stripInit = (init) => (init ? { name: init.name, subfolder: init.subfolder || "" } : null);
+
   // ---------- preferences ----------
   function prefs() {
     if (!C.prefs) {
@@ -48,7 +131,7 @@ window.__startComfy = () => {
   let saveT = null;
   function savePrefs() {
     clearTimeout(saveT);
-    saveT = setTimeout(() => { const p = prefs(); L.saveSettings({ comfy_prefs: { params: { ...p.params, positive: "" }, useAdvanced: p.useAdvanced, advanced: p.advanced, helper: p.helper, galleryTab: p.galleryTab || "chats" } }).catch((e) => console.warn("ComfyUI prefs:", e)); }, 700);
+    saveT = setTimeout(() => { const p = prefs(); L.saveSettings({ comfy_prefs: { params: { ...p.params, positive: "", init: protOn() ? null : p.params.init }, useAdvanced: p.useAdvanced, advanced: p.advanced, helper: p.helper, galleryTab: p.galleryTab || "chats" } }).catch((e) => console.warn("ComfyUI prefs:", e)); }, 700);
     paintStrip();
   }
 
@@ -72,6 +155,7 @@ window.__startComfy = () => {
     C.probing = (async () => {
       try { C.info = await L.rigApi("/api/comfyui", { timeout: 9000 }); C.infoKind = ""; C.infoErr = ""; }
       catch (e) { C.info = null; C.infoKind = e.status === 404 ? "old" : e.status === 401 ? "auth" : "down"; C.infoErr = e.message || String(e); }
+      if (!C.infoKind) { await loadVault(); ensureOpen(); }
       C.infoAt = Date.now(); C.probing = null;
       menuStatus(); L.renderBar();
       if (C.info?.ok) { connectWs(); loadObjectInfo(); reconcile(); }
@@ -100,9 +184,12 @@ window.__startComfy = () => {
   }
 
   // ---------- websocket ----------
-  function connectWs() {
-    if (!base() || (C.ws && C.ws.readyState <= 1)) return;
-    const url = base().replace(/^http/i, "ws") + "/comfyui/ws?clientId=" + encodeURIComponent(clientId) + "&token=" + encodeURIComponent(tok());
+  async function connectWs() {
+    if (!base() || (C.ws && C.ws.readyState <= 1) || C.wsConnecting) return;
+    // Helper 1.4.0+: a one-time ticket keeps the main token out of the websocket URL.
+    let auth = "&token=" + encodeURIComponent(tok());
+    if (C.vault) { C.wsConnecting = true; try { const r = await L.rigApi("/api/comfyui/ws-ticket", { method: "POST", body: "{}", timeout: 8000 }); if (r.ticket) auth = "&ticket=" + encodeURIComponent(r.ticket); } catch {} C.wsConnecting = false; if (C.ws && C.ws.readyState <= 1) return; }
+    const url = base().replace(/^http/i, "ws") + "/comfyui/ws?clientId=" + encodeURIComponent(clientId) + auth;
     let ws;
     try { ws = new WebSocket(url); } catch (e) { console.warn("ComfyUI ws:", e); return; }
     ws.binaryType = "arraybuffer";
@@ -186,6 +273,13 @@ window.__startComfy = () => {
   }
   async function checkHistory(g) {
     if (!g.prompt_id || g.finishing) return;
+    if (C.vault) {
+      try {
+        const v = await vapi("/prompt/" + encodeURIComponent(g.prompt_id), null, { timeout: 15000 });
+        if (v.state === "done") return finish(g);
+        if (v.state === "pending") return;
+      } catch { return; }
+    }
     try {
       const h = await cjson("/history/" + encodeURIComponent(g.prompt_id), { timeout: 10000 });
       if (h && h[g.prompt_id]) return finish(g);
@@ -227,7 +321,15 @@ window.__startComfy = () => {
     if (g.finishing || !PENDING.includes(g.status)) return;
     g.finishing = true;
     let res = null;
-    if (!hint?.force) {
+    if (!hint?.force && C.vault) {
+      // The helper vaults the outputs and removes the prompt from ComfyUI's history; ask it for the vault ids.
+      let v = null;
+      try { v = await vapi("/prompt/" + encodeURIComponent(g.prompt_id) + "?wait=20000", null, { timeout: 30000 }); } catch {}
+      if (v?.state === "done") res = { status: v.status, images: outImages(v.images), error: v.error || undefined };
+      else if (v?.state === "pending" || (!v && protOn())) { g.finishing = false; schedulePoll(); return; }
+      else if (v?.state === "unknown" && protOn()) { hint = { status: "error", error: "ComfyUI no longer has this job (was it restarted, or the queue cleared?)", force: true }; }
+    }
+    if (!hint?.force && !res) {
       for (let i = 0; i < 6 && !res; i++) {
         try { const h = await cjson("/history/" + encodeURIComponent(g.prompt_id), { timeout: 10000 }); if (h && h[g.prompt_id]) res = K().parseHistoryEntry(h[g.prompt_id]); } catch {}
         if (!res) await new Promise((r) => setTimeout(r, 600));
@@ -241,8 +343,9 @@ window.__startComfy = () => {
     if (g.live.preview) { const u = g.live.preview; setTimeout(() => URL.revokeObjectURL(u), 3000); }
     g.live = { at: Date.now() };
     let thumb = null;
-    if (g.images[0]) thumb = await makeThumb(g.images[0]).catch(() => null);
-    g.thumb = thumb || g.thumb;
+    // With protection on, no image data goes to your account: only vault ids (thumbnails come from the PC).
+    if (g.images[0] && !protOn() && !g.images[0].vault) thumb = await makeThumb(g.images[0]).catch(() => null);
+    g.thumb = protOn() ? null : thumb || g.thumb;
     if (g.id) { const { error } = await sb.from("comfy_generations").update({ status: g.status, images: g.images, error: g.error, thumb: g.thumb, updated_at: new Date().toISOString() }).eq("id", g.id); if (error) console.warn(error.message); }
     paintCard(g);
     // End the conversation's run once nothing of it is left in ComfyUI's queue.
@@ -273,17 +376,29 @@ window.__startComfy = () => {
   }
 
   // ---------- images ----------
-  async function imageUrl(im) {
-    const key = K().viewQuery(im);
+  const lockedErr = () => Object.assign(new Error("Locked. Unlock the gallery with your password."), { locked: true });
+  async function imageUrl(im, thumb = false) {
+    const mk = imKey(im), key = mk + (thumb ? "#thumb" : "");
     if (C.blobs.has(key)) return C.blobs.get(key);
-    if (G.missing.has(key)) { const e = new Error("missing on PC"); e.missing = true; throw e; }
-    const r = await cfetch("/view?" + key, { timeout: 60000 });
-    if (r.status === 404) { G.missing.add(key); const e = new Error("missing on PC"); e.missing = true; throw e; }
-    if (!r.ok) throw new Error("ComfyUI couldn't send the image (" + r.status + ")");
+    if (G.missing.has(mk)) { const e = new Error("missing on PC"); e.missing = true; throw e; }
+    if (vLocked()) throw lockedErr();
+    let r;
+    if (im.vault) {
+      r = await vraw("/img/" + encodeURIComponent(im.vault) + (thumb ? "?size=thumb" : ""), { timeout: 60000 });
+      if (r.status === 423) { onLocked(); throw lockedErr(); }
+      if (r.status === 404) { G.missing.add(mk); const e = new Error("missing from the vault"); e.missing = true; throw e; }
+      if (!r.ok) throw new Error("The helper couldn't open the image (" + r.status + ")");
+    } else {
+      r = await cfetch("/view?" + mk + (thumb ? "&preview=" + encodeURIComponent("jpeg;70") : ""), { timeout: 60000 });
+      if (r.status === 404) { G.missing.add(mk); const e = new Error("missing on PC"); e.missing = true; throw e; }
+      if (!r.ok) throw new Error("ComfyUI couldn't send the image (" + r.status + ")");
+    }
     const u = URL.createObjectURL(await r.blob());
     C.blobs.set(key, u);
     return u;
   }
+  const thumbOf = (g) => (vLocked() ? null : g?.thumb || null);
+  const fileNameOf = (im) => im.filename || `image-${String(im.vault || "x").slice(0, 8)}.png`;
   async function makeThumb(im) {
     const u = await imageUrl(im);
     const img = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = u; });
@@ -294,6 +409,8 @@ window.__startComfy = () => {
   }
   async function uploadImage(blob, name) {
     const fd = new FormData();
+    // Protected: a random name (no prompt or original name on disk); the helper wipes it after the prompt that uses it.
+    if (protOn()) name = "lmw-in-" + Math.random().toString(36).slice(2, 10) + (/\.(jpe?g|webp)$/i.exec(name || "")?.[0] || ".png");
     fd.append("image", blob, name || "init.png");
     fd.append("overwrite", "false");
     const r = await cfetch("/upload/image", { method: "POST", body: fd, timeout: 60000 });
@@ -313,9 +430,10 @@ window.__startComfy = () => {
   }
   async function setInit(blob, name) {
     try {
-      toast("Uploading image to ComfyUI…");
-      const up = await uploadImage(blob, name);
+      // Protected: keep the image in this tab only; it's uploaded fresh for each run and wiped after it.
+      const up = protOn() ? { name: "(start image)", subfolder: "" } : (toast("Uploading image to ComfyUI…"), await uploadImage(blob, name));
       const pv = await smallPreview(blob).catch(() => null);
+      C.initBlob = protOn() ? blob : null;
       const p = prefs().params;
       p.init = { name: up.name, subfolder: up.subfolder || "", preview: pv?.data || "", w: pv?.w, h: pv?.h };
       if (prefs().useAdvanced) prefs().useAdvanced = false;
@@ -364,21 +482,37 @@ window.__startComfy = () => {
     await loadObjectInfo();
     const P = prefs();
     if (!(P.useAdvanced && P.advanced?.workflow) && !P.params.ckpt) { toast("ComfyUI has no checkpoints. Put a model in ComfyUI/models/checkpoints and press ↻ in ⚙ Settings.", true); return false; }
+    if (protOn()) {
+      // Protected inputs are wiped after each prompt, so upload the start image(s) fresh for every run.
+      try {
+        if (!P.useAdvanced && P.params.init) {
+          if (!C.initBlob) { P.params.init = null; savePrefs(); toast("Pick the start image again (protected start images are removed from the PC after each run).", true); return false; }
+          const up = await uploadImage(C.initBlob, "init.png"); P.params.init = { ...P.params.init, name: up.name, subfolder: up.subfolder || "" };
+        }
+        if (P.useAdvanced && P.advanced) for (const [k, b] of C.fupBlobs) { const up = await uploadImage(b, "init.png"); P.advanced.values = { ...(P.advanced.values || {}), [k]: up.subfolder ? `${up.subfolder}/${up.name}` : up.name }; }
+      } catch (e) { toast(e.message || String(e), true); return false; }
+    }
     let built;
     try { built = opts.built || build(text); } catch (e) { toast(e.message || String(e), true); return false; }
+    let rowParams = built.params, rowWf = built.workflow;
+    if (protOn()) rowParams = { ...rowParams, init: stripInit(rowParams.init) };
+    if (hidePrompts()) { try { rowParams = await sealParams(rowParams, built.workflow); rowWf = null; } catch (e) { toast("Couldn't hide the prompt: " + (e.message || e), true); return false; } }
     let convId = state.currentId;
     if (!convId || L.convMode(state.conversations.find((c) => c.id === convId)) !== "comfy") {
       try {
-        const c = await L.createConversation(text.replace(/\s+/g, " ").slice(0, 60) || "Image", state.model || null, "comfy");
+        const c = await L.createConversation(hidePrompts() ? "Private image" : text.replace(/\s+/g, " ").slice(0, 60) || "Image", state.model || null, "comfy");
         convId = c.id; state.currentId = c.id;
         C.conv = c; runFor(c.id).pane = C.pane;
         L.renderSidebar();
       } catch (e) { toast(e.message || String(e), true); return false; }
     }
     await waitWs(2500);
-    const { data: row, error } = await sb.from("comfy_generations").insert({ conversation_id: convId, client_id: clientId, status: "queued", params: built.params, workflow: built.workflow }).select().single();
+    const { data: row, error } = await sb.from("comfy_generations").insert({ conversation_id: convId, client_id: clientId, status: "queued", params: rowParams, workflow: rowWf }).select().single();
     if (error) { toast(error.message, true); return false; }
     const g = addGen(row);
+    if (!g.workflow) g.workflow = built.workflow;
+    if (rowParams.sealed) C.open.set(g.id, { positive: built.params.positive || "", negative: built.params.negative || "" });
+    if (protOn() && built.params.init?.preview) g.initPreview = built.params.init.preview;
     if (C.conv?.id === convId) { hideEmptyCard(); C.pane.appendChild(cardEl(g)); scrollEnd(); }
     galNotify(g);
     startRun(g);
@@ -478,6 +612,7 @@ window.__startComfy = () => {
     if (C.conv !== c || C.pane !== pane) return;
     if (error) { pane.innerHTML = `<div class="msg error">${esc(error.message)}</div>`; return; }
     pane.replaceChildren();
+    ensureOpen((data || []).map((r) => addGen(r)));
     for (const row of data || []) { const g = addGen(row); pane.appendChild(cardEl(g)); if (PENDING.includes(g.status) && g.prompt_id && !L.isActive(C.runs.get(c.id))) { startRun(g); checkHistory(g); } }
     if (!data?.length) paintEmpty(true);
     else if (C.info && !C.info.ok) paintEmpty(true);
@@ -519,17 +654,20 @@ window.__startComfy = () => {
   function paintCard(g) {
     const el = g.el;
     if (!el || !el.isConnected && el.parentNode) return;
-    const p = g.params || {};
+    const p = prm(g);
     const pending = PENDING.includes(g.status);
     const imgs = g.images || [];
+    const locked = vLocked() && imgs.length;
+    const initPv = vLocked() ? "" : p.init?.preview || g.initPreview || "";
     el.dataset.status = g.status;
     el.innerHTML = `
-      <div class="cf-head"><div class="cf-prompt">${esc(p.positive || "")}</div>${p.init?.preview ? `<img class="cf-init" alt="Start image" title="Image to image" src="${esc(p.init.preview)}"/>` : ""}</div>
+      <div class="cf-head"><div class="cf-prompt${p.hidden ? " cf-hidden-prompt" : ""}">${p.hidden ? "🔒 Prompt hidden" + (vLocked() ? " · unlock to see it" : "") : esc(p.positive || "")}</div>${initPv ? `<img class="cf-init" alt="Start image" title="Image to image" src="${esc(initPv)}"/>` : ""}</div>
       <div class="cf-params muted">${esc(summaryOf(p))}</div>
       ${pending ? `<div class="cf-live"><img class="cf-preview hidden" alt="Live preview"/><div class="cf-live-row"><span class="spinner sm"></span><span class="cf-live-label"></span><button type="button" class="btn sm" data-a="interrupt">${g.status === "running" ? "Interrupt" : "Cancel"}</button></div><div class="cf-prog"><i></i></div></div>` : ""}
       ${g.status === "error" ? `<div class="msg error cf-err">${esc(g.error || "Something went wrong")}</div>` : ""}
       ${g.status === "interrupted" ? `<div class="cf-note muted">Stopped.</div>` : ""}
-      ${imgs.length ? `<div class="cf-images n${Math.min(imgs.length, 4)}">${imgs.map((im, i) => `<figure class="cf-fig" data-i="${i}"><button type="button" class="cf-imgbtn" data-a="view" aria-label="Open image ${i + 1}"><img alt="${esc((p.positive || "").slice(0, 80))}" ${g.thumb && i === 0 ? `src="${esc(g.thumb)}"` : ""}/></button>
+      ${locked ? `<div class="cf-locked">${LOCK_SVG}<span>${imgs.length} protected image${imgs.length === 1 ? "" : "s"}</span><button type="button" class="btn sm primary" data-a="unlock">Unlock</button></div>` : ""}
+      ${imgs.length && !locked ? `<div class="cf-images n${Math.min(imgs.length, 4)}">${imgs.map((im, i) => `<figure class="cf-fig" data-i="${i}"><button type="button" class="cf-imgbtn" data-a="view" aria-label="Open image ${i + 1}"><img alt="${esc((p.positive || "").slice(0, 80))}" ${thumbOf(g) && i === 0 ? `src="${esc(thumbOf(g))}"` : ""}/></button>
         <div class="cf-img-acts"><button type="button" class="ma-btn" data-a="download" title="Download">⤓</button><button type="button" class="ma-btn" data-a="toimg2img" title="Use as start image (img2img)">↺</button></div></figure>`).join("")}</div>` : ""}
       ${pending ? "" : `<div class="cf-acts">
         ${p.seed != null ? `<button type="button" class="ma-btn" data-a="seed" title="Copy seed">🌱 ${esc(String(p.seed))}</button>` : ""}
@@ -538,12 +676,14 @@ window.__startComfy = () => {
         <button type="button" class="ma-btn" data-a="delete" title="Delete">🗑</button></div>`}`;
     if (pending) paintLive(g);
     // Full images from ComfyUI (thumbnail from the database first, so it shows even when ComfyUI is off).
-    imgs.forEach((im, i) => {
+    if (!locked) imgs.forEach((im, i) => {
       const img = el.querySelector(`.cf-fig[data-i="${i}"] img`);
+      if (!img) return;
       imageUrl(im).then((u) => { if (img.isConnected || !el.isConnected) img.src = u; }).catch((err) => {
         const fig = img.closest(".cf-fig");
         fig.classList.add(err?.missing ? "missing" : "offline");
         if (err?.missing) { img.alt = "Missing on PC"; fig.title = "Missing on PC"; }
+        else if (err?.locked) { img.alt = "Locked"; }
         else if (!img.getAttribute("src")) { img.alt = "Image not available (is ComfyUI running?)"; }
       });
     });
@@ -560,29 +700,36 @@ window.__startComfy = () => {
       if (a === "settings") return L.openSettings();
       if (a === "probe") { C.info = null; paintEmpty(true); await probe(true); return paintEmpty(true); }
       if (a === "saveurl") return saveUrl(pane.querySelector(".cf-url").value);
+      if (a === "unlock") return openUnlock();
       if (!g) return;
       const im = g.images?.[Number(b.closest(".cf-fig")?.dataset.i || 0)];
       if (a === "interrupt") cancelGen(g);
       else if (a === "seed") L.copyText(String(g.params.seed)).then((ok) => toast(ok ? "Seed copied" : "Couldn't copy", !ok));
       else if (a === "reuse") reuse(g);
-      else if (a === "again") { const P = prefs(); if (g.params.mode === "simple") { const keep = { ...P.params }; reuse(g, true); P.params.seedMode = "random"; await submit(g.params.positive); P.params = keep; savePrefs(); } else await submit(g.params.positive); }
+      else if (a === "again") { const P = prefs(), gp = prm(g); if (gp.hidden) return toast("Unlock first to run it again", true); if (gp.mode === "simple") { const keep = { ...P.params }; reuse(g, true); P.params.seedMode = "random"; await submit(gp.positive); P.params = keep; savePrefs(); } else await submit(gp.positive); }
       else if (a === "delete") delGen(g);
-      else if (a === "download" && im) { try { const u = await imageUrl(im); const x = document.createElement("a"); x.href = u; x.download = im.filename; document.body.appendChild(x); x.click(); x.remove(); } catch (err) { toast(err.message, true); } }
-      else if (a === "toimg2img" && im) { try { const blob = await (await fetch(await imageUrl(im))).blob(); await setInit(blob, im.filename); } catch (err) { toast(err.message, true); } }
+      else if (a === "download" && im) { try { const u = await imageUrl(im); const x = document.createElement("a"); x.href = u; x.download = fileNameOf(im); document.body.appendChild(x); x.click(); x.remove(); } catch (err) { toast(err.message, true); } }
+      else if (a === "toimg2img" && im) { try { const blob = await (await fetch(await imageUrl(im))).blob(); await setInit(blob, fileNameOf(im)); } catch (err) { toast(err.message, true); } }
       else if (a === "view" && im) lightbox(g, Number(b.closest(".cf-fig").dataset.i));
     });
   }
   function reuse(g, quiet = false) {
-    const p = g.params || {}, P = prefs();
+    const p = prm(g), P = prefs();
+    if (p.hidden && !quiet) { toast("Unlock first to reuse this prompt", true); openUnlock(); return; }
     if (p.mode === "simple") {
-      Object.assign(P.params, { negative: p.negative ?? P.params.negative, ckpt: p.ckpt || P.params.ckpt, sampler: p.sampler || P.params.sampler, scheduler: p.scheduler || P.params.scheduler, steps: p.steps || P.params.steps, cfg: p.cfg ?? P.params.cfg, width: p.width || P.params.width, height: p.height || P.params.height, batch: p.batch || 1, loras: p.loras || [], seed: p.seed, seedMode: "fixed", init: p.init || null, denoise: p.denoise ?? P.params.denoise });
+      Object.assign(P.params, { negative: p.negative ?? P.params.negative, ckpt: p.ckpt || P.params.ckpt, sampler: p.sampler || P.params.sampler, scheduler: p.scheduler || P.params.scheduler, steps: p.steps || P.params.steps, cfg: p.cfg ?? P.params.cfg, width: p.width || P.params.width, height: p.height || P.params.height, batch: p.batch || 1, loras: p.loras || [], seed: p.seed, seedMode: "fixed", init: protOn() ? null : p.init || null, denoise: p.denoise ?? P.params.denoise });
       P.useAdvanced = false;
     } else if (P.advanced) { P.useAdvanced = true; P.advanced.seedMode = "fixed"; for (const [k, v] of Object.entries(p.seeds || {})) P.advanced.values = { ...(P.advanced.values || {}), [k]: v }; }
     if (!quiet) { const inp = $("#input"); inp.value = p.positive || ""; L.autosize(); inp.focus(); toast("Settings loaded (seed fixed). Press 🎨 to run."); }
     savePrefs(); if (C.panel) paintPanel();
   }
   async function delGen(g, opts = {}) {
-    if (opts.confirm !== false && !confirm("Delete this generation from the chat? (The files stay in ComfyUI's output folder.)")) return false;
+    const vids = (g.images || []).filter((im) => im.vault).map((im) => im.vault);
+    if (opts.confirm !== false && !confirm(vids.length ? "Delete this generation? Its protected image files are deleted from the PC too." : "Delete this generation from the chat? (The files stay in ComfyUI's output folder.)")) return false;
+    if (vids.length) {
+      if (vLocked() && !(await openUnlock())) return false;
+      try { await vapi("/delete", { ids: vids }); } catch (e) { toast(e.message || String(e), true); return false; }
+    }
     if (PENDING.includes(g.status)) await cancelGen(g);
     const { error } = await sb.from("comfy_generations").delete().eq("id", g.id);
     if (error) { toast(error.message, true); return false; }
@@ -682,7 +829,7 @@ window.__startComfy = () => {
     const list = C.queuePop?.pop.querySelector(".cf-q-list");
     if (!list) return;
     const textOf = (prompt) => Object.values(prompt || {}).filter((n) => n.class_type === "CLIPTextEncode").map((n) => n.inputs?.text).find((t) => typeof t === "string" && t) || "(workflow)";
-    const row = (x, running) => { const id = x[1], mine = C.byPrompt.get(id); return `<div class="cf-q-row"><span class="run-dot sm ${running ? "green pulse" : "grey"}"></span><span class="cf-q-text">${esc((mine?.params?.positive || textOf(x[2])).slice(0, 90))}</span>${mine ? `<span class="cf-q-mine">yours</span>` : x[3]?.client_id ? `<span class="muted small">other</span>` : ""}<button type="button" class="btn sm" data-q="${running ? "interrupt" : "cancel"}" data-id="${esc(id)}">${running ? "Interrupt" : "Cancel"}</button></div>`; };
+    const row = (x, running) => { const id = x[1], mine = C.byPrompt.get(id); return `<div class="cf-q-row"><span class="run-dot sm ${running ? "green pulse" : "grey"}"></span><span class="cf-q-text">${esc((mine ? (prm(mine).positive || (prm(mine).hidden ? "🔒 Private image" : textOf(x[2]))) : textOf(x[2])).slice(0, 90))}</span>${mine ? `<span class="cf-q-mine">yours</span>` : x[3]?.client_id ? `<span class="muted small">other</span>` : ""}<button type="button" class="btn sm" data-q="${running ? "interrupt" : "cancel"}" data-id="${esc(id)}">${running ? "Interrupt" : "Cancel"}</button></div>`; };
     const run = q.queue_running || [], pend = (q.queue_pending || []).slice().sort((a, b) => a[0] - b[0]);
     list.innerHTML = run.length + pend.length ? run.map((x) => row(x, true)).join("") + pend.map((x) => row(x, false)).join("") : `<p class="muted">The queue is empty.</p>`;
   }
@@ -698,7 +845,8 @@ window.__startComfy = () => {
     pop.setAttribute("role", "dialog"); pop.setAttribute("aria-label", "Image settings");
     const scrim = document.createElement("div"); scrim.className = "ma-scrim cf-scrim"; scrim.addEventListener("click", closePanel);
     document.body.appendChild(scrim); document.body.appendChild(pop);
-    C.panel = { pop, scrim, tab: focus === "advanced" || (prefs().useAdvanced && !focus) ? "advanced" : focus === "conn" ? "conn" : "simple", focus };
+    C.panel = { pop, scrim, tab: focus === "advanced" || (prefs().useAdvanced && !focus) ? "advanced" : focus === "conn" ? "conn" : focus === "privacy" ? "privacy" : "simple", focus };
+    if (C.panel.tab === "privacy") loadVault().then(() => C.panel && paintPanel());
     pop.addEventListener("input", onPanelInput); pop.addEventListener("change", onPanelInput); pop.addEventListener("click", onPanelClick);
     pop.addEventListener("keydown", (e) => { if (e.key === "Escape") { e.preventDefault(); closePanel(); $("#input").focus(); } });
     loadObjectInfo();
@@ -760,13 +908,15 @@ window.__startComfy = () => {
           ${fields.length ? fields.map(fieldHtml).join("") : `<p class="muted">No editable inputs found; it runs as is.</p>`}
           ${pos ? "" : `<p class="msg error small">No prompt input found: the message box text won't be used.</p>`}
           <div class="row-btns"><input type="text" class="cf-wf-name" placeholder="Name" value="${esc(adv.name || "")}"/><button type="button" class="btn sm" data-p="wfsave">Save to my workflows</button>${adv.savedId ? `<button type="button" class="btn sm" data-p="wfdel">Delete saved</button>` : ""}<button type="button" class="btn sm" data-p="wfclear">Remove</button></div></div>` : ""}`;
+    } else if (tab === "privacy") {
+      body = privacyHtml();
     } else {
       body = `<label class="cf-l">ComfyUI address (as seen from your PC)<span class="cf-inline"><input type="url" class="cf-url" value="${esc(C.info?.url || "http://127.0.0.1:8188")}"/><button type="button" class="btn sm" data-p="saveurl">Save</button></span></label>
         <p class="small">${C.info?.ok ? `✓ Connected · ComfyUI ${esc(C.info.version || "")}${C.info.devices?.[0]?.name ? " · " + esc(String(C.info.devices[0].name).replace(/^cuda:\d+\s*/, "").replace(/\s*:.*$/, "")) : ""}` : `✗ ${esc(C.info?.error || C.infoErr || "Not detected")}`}</p>
         <p class="muted small">Start ComfyUI with <code>${START_CMD}</code>. The helper reaches it on your PC and proxies it to this site, signed in with your helper token.</p>
         <label class="row-check"><input type="checkbox" data-p="helpertoggle" ${P.helper ? "checked" : ""}/> Show ✨ Expand idea (uses your LM Studio model)</label>`;
     }
-    pn.pop.innerHTML = `<div class="cf-panel-head"><div class="as-tabs cf-tabs" role="tablist">${[["simple", "Simple"], ["advanced", "Advanced"], ["conn", "Connection"]].map(([k, n]) => `<button type="button" class="as-tab ${tab === k ? "active" : ""}" role="tab" aria-selected="${tab === k}" data-p="tab" data-t="${k}">${n}</button>`).join("")}</div><button type="button" class="icon-btn" data-p="close" aria-label="Close">✕</button></div>
+    pn.pop.innerHTML = `<div class="cf-panel-head"><div class="as-tabs cf-tabs" role="tablist">${[["simple", "Simple"], ["advanced", "Advanced"], ["conn", "Connection"], ["privacy", protOn() ? "🔒 Privacy" : "Privacy"]].map(([k, n]) => `<button type="button" class="as-tab ${tab === k ? "active" : ""}" role="tab" aria-selected="${tab === k}" data-p="tab" data-t="${k}">${n}</button>`).join("")}</div><button type="button" class="icon-btn" data-p="close" aria-label="Close">✕</button></div>
       <div class="cf-panel-body">${body}</div>
       <div class="cf-panel-foot"><span class="muted small">${P.useAdvanced && P.advanced?.workflow ? "Using: " + esc(P.advanced.name || "imported workflow") : "Using: simple mode"}</span><button type="button" class="btn primary sm" data-p="close">Done</button></div>`;
     if (!sheet()) placePanel();
@@ -792,8 +942,14 @@ window.__startComfy = () => {
     if (t.dataset.lk) { const i = Number(t.closest(".cf-lora").dataset.i); p.loras[i] = { ...p.loras[i], [t.dataset.lk]: t.dataset.lk === "strength" ? parseFloat(t.value) || 0 : t.value }; return savePrefs(); }
     if (t.dataset.fk) { const adv = P.advanced; adv.values = { ...(adv.values || {}), [t.dataset.fk]: t.value }; return savePrefs(); }
     if (e.type !== "change") return;
+    if (t.dataset.p === "vchoice") { C.pv = { ...(C.pv || {}), choice: t.value }; return paintPanel(); }
+    if (t.dataset.p === "vhide") return privacySet({ hidePrompts: t.checked });
+    if (t.dataset.p === "vpreview") return privacySet({ usePreview: t.checked });
+    if (t.dataset.p === "vallp") return privacySet({ allPrompts: t.checked });
+    if (t.dataset.p === "vidle") return privacySet({ idleMinutes: Number(t.value) });
+    if (t.dataset.p === "vall") { C.pv = { ...(C.pv || {}), all: t.checked }; return; }
     if (t.dataset.p === "initfile" && t.files?.[0]) { await setInit(t.files[0], t.files[0].name); }
-    else if (t.dataset.fup && t.files?.[0]) { try { const up = await uploadImage(t.files[0], t.files[0].name); P.advanced.values = { ...(P.advanced.values || {}), [t.dataset.fup]: up.subfolder ? `${up.subfolder}/${up.name}` : up.name }; savePrefs(); paintPanel(); } catch (err) { toast(err.message, true); } }
+    else if (t.dataset.fup && t.files?.[0]) { try { if (protOn()) C.fupBlobs.set(t.dataset.fup, t.files[0]); const up = await uploadImage(t.files[0], t.files[0].name); P.advanced.values = { ...(P.advanced.values || {}), [t.dataset.fup]: up.subfolder ? `${up.subfolder}/${up.name}` : up.name }; savePrefs(); paintPanel(); } catch (err) { toast(err.message, true); } }
     else if (t.dataset.p === "wffile" && t.files?.[0]) { importWorkflow(await t.files[0].text(), t.files[0].name.replace(/\.json$/i, "")); }
     else if (t.dataset.p === "useadv") { P.useAdvanced = t.checked; savePrefs(); paintPanel(); }
     else if (t.dataset.p === "advseed") { P.advanced.seedMode = t.value; savePrefs(); paintPanel(); }
@@ -821,7 +977,8 @@ window.__startComfy = () => {
     const b = e.target.closest("[data-p]"); if (!b || b.tagName === "INPUT" || b.tagName === "SELECT") return;
     const P = prefs(), p = P.params, a = b.dataset.p;
     if (a === "close") { closePanel(); return; }
-    if (a === "tab") { C.panel.tab = b.dataset.t; if (b.dataset.t === "advanced" && !C.workflows) loadWorkflows(); paintPanel(); return; }
+    if (a === "tab") { C.panel.tab = b.dataset.t; if (b.dataset.t === "advanced" && !C.workflows) loadWorkflows(); if (b.dataset.t === "privacy") loadVault().then(() => C.panel && paintPanel()); paintPanel(); return; }
+    if (a.startsWith("v")) return privacyClick(a, b);
     if (a === "dice") { p.seed = K().randomSeed(); p.seedMode = "fixed"; savePrefs(); paintPanel(); }
     else if (a === "addlora") { p.loras.push({ name: C.obj?.loras?.[0] || "", strength: 1 }); savePrefs(); paintPanel(); }
     else if (a === "dellora") { p.loras.splice(Number(b.closest(".cf-lora").dataset.i), 1); savePrefs(); paintPanel(); }
@@ -838,6 +995,304 @@ window.__startComfy = () => {
       if (error) return toast(error.message, true);
       P.advanced.name = name; P.advanced.savedId = data.id; savePrefs(); await loadWorkflows(); paintPanel(); toast("Workflow saved");
     } else if (a === "wfdel") { if (!confirm("Delete this saved workflow?")) return; await sb.from("comfy_workflows").delete().eq("id", P.advanced.savedId); delete P.advanced.savedId; savePrefs(); await loadWorkflows(); paintPanel(); }
+  }
+
+  // ---------- privacy (image vault) ----------
+  const fmtBytes = (n) => (n > 1e9 ? (n / 1e9).toFixed(1) + " GB" : n > 1e6 ? (n / 1e6).toFixed(1) + " MB" : Math.round((n || 0) / 1e3) + " KB");
+  const IDLE_OPTS = [[15, "15 minutes idle"], [60, "1 hour idle"], [480, "8 hours idle"], [0, "Until the helper restarts"]];
+  function privacyHtml() {
+    const v = C.vault;
+    if (!base()) return `<p>Connect the rig helper first (Settings).</p>`;
+    if (v === null) return `<div class="cf-sec"><div class="cf-sec-h">Restart your helper for image protection</div><p class="small">Protection needs helper 1.4.0. Stop the helper on your PC (<kbd>Ctrl</kbd>+<kbd>C</kbd>) and run it again:</p><pre class="st-cmd"><code>${HELPER_CMD}</code></pre><button type="button" class="btn sm" data-p="vrefresh">Check again</button></div>`;
+    if (v === undefined) return `<p class="muted">Checking the helper…</p><button type="button" class="btn sm" data-p="vrefresh">Check again</button>`;
+    const pv = (C.pv ||= {});
+    const choice = pv.choice || (v.mode === "off" ? "password" : v.mode);
+    const head = v.mode === "off" ? `<div class="vp-state off">Off · ComfyUI's images are plain files on your PC.</div>`
+      : v.mode === "password" ? `<div class="vp-state on">${LOCK_SVG}<div><b>Password protected</b> · ${v.count} image${v.count === 1 ? "" : "s"} (${fmtBytes(v.bytes)})<br><span class="small">${v.unlocked ? "🔓 Unlocked in this browser" : "🔒 Locked in this browser"}${v.sessions > (v.unlocked ? 1 : 0) ? ` · ${v.sessions} unlocked browser${v.sessions === 1 ? "" : "s"}` : ""}</span></div></div>`
+      : `<div class="vp-state mid">${LOCK_SVG}<div><b>Encrypted (key on PC)</b> · ${v.count} image${v.count === 1 ? "" : "s"} (${fmtBytes(v.bytes)})<br><span class="small">Anyone using your Windows account can still view them through the helper.</span></div></div>`;
+    const radio = (val, title, desc) => `<label class="vp-opt${choice === val ? " sel" : ""}"><input type="radio" name="vchoice" value="${val}" data-p="vchoice" ${choice === val ? "checked" : ""}/><span><b>${title}</b><span class="small muted">${desc}</span></span></label>`;
+    let act = "";
+    const pwFields = (lab) => `<label class="cf-l">${lab}<input type="password" class="vp-pw" autocomplete="new-password" minlength="8" placeholder="At least 8 characters"/></label><label class="cf-l">Type it again<input type="password" class="vp-pw2" autocomplete="new-password"/></label>`;
+    if (choice === "password" && v.mode !== "password") act = `
+      ${pwFields("New protection password")}
+      <p class="msg warn small"><b>There's no way to reset this password.</b> If you forget it and lose the recovery key (shown once, next), your protected images can't be recovered by anyone, including me.</p>
+      <label class="row-check"><input type="checkbox" class="vp-ack"/> I understand: no password and no recovery key means the images are gone</label>
+      <div class="row-btns"><button type="button" class="btn primary sm" data-p="venablepw">Turn on password protection</button></div>`;
+    else if (choice === "password") act = `<details class="vp-more"><summary>Change password</summary>
+      <label class="cf-l">Current password (or recovery key)<input type="password" class="vp-cur" autocomplete="current-password"/></label>
+      ${pwFields("New password")}
+      <label class="row-check"><input type="checkbox" class="vp-newrec"/> Also make a new recovery key</label>
+      <div class="row-btns"><button type="button" class="btn sm" data-p="vchpw">Change password</button></div></details>`;
+    else if (choice === "encrypted" && v.mode !== "encrypted") act = `
+      <p class="msg warn small">Weaker: the key stays on this PC (protected by Windows for your account). It stops other Windows accounts and anyone who copies the files, but <b>not someone using your PC account</b>, who can run the helper and view everything without a password.</p>
+      ${v.mode === "password" && !v.unlocked ? `<p class="small">Unlock first: switching re-wraps the key from your password.</p>` : ""}
+      <div class="row-btns"><button type="button" class="btn sm" data-p="venableenc">Use Encrypted (key on PC)</button></div>`;
+    else if (choice === "off" && v.mode !== "off") act = `<p class="small muted">New images are saved as plain files in ComfyUI's output folder again. Images already protected stay encrypted and keep working here.</p><div class="row-btns"><button type="button" class="btn sm" data-p="voff">Turn protection off</button></div>`;
+    const session = v.mode === "password" ? `<div class="cf-sec"><div class="cf-sec-h">This browser</div>
+      <label class="cf-l">Lock again after<select data-p="vidle">${IDLE_OPTS.map(([n, l]) => `<option value="${n}" ${Number(v.idleMinutes) === n ? "selected" : ""}>${l}</option>`).join("")}</select></label>
+      <div class="row-btns">${v.unlocked ? `<button type="button" class="btn sm" data-p="vlock">Lock now</button>` : `<button type="button" class="btn sm primary" data-p="vunlock">Unlock…</button>`}<button type="button" class="btn sm" data-p="vlockall" title="Locks every browser and device">Lock everywhere</button></div>
+      <p class="muted small">Unlocking is per browser: the helper needs your helper token <i>and</i> this browser's unlock, so someone at your PC with the helper's config still sees nothing without the password. Restarting the helper locks everything.</p></div>` : "";
+    const mig = C.mig;
+    const migLine = mig ? `<div class="vp-prog"><div class="small">${esc(mig.msg || "")}</div>${mig.total ? `<div class="cf-prog"><i style="width:${Math.round((mig.done / Math.max(1, mig.total)) * 100)}%"></i></div>` : ""}</div>` : "";
+    const on = v.mode !== "off";
+    return `${head}
+      ${v.lastError ? `<p class="msg error small">${esc(v.lastError)}</p>` : ""}
+      ${v.retryAfter ? `<p class="msg error small">Too many wrong passwords. Try again in ${v.retryAfter} s.</p>` : ""}
+      <div class="cf-sec"><div class="cf-sec-h">Protect images on this PC</div>
+        ${radio("password", "Password protected (recommended)", "Encrypted, and viewing needs your password. The gallery stays locked until you unlock it in a browser.")}
+        ${radio("encrypted", "Encrypted (key on PC)", "Hard to browse to, but doesn't stop someone using your PC account.")}
+        ${radio("off", "Off", "Images stay as normal files in ComfyUI's output folder.")}
+        ${act}
+      </div>
+      ${session}
+      <div class="cf-sec"><div class="cf-sec-h">ComfyUI's output folder</div>
+        <p class="muted small">The helper encrypts each image the moment ComfyUI finishes it, then overwrites and deletes the plain file here.</p>
+        <span class="cf-inline"><input type="text" class="vp-out" placeholder="C:\\ComfyUI\\output" value="${esc(v.outputDir || "")}" aria-label="Output folder"/><button type="button" class="btn sm" data-p="vdetect">Auto-detect</button><button type="button" class="btn sm" data-p="vtest">Test</button></span>
+        <details class="vp-more"><summary>Temp and input folders</summary>
+          <label class="cf-l">Temp (previews)<input type="text" class="vp-tmp" value="${esc(v.tempDir || "")}" placeholder="next to output"/></label>
+          <label class="cf-l">Input (img2img uploads)<input type="text" class="vp-in" value="${esc(v.inputDir || "")}" placeholder="next to output"/></label></details>
+        <div class="row-btns"><button type="button" class="btn sm" data-p="vsavedirs">Save folders</button><span class="small vp-dirmsg">${pv.dirMsg ? esc(pv.dirMsg) : v.outputDir ? (v.dirOk ? "✓ Folder found" : "✗ Folder not found") : on ? "⚠ Not set: new images can't be protected yet" : ""}</span></div>
+      </div>
+      <div class="cf-sec"><div class="cf-sec-h">Options</div>
+        <label class="row-check"><input type="checkbox" data-p="vhide" ${v.hidePrompts ? "checked" : ""} ${on ? "" : "disabled"}/> Hide prompts in my account (stored encrypted; search can't look inside them)</label>
+        <label class="row-check"><input type="checkbox" data-p="vpreview" ${v.usePreview ? "checked" : ""} ${on ? "" : "disabled"}/> Save through ComfyUI's temp folder (PreviewImage instead of SaveImage), so nothing lands in the output folder</label>
+        ${v.allPrompts === undefined ? "" : `<label class="row-check"><input type="checkbox" data-p="vallp" ${v.allPrompts ? "checked" : ""} ${on ? "" : "disabled"}/> Also protect images other apps make with this ComfyUI (SillyTavern, ComfyUI's own window, scripts)</label>
+        <p class="muted small">Those apps talk to ComfyUI directly, so the helper waits ${Number(v.graceSec) || 8} s after each of their images finishes (time for the app to download its copy), then encrypts the file and clears it from ComfyUI's history. SillyTavern's own copies are covered under SillyTavern → Privacy.</p>`}
+      </div>
+      <div class="cf-sec"><div class="cf-sec-h">Images made before</div>
+        <p class="muted small">Encrypts the images this site made that are still plain files in ComfyUI's output folder, and removes their thumbnails from your account${v.hidePrompts ? " and hides their prompts" : ""}.</p>
+        <label class="row-check"><input type="checkbox" data-p="vall" ${pv.all ? "checked" : ""}/> Also protect every other image in the output folder</label>
+        <div class="row-btns"><button type="button" class="btn sm" data-p="vmigrate" ${on && !(mig && mig.state === "running") ? "" : "disabled"}>Protect existing images</button><button type="button" class="btn sm" data-p="vthumbs">Remove stored thumbnails from my account</button></div>
+        ${migLine}
+      </div>
+      <details class="vp-more vp-notes"><summary>What this protects, and what it doesn't</summary><ul class="small">
+        <li>Protected: the image files on your PC (encrypted with AES-256-GCM, random file names), ComfyUI's history of the site's jobs (removed), img2img uploads and temp previews (removed after use), thumbnails and${v.hidePrompts ? "" : " (with Hide prompts)"} prompts in your account.</li>
+        <li>ComfyUI's own history and <code>/view</code> will show these images as missing. That's expected.</li>
+        <li>For a moment after it finishes, each image is a plain file in ComfyUI's folder, and it's in ComfyUI's memory and GPU while it renders. Don't keep ComfyUI's own window or web page open: it can show the last image.</li>
+        <li>Deleted files can leave traces on SSDs (overwriting isn't guaranteed there), in Windows' page file, and in anything else that saw the image (screenshots, other apps, LM Studio's logs for ✨ Expand idea).</li>
+        <li>Encrypted (key on PC) doesn't stop someone using your Windows account. Password protected does, as long as no browser is left unlocked.</li></ul></details>`;
+  }
+  async function privacySet(b) {
+    try { const r = await vapi("/config", b); const { recoveryKey, session, sessionIdle, ...st } = r; C.vault = st; if (session) { setSess(session); C.sessIdle = sessionIdle; lastAct = Date.now(); } repaintAll(); paintStrip(); return r; }
+    catch (e) { toast(e.message || String(e), true); await loadVault(); if (C.panel) paintPanel(); return null; }
+  }
+  function panelVal(sel) { return C.panel?.pop.querySelector(sel)?.value ?? ""; }
+  async function privacyClick(a, btn) {
+    const v = C.vault || {};
+    const busy = (on) => { if (btn) btn.disabled = on; };
+    if (a === "vrefresh") { await loadVault(); return paintPanel(); }
+    if (a === "venablepw") {
+      const pw = panelVal(".vp-pw"), pw2 = panelVal(".vp-pw2"), ack = C.panel.pop.querySelector(".vp-ack")?.checked;
+      if (pw.length < 8) return toast("Use at least 8 characters", true);
+      if (pw !== pw2) return toast("The two passwords don't match", true);
+      if (!ack) return toast("Tick the box to confirm you understand there's no reset", true);
+      if (v.mode === "password" || (v.keyStorage === "password" && !v.unlocked)) { if (!(await openUnlock())) return; }
+      busy(true);
+      const r = await privacySet({ mode: "password", password: pw, acknowledge: true, outputDir: v.outputDir ? undefined : await autoDir() });
+      busy(false);
+      if (r) { if (r.recoveryKey) showRecovery(r.recoveryKey); toast("Password protection is on"); C.pv = {}; paintPanel(); }
+      return;
+    }
+    if (a === "venableenc") {
+      if (v.mode === "password" && !v.unlocked && !(await openUnlock())) return;
+      busy(true);
+      const r = await privacySet({ mode: "encrypted", outputDir: v.outputDir ? undefined : await autoDir() });
+      busy(false);
+      if (r) { setSess(""); toast("Encrypted (key on PC) is on"); C.pv = {}; paintPanel(); }
+      return;
+    }
+    if (a === "voff") { if (!confirm("Turn protection off? New images will be plain files again.")) return; const r = await privacySet({ mode: "off" }); if (r) { toast("Protection is off for new images"); C.pv = {}; paintPanel(); } return; }
+    if (a === "vchpw") {
+      const cur = panelVal(".vp-cur"), pw = panelVal(".vp-pw"), pw2 = panelVal(".vp-pw2");
+      if (pw.length < 8) return toast("Use at least 8 characters", true);
+      if (pw !== pw2) return toast("The two passwords don't match", true);
+      const isRec = /^([0-9a-z]{4}[-\s]?){7}[0-9a-z]{4}$/i.test(cur.trim());
+      busy(true);
+      try {
+        const r = await vapi("/password", { [isRec ? "recoveryKey" : "current"]: cur, newPassword: pw, newRecovery: !!C.panel.pop.querySelector(".vp-newrec")?.checked });
+        toast("Password changed"); if (r.recoveryKey) showRecovery(r.recoveryKey);
+      } catch (e) { toast(e.status === 403 ? "That current password (or recovery key) is wrong" : e.message, true); }
+      busy(false); await loadVault(); return paintPanel();
+    }
+    if (a === "vunlock") { await openUnlock(); return; }
+    if (a === "vlock") return lockNow();
+    if (a === "vlockall") { try { await vapi("/lock", { all: true }); } catch {} C.vault && (C.vault.unlocked = false); setSess(""); dropVaultBlobs(); await loadVault(); repaintAll(); return toast("Locked on every browser"); }
+    if (a === "vdetect") {
+      busy(true); C.pv.dirMsg = "Looking for ComfyUI's folders…"; paintPanel();
+      try {
+        const d = await vapi("/detect", {});
+        if (d.ok) { await vapi("/config", { outputDir: d.outputDir, tempDir: d.tempDir || "", inputDir: d.inputDir || "" }); C.pv.dirMsg = `✓ Found ${d.outputDir} (from ${d.how}${d.matched ? `, matches ${d.matched} recent image${d.matched === 1 ? "" : "s"}` : ""})`; }
+        else C.pv.dirMsg = "Couldn't find it. Paste the folder path (ComfyUI → Settings → Server Config, or the output folder next to main.py) and press Test.";
+      } catch (e) { C.pv.dirMsg = e.message; }
+      await loadVault(); return paintPanel();
+    }
+    if (a === "vtest") {
+      try {
+        const t = await vapi("/test", { dir: panelVal(".vp-out") });
+        C.pv.dirMsg = t.ok ? `✓ ${t.confirmed ? `Matches ${t.matched} of ComfyUI's recent images` : "Folder found and writable (no recent ComfyUI images to compare yet)"}` : "✗ " + (t.error || "Not usable");
+      } catch (e) { C.pv.dirMsg = "✗ " + e.message; }
+      return paintPanel();
+    }
+    if (a === "vsavedirs") {
+      const r = await privacySet({ outputDir: panelVal(".vp-out"), tempDir: panelVal(".vp-tmp") === v.tempDir && !v.outputDir ? "" : panelVal(".vp-tmp"), inputDir: panelVal(".vp-in") === v.inputDir && !v.outputDir ? "" : panelVal(".vp-in") });
+      if (r) { C.pv.dirMsg = r.dirOk ? "✓ Saved" : "✗ Saved, but that folder doesn't exist"; paintPanel(); }
+      return;
+    }
+    if (a === "vmigrate") return protectExisting(!!C.pv.all);
+    if (a === "vthumbs") return removeThumbs();
+  }
+  async function autoDir() { try { const d = await vapi("/detect", {}); return d.ok ? d.outputDir : undefined; } catch { return undefined; } }
+  async function lockNow() {
+    try { await vapi("/lock", {}); } catch {}
+    if (C.vault) C.vault.unlocked = false;
+    setSess(""); dropVaultBlobs(); repaintAll(); toast("Locked");
+  }
+  // Browser-side idle lock too, so decrypted images on screen go away even if the page stays open.
+  let lastAct = Date.now();
+  for (const ev of ["pointerdown", "keydown", "wheel", "touchstart"]) document.addEventListener(ev, () => { lastAct = Date.now(); }, { passive: true, capture: true });
+  setInterval(() => { if (pwMode() && C.vault.unlocked && C.sessIdle && Date.now() - lastAct > C.sessIdle * 60_000) lockNow(); }, 20_000);
+  function openUnlock() {
+    if (!pwMode() || !vLocked()) return Promise.resolve(true);
+    if (C.unlockP) return C.unlockP;
+    C.unlockP = new Promise((resolve) => {
+      const ov = document.createElement("div");
+      ov.className = "cf-modal-ov";
+      ov.innerHTML = `<div class="cf-modal" role="dialog" aria-modal="true" aria-label="Unlock images">
+        <div class="cf-modal-h">${LOCK_SVG}<h3>Unlock your images</h3></div>
+        <p class="muted small">Your ComfyUI images are encrypted on your PC. Enter your protection password to view them in this browser.</p>
+        <form class="vu-form">
+          <label class="cf-l"><span class="vu-lab">Password</span><input type="password" class="vu-pw" autocomplete="current-password" required/></label>
+          <label class="cf-l">Lock again after<select class="vu-idle">${IDLE_OPTS.map(([n, l]) => `<option value="${n}" ${Number(C.vault?.idleMinutes ?? 15) === n ? "selected" : ""}>${l}</option>`).join("")}</select></label>
+          <div class="msg error small vu-err hidden"></div>
+          <div class="row-btns"><button type="submit" class="btn primary">Unlock</button><button type="button" class="btn" data-u="cancel">Cancel</button><span class="spacer"></span><button type="button" class="link small" data-u="rec">Use recovery key</button></div>
+        </form></div>`;
+      document.body.appendChild(ov);
+      let rec = false;
+      const pw = ov.querySelector(".vu-pw"), errEl = ov.querySelector(".vu-err");
+      const done = (v) => { ov.remove(); document.removeEventListener("keydown", esc_, true); resolve(v); };
+      const esc_ = (e) => { if (e.key === "Escape") { e.stopPropagation(); done(false); } };
+      document.addEventListener("keydown", esc_, true);
+      ov.addEventListener("click", (e) => {
+        if (e.target === ov || e.target.closest('[data-u="cancel"]')) return done(false);
+        if (e.target.closest('[data-u="rec"]')) { rec = !rec; ov.querySelector(".vu-lab").textContent = rec ? "Recovery key" : "Password"; pw.type = rec ? "text" : "password"; pw.placeholder = rec ? "XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX" : ""; e.target.textContent = rec ? "Use password" : "Use recovery key"; pw.value = ""; pw.focus(); }
+      });
+      ov.querySelector("form").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const sub = ov.querySelector('button[type="submit"]');
+        sub.disabled = true; sub.textContent = "Unlocking…"; errEl.classList.add("hidden");
+        try {
+          const idle = Number(ov.querySelector(".vu-idle").value);
+          const r = await vapi("/unlock", { [rec ? "recoveryKey" : "password"]: pw.value, idleMinutes: idle });
+          pw.value = "";
+          setSess(r.session); C.sessIdle = r.idleMinutes; lastAct = Date.now();
+          if (C.vault) C.vault.unlocked = true;
+          done(true);
+          await loadVault(); ensureOpen(); repaintAll();
+          toast(rec ? "Unlocked with the recovery key. Set a new password in ⚙ → Privacy." : "Unlocked");
+        } catch (x) {
+          errEl.textContent = x.status === 429 ? `Too many wrong tries. Wait ${x.retryAfter || 60} s and try again.` : x.status === 403 ? (rec ? "That recovery key is wrong." : "Wrong password.") + (x.retryAfter ? ` Wait ${x.retryAfter} s before the next try.` : "") : x.message;
+          errEl.classList.remove("hidden");
+          sub.disabled = false; sub.textContent = "Unlock"; pw.select();
+        }
+      });
+      setTimeout(() => pw.focus(), 30);
+    }).finally(() => { C.unlockP = null; });
+    return C.unlockP;
+  }
+  function showRecovery(key) {
+    const ov = document.createElement("div");
+    ov.className = "cf-modal-ov";
+    ov.innerHTML = `<div class="cf-modal" role="dialog" aria-modal="true" aria-label="Recovery key">
+      <div class="cf-modal-h"><span style="font-size:22px">🗝</span><h3>Save your recovery key</h3></div>
+      <p class="small">If you forget your password, this key is the only other way to open your images. It's shown <b>only this once</b>. Copy it somewhere safe that isn't this PC (a password manager, or on paper).</p>
+      <div class="vp-reckey" tabindex="0">${esc(key)}</div>
+      <div class="row-btns"><button type="button" class="btn sm" data-r="copy">Copy</button><span class="spacer"></span><button type="button" class="btn primary sm" data-r="done">I saved it</button></div></div>`;
+    document.body.appendChild(ov);
+    ov.addEventListener("click", async (e) => {
+      const a = e.target.closest("[data-r]")?.dataset.r;
+      if (a === "copy") { const ok = await L.copyText(key); toast(ok ? "Recovery key copied" : "Couldn't copy. Select it and copy by hand.", !ok); }
+      if (a === "done") { if (confirm("Did you save the recovery key? It won't be shown again.")) ov.remove(); }
+    });
+  }
+  async function allRows(cols) {
+    const out = [];
+    for (let from = 0; ; from += 1000) {
+      const { data, error } = await sb.from("comfy_generations").select(cols).order("created_at").range(from, from + 999);
+      if (error) throw new Error(error.message);
+      out.push(...(data || []));
+      if (!data || data.length < 1000) break;
+    }
+    return out;
+  }
+  async function protectExisting(all) {
+    const v = C.vault;
+    if (!protOn()) return toast("Turn protection on first", true);
+    if (!v.outputDir) return toast("Set ComfyUI's output folder first (Auto-detect)", true);
+    if (!confirm(`Encrypt ${all ? "every image in ComfyUI's output folder" : "the images this site made"} and delete the plain files? ${v.hidePrompts ? "Their prompts and chat titles are hidden in your account too. " : ""}ComfyUI's own history will show them as missing.`)) return;
+    const set = (o) => { C.mig = { ...(C.mig || {}), ...o }; if (C.panel?.tab === "privacy") paintPanel(); };
+    set({ state: "running", msg: "Reading your image records…", done: 0, total: 0 });
+    try {
+      const rows = await allRows("id,conversation_id,images,thumb,params,workflow,prompt_id,status");
+      const keyOf = (im) => `${im.type || "output"}/${im.subfolder || ""}/${im.filename}`;
+      const files = [];
+      for (const r of rows) for (const im of r.images || []) if (im && !im.vault && im.filename && (im.type || "output") !== "temp") files.push({ filename: im.filename, subfolder: im.subfolder || "", type: im.type || "output" });
+      await vapi("/migrate", { files, all, promptIds: rows.map((r) => r.prompt_id).filter(Boolean) });
+      let m;
+      for (;;) { m = await vapi("/migrate"); set({ msg: `Encrypting… ${m.done || 0} of ${m.total || 0}`, done: m.done || 0, total: m.total || 0 }); if (m.state !== "running") break; await new Promise((r) => setTimeout(r, 600)); }
+      if (m.state === "error") throw new Error(m.error || "Migration failed");
+      set({ msg: "Updating your records…" });
+      const hide = hidePrompts();
+      const toSeal = rows.filter((r) => hide && !r.params?.sealed && (r.params?.positive || r.params?.negative || r.workflow));
+      const sealed = new Map();
+      for (let i = 0; i < toSeal.length; i += 40) {
+        const part = toSeal.slice(i, i + 40);
+        const res = await vapi("/seal", { texts: part.map((r) => JSON.stringify({ positive: r.params?.positive || "", negative: r.params?.negative || "", workflow: r.workflow || null })) });
+        part.forEach((r, k) => sealed.set(r.id, res.sealed[k]));
+      }
+      let changed = 0;
+      for (const r of rows) {
+        const imgs = (r.images || []).map((im) => (im && !im.vault && im.filename && m.map?.[keyOf(im)] ? { vault: m.map[keyOf(im)].vault, w: m.map[keyOf(im)].w, h: m.map[keyOf(im)].h } : im));
+        const patch = {};
+        if (JSON.stringify(imgs) !== JSON.stringify(r.images || [])) patch.images = imgs;
+        if (r.thumb) patch.thumb = null;
+        if (r.params?.init?.preview) patch.params = { ...r.params, init: stripInit(r.params.init) };
+        if (sealed.has(r.id)) { patch.params = { ...(patch.params || r.params || {}), positive: "", negative: "", sealed: sealed.get(r.id) }; patch.workflow = null; }
+        if (!Object.keys(patch).length) continue;
+        const { error } = await sb.from("comfy_generations").update(patch).eq("id", r.id);
+        if (error) throw new Error(error.message);
+        const g = C.gens.get(r.id); if (g) Object.assign(g, patch);
+        changed++;
+        if (changed % 10 === 0) set({ msg: `Updating your records… ${changed}` });
+      }
+      if (hide) {
+        await sb.from("conversations").update({ title: "Private image" }).eq("mode", "comfy");
+        for (const c of state.conversations) if (L.convMode(c) === "comfy") c.title = "Private image";
+        L.renderSidebar();
+      }
+      if (m.extra?.length) {
+        set({ msg: `Adding ${m.extra.length} other image${m.extra.length === 1 ? "" : "s"} to the gallery…` });
+        const c = await L.createConversation(hide ? "Private image" : "Protected from ComfyUI's folder", null, "comfy");
+        for (let i = 0; i < m.extra.length; i += 100) {
+          const { error } = await sb.from("comfy_generations").insert(m.extra.slice(i, i + 100).map((x) => ({ conversation_id: c.id, client_id: clientId, status: "done", params: { mode: "import" }, images: [{ vault: x.vault, w: x.w, h: x.h }] })));
+          if (error) throw new Error(error.message);
+        }
+        L.renderSidebar();
+      }
+      const n = Object.values(m.map || {}).filter(Boolean).length + (m.extra?.length || 0);
+      const missing = Object.values(m.map || {}).filter((x) => x === null).length;
+      set({ state: "done", msg: `✓ Protected ${n} image${n === 1 ? "" : "s"}${missing ? ` · ${missing} were already gone from the PC` : ""} · updated ${changed} record${changed === 1 ? "" : "s"}` });
+      G.missing.clear(); C.blobs.forEach((u) => URL.revokeObjectURL(u)); C.blobs.clear();
+      await loadVault(); repaintAll(); if (G.tab === "gallery") galLoad(true);
+    } catch (e) { set({ state: "error", msg: "✗ " + (e.message || e) }); }
+  }
+  async function removeThumbs() {
+    if (!confirm("Remove every stored image thumbnail from your account? Images still show from your PC when the helper is on.")) return;
+    const { error, count } = await sb.from("comfy_generations").update({ thumb: null }, { count: "exact" }).not("thumb", "is", null);
+    if (error) return toast(error.message, true);
+    for (const g of C.gens.values()) g.thumb = null;
+    if (protOn() && prefs().params.init) { prefs().params.init = null; savePrefs(); }
+    toast(`Removed ${count ?? "all"} thumbnail${count === 1 ? "" : "s"}`);
+    repaintAll();
   }
 
   // ---------- sidebar gallery ----------
@@ -860,15 +1315,18 @@ window.__startComfy = () => {
   }
   function galCkptName(c) { return String(c || "").replace(/\.(safetensors|ckpt|pt)$/i, ""); }
   function galOffline() { return !base() || !!C.infoKind || (C.info && !C.info.ok); }
+  // Vault images only need the helper (not ComfyUI); plain images need ComfyUI too.
+  const imgOffline = (im) => (im?.vault ? !base() || !!C.infoKind : galOffline());
   function galUpdateNote() {
     const note = $("#gallery-note");
     if (!note) return;
     if (G.tab !== "gallery") { note.classList.add("hidden"); note.textContent = ""; return; }
-    if (galOffline()) {
+    if (!base() || C.infoKind) {
       note.classList.remove("hidden");
-      note.textContent = C.infoKind || !base()
-        ? "Can't reach the helper. Thumbnails stay here; full-size images need the PC."
-        : "ComfyUI isn't reachable. Showing saved thumbnails. Full-size images need the PC.";
+      note.textContent = protOn() || C.vault?.hasKeys ? "Can't reach the helper. Protected images are only on your PC, so they show when it's back." : "Can't reach the helper. Thumbnails stay here; full-size images need the PC.";
+    } else if (galOffline() && !(C.vault?.count)) {
+      note.classList.remove("hidden");
+      note.textContent = "ComfyUI isn't reachable. Showing saved thumbnails. Full-size images need the PC.";
     } else { note.classList.add("hidden"); note.textContent = ""; }
   }
   function setSideTab(tab, persist = true) {
@@ -965,7 +1423,7 @@ window.__startComfy = () => {
     }
     if (G.ckpt && (g.params?.ckpt || "") !== G.ckpt) return false;
     const q = G.q.trim().toLowerCase();
-    if (q && !(g.params?.positive || "").toLowerCase().includes(q)) return false;
+    if (q && !(prm(g).positive || "").toLowerCase().includes(q)) return false;
     return true;
   }
   function galSorted(rows) {
@@ -990,7 +1448,7 @@ window.__startComfy = () => {
       if (!state.currentId) { G.loading = false; G.done = true; galRender(); return; }
       q = q.eq("conversation_id", state.currentId);
     }
-    if (G.q.trim()) q = q.filter("params->>positive", "ilike", "%" + G.q.trim().replace(/%/g, "\\%") + "%");
+    if (G.q.trim() && !hidePrompts()) q = q.filter("params->>positive", "ilike", "%" + G.q.trim().replace(/%/g, "\\%") + "%");
     if (G.ckpt) q = q.filter("params->>ckpt", "eq", G.ckpt);
     const { data, error } = await q;
     if (req !== G.req) { G.loading = false; return; }
@@ -1010,6 +1468,7 @@ window.__startComfy = () => {
     G.rows = galSorted(G.rows.filter((g, i, a) => a.findIndex((x) => x.id === g.id) === i));
     G.loading = false;
     galCollectCkpts();
+    ensureOpen(G.rows);
     galRender();
   }
   async function galCollectCkpts() {
@@ -1046,12 +1505,15 @@ window.__startComfy = () => {
     const list = $("#gallery-list"); if (!list) return;
     galUpdateNote();
     const items = galItems(G.rows);
+    const bar = pwMode() ? (vLocked()
+      ? `<div class="gal-lockbar locked">${LOCK_SVG}<span>Gallery locked</span><button type="button" class="btn sm primary" data-gl="unlock">Unlock</button></div>`
+      : `<div class="gal-lockbar"><span>🔓 Unlocked</span><button type="button" class="btn sm" data-gl="lock" title="Lock this browser now">Lock</button></div>`) : "";
     if (!items.length && !G.loading) {
       let msg = "No images yet. Describe an image and press 🎨.";
       if (G.q || G.ckpt || G.favOnly) msg = "No matches.";
       else if (G.scope === "current" && !state.currentId) msg = "Open an image session to filter to it, or switch to All chats.";
       else if (G.scope === "current") msg = "No images in this chat yet.";
-      list.innerHTML = `<div class="gal-empty">${msg}</div>`;
+      list.innerHTML = bar + `<div class="gal-empty">${msg}</div>`;
       return;
     }
     const parts = [];
@@ -1068,7 +1530,7 @@ window.__startComfy = () => {
     if (n) parts.push("</div>");
     if (G.loading) parts.push(`<div class="gal-more"><div class="spinner sm"></div></div>`);
     else if (!G.done) parts.push(`<div class="gal-more muted">Scroll for more</div>`);
-    list.innerHTML = parts.join("");
+    list.innerHTML = bar + parts.join("");
     list.querySelectorAll(".gal-tile img[data-fill]").forEach((img) => galObserve(img));
     galPaintSelected();
     galWatch();
@@ -1076,20 +1538,23 @@ window.__startComfy = () => {
   function galTileHtml(it) {
     const { g, i, im, pending } = it;
     const k = galKey(g, i);
-    const p = g.params || {};
-    const alt = esc((p.positive || "Generated image").slice(0, 80));
+    const p = prm(g);
+    const alt = esc((p.hidden ? "Protected image" : p.positive || "Generated image").slice(0, 80));
     const cls = ["gal-tile"];
+    const locked = !pending && vLocked();
     if (pending) cls.push("pending");
-    if (im && G.missing.has(K().viewQuery(im))) cls.push("missing");
+    if (locked) cls.push("locked");
+    if (im && G.missing.has(imKey(im))) cls.push("missing");
     if (G.selected.has(k)) cls.push("sel");
     const live = pending ? (liveText(g) || "Queued") : "";
     const pct = pending && g.live?.kind === "sampling" && g.live.pct != null ? g.live.pct : (pending && g.status === "running" ? 4 : 0);
-    const src = pending && g.live?.preview ? g.live.preview : (i === 0 && g.thumb ? g.thumb : "");
+    const src = pending && g.live?.preview ? g.live.preview : (i === 0 && thumbOf(g) ? thumbOf(g) : "");
     const n = (g.images || []).length;
+    if (locked) return `<button type="button" class="${cls.join(" ")}" data-k="${esc(k)}" data-id="${esc(g.id)}" data-i="${i}" title="Locked" aria-label="Locked image"><div class="gal-lock">${LOCK_SVG}</div>${g.favorited ? `<span class="gal-star" title="Favorite">★</span>` : ""}<span class="gal-check" aria-hidden="true">✓</span></button>`;
     return `<button type="button" class="${cls.join(" ")}" data-k="${esc(k)}" data-id="${esc(g.id)}" data-i="${i}" title="${alt}" aria-label="${alt}">
       ${src ? `<img alt="${alt}" src="${esc(src)}" ${src.startsWith("data:") || src.startsWith("blob:") ? "" : `data-fill="1"`} loading="lazy"/>` : (im ? `<img alt="${alt}" data-fill="1" loading="lazy"/>` : "")}
       ${pending ? `<div class="gal-pending">${g.live?.preview ? "" : `<span class="spinner sm"></span>`}<span class="gal-pl">${esc(live)}</span></div><div class="gal-prog"><i style="width:${pct}%"></i></div>` : ""}
-      ${!pending && im && G.missing.has(K().viewQuery(im)) ? `<div class="gal-miss">Missing on PC</div>` : ""}
+      ${!pending && im && G.missing.has(imKey(im)) ? `<div class="gal-miss">Missing on PC</div>` : ""}
       ${g.favorited ? `<span class="gal-star" title="Favorite">★</span>` : ""}
       ${n > 1 && !pending ? `<span class="gal-badge">×${n}</span>` : ""}
       <span class="gal-check" aria-hidden="true">✓</span>
@@ -1112,21 +1577,19 @@ window.__startComfy = () => {
     const i = Number(tile.dataset.i) || 0;
     const im = g?.images?.[i];
     if (!g || !im) return;
-    if (i === 0 && g.thumb && !img.getAttribute("src")) img.src = g.thumb;
-    const key = K().viewQuery(im);
+    if (vLocked()) return;
+    if (i === 0 && thumbOf(g) && !img.getAttribute("src")) img.src = thumbOf(g);
+    const key = imKey(im);
     if (G.missing.has(key)) { tile.classList.add("missing"); if (!tile.querySelector(".gal-miss")) galMarkMissing(tile); return; }
-    if (galOffline()) {
-      if (!img.getAttribute("src") && g.thumb && i === 0) img.src = g.thumb;
+    if (imgOffline(im)) {
+      if (!img.getAttribute("src") && thumbOf(g) && i === 0) img.src = thumbOf(g);
       else if (!img.getAttribute("src")) galMarkMissing(tile, "offline");
       return;
     }
-    try {
-      const r = await cfetch("/view?" + key + "&preview=" + encodeURIComponent("jpeg;70"), { timeout: 20000 });
-      if (r.status === 404) { G.missing.add(key); galMarkMissing(tile); return; }
-      if (!r.ok) throw new Error("view " + r.status);
-      const u = URL.createObjectURL(await r.blob());
-      if (img.isConnected) img.src = u;
-    } catch (err) {
+    try { const u = await imageUrl(im, true); if (img.isConnected) img.src = u; }
+    catch (err) {
+      if (err.missing) { galMarkMissing(tile); return; }
+      if (err.locked) return;
       try { const u = await imageUrl(im); if (img.isConnected) img.src = u; }
       catch (e) { galMarkMissing(tile, e.missing ? "missing" : "offline"); }
     }
@@ -1168,7 +1631,11 @@ window.__startComfy = () => {
     if (G.tab === "gallery") galRender();
   }
   function onGalClick(e) {
+    const gl = e.target.closest("[data-gl]")?.dataset.gl;
+    if (gl === "unlock") return openUnlock();
+    if (gl === "lock") return lockNow();
     const tile = e.target.closest(".gal-tile"); if (!tile) return;
+    if (tile.classList.contains("locked") && !G.selectOn) { openUnlock(); return; }
     const g = C.gens.get(tile.dataset.id) || G.rows.find((x) => x.id === tile.dataset.id);
     if (!g) return;
     const i = Number(tile.dataset.i) || 0;
@@ -1233,7 +1700,7 @@ window.__startComfy = () => {
     const cur = () => list[idx];
     const paintMeta = () => {
       const { g: gg, i: ii, im } = cur();
-      const p = gg.params || {};
+      const p = prm(gg);
       const bits = [];
       const add = (label, v) => { if (v != null && v !== "") bits.push(`<span><strong>${label}</strong> ${esc(String(v))}</span>`); };
       add("Seed", p.seed);
@@ -1247,9 +1714,9 @@ window.__startComfy = () => {
       add("Date", gg.created_at ? new Date(gg.created_at).toLocaleString() : "");
       const n = list.length;
       meta.innerHTML = `
-        <p class="gal-lb-prompt">${esc(p.positive || "(no prompt)")}</p>
+        <p class="gal-lb-prompt">${p.hidden ? "🔒 Prompt hidden" : esc(p.positive || "(no prompt)")}</p>
         ${p.negative ? `<p class="muted small">Negative: ${esc(p.negative)}</p>` : ""}
-        <div class="gal-lb-kv">${bits.join("")}${n ? `<span>${im ? (ii + 1) : "1"} / ${n}${im?.filename ? " · " + esc(im.filename) : ""}</span>` : ""}</div>
+        <div class="gal-lb-kv">${bits.join("")}${n ? `<span>${im ? (ii + 1) : "1"} / ${n}${im?.filename ? " · " + esc(im.filename) : im?.vault ? " · 🔒 protected" : ""}</span>` : ""}</div>
         <div class="gal-lb-acts">
           <button type="button" class="btn sm" data-lb="download">Download</button>
           <button type="button" class="btn sm" data-lb="copyprompt">Copy prompt</button>
@@ -1269,24 +1736,30 @@ window.__startComfy = () => {
       miss.classList.add("hidden"); img.classList.remove("hidden"); img.removeAttribute("src");
       if (pending && !im) {
         if (gg.live?.preview) img.src = gg.live.preview;
-        else if (gg.thumb) img.src = gg.thumb;
+        else if (thumbOf(gg)) img.src = thumbOf(gg);
         else { img.classList.add("hidden"); miss.classList.remove("hidden"); miss.textContent = liveText(gg) || "Generating…"; }
         return;
       }
       if (!im) { img.classList.add("hidden"); miss.classList.remove("hidden"); miss.textContent = "No image"; return; }
-      const key = K().viewQuery(im);
-      const offline = galOffline();
+      if (vLocked()) {
+        img.classList.add("hidden"); miss.classList.remove("hidden");
+        miss.innerHTML = `${LOCK_SVG}<span>Locked</span><button type="button" class="btn sm primary" data-lb="unlock">Unlock</button>`;
+        return;
+      }
+      const key = imKey(im);
+      const offline = imgOffline(im);
       try {
         if (G.missing.has(key)) throw Object.assign(new Error("missing on PC"), { missing: true });
         if (offline) throw Object.assign(new Error("offline"), { offline: true });
         img.src = await imageUrl(im);
       } catch (e) {
-        if (e.missing) {
+        if (e.locked) { img.classList.add("hidden"); miss.classList.remove("hidden"); miss.innerHTML = `${LOCK_SVG}<span>Locked</span><button type="button" class="btn sm primary" data-lb="unlock">Unlock</button>`; }
+        else if (e.missing) {
           G.missing.add(key);
-          if (gg.thumb && ii === 0) { img.src = gg.thumb; miss.classList.remove("hidden"); miss.textContent = "Missing on PC"; miss.style.position = "absolute"; miss.style.inset = "auto 8px 8px 8px"; miss.style.flex = "none"; }
+          if (thumbOf(gg) && ii === 0) { img.src = thumbOf(gg); miss.classList.remove("hidden"); miss.textContent = "Missing on PC"; miss.style.position = "absolute"; miss.style.inset = "auto 8px 8px 8px"; miss.style.flex = "none"; }
           else { img.classList.add("hidden"); miss.classList.remove("hidden"); miss.textContent = "Missing on PC"; }
-        } else if (gg.thumb && ii === 0) {
-          img.src = gg.thumb;
+        } else if (thumbOf(gg) && ii === 0) {
+          img.src = thumbOf(gg);
           miss.classList.remove("hidden");
           miss.textContent = "Full-size image needs the PC";
           miss.style.position = "absolute"; miss.style.inset = "auto 8px 8px 8px"; miss.style.flex = "none";
@@ -1312,15 +1785,16 @@ window.__startComfy = () => {
       if (e.target.closest(".cf-lb-prev")) return go(-1);
       const a = e.target.closest("[data-lb]")?.dataset.lb; if (!a) return;
       const { g: gg, i: ii, im } = cur();
-      const p = gg.params || {};
+      const p = prm(gg);
       try {
+        if (a === "unlock") { await openUnlock(); return; }
         if (a === "download" && im) {
           const u = await imageUrl(im);
-          const x = document.createElement("a"); x.href = u; x.download = im.filename || "image.png"; document.body.appendChild(x); x.click(); x.remove();
-        } else if (a === "copyprompt") { await L.copyText(p.positive || ""); toast("Prompt copied"); }
+          const x = document.createElement("a"); x.href = u; x.download = fileNameOf(im); document.body.appendChild(x); x.click(); x.remove();
+        } else if (a === "copyprompt") { if (p.hidden) { toast("Unlock to see the prompt", true); return; } await L.copyText(p.positive || ""); toast("Prompt copied"); }
         else if (a === "copyseed") { await L.copyText(String(p.seed ?? "")); toast("Seed copied"); }
         else if (a === "reuse") { reuse(gg); closeLightbox(); L.closeSidebar?.(); }
-        else if (a === "img2img" && im) { const blob = await (await fetch(await imageUrl(im))).blob(); await setInit(blob, im.filename); closeLightbox(); L.closeSidebar?.(); }
+        else if (a === "img2img" && im) { const blob = await (await fetch(await imageUrl(im))).blob(); await setInit(blob, fileNameOf(im)); closeLightbox(); L.closeSidebar?.(); }
         else if (a === "goto") await galGoTo(gg);
         else if (a === "fav") { await toggleFav(gg); paintMeta(); }
         else if (a === "delete") { if (await delGen(gg)) closeLightbox(); }
@@ -1328,7 +1802,7 @@ window.__startComfy = () => {
     });
     document.addEventListener("keydown", key, true);
     document.body.appendChild(ov);
-    G.lb = { ov, key, g, get idx() { return idx; } };
+    G.lb = { ov, key, g, get idx() { return idx; }, repaint: () => paintImg() };
     paintImg();
     ov.querySelector(".cf-lb-close").focus();
   }
@@ -1346,9 +1820,9 @@ window.__startComfy = () => {
       try {
         const u = await imageUrl(it.im);
         const blob = await (await fetch(u)).blob();
-        const base = (it.im.filename || "image.png").replace(/[^\w.-]+/g, "_");
+        const base = fileNameOf(it.im).replace(/[^\w.-]+/g, "_");
         files.push({ name: `${it.g.id.slice(0, 8)}-${it.i}-${base}`, blob });
-      } catch (e) { toast((it.im.filename || "image") + ": " + (e.message || e), true); }
+      } catch (e) { toast(fileNameOf(it.im) + ": " + (e.message || e), true); if (e.locked) break; }
     }
     if (!files.length) return;
     try {
@@ -1368,7 +1842,8 @@ window.__startComfy = () => {
   async function galBulkDelete() {
     const ids = [...new Set([...G.selected].map((k) => k.slice(0, k.lastIndexOf("#"))))];
     if (!ids.length) return;
-    if (!confirm(`Delete ${ids.length} generation${ids.length === 1 ? "" : "s"} from the gallery and their chats? The files stay in ComfyUI's output folder.`)) return;
+    if (!confirm(`Delete ${ids.length} generation${ids.length === 1 ? "" : "s"} from the gallery and their chats? ${protOn() || C.vault?.count ? "Protected image files are deleted from the PC too; others stay in ComfyUI's output folder." : "The files stay in ComfyUI's output folder."}`)) return;
+    if (vLocked() && !(await openUnlock())) return;
     let n = 0;
     for (const id of ids) {
       const g = C.gens.get(id) || G.rows.find((x) => x.id === id);

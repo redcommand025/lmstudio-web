@@ -1229,7 +1229,7 @@ function startApp() {
   async function rigApi(path, opts = {}) {
     const res = await fetchWithTimeout(helperBase() + path, {
       method: opts.method || "GET", body: opts.body,
-      headers: { "Content-Type": "application/json", Authorization: "Bearer " + helperToken() },
+      headers: { "Content-Type": "application/json", Authorization: "Bearer " + helperToken(), ...(opts.headers || {}) },
     }, opts.timeout || 15000);
     let j = {};
     try { j = await res.json(); } catch {}

@@ -15,12 +15,14 @@ import { RunEngine } from "./runs.js";
 import { ModelJobs } from "./modeljobs.js";
 import { longFetch, applyServerTimeouts, describeUpstreamError } from "./http-agent.js";
 import { makeComfy } from "./comfy.js";
+import { makeVault } from "./vault.js";
 import { makeSillyTavern } from "./sillytavern.js";
+import { makeStVault } from "./st-vault.js";
 import { maskServers, unmaskServer, unmaskServers, stillMasked, validateAndSanitizeServer } from "./secrets.js";
 import fs from "node:fs";
 import path from "node:path";
 
-const VERSION = "1.3.2";
+const VERSION = "1.4.0";
 const args = parseArgs(process.argv.slice(2));
 
 if (args.help) {
@@ -122,7 +124,7 @@ function corsHeaders(req) {
   return {
     "Access-Control-Allow-Origin": origin,
     "Vary": "Origin",
-    "Access-Control-Allow-Headers": "Authorization, Content-Type, Accept, Last-Event-ID",
+    "Access-Control-Allow-Headers": "Authorization, Content-Type, Accept, Last-Event-ID, X-LMW-Vault",
     "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
     "Access-Control-Allow-Private-Network": "true",
     "Access-Control-Max-Age": "600",
@@ -155,9 +157,60 @@ function tokenOk(tok, req) {
   return ok;
 }
 
-const comfy = makeComfy({ cfg, save, corsHeaders, tokenOk, log: { info: (m) => console.log(m), warn: (m) => console.warn(m) } });
+const vault = makeVault({ cfg, save, dir: path.join(path.dirname(CONFIG_FILE), "comfy-vault"), comfyBase: () => comfy.base(), log: { info: (m) => console.log(m), warn: (m) => console.warn(m) } });
+const comfy = makeComfy({ cfg, save, corsHeaders, tokenOk, vault, log: { info: (m) => console.log(m), warn: (m) => console.warn(m) } });
 
 const sillyTavern = makeSillyTavern({ cfg, save, configDir: path.dirname(CONFIG_FILE), corsHeaders, log: { info: (m) => console.log(m), warn: (m) => console.warn(m) } });
+const stVault = makeStVault({ vault, stDir: () => sillyTavern.dir(), log: { info: (m) => console.log(m), warn: (m) => console.warn(m) } });
+sillyTavern.setVault(stVault);
+
+// ---------- ComfyUI image vault ----------
+// Every route already passed the helper token. Reading images, prompts or deleting needs the vault session too
+// (X-LMW-Vault header) when the vault is password protected.
+async function vaultRoute(req, res, cors, p, url) {
+  const nc = { ...cors, "Cache-Control": "private, no-store", "Pragma": "no-cache" };
+  const sid = String(req.headers["x-lmw-vault"] || "");
+  const fail = (e) => send(res, e.status || 500, { error: e.message || String(e), locked: !!e.locked, wrong: !!e.wrong, retryAfter: e.retryAfter || 0, missing: !!e.missing }, nc);
+  try {
+    const sub = p.slice("/api/comfyui/vault".length) || "/";
+    if (sub === "/" && req.method === "GET") return send(res, 200, vault.status(sid), nc);
+    if (req.method === "GET") {
+      const m = sub.match(/^\/img\/([A-Za-z0-9_-]{16})$/);
+      if (m) {
+        const it = await vault.readItem(m[1], sid);
+        const thumb = url.searchParams.get("size") === "thumb" && it.thumb;
+        const body = thumb ? it.thumb : it.image;
+        const h = { ...nc, "Content-Type": thumb ? (it.meta.thumbMime || "image/png") : (it.meta.mime || "application/octet-stream"), "Content-Length": body.length, "X-Content-Type-Options": "nosniff" };
+        if (url.searchParams.get("download")) h["Content-Disposition"] = `attachment; filename="image-${m[1].slice(0, 8)}.${/jpeg/.test(it.meta.mime) ? "jpg" : /webp/.test(it.meta.mime) ? "webp" : "png"}"`;
+        res.writeHead(200, h); return res.end(body);
+      }
+      const pm = sub.match(/^\/prompt\/([^/]+)$/);
+      if (pm) {
+        const pid = decodeURIComponent(pm[1]);
+        const wait = Math.min(30000, Number(url.searchParams.get("wait")) || 0);
+        const t0 = Date.now();
+        let r = await vault.processPrompt(pid);
+        while (wait && r.state === "pending" && Date.now() - t0 < wait) { await new Promise((x) => setTimeout(x, 500)); r = await vault.processPrompt(pid); }
+        return send(res, 200, r, nc);
+      }
+      if (sub === "/migrate") return send(res, 200, vault.migration(), nc);
+      return send(res, 404, { error: "Not found" }, nc);
+    }
+    if (req.method !== "POST") return send(res, 405, { error: "Method not allowed" }, nc);
+    const b = await readJson(req);
+    if (sub === "/config") return send(res, 200, await vault.setConfig(b, sid), nc);
+    if (sub === "/detect") return send(res, 200, await vault.detect(), nc);
+    if (sub === "/test") return send(res, 200, await vault.testDir(b.dir), nc);
+    if (sub === "/unlock") return send(res, 200, await vault.unlock(b), nc);
+    if (sub === "/lock") return send(res, 200, vault.lock(sid, !!b.all), nc);
+    if (sub === "/password") return send(res, 200, await vault.changePassword(b), nc);
+    if (sub === "/seal") return send(res, 200, vault.seal(b.texts), nc);
+    if (sub === "/unseal") return send(res, 200, await vault.unseal(b.items, sid), nc);
+    if (sub === "/delete") return send(res, 200, await vault.deleteItems(b.ids, sid), nc);
+    if (sub === "/migrate") return send(res, 200, await vault.migrate(b), nc);
+    return send(res, 404, { error: "Not found" }, nc);
+  } catch (e) { return fail(e); }
+}
 
 // ---------- Routes ----------
 async function handleToolCall(req, res, cors) {
@@ -269,7 +322,7 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://x");
   const p = url.pathname.replace(/\/+$/, "") || "/";
   try {
-    if (p === "/health" || p === "/") return send(res, 200, { ok: true, name: "lmstudio-web-agent", version: VERSION, runs: true, stages: true, phases: true, modelJobs: true, effort: true, recover: true, longchat: true, comfyui: true, sillytavern: true }, cors);
+    if (p === "/health" || p === "/") return send(res, 200, { ok: true, name: "lmstudio-web-agent", version: VERSION, runs: true, stages: true, phases: true, modelJobs: true, effort: true, recover: true, longchat: true, comfyui: true, comfyVault: true, sillytavern: true }, cors);
     if (p === "/oauth/callback" && req.method === "GET") {
       // Browser redirect from an OAuth provider. Validated by the one-time "state" value, not the helper token.
       const code = url.searchParams.get("code"), state = url.searchParams.get("state"), err = url.searchParams.get("error");
@@ -290,7 +343,28 @@ const server = http.createServer(async (req, res) => {
       try { const b = await readJson(req); return send(res, 200, await comfy.setUrl(b.url), cors); }
       catch (e) { return send(res, 400, { error: e.message }, cors); }
     }
-    if (p === "/api/sillytavern" && req.method === "GET") return send(res, 200, sillyTavern.status(), cors);
+    if (p === "/api/comfyui/ws-ticket" && req.method === "POST") return send(res, 200, vault.issueTicket(), { ...cors, "Cache-Control": "no-store" });
+    if (p.startsWith("/api/comfyui/vault")) return await vaultRoute(req, res, cors, p, url);
+    if (p === "/api/sillytavern" && req.method === "GET") return send(res, 200, { ...sillyTavern.status(), vault: stVault.status() }, cors);
+    if (p.startsWith("/api/sillytavern/vault")) {
+      const nc = { ...cors, "Cache-Control": "private, no-store" };
+      try {
+        const sub = p.slice("/api/sillytavern/vault".length) || "/";
+        if (sub === "/" && req.method === "GET") return send(res, 200, stVault.status(), nc);
+        if (sub === "/config" && req.method === "POST") {
+          const b = await readJson(req);
+          const c = {};
+          if (typeof b.stImages === "boolean") c.stImages = b.stImages;
+          if (typeof b.stExtra === "boolean") c.stExtra = b.stExtra;
+          if (c.stImages && !vault.active()) return send(res, 409, { error: "Turn on image protection first (ComfyUI → ⚙ → Privacy), then switch this on." }, nc);
+          await vault.setConfig(c, String(req.headers["x-lmw-vault"] || ""));
+          stVault.refresh();
+          return send(res, 200, stVault.status(), nc);
+        }
+        if (sub === "/migrate" && req.method === "POST") return send(res, 200, stVault.migrate({ secret: String(req.headers["x-lmw-vault"] || "") }), nc);
+        return send(res, 404, { error: "Not found" }, nc);
+      } catch (e) { return send(res, e.status || 500, { error: e.message || String(e) }, nc); }
+    }
     if (p === "/api/sillytavern/logs" && req.method === "GET") return send(res, 200, sillyTavern.logs(Number(url.searchParams.get("since")) || 0), cors);
     if (p === "/api/sillytavern/credentials" && req.method === "GET") return send(res, 200, sillyTavern.credentials(), { ...cors, "Cache-Control": "no-store" });
     const stm = p.match(/^\/api\/sillytavern\/(install|update|start|stop|restart|link|config|preset)$/);
@@ -319,7 +393,7 @@ const server = http.createServer(async (req, res) => {
         mcp: mcp.status().map((s) => ({ name: s.name, status: s.status, error: s.error, toolCount: s.tools.length })),
         configFile: CONFIG_FILE,
         prereqs: { node: process.version, npx: hasExe("npx"), uvx: hasExe("uvx"), docker: hasExe("docker") },
-        features: ["mcp-test", "mcp-oauth", "mcp-mask", "mcp-patch", "workspace-scan", "runs", "stages", "model-load", "effort", "longchat", "comfyui", "sillytavern"],
+        features: ["mcp-test", "mcp-oauth", "mcp-mask", "mcp-patch", "workspace-scan", "runs", "stages", "model-load", "effort", "longchat", "comfyui", "comfy-vault", "sillytavern"],
       }, cors);
     }
     if (p === "/api/session" && req.method === "POST") {
@@ -493,10 +567,13 @@ server.listen(cfg.port, cfg.host, async () => {
   console.log(` Allowed sites: ${cfg.allowedOrigins.join(", ")}`);
   console.log(` LM Studio    : ${cfg.proxyLmStudio ? `proxied at /lmstudio → ${cfg.lmstudioUrl}` : "proxy off"}`);
   console.log(` ComfyUI      : proxied at /comfyui → ${comfy.base()}`);
+  { const vs = vault.status(""); console.log(` Image vault  : ${vs.active ? (vs.mode === "password" ? "password protected (locked until you unlock it on the site)" : "encrypted") + ` · ${vs.count} image${vs.count === 1 ? "" : "s"}${vs.allPrompts ? " · all ComfyUI prompts" : ""}${vs.stImages ? " · SillyTavern images" : ""}` : "off"}`); }
   console.log(` SillyTavern  : ${sillyTavern.status().installed ? "installed" : "not installed"} · gateway http://127.0.0.1:${sillyTavern.conf().gatewayPort}${sillyTavern.conf().autostart ? " · autostart on" : ""}`);
   console.log(` Config file  : ${CONFIG_FILE}${created ? "  (created)" : ""}`);
   console.log(`${line}\n Next: expose this port with a stable https URL (Tailscale Funnel is recommended):\n   tailscale funnel --bg ${cfg.port}\n or a tunnel such as cloudflared. Then paste the https address and this access token\n into the site → Settings → Rig address.\n${line}\n`);
   sillyTavern.boot();
+  vault.boot();
+  stVault.refresh();
   await mcp.syncAll(cfg.mcpServers);
 });
 
