@@ -151,6 +151,7 @@ export function startMockComfy(port = 0, opts = {}) {
     if (p.startsWith("/object_info/")) { const k = decodeURIComponent(p.slice(13)); return json(res, 200, OBJECT_INFO[k] ? { [k]: OBJECT_INFO[k] } : {}); }
     if (p === "/prompt" && req.method === "POST") {
       let j; try { j = JSON.parse(body.toString("utf8")); } catch { return json(res, 400, { error: { type: "invalid_prompt", message: "bad json" } }); }
+      if (!j || typeof j !== "object") return json(res, 400, { error: { type: "invalid_prompt", message: "no prompt" } });
       const prompt = j.prompt || {};
       const bad = Object.entries(prompt).find(([, n]) => !OBJECT_INFO[n.class_type]);
       if (bad) return json(res, 400, { error: { type: "invalid_prompt", message: `Cannot execute because node ${bad[1].class_type} does not exist.`, details: "" }, node_errors: {} });

@@ -119,6 +119,20 @@ ok(!(await L.list()).categories.includes("Pokemon_anthro"), "starter category ca
 // stacks
 L.stacks({ stacks: [{ name: "Anime + detail", loras: [{ name: "pixel_hero.safetensors", strength: 0.8 }, { name: "styles/mine.safetensors", strength: 1, clipStrength: 0.5 }] }] });
 ok((await L.list()).stacks[0].loras.length === 2 && (await L.list()).stacks[0].id, "stacks saved");
+// 1.6.7: one-op changes on the rig's own list (a page with an old copy can't wipe stacks saved elsewhere)
+{
+  const id0 = (await L.list()).stacks[0].id;
+  L.stacks({ stacks: [], op: { add: { name: "From phone", loras: [{ name: "a.safetensors" }] } } });
+  let st = (await L.list()).stacks;
+  ok(st.length === 2 && st[0].id === id0 && st[1].name === "From phone" && st[1].id !== id0, "op.add appends to the rig's list and ignores the page's stale list");
+  L.stacks({ stacks: [], op: { update: { id: st[1].id, name: "Renamed" } } });
+  st = (await L.list()).stacks;
+  ok(st.length === 2 && st[1].name === "Renamed" && st[1].loras.length === 1 && st[0].loras.length === 2, "op.update renames one stack only");
+  ok(throws(() => L.stacks({ op: { update: { id: "nope1234", name: "x" } } })), "op.update of a missing stack is an error");
+  L.stacks({ stacks: [], op: { remove: st[1].id } });
+  st = (await L.list()).stacks;
+  ok(st.length === 1 && st[0].id === id0, "op.remove deletes just that stack");
+}
 await sleep(600);
 // reload from disk: the deleted starter doesn't come back
 const L2 = makeLoras({ cfg, save() {}, dir: home, env, log: { info() {}, warn() {} } });

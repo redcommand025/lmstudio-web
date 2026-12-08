@@ -30,7 +30,7 @@ import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 import zlib from "node:zlib";
 
-const VERSION = "1.6.6";
+const VERSION = "1.6.7";
 // 1.6.3: which code is this? A stale npx cache can keep running an older helper. npx github:… unpacks the repo tarball,
 // whose package.json has no commit, so the commit is stamped here on each release (and read from git when run from a clone).
 const RELEASE_COMMIT = "";
@@ -201,9 +201,12 @@ function authOk(req) {
 function tokenOk(tok, req) {
   const ip = req.headers["cf-connecting-ip"] || req.socket.remoteAddress;
   const f = failures.get(ip);
-  if (f && f.count >= 20 && Date.now() - f.t < 60_000) return "ratelimited";
   const a = Buffer.from(tok), b = Buffer.from(cfg.token);
   const ok = a.length === b.length && crypto.timingSafeEqual(a, b);
+  // 1.6.7: the right token always gets in. Through Tailscale Funnel every request comes from 127.0.0.1, so an old tab
+  // somewhere polling with a stale token used to lock the user's own devices out for a minute at a time.
+  if (ok) return true;
+  if (f && f.count >= 20 && Date.now() - f.t < 60_000) return "ratelimited";
   if (!ok) {
     const cur = f && Date.now() - f.t < 60_000 ? f : { count: 0, t: Date.now() };
     cur.count++; failures.set(ip, cur);
@@ -329,7 +332,7 @@ async function handleImageGenerate(req, res, cors) {
   const ctrl = new AbortController();
   res.on("close", () => { if (!res.writableFinished) ctrl.abort(); });
   const hb = setInterval(() => emit({ type: "hb" }), 10000);
-  console.log(`[image] ${JSON.stringify(args).slice(0, 160)}`);
+  console.log(`[image] generate_image from the site${args.width && args.height ? ` (${Number(args.width)}×${Number(args.height)})` : ""}`); // never the prompt: it shows on the rig
   try {
     const r = await imageIO.generate(args, settings, { signal: ctrl.signal, onPhase: (kind, label, detail) => emit({ type: "phase", kind, label, detail }) });
     if (!r.ok) return emit({ type: "result", ok: false, content: r.content, comfyDown: !!r.comfyDown });

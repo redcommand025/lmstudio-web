@@ -559,13 +559,30 @@ export function makeLoras({ cfg, save, dir, vault = null, helperInfo = () => und
     persist();
     return { ok: true, categories: data.categories };
   }
+  const cleanStack = (s) => ({
+    id: /^[\w-]{4,40}$/.test(String(s?.id || "")) ? String(s.id) : crypto.randomBytes(6).toString("hex"),
+    name: String(s?.name || "Stack").trim().slice(0, 60) || "Stack", at: Number(s?.at) || Date.now(),
+    loras: (Array.isArray(s?.loras) ? s.loras : []).slice(0, 20).map((l) => ({ name: String(l?.name || "").slice(0, 300), strength: num(l?.strength, 1), clipStrength: num(l?.clipStrength ?? l?.strength, 1) })).filter((l) => l.name),
+  });
+  // 1.6.7: { op: { add } | { update: { id, ... } } | { remove: id } } changes the rig's own list, so a page with an old
+  // copy can't wipe stacks saved elsewhere. A plain { stacks: [...] } (older sites) still replaces the list.
   function stacks(b = {}) {
-    if (!Array.isArray(b.stacks)) throw Object.assign(new Error("stacks must be a list"), { status: 400 });
-    data.stacks = b.stacks.slice(0, 100).map((s) => ({
-      id: /^[\w-]{4,40}$/.test(String(s.id || "")) ? String(s.id) : crypto.randomBytes(6).toString("hex"),
-      name: String(s.name || "Stack").trim().slice(0, 60) || "Stack", at: Number(s.at) || Date.now(),
-      loras: (s.loras || []).slice(0, 20).map((l) => ({ name: String(l.name || "").slice(0, 300), strength: num(l.strength, 1), clipStrength: num(l.clipStrength ?? l.strength, 1) })).filter((l) => l.name),
-    }));
+    const op = b.op && typeof b.op === "object" ? b.op : null;
+    if (op) {
+      const cur = Array.isArray(data.stacks) ? data.stacks : [];
+      if (op.add && typeof op.add === "object") { if (cur.length >= 100) throw Object.assign(new Error("You have 100 stacks already. Delete one first."), { status: 409 }); data.stacks = [...cur, cleanStack({ ...op.add, id: "" })]; }
+      else if (op.update && typeof op.update === "object") {
+        const i = cur.findIndex((s) => s.id === String(op.update.id || ""));
+        if (i < 0) throw Object.assign(new Error("That stack isn't on the rig any more."), { status: 404 });
+        const u = op.update, s = cur[i];
+        cur[i] = cleanStack({ ...s, ...(typeof u.name === "string" ? { name: u.name } : {}), ...(Array.isArray(u.loras) ? { loras: u.loras } : {}), id: s.id, at: s.at });
+        data.stacks = cur;
+      } else if (op.remove != null) data.stacks = cur.filter((s) => s.id !== String(op.remove));
+      else throw Object.assign(new Error("Unknown stack change"), { status: 400 });
+    } else {
+      if (!Array.isArray(b.stacks)) throw Object.assign(new Error("stacks must be a list"), { status: 400 });
+      data.stacks = b.stacks.slice(0, 100).map(cleanStack);
+    }
     persist();
     return { ok: true, stacks: data.stacks };
   }

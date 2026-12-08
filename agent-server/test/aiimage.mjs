@@ -195,11 +195,15 @@ const lastPrompts = () => Object.values(mock.state().history).map((h) => h.promp
 try {
   await until(() => /rig helper v1\.6\.6/.test(out), 10000);
   const health = (await fetch(H + "/health").then((r) => r.json()));
-  ok(health.version === "1.6.6" && health.aiImage === true, "helper 1.6.6 advertises aiImage in /health");
+  ok(String(health.version).split(".").map(Number).reduce((a, n) => a * 1000 + n, 0) >= 1006006 && health.aiImage === true, "helper 1.6.6+ advertises aiImage in /health");
   await sleep(300);
   ok((await fetch(H + "/health").then((r) => r.json())).aiImageReady === true, "…and aiImageReady once ComfyUI answers");
   ok((await api("/api/info")).json.features.includes("ai-image"), "/api/info lists the ai-image feature");
   ok((await fetch(H + "/api/images/generate", { method: "POST", body: "{}" })).status === 401, "image route needs the helper token");
+  // 1.6.7: a stale tab hammering with a wrong token (through Funnel everything is 127.0.0.1) can't lock the right token out
+  for (let i = 0; i < 24; i++) await fetch(H + "/api/info", { headers: { Authorization: "Bearer wrong-token" } }).catch(() => {});
+  ok((await fetch(H + "/api/info", { headers: { Authorization: "Bearer wrong-token" } })).status === 429, "wrong tokens get rate limited after 20 tries");
+  ok((await fetch(H + "/api/info", { headers: { Authorization: "Bearer " + TOKEN } })).status === 200, "the right token still gets in while wrong ones are rate limited");
   // Wait for the library to hash the LoRA (trigger words come from the safetensors header)
   await until(async () => (await api("/api/loras")).json.items?.some((i) => i.hash && i.triggers?.length), 10000);
 
@@ -285,6 +289,7 @@ try {
   const res = lines.at(-1);
   ok(r.status === 200 && res.type === "result" && res.ok && res.image.images.length === 1 && res.row?.id && res.row.params.source === "ai" && res.row.images.length === 1, "POST /api/images/generate streams phases and ends with the result + gallery row (the tab saves it)", res);
   ok(lines.some((x) => x.type === "phase"), "…with progress phases", lines.map((x) => x.type));
+  ok(!out.includes("tab made frog"), "the helper's console never shows an AI image prompt (people at the PC must not see it)");
   const bad = await (await fetch(H + "/api/images/generate", { method: "POST", headers: { Authorization: "Bearer " + TOKEN, "Content-Type": "application/json" }, body: JSON.stringify({ args: {}, settings: SETTINGS }) })).text();
   ok(/"ok":false/.test(bad) && /prompt is required/.test(bad), "…and a missing prompt is a clean error");
 

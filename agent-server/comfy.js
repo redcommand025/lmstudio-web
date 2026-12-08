@@ -57,7 +57,16 @@ export function makeComfy({ cfg, save, corsHeaders, tokenOk, vault = null, log =
 
   // With the image vault on, POST /prompt and /upload/image are buffered so the helper learns each prompt_id (to vault
   // its outputs the moment it finishes) and each uploaded img2img input (to wipe it after use). Bodies are never logged.
+  // A bad body or a dropped upload used to reject with nobody listening, so the browser waited forever: always answer.
   async function hooked(req, res, cors, rel, target) {
+    try { return await hookedNow(req, res, cors, rel, target); }
+    catch (e) {
+      log.warn?.(`[comfyui] ${rel} through the vault failed: ${e.message || e}`);
+      if (!res.headersSent) { try { res.writeHead(e instanceof SyntaxError || e instanceof TypeError ? 400 : 500, { "Content-Type": "application/json", ...cors }); res.end(JSON.stringify({ error: "The helper couldn't pass this to ComfyUI: " + (e.message || e) })); } catch {} }
+      else { try { res.end(); } catch {} }
+    }
+  }
+  async function hookedNow(req, res, cors, rel, target) {
     const chunks = []; let n = 0;
     for await (const c of req) { n += c.length; if (n > 64 * 1024 * 1024) { res.writeHead(413, { "Content-Type": "application/json", ...cors }); return res.end(JSON.stringify({ error: "Body too large" })); } chunks.push(c); }
     let body = Buffer.concat(chunks), meta = null;

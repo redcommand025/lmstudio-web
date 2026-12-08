@@ -218,6 +218,22 @@ try {
   ok(leaks.length === 0, "no prompt text, password or plain PNG anywhere in the helper folder" + (leaks.length ? ": " + leaks.join(", ") : ""));
   ok(!all.includes("purple") && !all.includes(PW) && !all.includes(PW2) && !all.includes(REC) && !all.includes(REC2) && !all.includes(SA), "helper logs contain no prompt, password, recovery key or session");
   ok(/Image vault\s+: password protected/.test(out), "startup banner shows the vault state");
+  // 1.6.7: a body that isn't a workflow gets an answer (it used to reject with nobody listening: the request hung)
+  {
+    const ctrl = new AbortController(); const t = setTimeout(() => ctrl.abort(), 8000);
+    let st = 0; try { st = (await fetch(H + "/comfyui/prompt", { method: "POST", headers: { ...auth, "Content-Type": "application/json" }, body: "null", signal: ctrl.signal })).status; } catch {} finally { clearTimeout(t); }
+    ok(st > 0, "a 'null' prompt body through the vault gets an answer instead of hanging (HTTP " + st + ")");
+  }
+  // 1.6.7: turning protection off and back on from a browser with no unlock used to fail with "locked"
+  {
+    const off = await api("/api/comfyui/vault/config", { mode: "off" });
+    ok(off.status === 200 && off.j.mode === "off", "protection can be turned off");
+    const bad = await api("/api/comfyui/vault/config", { mode: "password", password: "not-the-password", acknowledge: true });
+    ok(bad.status === 403, "turning it back on with the wrong password is refused (HTTP " + bad.status + ")");
+    const back = await api("/api/comfyui/vault/config", { mode: "password", password: PW2, acknowledge: true });
+    ok(back.status === 200 && back.j.mode === "password" && !!back.j.session, "turning it back on with the old password works without an unlock first");
+    ok(!!back.j.session && (await api("/api/comfyui/vault", null, back.j.session)).j?.unlocked === true, "the same keys still open (status unlocked with the new session)");
+  }
 } catch (e) { console.error(e); fails++; }
 finally { await stop(); mock.server.close(); fs.rmSync(home, { recursive: true, force: true }); fs.rmSync(cdir, { recursive: true, force: true }); }
 console.log(fails ? `${fails} FAILED` : "ALL PASS");

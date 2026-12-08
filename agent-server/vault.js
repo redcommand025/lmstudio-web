@@ -320,7 +320,9 @@ export function makeVault({ cfg, save, dir, comfyBase, log = console }) {
           if (!b.acknowledge) throw err(400, "Confirm that a forgotten password (without the recovery key) means the images can't be recovered.");
           let raw;
           if (c.keys.local) raw = await unprotectLocal(c.keys.local);
-          else if (c.keys.pw) raw = await privRaw(secret);
+          // Turning protection back on after "off": the keys are still wrapped by the old password. Use this
+          // browser's session if it has one, else the password typed now (it must be the old one).
+          else if (c.keys.pw) raw = session(secret) ? await privRaw(secret) : await unwrapUser({ password: b.password });
           else { const kp = V.generateKeypair(); c.keys = { pub: kp.pub.toString("base64") }; raw = kp.priv; }
           c.keys.pw = await V.wrapWithPassword(raw, b.password, await kdfParams());
           recoveryKey = V.newRecoveryKey();
@@ -476,7 +478,7 @@ export function makeVault({ cfg, save, dir, comfyBase, log = console }) {
   function beforePrompt(body) {
     if (!active()) return { body };
     let j; try { j = JSON.parse(body.toString("utf8")); } catch { return { body }; }
-    const wf = j.prompt || {};
+    const wf = (j && typeof j === "object" && j.prompt) || {};
     const sub = [], inputs = [];
     for (const [id, n] of Object.entries(wf)) {
       if (!n || typeof n !== "object") continue;
