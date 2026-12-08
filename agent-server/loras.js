@@ -795,7 +795,17 @@ export function makeLoras({ cfg, save, dir, vault = null, comfyBase = () => "htt
     const p = url.pathname.replace(/\/+$/, "");
     const nc = { ...cors, "Cache-Control": "private, no-store" };
     const sid = String(req.headers["x-lmw-vault"] || "");
-    const ok = (body) => send(res, 200, body, nc);
+    // 1.6.2: a successful answer is always a JSON object, and lists the page reads (items, jobs, …) are always arrays.
+    const LISTS = ["items", "jobs", "categories", "stacks", "files"];
+    const ok = (body) => {
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        log.warn?.(`[loras] ${req.method} ${p} produced ${body === null ? "null" : Array.isArray(body) ? "a list" : typeof body} instead of an object; sending an empty library answer`);
+        body = { ok: true, items: [], jobs: [], categories: data.categories || [], stacks: data.stacks || [] };
+      }
+      for (const k of LISTS) if (k in body && !Array.isArray(body[k])) { log.warn?.(`[loras] ${req.method} ${p}: "${k}" wasn't a list; sent []`); body[k] = []; }
+      if ((p === "/api/loras" || p === "/api/loras/jobs") && !Array.isArray(body.jobs)) body.jobs = [];
+      return send(res, 200, body, nc);
+    };
     try {
       if (p === "/api/loras" && req.method === "GET") { if (url.searchParams.get("rescan") === "1") await rescan(true); return ok(await list()); }
       if (p === "/api/loras/jobs" && req.method === "GET") return ok({ ok: true, jobs: jobsView(), hashing: { pending: hashQ.length + (hashing ? 1 : 0) } });
@@ -824,6 +834,8 @@ export function makeLoras({ cfg, save, dir, vault = null, comfyBase = () => "htt
       return send(res, 404, { error: "Not found" }, nc);
     } catch (e) {
       const st = e.status || (e.locked ? 423 : 500);
+      if (st >= 500) log.warn?.(`[loras] ${req.method} ${p} failed: ${e.stack || e.message || e}`);
+      if (res.headersSent) { try { res.end(); } catch {} return; }
       return send(res, st, { error: e.message || String(e), locked: !!e.locked }, nc);
     }
   }

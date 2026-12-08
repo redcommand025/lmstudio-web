@@ -20,8 +20,17 @@ window.__startLoras = () => {
     const ctrl = new AbortController(); const t = setTimeout(() => ctrl.abort(), opts.timeout || 20000);
     try {
       const r = await fetch(base() + "/api/loras" + path, { method: body ? "POST" : "GET", signal: ctrl.signal, headers: { Authorization: "Bearer " + L.helperToken(), ...(vsess() ? { "X-LMW-Vault": vsess() } : {}), ...(body ? { "Content-Type": "application/json" } : {}) }, body: body ? JSON.stringify(body) : undefined });
-      let j = null; try { j = await r.json(); } catch {}
-      if (!r.ok) { const e = new Error((j && j.error) || (r.status === 404 ? "old" : `Helper error ${r.status}`)); e.status = r.status; throw e; }
+      let txt = ""; try { txt = await r.text(); } catch {}
+      let j = null, parsed = false; try { j = JSON.parse(txt); parsed = true; } catch {}
+      if (!r.ok) { const e = new Error((j && typeof j === "object" && typeof j.error === "string" && j.error) || (r.status === 404 ? "old" : `Helper error ${r.status}`)); e.status = r.status; throw e; }
+      // A 2xx answer that isn't a JSON object (empty body, "null", an HTML page) would crash every LoRA view with
+      // "Cannot read properties of null (reading 'jobs')". Say what came back instead.
+      if (!parsed || !j || typeof j !== "object" || Array.isArray(j)) {
+        const what = !txt.trim() ? "an empty answer" : !parsed ? `something that isn't JSON (${txt.trim().slice(0, 60).replace(/\s+/g, " ")})` : j === null ? "“null”" : Array.isArray(j) ? "a list" : `a ${typeof j}`;
+        console.warn(`[loras] ${base()}/api/loras${path} → HTTP ${r.status}, ${what}`, txt.slice(0, 300));
+        const e = new Error(`The helper sent ${what} (HTTP ${r.status}) for /api/loras${path.split("?")[0] || ""}. Check the helper's window on your PC for a “[helper]” or “[loras]” error line with the real cause (helper 1.6.2 and later print it).`);
+        e.status = r.status; e.badBody = true; throw e;
+      }
       return j;
     } catch (e) { if (e.name === "AbortError") throw new Error("The helper didn't answer in time"); throw e; }
     finally { clearTimeout(t); }
@@ -41,7 +50,11 @@ window.__startLoras = () => {
     if (S.loading) return S.loading;
     if (S.lib && !force && Date.now() - S.at < 15000) return S.lib;
     S.loading = (async () => {
-      try { S.lib = await api(force === "rescan" ? "?rescan=1" : "", null, { timeout: 30000 }); S.err = ""; S.old = false; S.at = Date.now(); S.jobs = S.lib.jobs || S.jobs; }
+      try {
+        const lib = await api(force === "rescan" ? "?rescan=1" : "", null, { timeout: 30000 });
+        for (const k of ["items", "jobs", "categories", "stacks"]) if (!Array.isArray(lib[k])) lib[k] = k === "jobs" ? (Array.isArray(S.jobs) ? S.jobs : []) : [];
+        S.lib = lib; S.err = ""; S.old = false; S.at = Date.now(); S.jobs = lib.jobs;
+      }
       catch (e) { if (e.status === 404 || e.message === "old") { S.old = true; S.err = ""; } else S.err = e.message; }
       S.loading = null;
       if (S.lib?.hashing?.pending || S.lib?.looking) setTimeout(() => { if (S.el || C().panel) load(true).then(repaint); }, 2500);
@@ -354,7 +367,8 @@ window.__startLoras = () => {
     try {
       const qs = new URLSearchParams({ src: b.src, q: b.q, base: b.base, sort: b.sort, nsfw: b.nsfw ? "1" : "0", ...(more && b.next ? { cursor: b.next } : {}) });
       const r = await api("/browse?" + qs, null, { timeout: 30000 });
-      b.items = more ? b.items.concat(r.items) : r.items; b.next = r.next || ""; b.searched = true;
+      const got = Array.isArray(r.items) ? r.items : [];
+      b.items = more ? b.items.concat(got) : got; b.next = r.next || ""; b.searched = true;
     } catch (e) { b.err = "Couldn't search: " + e.message; }
     b.loading = false; paint();
   }
@@ -400,6 +414,7 @@ window.__startLoras = () => {
       let r = null; try { r = await api("/jobs", null, { timeout: 9000 }); } catch {}
       if (r) {
         const wasDone = new Set((S.jobs || []).filter((j) => j.state === "done").map((j) => j.id));
+        if (!Array.isArray(r.jobs)) r.jobs = [];
         S.jobs = r.jobs;
         if (r.jobs.some((j) => j.state === "done" && !wasDone.has(j.id))) { await load(true); CF().loadObj?.(true); }
         if (S.el) { if (S.tab === "downloads") paint(); else S.el.querySelector(".lp-tabs").innerHTML = tabsHtml(); }
@@ -481,7 +496,7 @@ window.__startLoras = () => {
       case "more": return search(true);
       case "basematch": S.browse.base = ckptBase(); return search();
       case "install": if (bx) { b.disabled = true; await install(bx); } return;
-      case "jcancel": case "jresume": case "jdiscard": try { const r = await api(`/jobs/${job}/${a.slice(1)}`, {}); S.jobs = r.jobs; paint(); pollJobs(true); } catch (er) { toast(er.message, true); } return;
+      case "jcancel": case "jresume": case "jdiscard": try { const r = await api(`/jobs/${job}/${a.slice(1)}`, {}); if (Array.isArray(r.jobs)) S.jobs = r.jobs; paint(); pollJobs(true); } catch (er) { toast(er.message, true); } return;
       case "jshow": S.tab = "library"; S.q = (b.dataset.f || "").replace(/\.safetensors$/i, ""); paint(); return;
       case "stacksave": { const n = val("stackname").trim(); if (!n) { toast("Give the stack a name", true); S.el.querySelector('[data-lk="stackname"]')?.focus(); return; } try { await saveStack(n, params().loras.filter((l) => l.name)); } catch (er) { toast(er.message, true); } return; }
       case "stackon": if (stk) applyStack(stk, "replace"); return;

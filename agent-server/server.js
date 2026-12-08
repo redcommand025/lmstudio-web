@@ -26,7 +26,7 @@ import { maskServers, unmaskServer, unmaskServers, stillMasked, validateAndSanit
 import fs from "node:fs";
 import path from "node:path";
 
-const VERSION = "1.6.1";
+const VERSION = "1.6.2";
 // A stray rejected promise (a background ComfyUI/LM Studio call, a closed socket) must not take down the helper and every
 // rig-side run with it: Node exits on unhandled rejections by default. Log it instead.
 process.on("unhandledRejection", (e) => { try { console.warn("[helper] unhandled rejection (kept running):", (e && (e.stack || e.message)) || e); } catch {} });
@@ -138,8 +138,20 @@ function corsHeaders(req) {
   };
 }
 function send(res, status, body, headers = {}) {
-  res.writeHead(status, { "Content-Type": "application/json", ...headers });
-  res.end(JSON.stringify(body));
+  // 1.6.2: encode BEFORE writing the status. Before, a body JSON.stringify couldn't encode (circular, BigInt) wrote
+  // "200 OK" and then failed, so the browser got a 200 with an empty body. Now that becomes a 500 JSON error, logged here.
+  let text;
+  try {
+    text = JSON.stringify(body);
+    if (typeof text !== "string") throw new Error("the response body was " + (body === null ? "null" : typeof body));
+  } catch (e) {
+    console.error(`[helper] couldn't encode the JSON answer for ${res.req?.method || ""} ${res.req?.url || ""}: ${e.stack || e.message || e}`);
+    status = 500;
+    text = JSON.stringify({ error: `The helper couldn't encode its answer: ${String(e.message || e).split("\n")[0]}` });
+  }
+  if (res.headersSent) { try { res.end(); } catch {} return; }
+  res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", ...headers });
+  res.end(text);
 }
 async function readJson(req) {
   let data = "";
