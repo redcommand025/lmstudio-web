@@ -1,7 +1,7 @@
 // e2e regression: gallery lightbox ‹ › ✕ work by mouse/tap/keyboard once the full image has loaded.
 // node lbnav.js desktop|mobile
 const L = require("./lib.cjs");
-const COMFY = "http://127.0.0.1:8189";
+const COMFY = process.env.COMFY || "http://127.0.0.1:8189";
 const MOBILE = process.argv[2] === "mobile";
 const { check, sleep } = L;
 const SHOT = (n) => `/workspace/screens-lmweb/bugpass-${n}${MOBILE ? "-mobile" : ""}.png`;

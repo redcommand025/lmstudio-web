@@ -3,7 +3,7 @@
 // Touch uses CDP Input.dispatchTouchEvent (two touch points for pinch). Images are a 1536×1024 grid pattern.
 const L = require("./lib.cjs");
 const fs = require("fs");
-const COMFY = "http://127.0.0.1:8189";
+const COMFY = process.env.COMFY || "http://127.0.0.1:8189";
 const MOBILE = process.argv[2] !== "desktop";
 const { check, sleep } = L;
 const SHOT = "/workspace/screens-lmweb/gallery-zoom.png";

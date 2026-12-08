@@ -19,3 +19,13 @@ Needs the test servers from the modes harness (site on :8096, mock LM Studio :12
   Servers: `tests/e2e/ai-image-harness/start.sh` (copy to /workspace/lmweb-ai-image-tests) (site :8396, fake LM Studio :1496 that calls the tool for "draw…", mock ComfyUI :8389,
   helper :8999); `mobile` saves `/workspace/screens-lmweb/ai-image-tool.png`. Needs `NODE_PATH` with puppeteer-core.
 - `node tests/e2e/queue.cjs desktop|mobile|nostorage` — the message queue (“Waiting for helper…”): helper down → send → waiting rows + pill → edit/cancel → helper up → sent once each, in order, own client ids; reload while queued; send that dies on the way is taken back and re-sent once; helper `clientId` dedupe; agent mode and ComfyUI prompts. Start the servers with `/workspace/lmweb-queue-tests/start.sh` (site :8296, fake LM Studio :1396, mock ComfyUI :8289, helper :8899); the test runs its own switchable proxy on :8898. `mobile` also saves `/workspace/screens-lmweb/queue-waiting.png`.
+- `node tests/e2e/sweep.cjs desktop|mobile-slow|nostorage|nostorage-mobile` — bug-pass sweep: signs in (Slow 3G throttling for
+  `-slow`, localStorage/sessionStorage/indexedDB/caches throwing for `nostorage`), sends chats, switches chats, opens Settings,
+  every mode, a ComfyUI prompt, the gallery + viewer, every LoRA page tab, an agent task and a reload; fails on any page error
+  or native dialog. `node tests/e2e/bugpass.cjs desktop|nostorage-mobile` — switching chats while a reply streams (each reply
+  lands in its own chat), delete chat and "Save as stack" through the on-page dialogs (no native confirm/prompt), stacks
+  kept when two devices save one each, and sign-out → another account sees nothing of the first.
+  Servers: `R=<repo> tests/e2e/bugpass-harness/start.sh` (site :8596, fake LM Studio :1590, mock ComfyUI :8589, mock
+  Civitai/HF :8590, helper :8990, token `modes-token`).
+- Ports: every suite takes `SITE`, `HELPER`, `COMFY` (mock ComfyUI) and `LM` (fake LM Studio) from the environment, so
+  harnesses for different suites can run side by side.

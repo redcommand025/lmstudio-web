@@ -38,4 +38,4 @@ http.createServer((req, res) => {
     }
     res.writeHead(404); res.end("{}");
   });
-}).listen(1496, () => console.log("fake LM on 1496"));
+}).listen(Number(process.env.PORT) || 1496, () => console.log("fake LM on " + (Number(process.env.PORT) || 1496)));

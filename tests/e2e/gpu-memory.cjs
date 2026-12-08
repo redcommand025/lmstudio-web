@@ -1,7 +1,7 @@
 const L = require("./lib.cjs"); const { sleep, check } = L;
 const MOBILE = process.argv[2] === "mobile";
 (async () => {
-  await fetch("http://127.0.0.1:8189/__reset");
+  await fetch((process.env.COMFY || "http://127.0.0.1:8189") + "/__reset");
   const lr = await fetch(L.HELPER + "/api/comfyui/gpu/load", { method: "POST", headers: { Authorization: "Bearer modes-token", "Content-Type": "application/json" }, body: JSON.stringify({ ckpt: "sd_xl_base_1.0.safetensors" }) }).then((r) => r.json());
   if (!lr.ok) console.log("load:", JSON.stringify(lr)); const br = await L.launch(); const errs = [];
   const u = await L.newUser("gpushot");

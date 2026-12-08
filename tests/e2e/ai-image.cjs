@@ -11,7 +11,7 @@ const L = require("./lib.cjs");
 const { check, sleep, admin } = L;
 const ARG = process.argv[2] || "desktop";
 const MOBILE = ARG === "mobile", NOSTORE = ARG === "nostorage";
-const H = process.env.HELPER, LM = "http://127.0.0.1:1496";
+const H = process.env.HELPER, LM = process.env.LM || "http://127.0.0.1:1496";
 const hapi = (path, body) => fetch(H + path, { method: body ? "POST" : "GET", headers: { Authorization: "Bearer " + "modes-token", "Content-Type": "application/json" }, body: body ? JSON.stringify(body) : undefined }).then((r) => r.json());
 const lm = (p) => fetch(LM + p).then((r) => r.text()).then((t) => { try { return JSON.parse(t); } catch { return t; } });
 const waitFor = (p, fn, arg, ms = 45000) => p.waitForFunction(fn, { timeout: ms }, arg);
@@ -113,7 +113,7 @@ async function setting(p, value) {
     await setting(p, "auto");
 
     // --- H. ComfyUI down ---
-    const upstream = "http://127.0.0.1:8389";
+    const upstream = process.env.COMFY || "http://127.0.0.1:8389";
     await hapi("/api/comfyui/config", { url: "http://127.0.0.1:9" });
     await p.evaluate(() => document.querySelector("#new-chat").click()); await sleep(500);
     await p.send("draw a dog"); await p.waitIdle(60000);

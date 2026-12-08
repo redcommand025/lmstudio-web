@@ -80,7 +80,7 @@ async function openConn(p) {
     check("reasoning-only keeps the idea and shows an error + Retry", afterFail.startsWith("EXPAND:REASONONLY") && /prompt helper|thinking/i.test(toast) && hasRetry, toast);
 
     // Peg then success via the mock script queue (Retry path is the same request after a 500).
-    await fetch("http://127.0.0.1:1296/__test/script", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ responses: ["peg", "ok"] }) });
+    await fetch((process.env.LM || "http://127.0.0.1:1296") + "/__test/script", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ responses: ["peg", "ok"] }) });
     await setInput(p, "a fox in snow");
     await clickExpand(p);
     await waitDone(p, 30000);
@@ -95,7 +95,7 @@ async function openConn(p) {
     check("peg-native error is retried and then yields a prompt", got === FOX, (pegFirst + " | " + got).slice(0, 160));
 
     // Make room automatically: expanding is a chat-direction action and should still work.
-    const cfg = await fetch("http://127.0.0.1:8799/api/comfyui/gpu/config", { method: "POST", headers: { Authorization: "Bearer modes-token", "Content-Type": "application/json" }, body: JSON.stringify({ makeRoom: { enabled: true, imageUnloadsLm: true, lmFreesImage: true } }) });
+    const cfg = await fetch((process.env.HELPER || "http://127.0.0.1:8799") + "/api/comfyui/gpu/config", { method: "POST", headers: { Authorization: "Bearer modes-token", "Content-Type": "application/json" }, body: JSON.stringify({ makeRoom: { enabled: true, imageUnloadsLm: true, lmFreesImage: true } }) });
     check("enabled Make room automatically", cfg.ok, String(cfg.status));
     await setInput(p, "EXPAND:OK a fox");
     await clickExpand(p);
