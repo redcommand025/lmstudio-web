@@ -47,7 +47,9 @@ async function page(req) {
   let c = null;
   try { c = await caches.open(SHELL); } catch {}
   const key = scopeUrl("./");
-  const net = fetch(req).then((res) => { if (c && res.ok && res.type === "basic" && new URL(req.url).pathname === new URL(key).pathname) c.put(key, res.clone()).catch(() => {}); return res; });
+  // no-cache: always ask the server whether index.html changed (a quick 304 when not), instead of using a copy that
+  // GitHub Pages lets the browser keep for 10 minutes. So a new deploy shows up on the next reload.
+  const net = fetch(req, { cache: "no-cache" }).catch(() => fetch(req)).then((res) => { if (c && res.ok && res.type === "basic" && new URL(req.url).pathname === new URL(key).pathname) c.put(key, res.clone()).catch(() => {}); return res; });
   if (!c) return net;
   const cached = await c.match(key).catch(() => null);
   if (!cached || new URL(req.url).pathname !== new URL(key).pathname) return net;
