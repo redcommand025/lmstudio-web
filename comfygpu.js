@@ -41,7 +41,8 @@ window.__startGpu = () => {
     clearTimeout(G.timer);
     if (!state.user || !base()) return;
     const inMode = state.mode === "comfy" || state.mode === "st";
-    G.timer = setTimeout(() => refresh(false), wantFast() ? 900 : inMode ? 6000 : 45000);
+    const fast = wantFast();
+    G.timer = setTimeout(() => refresh(false), fast ? (document.hidden ? 15000 : 900) : (L.pollDelay ? L.pollDelay(inMode ? 6000 : 45000) : inMode ? 6000 : 45000));
   }
   // A generation waiting on the GPU (freeing LM Studio, starting ComfyUI) shows it in its progress bar.
   function pushToRun() {

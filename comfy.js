@@ -380,19 +380,27 @@ window.__startComfy = () => {
 
   // ---------- images ----------
   const lockedErr = () => Object.assign(new Error("Locked. Unlock the gallery with your password."), { locked: true });
+  // thumb: false = the full file, true = small gallery preview, "display" = the copy shown in a chat (a JPEG of the PNG,
+  // a fraction of the size; the viewer, Download and img2img still use the full file). Data saver makes it lighter.
+  const saver = () => !!window.LMWNet?.slow?.();
   async function imageUrl(im, thumb = false) {
-    const mk = imKey(im), key = mk + (thumb ? "#thumb" : "");
+    const mk0 = imKey(im);
+    if (thumb === "display") {
+      if (C.blobs.has(mk0)) return C.blobs.get(mk0);
+      if (im.vault) thumb = saver();
+    }
+    const mk = mk0, key = mk + (thumb === true ? "#thumb" : thumb === "display" ? "#disp" : "");
     if (C.blobs.has(key)) return C.blobs.get(key);
     if (G.missing.has(mk)) { const e = new Error("missing on PC"); e.missing = true; throw e; }
     if (vLocked()) throw lockedErr();
     let r;
     if (im.vault) {
-      r = await vraw("/img/" + encodeURIComponent(im.vault) + (thumb ? "?size=thumb" : ""), { timeout: 60000 });
+      r = await vraw("/img/" + encodeURIComponent(im.vault) + (thumb === true ? "?size=thumb" : ""), { timeout: 60000 });
       if (r.status === 423) { onLocked(); throw lockedErr(); }
       if (r.status === 404) { G.missing.add(mk); const e = new Error("missing from the vault"); e.missing = true; throw e; }
       if (!r.ok) throw new Error("The helper couldn't open the image (" + r.status + ")");
     } else {
-      r = await cfetch("/view?" + mk + (thumb ? "&preview=" + encodeURIComponent("jpeg;70") : ""), { timeout: 60000 });
+      r = await cfetch("/view?" + mk + (thumb === true ? "&preview=" + encodeURIComponent(saver() ? "jpeg;50" : "jpeg;70") : thumb === "display" ? "&preview=" + encodeURIComponent(saver() ? "jpeg;60" : "jpeg;88") : ""), { timeout: 60000 });
       if (r.status === 404) { G.missing.add(mk); const e = new Error("missing on PC"); e.missing = true; throw e; }
       if (!r.ok) throw new Error("ComfyUI couldn't send the image (" + r.status + ")");
     }
@@ -696,15 +704,22 @@ window.__startComfy = () => {
     if (!locked) imgs.forEach((im, i) => {
       const img = el.querySelector(`.cf-fig[data-i="${i}"] img`);
       if (!img) return;
-      imageUrl(im).then((u) => { if (img.isConnected || !el.isConnected) img.src = u; }).catch((err) => {
+      // Only images near the screen are fetched, as the light "display" copy.
+      whenNear(img, () => imageUrl(im, "display").then((u) => { if (img.isConnected || !el.isConnected) img.src = u; }).catch((err) => {
         const fig = img.closest(".cf-fig");
         fig.classList.add(err?.missing ? "missing" : "offline");
         if (err?.missing) { img.alt = "Missing on PC"; fig.title = "Missing on PC"; }
         else if (err?.locked) { img.alt = "Locked"; }
         else if (!img.getAttribute("src")) { img.alt = "Image not available (is ComfyUI running?)"; }
-      });
+      }));
     });
     galPaintTile(g);
+  }
+  let nearObs = null; const nearFns = new WeakMap();
+  function whenNear(el, fn) {
+    if (!("IntersectionObserver" in window)) return fn();
+    if (!nearObs) nearObs = new IntersectionObserver((ents) => { for (const e of ents) if (e.isIntersecting) { nearObs.unobserve(e.target); const f = nearFns.get(e.target); nearFns.delete(e.target); f?.(); } }, { rootMargin: "900px 0px" });
+    nearFns.set(el, fn); nearObs.observe(el);
   }
   function genOf(target) { const id = target.closest(".cf-card")?.dataset.id; return id ? C.gens.get(id) : null; }
   function wirePane(pane) {

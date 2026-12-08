@@ -1,0 +1,8 @@
+#!/bin/sh
+# Keeps min/ and the version hashes in index.html / sw.js in step with the readable sources.
+# Install once per clone:  printf "#!/bin/sh\n[ -x tools/pre-commit ] && exec tools/pre-commit\nexit 0\n" > "$(git rev-parse --git-common-dir)/hooks/pre-commit" && chmod +x "$(git rev-parse --git-common-dir)/hooks/pre-commit"
+[ -f tools/build.mjs ] || exit 0
+if git diff --cached --name-only | grep -qE '^[a-z-]+\.(js|css)$|^agent-server/(context-core|phases|lora-core)\.js$|^vendor/|^index\.html$'; then
+  node tools/build.mjs >/dev/null || { echo "pre-commit: node tools/build.mjs failed" >&2; exit 1; }
+  git add min sw.js index.html
+fi

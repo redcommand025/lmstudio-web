@@ -1819,7 +1819,7 @@ window.__startAgent = () => {
   window.Agent = {
     get busy() { return A.cur.busy; },
     get current() { return A.cur; },
-    init() { ensureSkillBodies(); connectHelper(true).then(() => { if (state.mode === "agent" && !A.cur.history.length) setEmpty(); }); },
+    init() { if (state.mode === "agent") ensureSkillBodies(); connectHelper(true).then(() => { if (state.mode === "agent" && !A.cur.history.length) setEmpty(); }); },
     activate() { renderHelperStatus(); renderUsage(); if (helperBase() && !A.helperOk) connectHelper(true).then(setEmpty); },
     // Show a fresh, empty task in the given pane (a running task elsewhere is left alone).
     reset(pane) { A.cur = newCtx(null, [], pane || L.mountPane(L.newPane())); renderUsage(); setEmpty(); },

@@ -88,6 +88,17 @@ window.safeStorage = safeStorage;
   catch (e) { storageProblem(e); }
 })();
 
+// ---------- Service worker ----------
+// App-shell cache so repeat visits on a slow link load from the device. Feature-detected: on a browser without storage
+// (or with service workers blocked) registration fails quietly and nothing changes. ?nosw turns it off for this browser.
+(function registerSW() {
+  try {
+    if (!("serviceWorker" in navigator) || !window.isSecureContext) return;
+    if (/[?&]nosw\b/.test(location.search)) { navigator.serviceWorker.getRegistrations().then((rs) => rs.forEach((r) => r.unregister())).catch(() => {}); return; }
+    window.addEventListener("load", () => { try { navigator.serviceWorker.register("sw.js").catch((e) => console.info("[sw] not installed:", e?.message || e)); } catch (e) {} }, { once: true });
+  } catch (e) {}
+})();
+
 function whenReady(fn) { if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", fn, { once: true }); else fn(); }
 whenReady(() => ensureLibs().then(startApp).catch((e) => { console.error(e); bootFailed(e.message || String(e)); }));
 
@@ -1231,15 +1242,50 @@ function startApp() {
   const helperBase = () => normalizeRigUrl(state.settings.agent_url);
   const helperToken = () => (state.settings.agent_token || state.settings.api_token || "").trim();
   function rigRunsUsable() { return rig.ok && !!rig.base && rig.base === helperBase() && isHelperPassthrough(); }
+  // Helper API call. The timeout covers the wait for the first byte; after that the body may take as long as it keeps
+  // arriving (a big list over a slow link), and only 25 s without progress counts as a stall. A body that ends early is
+  // an error, never an empty answer. GETs are retried once after a network error or timeout.
   async function rigApi(path, opts = {}) {
-    const res = await fetchWithTimeout(helperBase() + path, {
-      method: opts.method || "GET", body: opts.body,
-      headers: { "Content-Type": "application/json", Authorization: "Bearer " + helperToken(), ...(opts.headers || {}) },
-    }, opts.timeout || 15000);
-    let j = {};
-    try { j = await res.json(); } catch {}
-    if (!res.ok) { const e = new Error(j.error || `Helper error ${res.status}`); e.status = res.status; throw e; }
-    return j;
+    const method = opts.method || "GET";
+    const tries = method === "GET" && opts.retry !== false ? 2 : 1;
+    for (let i = 0; ; i++) {
+      try { return await rigApiOnce(path, opts, method); }
+      catch (e) {
+        if (i + 1 >= tries || e.status || e.partial === false || e.name === "AbortError") throw e;
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+    }
+  }
+  async function rigApiOnce(path, opts, method) {
+    const ms = (opts.timeout || 15000) * (net.slow() ? 2 : 1);
+    const ctrl = new AbortController();
+    if (opts.signal) { if (opts.signal.aborted) ctrl.abort(); else opts.signal.addEventListener("abort", () => ctrl.abort(), { once: true }); }
+    let why = "";
+    let t = setTimeout(() => { why = "first"; ctrl.abort(); }, ms);
+    let res, text = "";
+    try {
+      res = await fetch(helperBase() + path, { method, body: opts.body, signal: ctrl.signal, headers: { "Content-Type": "application/json", Authorization: "Bearer " + helperToken(), ...(opts.headers || {}) } });
+      clearTimeout(t);
+      const idle = () => { clearTimeout(t); t = setTimeout(() => { why = "idle"; ctrl.abort(); }, 25000); };
+      idle();
+      if (res.body && res.body.getReader) {
+        const rd = res.body.getReader(), dec = new TextDecoder();
+        for (;;) { const { done, value } = await rd.read(); if (done) break; text += dec.decode(value, { stream: true }); idle(); }
+        text += dec.decode();
+      } else text = await res.text();
+    } catch (e) {
+      if (why) {
+        const err = new Error(why === "first" ? `Request timed out after ${Math.round(ms / 1000)}s (slow connection, or the rig is offline)` : `The helper's answer stalled partway (${Math.round(text.length / 1024)} KB arrived). Slow connection? Try again.`);
+        err.name = "TimeoutError"; err.partial = why === "idle"; throw err;
+      }
+      throw e;
+    } finally { clearTimeout(t); }
+    let j = null;
+    const looksJson = /json/i.test(res.headers.get("content-type") || "") || /^\s*[\[{]/.test(text);
+    if (text.trim()) { try { j = JSON.parse(text); } catch { j = null; } }
+    if (!res.ok) { const e = new Error(j?.error || `Helper error ${res.status}`); e.status = res.status; throw e; }
+    if (j === null && text.trim() && looksJson) { const e = new Error(`The helper's answer was cut off (${Math.round(text.length / 1024)} KB arrived). Slow connection? Try again.`); e.partial = true; throw e; }
+    return j && typeof j === "object" ? j : {};
   }
   async function detectRigRuns(force = false) {
     const base = helperBase();
@@ -1520,7 +1566,10 @@ function startApp() {
   // A run found on the rig that this tab isn't watching yet (page reloaded, or started on another device).
   function attachRemote(c, s, visible) {
     const pane = visible ? mountPane(newPane()) : newPane();
-    if (s.kind === "agent") return window.Agent?.attachRemote?.(c, s, pane);
+    if (s.kind === "agent") {
+      if (!window.Agent) { lazy.need("agent").then(() => { if (!runs.get(c.id)) attachRemote(c, s, visible && state.currentId === c.id); }).catch(() => {}); return null; }
+      return window.Agent.attachRemote?.(c, s, pane);
+    }
     const run = { id: s.convId, kind: "chat", status: s.status, pane, messages: [], model: s.model, usage: null, remote: true };
     if (visible) { state.chatRun = run; state.messages = run.messages; show("#empty", false); }
     if (s.progress || s.stage) { initProg(run); if (s.progress) { run.prog.source = "helper"; Object.assign(run.prog, s.progress); run.prog.stage = s.progress.stage || s.stage; run.prog.text = s.progress.text || ""; } else run.prog.stage = s.stage; run.prog.phaseSeen = !!rig.phases; if (s.createdAt) run.prog.startedAt = s.createdAt; }
@@ -1597,9 +1646,25 @@ function startApp() {
     finally { rig.polling = false; }
     if (!state.user) return;
     const busy = [...rig.known.values()].some((s) => ACTIVE_ST(s.status)) || state.conversations.some((c) => ACTIVE_ST(c.run_status));
-    rig.pollTimer = setTimeout(pollRigRuns, document.hidden ? 30000 : busy ? 4000 : 15000);
+    rig.pollTimer = setTimeout(pollRigRuns, pollDelay(busy ? 4000 : 15000, busy));
   }
   function pollSoon() { clearTimeout(rig.pollTimer); rig.pollTimer = setTimeout(pollRigRuns, 600); }
+  // Background checks slow down when nobody is looking: hidden tab, no input for 3 minutes, or Data saver.
+  // Something running (busy) keeps a quicker pace even then, so finished results still show up promptly.
+  let lastInput = Date.now(), wasIdle = false;
+  for (const ev of ["pointerdown", "keydown", "wheel", "touchstart"]) document.addEventListener(ev, () => {
+    lastInput = Date.now();
+    if (wasIdle) { wasIdle = false; if (state.user) { pollSoon(); window.LMWGpu?.refresh?.(true); } }
+  }, { passive: true, capture: true });
+  function pollDelay(ms, busy = false) {
+    const idle = Date.now() - lastInput > 180000; if (idle) wasIdle = true;
+    let d = ms;
+    if (document.hidden) d = busy ? Math.max(ms, 30000) : Math.max(ms * 4, 120000);
+    else if (idle && !busy) d = Math.max(ms * 3, 45000);
+    if (net.slow() && !busy) d *= 2;
+    return d;
+  }
+  document.addEventListener("visibilitychange", () => { if (!document.hidden && state.user && (state.mode === "comfy" || state.mode === "st")) window.LMWGpu?.refresh?.(true); });
   document.addEventListener("visibilitychange", () => { if (!document.hidden && state.user) pollSoon(); });
   window.addEventListener("online", () => { if (state.user) pollSoon(); });
 
@@ -1709,7 +1774,8 @@ function startApp() {
   async function openConversation(id) {
     if (id === state.currentId && state.pane?.isConnected) { closeSidebar(); return; }
     const cm = state.conversations.find((x) => x.id === id);
-    if (cm && convMode(cm) !== state.mode) setMode(convMode(cm), { keepFilter: true });
+    if (cm && convMode(cm) !== state.mode) { await setMode(convMode(cm), { keepFilter: true }); if (state.mode !== convMode(cm)) return; }
+    else if (cm && MODE_GROUP[convMode(cm)] && !lazy.ready(MODE_GROUP[convMode(cm)])) await lazy.need(MODE_GROUP[convMode(cm)]).catch(() => {});
     leaveCurrent();
     state.currentId = id;
     window.LMWModels?.onConversationChange();
@@ -2234,6 +2300,7 @@ function startApp() {
 
   // ---------- Settings ----------
   function fillSettingsForm() {
+    { const ds = $("#set-datasaver"); if (ds) ds.value = net.pref(); const c = navigator.connection; const n = $("#net-now"); if (n) n.textContent = c ? `This browser reports ${c.effectiveType || "?"}${c.saveData ? ", Save-Data on" : ""} (Data saver is ${net.slow() ? "on" : "off"} now).` : ""; }
     $("#set-url").value = displayRigUrl();
     $("#set-token").value = state.settings.agent_token || state.settings.api_token || "";
     const over = lmsOverrideUrl();
@@ -2426,6 +2493,7 @@ function startApp() {
       menu.addEventListener("keydown", modeMenuKeys);
     }
     window.LMWComfy?.probe?.(); window.LMWST?.refresh?.(); window.LMWGpu?.refresh?.(true);
+    if (!net.slow()) for (const g of ["comfy", "st"]) if (!lazy.ready(g)) lazy.need(g).then(() => { window.LMWComfy?.probe?.(); window.LMWST?.refresh?.(); window.LMWGpu?.refresh?.(true); if (!menu.classList.contains("hidden")) paintModeMenu(menu); }).catch(() => {});
     paintModeMenu(menu);
     const sheet = isPhoneUi();
     menu.classList.toggle("sheet", sheet);
@@ -2468,8 +2536,27 @@ function startApp() {
       }
     }
   }
+  // Modes whose code is loaded on demand (see "Lazy feature code" below).
+  const MODE_GROUP = { agent: "agent", comfy: "comfy", st: "st" };
+  let modeTok = 0;
   function setMode(mode, opts = {}) {
     if (!MODES[mode]) mode = "chat";
+    const tok = ++modeTok;
+    const g = MODE_GROUP[mode];
+    if (g && !lazy.ready(g)) {
+      const mb = $("#mode-btn");
+      mb?.classList.add("loading");
+      const slow = setTimeout(() => toast(`Loading ${MODES[mode].name}… (slow connection)`), 2500);
+      return lazy.need(g).then(() => { if (tok === modeTok) setModeNow(mode, opts); }, (e) => {
+        if (tok !== modeTok) return;
+        toast(`Couldn't load ${MODES[mode].name}: ${e.message}. Check your connection and try again.`, true);
+        setModeNow(state.mode === mode ? "chat" : state.mode, opts);
+      }).finally(() => { clearTimeout(slow); if (tok === modeTok) mb?.classList.remove("loading"); });
+    }
+    setModeNow(mode, opts);
+    return Promise.resolve();
+  }
+  function setModeNow(mode, opts = {}) {
     queueMicrotask(renderBar);
     const prev = state.mode;
     leaveCurrent();
@@ -2500,7 +2587,7 @@ function startApp() {
   }
   window.LMW = {
     sb, state, $, esc, toast, show, setMsg, renderMarkdown, stripThink, decorateCode, nearBottom,
-    rigFetch, baseUrl, readError, setUsage, estimateTokens, renderCtx, RigError, refreshModels, saveSettings, createConversation, insertMessage,
+    rigFetch, baseUrl, readError, pollDelay, setUsage, estimateTokens, renderCtx, RigError, refreshModels, saveSettings, createConversation, insertMessage,
     normalizeRigUrl, probeRig, migrateRigSettings, displayRigUrl, isHelperPassthrough, fillSettingsForm,
     updateConversation, bumpConversation, renderSidebar, updateSend, openSettings, openModelMenu, closeSidebar,
     runs, isActive, setRunStatus, registerRun, updateRunIndicators, mountPane, newPane, isShown,
@@ -2511,24 +2598,118 @@ function startApp() {
     get currentModel() { return state.models.find((m) => m.key === state.model) || null; },
   };
 
+  // ---------- Lazy feature code ----------
+  // Chat needs only app/models/actions/longchat. Agent, ComfyUI (+GPU, LoRA library) and SillyTavern code is fetched the
+  // first time it's needed (mode switch, opening such a chat, the mode menu) or once the app is idle on a good connection.
+  // Every file has its own version hash (window.__LMW_ASSET from index.html), so updates re-download only what changed.
+  const net = {
+    // Data saver: "auto" follows the browser (Save-Data / 2G-3G), "on" / "off" force it. Kept in the account, not storage.
+    pref() { const v = (state.settings.agent_prefs || {}).dataSaver; return v === "on" || v === "off" ? v : "auto"; },
+    browserSlow() { const c = navigator.connection; return !!(c && (c.saveData || /(^|-)(2g|3g)$/.test(c.effectiveType || ""))); },
+    slow() { const p = net.pref(); return p === "on" || (p === "auto" && net.browserSlow()); },
+  };
+  window.LMWNet = net;
+  $("#set-datasaver")?.addEventListener("change", async (e) => {
+    const v = e.target.value;
+    state.settings.agent_prefs = { ...(state.settings.agent_prefs || {}), dataSaver: v };
+    try { await saveSettings({ agent_prefs: state.settings.agent_prefs }); toast(`Data saver: ${v === "auto" ? "Auto" : v === "on" ? "On" : "Off"}`); }
+    catch (err) { toast("Couldn't save Data saver: " + err.message, true); }
+  });
+  const lazy = (() => {
+    const GROUPS = {
+      agent: { files: ["mcp-catalog.js", "skills-catalog.js", "agent.js"], start: ["__startAgent"] },
+      comfy: { mods: [["comfy-core.js", "LMWComfyCore"], ["agent-server/lora-core.js", "LMWLoraCore"]], files: ["comfy.js", "comfygpu.js", "lorapage.js"], start: ["__startComfy", "__startGpu", "__startLoras"] },
+      st: { files: ["comfygpu.js", "sillytavern.js"], start: ["__startGpu", "__startST"] },
+    };
+    const url = (f) => (window.__LMW_ASSET ? window.__LMW_ASSET(f) : f);
+    const files = new Map(), groups = new Map(), started = new Set(), done = new Set();
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    // A script tag can't be resumed, so on a flaky link it is retried (with backoff) rather than given a short timeout.
+    function script(f) {
+      if (files.has(f)) return files.get(f);
+      const p = (async () => {
+        for (let i = 0; ; i++) {
+          try {
+            await new Promise((res, rej) => {
+              const s = document.createElement("script");
+              s.src = url(f) + (i ? (url(f).includes("?") ? "&" : "?") + "retry=" + i : ""); s.async = false;
+              s.onload = res; s.onerror = () => { s.remove(); rej(new Error("couldn't download " + f)); };
+              document.head.appendChild(s);
+            });
+            return;
+          } catch (e) { if (i >= 3) throw e; await sleep(1000 * 2 ** i); }
+        }
+      })();
+      files.set(f, p); p.catch(() => files.delete(f));
+      return p;
+    }
+    async function mod([f, g]) {
+      if (window[g]) return;
+      for (let i = 0; ; i++) {
+        try { window[g] = await import(new URL(url(f) + (i ? (url(f).includes("?") ? "&" : "?") + "retry=" + i : ""), document.baseURI).href); return; }
+        catch (e) { if (i >= 3) throw e; await sleep(1000 * 2 ** i); }
+      }
+    }
+    function startFn(name) {
+      if (started.has(name) || typeof window[name] !== "function") return;
+      started.add(name);
+      try { window[name](); } catch (e) { console.error(name + " failed:", e); }
+    }
+    function need(g) {
+      if (groups.has(g)) return groups.get(g);
+      const G = GROUPS[g];
+      const p = (async () => {
+        await Promise.all((G.mods || []).map(mod));
+        await Promise.all(G.files.map(script));
+        for (const n of G.start) startFn(n);
+        done.add(g);
+        // Catch up with what already happened while this code wasn't here.
+        if (g === "agent" && state.user) window.Agent?.init();
+        if (g === "comfy") window.LMWComfy?.onSidebar?.();
+      })();
+      groups.set(g, p); p.catch((e) => { groups.delete(g); console.warn("[lazy]", g, e); });
+      return p;
+    }
+    // Buttons that agent.js wires up (helper status, Agent settings…) work before it has arrived: the click waits for it.
+    const AGENT_SEL = "#helper-status, #open-agent-settings, #ag-open-settings, #empty-connect, #tools-refresh";
+    document.addEventListener("click", (e) => {
+      const el = e.target.closest?.(AGENT_SEL);
+      if (!el || done.has("agent")) return;
+      e.preventDefault(); e.stopImmediatePropagation();
+      need("agent").then(() => el.click(), (err) => toast("Couldn't load the agent tools: " + err.message, true));
+    }, true);
+    return { need, ready: (g) => done.has(g), started: (n) => started.has(n), startFn, GROUPS };
+  })();
+  window.LMWLazy = lazy;
+  // After sign-in, once the screen is up: the agent code (helper status, tools) always, the image / Tavern code only on a
+  // good connection with Data saver off (otherwise it waits until it's needed).
+  function prefetchFeatures() {
+    const idle = (fn, ms) => setTimeout(() => (window.requestIdleCallback ? requestIdleCallback(fn, { timeout: 4000 }) : fn()), ms);
+    idle(() => lazy.need("agent").catch(() => {}), 600);
+    idle(() => { if (!net.slow() && state.user) lazy.need("comfy").then(() => lazy.need("st")).catch(() => {}); }, 2500);
+  }
+
   // ---------- Boot ----------
   let enterApp = async function (user) {
     state.user = user;
     $("#user-email").textContent = user.email;
     show("#boot", false); show("#auth-view", false); show("#app-view", true);
     try {
+      // Settings and the chat list in parallel: one round trip instead of two on a slow link.
+      const convs = loadConversations().then(() => null, (e) => e);
       await loadSettings();
       if (migrateRigSettings()) {
         try { await saveSettings({ server_url: state.settings.server_url, agent_url: state.settings.agent_url, api_token: state.settings.api_token, agent_token: state.settings.agent_token }); }
         catch (e) { console.warn("Couldn't persist migrated rig settings:", e); }
       }
-      await loadConversations();
+      const ce = await convs; if (ce) throw ce;
     } catch (err) { setBanner(err.message, true); }
     { const saved = state.settings.last_mode || safeStorage.getItem("lmw-mode:" + user.id) || state.mode; state.mode = MODES[saved] ? saved : "chat"; }
     setMode(state.mode);
     updateSend();
     refreshModels();
     window.Agent?.init();
+    prefetchFeatures();
     pollRigRuns(); // re-attach to anything still running on the rig, and pick up results that finished while away
   }
   let enterAuth = function () {
@@ -2541,11 +2722,8 @@ function startApp() {
   try { window.__startModels?.(); } catch (e) { console.error("Model tools failed to start:", e); }
   try { window.__startActions?.(); } catch (e) { console.error("Message actions failed to start:", e); }
   try { window.__startLong?.(); } catch (e) { console.error("Long-chat tools failed to start:", e); }
-  try { window.__startAgent?.(); } catch (e) { console.error("Agent mode failed to start:", e); }
-  try { window.__startComfy?.(); } catch (e) { console.error("ComfyUI mode failed to start:", e); }
-  try { window.__startGpu?.(); } catch (e) { console.error("GPU controls failed to start:", e); }
-  try { window.__startLoras?.(); } catch (e) { console.error("LoRA library failed to start:", e); }
-  try { window.__startST?.(); } catch (e) { console.error("SillyTavern mode failed to start:", e); }
+  // Feature code that is already on the page (old index.html / tests) starts right away; the rest arrives lazily.
+  for (const n of ["__startAgent", "__startComfy", "__startGpu", "__startLoras", "__startST"]) lazy.startFn(n);
 
   let currentUserId = null;
   let booted = false;

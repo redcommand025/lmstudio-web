@@ -53,7 +53,7 @@ window.__startST = () => {
     clearTimeout(S.timer);
     const busy = S.st && ["installing", "updating", "starting", "stopping", "restarting"].includes(S.st.state);
     const ms = state.mode === "st" ? (busy ? 1500 : 5000) : 60000;
-    if (state.user) S.timer = setTimeout(() => refresh(true), ms);
+    if (state.user) S.timer = setTimeout(() => refresh(true), L.pollDelay ? L.pollDelay(ms, !!busy) : ms);
   }
   async function pullLogs() {
     try {

@@ -3,7 +3,7 @@ const fs = require("fs");
 const env = Object.fromEntries(fs.readFileSync("/workspace/lmstudio-site-secrets/supabase.env", "utf8").split("\n").filter((l) => l.includes("=")).map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1).trim()]));
 const U = env.SUPABASE_URL, SK = env.SUPABASE_SECRET_KEY;
 const SITE = process.env.SITE || "http://localhost:8096/";
-const HELPER = "http://localhost:8799", TOKEN = "modes-token";
+const HELPER = process.env.HELPER || "http://localhost:8799", TOKEN = "modes-token";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const admin = (method, path, body, extra = {}) => fetch(U + path, { method, headers: { apikey: SK, Authorization: "Bearer " + SK, "Content-Type": "application/json", ...extra }, body: body ? JSON.stringify(body) : undefined }).then(async (r) => [r.status, await r.json().catch(() => null)]);
 let fails = 0;

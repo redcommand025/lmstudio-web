@@ -1586,3 +1586,8 @@ button.lp-collapse { background: none; border: 0; color: var(--text); padding: 0
 .lp-pop-foot { padding-top: 2px; }
 
 .lp-hnotice { margin: 6px 12px 0; }
+
+/* Mode code still downloading (lazy-loaded on slow links) */
+#mode-btn.loading { opacity: .65; cursor: progress; }
+#mode-btn.loading .mb-ic { animation: lmw-pulse 1s ease-in-out infinite; }
+@keyframes lmw-pulse { 50% { opacity: .3; } }

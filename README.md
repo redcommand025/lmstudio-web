@@ -423,10 +423,26 @@ Where things live: `~/.lmstudio-agent/loras.json` (categories, words, favorites,
 
 ## Development
 
-No build step. Serve the folder locally:
+GitHub Pages serves the folder as is, but the page loads a **minified copy** of each file from `min/`, with a per-file
+version hash in its URL. After editing any site file (`*.js`, `styles.css`, `index.html`, the shared
+`agent-server/{context-core,phases,lora-core}.js`), run:
 ```bash
-python3 -m http.server 8080
+node tools/build.mjs          # rebuilds min/, the hashes in index.html (between the build: markers) and sw.js
+node tools/build.mjs --check  # exits 1 if they're stale (also: node tests/build-fresh.test.mjs)
+python3 -m http.server 8080   # serve locally
 ```
+`tools/pre-commit` does the build automatically on commit; install it once per clone with
+`printf '#!/bin/sh\n[ -x tools/pre-commit ] && exec tools/pre-commit\nexit 0\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit`.
+No `?v=` cache tags to bump by hand any more.
+
+**Slow connections.** Only the chat code loads at start (`recover`, `app`, `models`, `actions`, `longchat`); agent,
+ComfyUI (+ GPU, LoRA library) and SillyTavern code is fetched by `app.js` (`LMWLazy.need(group)`) when it's first needed,
+or once the app is idle on a good connection. `vendor/supabase.slim.min.js` is supabase-js without Realtime / Storage /
+Functions (`tools/supabase-slim`). `sw.js` caches the app shell where service workers and storage exist (page: network
+first with a 3 s fallback to the saved copy; versioned files: cache first; Supabase / helper / LM Studio / ComfyUI
+requests are never cached); `?nosw` removes it from a browser. Settings → Slow connection → **Data saver** (Auto follows
+the browser's Save-Data / 2G-3G hint; saved in the account) makes ComfyUI chat images lighter JPEG previews, slows
+background checks and skips prefetching. Background checks also slow down when the tab is hidden or idle.
 Files: `index.html`, `styles.css`, `app.js` (chat), `agent.js` (agent mode), `actions.js` (message toolbar, versions, edit/retry/continue/branch), `mcp-catalog.js` (the MCP tool catalog + setup guides), `config.js` (Supabase URL + publishable key), `supabase/schema.sql` (full schema; `migrations_agent.sql` = the agent-mode additions), `agent-server/` (rig helper; `comfy.js` = ComfyUI proxy, `sillytavern.js` = SillyTavern manager + gateway), `comfy.js` / `comfy-core.js` (ComfyUI mode), `sillytavern.js` (SillyTavern panel), `supabase/migrations_modes.sql` (last mode + ComfyUI tables), `supabase/migrations_gallery.sql` (gallery favorites). Tests: `node tests/comfy-core.test.mjs`, `node agent-server/test/comfy.mjs` (mock ComfyUI), `node agent-server/test/sillytavern.mjs` (installs the real SillyTavern; slow), `LMW_ST_HOME=… LMW_PLAYWRIGHT=… node agent-server/test/sillytavern-nostorage.mjs` (that SillyTavern in Chromium with cookies and storage blocked), `… node agent-server/test/sillytavern-nostorage2.mjs` (null storage, failing/hanging IndexedDB, zero quota, WebView popup, no-storage mode, diagnostics panel).
 
 
