@@ -77,6 +77,7 @@ function slimDisplay(d) {
   if (d.diff) o.diff = d.diff.length > 60000 ? d.diff.slice(0, 60000) + "\n… (diff truncated)" : d.diff;
   if (d.exitCode !== undefined) o.exitCode = d.exitCode;
   if (d.image?.data && d.image.data.length < 400000) o.image = d.image;
+  if (d.aiimage?.images) o.aiimage = d.aiimage;
   return Object.keys(o).length ? o : null;
 }
 
@@ -636,6 +637,8 @@ export class RunEngine {
     catch (e) { this.log.warn?.(`[runs] ${r.id} GPU step failed: ${e.message}`); }
   }
   activeCount() { let n = 0; for (const r of this.runs.values()) if (ACTIVE.has(r.status)) n++; return n; }
+  // Runs that are waiting on LM Studio (a run that is making an image isn't, so the GPU can be handed to ComfyUI).
+  lmActiveCount() { let n = 0; for (const r of this.runs.values()) if (ACTIVE.has(r.status) && !r.imaging) n++; return n; }
   async _runChat(r) {
     await this._gpuReady(r);
     const o = r.opts;
@@ -651,11 +654,11 @@ export class RunEngine {
       await this._ctxLoad(r);
       const x = r.ctx, thread = r.thread || [];
       mode = x.chatMode;
-      const textP = mode === "text" ? C.textToolPrompt(C.toolNames({ history: true, memory: x.memoryOn })) : "";
+      const textP = mode === "text" ? C.textToolPrompt(C.toolNames({ history: true, memory: x.memoryOn, image: x.imageOn })) : "";
       const base = C.composeSystem(String(o.system || ""), textP);
-      const b = await this._prepareCtx(r, thread, base, mode === "native" ? C.est(JSON.stringify(C.openAiDefs(C.toolNames({ history: true, memory: x.memoryOn })))) : 0, false);
+      const b = await this._prepareCtx(r, thread, base, mode === "native" ? C.est(JSON.stringify(C.openAiDefs(C.toolNames({ history: true, memory: x.memoryOn, image: x.imageOn })))) : 0, false);
       if (r.stage === "compacting") this._stage(r, "thinking");
-      names = mode === "off" ? [] : C.chatToolNames({ hasCheckpoint: !!b.cpInfo, memoryOn: x.memoryOn });
+      names = mode === "off" ? [] : C.chatToolNames({ hasCheckpoint: !!b.cpInfo, memoryOn: x.memoryOn, imageOn: x.imageOn });
       const sys = C.composeSystem(String(o.system || ""), mode === "text" ? C.textToolPrompt(names) : "", b.memText, C.summaryBlock(b.cpInfo));
       messages = [...(sys ? [{ role: "system", content: sys }] : []), ...C.withLeadingUser(b.list.filter((m) => m.role === "user" || m.role === "assistant")).map((m) => ({ role: m.role, content: m.role === "assistant" ? C.stripThink(m.content) : m.content }))];
       if (!names.length) mode = "off";
@@ -706,7 +709,7 @@ export class RunEngine {
       const res = await C.chatToolRounds({
         messages, mode, names, callOnce,
         exec: (name, args) => this._ctxTool(r, name, args),
-        onTool: (t) => { this._emit(r, "ctool", { name: t.name, label: t.label, ok: t.result.ok }); },
+        onTool: (t) => { this._emit(r, "ctool", { name: t.name, label: t.label, ok: t.result.ok, ...(t.result.image ? { image: t.result.image } : {}) }); },
       });
       content = res.content; log = res.log;
     } catch (e) {
@@ -742,6 +745,7 @@ export class RunEngine {
       checkpoints: Array.isArray(c.checkpoints) ? c.checkpoints.slice(0, 50) : [],
       memories: Array.isArray(c.memories) ? c.memories.slice(0, 500) : [],
       memoryOn: !!c.memoryOn, chatMode: ["native", "text"].includes(c.chatMode) ? c.chatMode : "off", loaded: false,
+      imageOn: !!c.imageOn && !!this.hooks?.image, image: c.image && typeof c.image === "object" && JSON.stringify(c.image).length < 600000 ? c.image : null,
     };
   }
   async _get(r, pathq) {
@@ -850,7 +854,32 @@ export class RunEngine {
   async _ctxTool(r, name, args) {
     const msgs = r.kind === "agent" ? (r.history || []) : (r.thread || []);
     { const t = toolPhase(name, args); this._phase(r, t.kind, t.label, { detail: t.detail, tool: name }); }
-    return C.execTool(name, args, { msgs, memories: r.ctx?.memories || [], memoryIO: this._memoryIO(r) });
+    return C.execTool(name, args, { msgs, memories: r.ctx?.memories || [], memoryIO: this._memoryIO(r), imageIO: r.ctx?.imageOn ? (a) => this._image(r, a) : null });
+  }
+  // generate_image (helper 1.6.5): make the image on ComfyUI with the user's settings, save it as a gallery row under this
+  // conversation (so it shows in the ComfyUI gallery and vault), and hand the model a short text. Stopping the run
+  // cancels the job in ComfyUI. While it runs the run isn't "using" LM Studio, so Make room can give the GPU to ComfyUI;
+  // afterwards LM Studio is reloaded before the next model call.
+  async _image(r, args) {
+    const io = this.hooks?.image;
+    if (!io) return { ok: false, content: "Error: this helper can't make images." };
+    const own = !r.ctrl; const ctrl = r.ctrl || new AbortController(); r.ctrl = ctrl;
+    if (r.stopRequested) ctrl.abort();
+    r.imaging = true;
+    let res;
+    try {
+      this._stage(r, "working", { toolLabel: "Making an image" });
+      res = await io.generate(args, r.ctx?.image || {}, { signal: ctrl.signal, onPhase: (kind, label, detail) => this._phase(r, "sampling", kind === "generating" ? "Making an image" : label, { detail: kind === "generating" ? "" : detail || "", tool: "generate_image" }) });
+    } finally { r.imaging = false; if (own) r.ctrl = null; }
+    if (!res.ok) { await this._gpuReady(r); return { ok: false, content: res.content, comfyDown: !!res.comfyDown }; }
+    let pk;
+    try { pk = await io.pack(res); } catch (e) { this.log.warn?.(`[runs] ${r.id} image pack failed: ${e.message}`); pk = { row: null, meta: { images: res.images, seed: res.seed } }; }
+    if (pk.row && r.userId && r.convId) {
+      try { await this._rest(r.userId, "POST", "comfy_generations", { ...pk.row, conversation_id: r.convId, status: "done" }); pk.meta.gen = pk.row.id; }
+      catch (e) { this.log.warn?.(`[runs] ${r.id} couldn't save the image to the gallery: ${e.message}`); pk.meta.unsaved = true; }
+    } else pk.meta.unsaved = true;
+    await this._gpuReady(r);
+    return { ok: true, content: res.content, image: pk.meta };
   }
 
   // ---------- agent ----------
@@ -991,7 +1020,7 @@ export class RunEngine {
     const ctx = { emit, signal: ctrl.signal, onAbort: (fn) => ctrl.signal.addEventListener("abort", fn, { once: true }) };
     const started = Date.now();
     if (C.isContextTool(name)) {
-      try { const res = await this._ctxTool(r, name, args); return { ok: res.ok, content: res.content, ms: Date.now() - started }; }
+      try { const res = await this._ctxTool(r, name, args); return { ok: res.ok, content: res.content, display: res.image ? { aiimage: res.image } : null, ms: Date.now() - started }; }
       finally { r.ctrl = null; }
     }
     try {

@@ -500,7 +500,7 @@ window.__startAgent = () => {
     if (window.LMWContext?.isContextTool(name) && window.LMWLong) {
       const t0 = Date.now();
       const r = await window.LMWLong.execTool(ctx.id, ctx.history, name, args);
-      return { ok: r.ok, content: r.content, ms: Date.now() - t0 };
+      return { ok: r.ok, content: r.content, display: r.image ? { aiimage: r.image } : undefined, ms: Date.now() - t0 };
     }
     const id = crypto.randomUUID();
     const ctrl = new AbortController();
@@ -646,6 +646,12 @@ window.__startAgent = () => {
       const img = document.createElement("img"); img.alt = "Tool screenshot"; img.src = `data:${mime};base64,${display.image.data.replace(/\s+/g, "")}`;
       el.querySelector(".tc-img").replaceChildren(img);
     }
+    // generate_image: the picture the AI made, as a light preview that opens the viewer (aiimage.js loads on first use).
+    if (display?.aiimage?.images?.length) {
+      const host = el.querySelector(".tc-img"), rec = display.aiimage, cid = A.cur?.id;
+      const go = () => window.LMWAiImage?.mountIn(host, rec, cid);
+      if (window.LMWAiImage) go(); else L.lazy.need("aiimg").then(go, (e) => console.warn("[aiimage]", e));
+    }
   }
 
   // When an MCP tool replies "sign in at this URL" (e.g. Google Workspace), show a button and a way to finish
@@ -744,6 +750,7 @@ window.__startAgent = () => {
     if (d.diff) o.diff = d.diff.length > 60000 ? d.diff.slice(0, 60000) + "\n… (diff truncated)" : d.diff;
     if (d.exitCode !== undefined) o.exitCode = d.exitCode;
     if (d.image?.data && d.image.data.length < 400000) o.image = d.image;
+    if (d.aiimage?.images) o.aiimage = d.aiimage;
     return Object.keys(o).length ? o : null;
   }
 

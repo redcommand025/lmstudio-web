@@ -29,6 +29,19 @@ window.__startLong = () => {
     const m = modelOf(model);
     return m && m.toolUse === false ? "text" : "native";
   }
+  // ---------- "Let AI make images" (helper 1.6.5): the generate_image tool ----------
+  // Auto = on when the helper has it and ComfyUI is reachable (or can be started); On forces it; Off removes it. The tool
+  // runs on the rig with the user's ComfyUI settings, which are read here from the account (or the live ComfyUI mode).
+  function imageOn() {
+    const m = L.rigImage, v = prefs().imageTool;
+    return !!(m?.cap && Cx() && (v === "on" || (v !== "off" && m.ready)));
+  }
+  function imageSettings() {
+    const p = window.LMWComfy?.prefs?.() || state.settings.comfy_prefs || {}, q = p.params || {}, a = p.advanced;
+    return { params: { ckpt: q.ckpt, sampler: q.sampler, scheduler: q.scheduler, steps: q.steps, cfg: q.cfg, negative: q.negative, width: q.width, height: q.height },
+      useAdvanced: !!(p.useAdvanced && a?.workflow), advanced: p.useAdvanced && a?.workflow ? { workflow: a.workflow, values: a.values || {}, name: a.name || "" } : null };
+  }
+  const agentImageOn = () => imageOn() && !((state.settings.agent_prefs || {}).disabledTools || []).includes("generate_image");
   async function savePrefs(patch) {
     const p = { ...(state.settings.context_prefs || {}), ...patch };
     state.settings.context_prefs = p;
@@ -120,7 +133,8 @@ window.__startLong = () => {
   async function execTool(convId, msgs, name, args) {
     const C = Cx();
     if (C.MEMORY_TOOLS.includes(name)) await loadMemories();
-    return C.execTool(name, args, { msgs: (msgs || []).filter((m) => m.role !== "system"), memories: state.memories || [], memoryIO: memoryOn(convId) ? siteMemoryIO(convId) : null });
+    return C.execTool(name, args, { msgs: (msgs || []).filter((m) => m.role !== "system"), memories: state.memories || [], memoryIO: memoryOn(convId) ? siteMemoryIO(convId) : null,
+      imageIO: name === "generate_image" && imageOn() ? async (a) => { if (!window.LMWAiImage) await L.lazy.need("aiimg"); return window.LMWAiImage.generate(convId, a, imageSettings()); } : null });
   }
 
   // ---------- prompt building (in-tab fallback; the helper runs the same core) ----------
@@ -132,14 +146,14 @@ window.__startLong = () => {
     const [, cks] = await Promise.all([memOn ? loadMemories() : null, loadCkpts(convId)]);
     const mem = memBlock(convId, st);
     let mode = chatMode(model);
-    const allNames = mode === "off" ? [] : C.toolNames({ history: true, memory: memOn });
+    const allNames = mode === "off" ? [] : C.toolNames({ history: true, memory: memOn, image: imageOn() });
     const base = (state.settings.system_prompt || "").trim();
     const sysT = C.est(C.composeSystem(base, mode === "text" ? C.textToolPrompt(allNames) : ""));
     const toolsT = mode === "native" ? C.est(JSON.stringify(C.openAiDefs(allNames))) : 0;
     const msgs = messages.filter((m) => m.role === "user" || m.role === "assistant");
     const res = await C.prepare({ msgs, checkpoints: cks, ctxLen: len, settings: st, agent: false, model, fixedFor: (cp) => sysT + mem.tokens + C.est(C.summaryBlock(cp)) + toolsT, io: siteIO(convId, model, run) });
     if (convId) state.ckpts.set(convId, res.checkpoints);
-    const names = mode === "off" ? [] : C.chatToolNames({ hasCheckpoint: !!res.cpInfo, memoryOn: memOn });
+    const names = mode === "off" ? [] : C.chatToolNames({ hasCheckpoint: !!res.cpInfo, memoryOn: memOn, imageOn: imageOn() });
     if (!names.length) mode = "off";
     const sys = C.composeSystem(base, mode === "text" ? C.textToolPrompt(names) : "", mem.text, C.summaryBlock(res.cpInfo));
     const history = [...(sys ? [{ role: "system", content: sys }] : []), ...C.withLeadingUser(res.list).map((m) => ({ role: m.role, content: m.role === "assistant" ? C.stripThink(m.content) : m.content }))];
@@ -154,6 +168,7 @@ window.__startLong = () => {
       checkpoints: (state.ckpts.get(convId) || []).slice(0, 20),
       memories: memOn ? (state.memories || []).slice(0, 300) : [],
       memoryOn: memOn, chatMode: kind === "chat" ? chatMode(model) : "off",
+      ...((kind === "chat" ? imageOn() : agentImageOn()) ? { imageOn: true, image: imageSettings() } : {}),
     };
   }
   function rigChatPayload(convId, msgs, model) {
@@ -163,7 +178,7 @@ window.__startLong = () => {
       ctx: ctxPayload(convId, model, "chat"),
     };
   }
-  const agentToolNames = (ctx) => (Cx() ? Cx().toolNames({ history: true, memory: memoryOn(ctx?.id) }) : []);
+  const agentToolNames = (ctx) => (Cx() ? Cx().toolNames({ history: true, memory: memoryOn(ctx?.id), image: agentImageOn() }) : []);
   async function agentPrepare(ctx, sysBase, toolsT) {
     const C = Cx();
     if (!C) return null;
@@ -250,7 +265,7 @@ window.__startLong = () => {
     if (!box) { box = document.createElement("div"); box.className = "ctx-chips"; bubble.prepend(box); }
     const c = document.createElement("span");
     c.className = "ctx-chip";
-    c.textContent = (/^(Remembered|Forgot)/.test(label) ? "🧠 " : "🔎 ") + label;
+    c.textContent = (/^(Remembered|Forgot)/.test(label) ? "🧠 " : /^Image/.test(label) ? "🖼 " : "🔎 ") + label;
     box.appendChild(c);
   }
   function decorate(pane) {
@@ -392,18 +407,20 @@ window.__startLong = () => {
   }
 
   // ---------- Settings → Long chats & memory ----------
-  const F = { auto: "#lc-auto", threshold: "#lc-threshold", keep: "#lc-keep", keeppct: "#lc-keeppct", memory: "#lc-memory", memcap: "#lc-memcap", chattools: "#lc-chattools", suggest: "#lc-suggest" };
+  const F = { auto: "#lc-auto", threshold: "#lc-threshold", keep: "#lc-keep", keeppct: "#lc-keeppct", memory: "#lc-memory", memcap: "#lc-memcap", chattools: "#lc-chattools", suggest: "#lc-suggest", image: "#lc-image" };
   function fillLong() {
     const p = prefs();
     $(F.auto).checked = p.autoCompact; $(F.threshold).value = p.threshold; $(F.keep).value = p.keepMessages; $(F.keeppct).value = p.keepPct;
     $(F.memory).checked = p.memory; $(F.memcap).value = p.memoryCap; $(F.chattools).value = p.chatTools; $(F.suggest).checked = p.suggestMemories;
+    $(F.image).value = p.imageTool; $("#lc-image-row").classList.toggle("hidden", !L.rigImage?.cap);
+    $("#lc-image-note").textContent = L.rigImage?.cap ? (p.imageTool === "auto" ? (L.rigImage.ready ? "Auto: on now, ComfyUI answers." : "Auto: off right now, ComfyUI isn't reachable.") : "") : "";
   }
   new MutationObserver(() => { if (!$("#settings").classList.contains("hidden")) fillLong(); }).observe($("#settings"), { attributes: true, attributeFilter: ["class"] });
   let saveT = 0;
   const saveLong = () => {
     clearTimeout(saveT);
     saveT = setTimeout(async () => {
-      const patch = { autoCompact: $(F.auto).checked, threshold: Number($(F.threshold).value), keepMessages: Number($(F.keep).value), keepPct: Number($(F.keeppct).value), memory: $(F.memory).checked, memoryCap: Number($(F.memcap).value), chatTools: $(F.chattools).value, suggestMemories: $(F.suggest).checked };
+      const patch = { autoCompact: $(F.auto).checked, threshold: Number($(F.threshold).value), keepMessages: Number($(F.keep).value), keepPct: Number($(F.keeppct).value), memory: $(F.memory).checked, memoryCap: Number($(F.memcap).value), chatTools: $(F.chattools).value, imageTool: $(F.image).value, suggestMemories: $(F.suggest).checked };
       try { await savePrefs(Cx() ? Cx().normSettings(patch) : patch); $("#lc-saved").textContent = "Saved"; setTimeout(() => ($("#lc-saved").textContent = ""), 1500); refreshEstimate(); }
       catch (e) { $("#lc-saved").textContent = "Couldn't save: " + e.message; }
     }, 300);
@@ -491,7 +508,7 @@ window.__startLong = () => {
   }
 
   window.LMWLong = {
-    prefs, memoryOn, chatMode, loadMemories, loadCkpts,
+    prefs, memoryOn, chatMode, imageOn, imageSettings, loadMemories, loadCkpts,
     prepareChat, rigChatPayload, ctxPayload, agentPrepare, agentToolNames, execTool,
     onRunEvent, onOpen, decorate, addChip, showSummary, openCtxPop, compactNow, openMemory, adoptPending, copyCheckpoint,
     estimateChat, estimateAgent,

@@ -34,6 +34,7 @@ export function toolPhase(name, args = {}) {
   if (name === "search_history") return { kind: "history", label: "Searching history", detail: clip(a.query, 60) };
   if (name === "read_history") return { kind: "history", label: "Reading history", detail: a.id ? `message ${String(a.id).slice(0, 8)}` : `messages ${a.from || "?"}–${a.to || a.from || "?"}` };
   if (name === "remember" || name === "forget") return { kind: "memory", label: name === "remember" ? "Saving to memory" : "Removing from memory", detail: clip(a.fact || a.id, 60) };
+  if (name === "generate_image") return { kind: "sampling", label: "Making an image", detail: clip(a.prompt, 70) };
   if (name === "run_command") return { kind: "command", label: "Running command", detail: clip(a.command, 90) };
   if (name === "write_file" || name === "edit_file" || name === "apply_patch" || name === "delete_file") return { kind: "edit", label: name === "write_file" ? "Writing file" : name === "delete_file" ? "Deleting file" : "Editing file", detail: clip(a.path || a.file || a.filename, 90) };
   if (name.startsWith("mcp__")) { const m = mcpParts(name); return { kind: "mcp", label: "MCP call", detail: `${m.server} › ${m.tool}${shortArgs(a) ? " · " + shortArgs(a) : ""}` }; }

@@ -2229,8 +2229,23 @@ window.__startComfy = () => {
   }
 
 
+  // ---------- images made by the AI (aiimage.js) ----------
+  // The chat keeps only a small record (ids, prompt, seed, size). The full gallery row is read when an image is opened.
+  const COLS = "id,conversation_id,status,params,images,thumb,error,favorited,created_at,updated_at,prompt_id";
+  async function genFromRecord(rec, convId) {
+    let row = null;
+    if (rec.gen) { try { const { data } = await sb.from("comfy_generations").select(COLS).eq("id", rec.gen).maybeSingle(); row = data || null; } catch {} }
+    if (!row) row = { id: rec.gen || "ai-" + Math.random().toString(36).slice(2), conversation_id: convId || null, status: "done", images: rec.images || [], params: rec.priv ? { sealed: "x", positive: "", negative: "" } : { mode: "simple", positive: rec.prompt || "", negative: rec.negative || "", ckpt: rec.ckpt || "", seed: rec.seed, width: rec.w, height: rec.h, batch: rec.n || 1, loras: (rec.loras || []).map((n) => ({ name: n, strength: 1 })) } };
+    const g = addGen(row);
+    if (g.params?.sealed) ensureOpen([g]);
+    return g;
+  }
+
   // ---------- module API ----------
   window.LMWComfy = {
+    imageUrl: (im, mode) => imageUrl(im, mode), vaultLocked: () => vLocked(),
+    async openRecord(rec, i = 0, convId = null) { const g = await genFromRecord(rec, convId); openLightbox(g, i, { list: (g.images || []).map((im, j) => ({ g, i: j, im })) }); },
+    async reuseRecord(rec, convId = null) { const g = await genFromRecord(rec, convId); if (prm(g).hidden) { toast("Unlock first to reuse this prompt", true); openUnlock(); return false; } reuse(g); return true; },
     get current() { const id = state.currentId; const r = id && C.runs.get(id); return r || null; },
     idleMeta() {
       if (!C.info) return !base() ? "ComfyUI · connect your helper in Settings" : C.infoKind === "old" ? "ComfyUI · restart the helper to get v1.3.0" : C.infoKind ? "ComfyUI · helper not reachable" : "ComfyUI · checking…";

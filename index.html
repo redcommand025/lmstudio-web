@@ -8,7 +8,7 @@
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' rx='14' fill='%236d5efc'/><text x='50%25' y='56%25' font-size='30' text-anchor='middle' fill='white' font-family='Arial' font-weight='700' dominant-baseline='middle'>LM</text></svg>" />
   <!-- build:head -->
   <link rel="preconnect" href="https://dqdktavmuhvntftrjqgi.supabase.co" crossorigin />
-  <link rel="stylesheet" href="min/styles.css?v=9208c04782" />
+  <link rel="stylesheet" href="min/styles.css?v=8bdb632495" />
   <script defer src="vendor/supabase.slim.min.js?v=ff454de7ff"></script>
   <script defer src="vendor/marked.umd.min.js?v=4d31a4e7ba"></script>
   <script defer src="vendor/purify.min.js?v=f69a46022a"></script>
@@ -243,6 +243,10 @@
           </label>
         </div>
         <label class="row-check"><input id="lc-suggest" type="checkbox" /> Suggest memories when a chat is summarized (you approve them)</label>
+        <label id="lc-image-row" class="hidden">Let AI make images <span class="muted">(uses your ComfyUI)</span>
+          <select id="lc-image"><option value="auto">Auto (on when ComfyUI is reachable)</option><option value="on">On</option><option value="off">Off</option></select>
+          <small class="muted">Models get a <code>generate_image</code> tool in chat and agent mode. Size, LoRAs and seed are up to the model; checkpoint and sampler come from ComfyUI mode. <span id="lc-image-note"></span></small>
+        </label>
         <div class="row-btns"><button id="open-memory" class="btn" type="button">🧠 Manage memory…</button><span id="lc-saved" class="muted small"></span></div>
       </details>
       <details class="set-advanced" id="set-advanced">
@@ -450,14 +454,14 @@
   <div id="mode-scrim" class="ma-scrim hidden"></div>
   <div id="mode-menu" class="mode-menu hidden" role="listbox" aria-label="Mode"></div>
   <!-- build:body -->
-  <script>window.__LMW_V={"config.js":"97d99e6a62","recover.js":"5752d7701c","app.js":"681ea8188a","models.js":"40c407510a","actions.js":"ee3ef39f0e","longchat.js":"2cca13de7b","outbox.js":"4e1f3b3aed","mcp-catalog.js":"d1f729256d","skills-catalog.js":"d05fa2c8bf","agent.js":"896328d8ee","comfy.js":"ed47ceeb12","comfygpu.js":"c3cf80365e","lorapage.js":"44092a2891","sillytavern.js":"65f98db8c6","agent-server/context-core.js":"dfd5e3d939","agent-server/phases.js":"faa206f7b9","comfy-core.js":"7a75167090","agent-server/lora-core.js":"c507c55325"};window.__LMW_ASSET=function(f){var v=window.__LMW_V[f];return v?"min/"+f+"?v="+v:f};</script>
-  <script type="module">import * as C from "./min/agent-server/context-core.js?v=dfd5e3d939"; window.LMWContext = C; import * as P from "./min/agent-server/phases.js?v=faa206f7b9"; window.LMWPhases = P;</script>
+  <script>window.__LMW_V={"config.js":"97d99e6a62","recover.js":"5752d7701c","app.js":"085dbed678","models.js":"40c407510a","actions.js":"ee3ef39f0e","longchat.js":"fe154328f7","outbox.js":"4e1f3b3aed","mcp-catalog.js":"d1f729256d","skills-catalog.js":"d05fa2c8bf","agent.js":"e9cdf572b9","comfy.js":"45f40b19a5","comfygpu.js":"c3cf80365e","lorapage.js":"44092a2891","sillytavern.js":"65f98db8c6","aiimage.js":"eea44570a9","agent-server/context-core.js":"4f080f4981","agent-server/phases.js":"d330a6fff3","comfy-core.js":"7a75167090","agent-server/lora-core.js":"c507c55325"};window.__LMW_ASSET=function(f){var v=window.__LMW_V[f];return v?"min/"+f+"?v="+v:f};</script>
+  <script type="module">import * as C from "./min/agent-server/context-core.js?v=4f080f4981"; window.LMWContext = C; import * as P from "./min/agent-server/phases.js?v=d330a6fff3"; window.LMWPhases = P;</script>
   <script defer src="min/recover.js?v=5752d7701c"></script>
-  <script defer src="min/app.js?v=681ea8188a"></script>
   <script defer src="min/models.js?v=40c407510a"></script>
   <script defer src="min/actions.js?v=ee3ef39f0e"></script>
-  <script defer src="min/longchat.js?v=2cca13de7b"></script>
+  <script defer src="min/longchat.js?v=fe154328f7"></script>
   <script defer src="min/outbox.js?v=4e1f3b3aed"></script>
+  <script defer src="min/app.js?v=085dbed678"></script>
   <!-- /build:body -->
 </body>
 </html>

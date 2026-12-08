@@ -1295,7 +1295,7 @@ function startApp() {
     const base = helperBase();
     if (!base || !isHelperPassthrough()) { rig.ok = false; rig.base = base; return false; }
     if (!force && rig.base === base && Date.now() - rig.checkedAt < 60000) return rig.ok;
-    try { const { json } = await probeJson(base + "/health", "", 6000); window.LMWOutbox?.seen(true); rig.ok = !!(json && json.runs); rig.longchat = !!(json && json.longchat); rig.phases = !!(json && json.phases); }
+    try { const { json } = await probeJson(base + "/health", "", 6000); window.LMWOutbox?.seen(true); rig.ok = !!(json && json.runs); rig.longchat = !!(json && json.longchat); rig.aiImage = !!(json && json.aiImage); rig.aiImageReady = !!(json && json.aiImageReady); rig.phases = !!(json && json.phases); }
     catch { window.LMWOutbox?.seen(false); if (rig.base !== base) rig.ok = false; } // keep the last answer through a network blip
     rig.base = base; rig.checkedAt = Date.now();
     return rig.ok;
@@ -1487,6 +1487,7 @@ function startApp() {
           break;
         case "ctool":
           ensureRow(); window.LMWLong?.addChip(row, d.label);
+          if (d.image) showAiImage(row, d.image, run.id);
           break;
         case "init":
           if (ui.replay) {
@@ -1835,11 +1836,16 @@ function startApp() {
       row.querySelector(".bubble").textContent = m.content;
     } else {
       row.innerHTML = `<div class="avatar">AI</div><div class="bubble"><div class="md"></div></div>`;
-      for (const t of m.meta?.tools || []) window.LMWLong?.addChip(row, t.label);
+      for (const t of m.meta?.tools || []) { window.LMWLong?.addChip(row, t.label); if (t.image) showAiImage(row, t.image, m.conversation_id || state.currentId); }
       row.querySelector(".md").innerHTML = renderMarkdown(m.content || "");
       decorateCode(row);
     }
     return row;
+  }
+  // Images the AI made (generate_image): a light inline preview under the reply. The code (aiimage.js) loads on first use.
+  function showAiImage(row, rec, convId) {
+    const go = () => window.LMWAiImage?.mount(row, rec, convId);
+    if (window.LMWAiImage) go(); else lazy.need("aiimg").then(go, (e) => console.warn("[aiimage]", e));
   }
   const CODE_EXT = { javascript: "js", js: "js", typescript: "ts", ts: "ts", python: "py", py: "py", bash: "sh", sh: "sh", shell: "sh", powershell: "ps1", json: "json", html: "html", css: "css", markdown: "md", md: "md", yaml: "yml", yml: "yml", rust: "rs", go: "go", java: "java", c: "c", cpp: "cpp", csharp: "cs", cs: "cs", sql: "sql", xml: "xml", ruby: "rb", php: "php", kotlin: "kt", swift: "swift", lua: "lua", toml: "toml", diff: "diff", text: "txt" };
   function copyText(text) {
@@ -2096,7 +2102,7 @@ function startApp() {
         const res = await C.chatToolRounds({
           messages: history, mode, names, callOnce,
           exec: (n, a) => { noteRunEvent(run, { type: "tool", data: { name: n, args: a } }); return window.LMWLong.execTool(convId, messages.filter((m) => m !== asst), n, a); },
-          onTool: (t) => { toolLog.push({ name: t.name, label: t.label, ok: t.result.ok }); window.LMWLong.addChip(row, t.label); },
+          onTool: (t) => { toolLog.push({ name: t.name, label: t.label, ok: t.result.ok, ...(t.result.image ? { image: t.result.image } : {}) }); window.LMWLong.addChip(row, t.label); if (t.result.image) showAiImage(row, t.result.image, convId); },
         });
         content = res.content;
       } else await callOnce(history, { native: false, round: 0 });
@@ -2611,7 +2617,7 @@ function startApp() {
     runs, isActive, setRunStatus, registerRun, updateRunIndicators, mountPane, newPane, isShown,
     noteRunEvent, setProgress, paintStage, hideStage, initProg, toolProgressLabel, notePrompt, renderBar, pushPhase,
     renderModelList, setModel, loadModelPlain: loadModel, rigRunsUsable, detectRigRuns, rigApi, rigRunSettled, addRetryButton, sessionPayload, attachRunStream, markSeen, pollSoon,
-    send, submitPrompt, renderMessages, get rigLongchat() { return !!rig.longchat; }, get currentRun() { return currentRun(); }, openConversation, loadMessages, copyText, downloadText, decorateCode, messageRow, replyMeta, estTok, CONTINUE_PROMPT,
+    send, submitPrompt, renderMessages, get rigLongchat() { return !!rig.longchat; }, get rigImage() { return { cap: !!rig.aiImage, ready: !!rig.aiImageReady }; }, get lazy() { return lazy; }, get currentRun() { return currentRun(); }, openConversation, loadMessages, copyText, downloadText, decorateCode, messageRow, replyMeta, estTok, CONTINUE_PROMPT,
     get rigBase() { return helperBase(); }, get rigPhases() { return !!rig.phases; }, helperToken, MODES, setMode, setModeStatus, convMode, closeModeMenu, isPhoneUi, leaveCurrent, autosize, newChat,
     get currentModel() { return state.models.find((m) => m.key === state.model) || null; },
   };
@@ -2638,6 +2644,7 @@ function startApp() {
       agent: { files: ["mcp-catalog.js", "skills-catalog.js", "agent.js"], start: ["__startAgent"] },
       comfy: { mods: [["comfy-core.js", "LMWComfyCore"], ["agent-server/lora-core.js", "LMWLoraCore"]], files: ["comfy.js", "comfygpu.js", "lorapage.js"], start: ["__startComfy", "__startGpu", "__startLoras"] },
       st: { files: ["comfygpu.js", "sillytavern.js"], start: ["__startGpu", "__startST"] },
+      aiimg: { files: ["aiimage.js"], start: ["__startAiImage"] },
     };
     const url = (f) => (window.__LMW_ASSET ? window.__LMW_ASSET(f) : f);
     const files = new Map(), groups = new Map(), started = new Set(), done = new Set();

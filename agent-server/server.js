@@ -20,6 +20,7 @@ import { makeComfyProc } from "./comfyproc.js";
 import { makeGpuMeter, fixtureRunner } from "./gpumem.js";
 import { makeVault } from "./vault.js";
 import { makeLoras } from "./loras.js";
+import { makeImageGen, packResult } from "./imagegen.js";
 import { makeSillyTavern } from "./sillytavern.js";
 import { makeStVault } from "./st-vault.js";
 import { maskServers, unmaskServer, unmaskServers, stillMasked, validateAndSanitizeServer } from "./secrets.js";
@@ -29,7 +30,7 @@ import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 import zlib from "node:zlib";
 
-const VERSION = "1.6.4";
+const VERSION = "1.6.5";
 // 1.6.3: which code is this? A stale npx cache can keep running an older helper. npx github:… unpacks the repo tarball,
 // whose package.json has no commit, so the commit is stamped here on each release (and read from git when run from a clone).
 const RELEASE_COMMIT = "";
@@ -226,7 +227,7 @@ const comfyProc = makeComfyProc({ cfg, save, comfyUrl: () => comfy.base(), log: 
 const gpu = makeComfyGpu({
   cfg, save, comfyBase: () => comfy.base(), proc: comfyProc, dir: path.dirname(CONFIG_FILE), log: gpuLog,
   lm: { get: (p) => modelJobs._get(p), post: (p, b) => modelJobs._post(p, b) },
-  lmBusy: () => lmInflight + runEngine.activeCount(),
+  lmBusy: () => lmInflight + runEngine.lmActiveCount(),
   // Measured per-process memory (nvidia-smi / Windows GPU counters / RSS). LMW_GPUMEM_FIXTURE is for tests only.
   meter: makeGpuMeter({
     comfyUrl: () => comfy.base(), comfyPid: () => comfyProc.status().pid, log: gpuLog,
@@ -235,7 +236,14 @@ const gpu = makeComfyGpu({
 });
 comfy.setGpu(gpu);
 sillyTavern.setGpu(gpu, { lmBegin: () => { lmInflight++; let done = false; return () => { if (!done) { done = true; lmInflight--; } }; } });
-runEngine.hooks = { beforeLm: (o) => gpu.beforeLm(o) };
+// "Let AI make images" (1.6.5): the generate_image tool, for rig runs and for POST /api/images/generate.
+const imagegen = makeImageGen({ comfyBase: () => comfy.base(), vault, gpu, loras, canStart: () => !!(gpu.conf().startOnGenerate && comfyProc.canStart()), log: { info: (m) => console.log(m), warn: (m) => console.warn(m) } });
+const imageIO = {
+  generate: (a, s, o) => imagegen.generate(a, s, o),
+  // Row for the gallery (comfy_generations) + the small record kept in the chat message. With "hide all prompts" the prompt is sealed.
+  pack: async (res) => { const vs = vault.status(""); const hide = !!(vs.active && vs.allPrompts); let sealed = null; if (hide) sealed = vault.seal([JSON.stringify({ positive: res.params.positive, negative: res.params.negative, workflow: null })]).sealed[0]; return packResult(res, { hide, sealed }); },
+};
+runEngine.hooks = { beforeLm: (o) => gpu.beforeLm(o), image: imageIO };
 modelJobs.hooks = { beforeLoad: (job) => gpu.beforeLm({ model: job.model, kind: "load", src: "load" }) };
 
 // ---------- ComfyUI image vault ----------
@@ -310,6 +318,24 @@ async function handleToolCall(req, res, cors) {
     running.delete(id);
     res.end();
   }
+}
+
+// Image tool for chats that run in the browser tab (the rig runs call imageIO directly). NDJSON: {type:"phase"} lines, then one {type:"result"}.
+async function handleImageGenerate(req, res, cors) {
+  const { args = {}, settings = {} } = await readJson(req);
+  res.writeHead(200, { "Content-Type": "application/x-ndjson", "Cache-Control": "no-cache", "X-Accel-Buffering": "no", ...cors });
+  const emit = (o) => { try { res.write(JSON.stringify(o) + "\n"); } catch {} };
+  const ctrl = new AbortController();
+  res.on("close", () => { if (!res.writableFinished) ctrl.abort(); });
+  const hb = setInterval(() => emit({ type: "hb" }), 10000);
+  console.log(`[image] ${JSON.stringify(args).slice(0, 160)}`);
+  try {
+    const r = await imageIO.generate(args, settings, { signal: ctrl.signal, onPhase: (kind, label, detail) => emit({ type: "phase", kind, label, detail }) });
+    if (!r.ok) return emit({ type: "result", ok: false, content: r.content, comfyDown: !!r.comfyDown });
+    const pk = await imageIO.pack(r);
+    emit({ type: "result", ok: true, content: r.content, image: pk.meta, row: pk.row });
+  } catch (e) { emit({ type: "result", ok: false, content: "Error: " + (e.message || e) }); }
+  finally { clearInterval(hb); res.end(); }
 }
 
 async function handlePreview(req, res, cors) {
@@ -405,7 +431,7 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://x");
   const p = url.pathname.replace(/\/+$/, "") || "/";
   try {
-    if (p === "/health" || p === "/") return send(res, 200, { ok: true, name: "lmstudio-web-agent", version: VERSION, commit: COMMIT, runs: true, stages: true, phases: true, modelJobs: true, effort: true, recover: true, longchat: true, comfyui: true, comfyVault: true, comfyGpu: true, sillytavern: true, loras: true, dedupe: true }, cors);
+    if (p === "/health" || p === "/") return send(res, 200, { ok: true, name: "lmstudio-web-agent", version: VERSION, commit: COMMIT, runs: true, stages: true, phases: true, modelJobs: true, effort: true, recover: true, longchat: true, comfyui: true, comfyVault: true, comfyGpu: true, sillytavern: true, loras: true, dedupe: true, aiImage: true, aiImageReady: (imagegen.ready().catch(() => {}), imagegen.lastReady()) }, cors);
     if (p === "/oauth/callback" && req.method === "GET") {
       // Browser redirect from an OAuth provider. Validated by the one-time "state" value, not the helper token.
       const code = url.searchParams.get("code"), state = url.searchParams.get("state"), err = url.searchParams.get("error");
@@ -448,7 +474,7 @@ const server = http.createServer(async (req, res) => {
       } catch (e) { return send(res, e.status || 500, { error: e.message || String(e) }, nc); }
     }
     if (p === "/api/comfyui/config" && req.method === "POST") {
-      try { const b = await readJson(req); return send(res, 200, await comfy.setUrl(b.url), cors); }
+      try { const b = await readJson(req); const r = await comfy.setUrl(b.url); await imagegen.ready(true); return send(res, 200, r, cors); }
       catch (e) { return send(res, 400, { error: e.message }, cors); }
     }
     if (p === "/api/comfyui/ws-ticket" && req.method === "POST") return send(res, 200, vault.issueTicket(), { ...cors, "Cache-Control": "no-store" });
@@ -502,7 +528,7 @@ const server = http.createServer(async (req, res) => {
         mcp: mcp.status().map((s) => ({ name: s.name, status: s.status, error: s.error, toolCount: s.tools.length })),
         configFile: CONFIG_FILE,
         prereqs: { node: process.version, npx: hasExe("npx"), uvx: hasExe("uvx"), docker: hasExe("docker") },
-        features: ["mcp-test", "mcp-oauth", "mcp-mask", "mcp-patch", "workspace-scan", "runs", "stages", "model-load", "effort", "longchat", "comfyui", "comfy-vault", "comfy-gpu", "sillytavern"],
+        features: ["mcp-test", "mcp-oauth", "mcp-mask", "mcp-patch", "workspace-scan", "runs", "stages", "model-load", "effort", "longchat", "comfyui", "comfy-vault", "comfy-gpu", "sillytavern", "ai-image"],
       }, cors);
     }
     if (p === "/api/session" && req.method === "POST") {
@@ -559,6 +585,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (p === "/api/tools" && req.method === "GET") return send(res, 200, { tools: toolList() }, cors);
     if (p === "/api/tools/call" && req.method === "POST") return await handleToolCall(req, res, cors);
+    if (p === "/api/images/generate" && req.method === "POST") return await handleImageGenerate(req, res, cors);
     if (p === "/api/tools/preview" && req.method === "POST") return await handlePreview(req, res, cors);
     if (p === "/api/tools/abort" && req.method === "POST") {
       const { id } = await readJson(req);
@@ -684,6 +711,7 @@ server.listen(cfg.port, cfg.host, async () => {
   console.log(`${line}\n Next: expose this port with a stable https URL (Tailscale Funnel is recommended):\n   tailscale funnel --bg ${cfg.port}\n or a tunnel such as cloudflared. Then paste the https address and this access token\n into the site → Settings → Rig address.\n${line}\n`);
   sillyTavern.boot();
   comfyProc.boot().catch(() => {});
+  imagegen.ready(true).catch(() => {});
   vault.boot();
   loras.boot();
   stVault.refresh();

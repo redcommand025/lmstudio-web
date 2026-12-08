@@ -27,6 +27,7 @@ export function normSettings(s = {}) {
     memoryCap: clamp(s.memoryCap, 100, 4000, DEFAULTS.memoryCap),
     suggestMemories: s.suggestMemories !== false,
     chatTools: ["auto", "native", "text", "off"].includes(s.chatTools) ? s.chatTools : DEFAULTS.chatTools,
+    imageTool: ["auto", "on", "off"].includes(s.imageTool) ? s.imageTool : "auto",   // "Let AI make images" (helper 1.6.5+)
     toolHead: clamp(s.toolHead, 200, 20000, DEFAULTS.toolHead),
     toolTail: clamp(s.toolTail, 100, 20000, DEFAULTS.toolTail),
   };
@@ -325,10 +326,25 @@ export const TOOL_DEFS = {
     readOnly: false,
   },
 };
+// generate_image runs on the rig helper (ComfyUI). Short on purpose: it is sent with every request.
+TOOL_DEFS.generate_image = {
+  description: "Make an AI image with the user's ComfyUI and show it in the chat. Use when the user asks for a picture, or an image would clearly help. Write the prompt as a detailed Stable Diffusion style description.",
+  parameters: { type: "object", properties: {
+    prompt: { type: "string", description: "What to draw: subject, style, lighting, details" },
+    negative_prompt: { type: "string", description: "What to avoid (optional)" },
+    aspect: { type: "string", enum: ["square", "portrait", "landscape"], description: "Shape (default square)" },
+    width: { type: "integer", description: "Pixels, optional (overrides aspect)" }, height: { type: "integer", description: "Pixels, optional" },
+    loras: { type: "array", items: { type: "object", properties: { name: { type: "string" }, strength: { type: "number" } }, required: ["name"] }, description: "LoRA names from the user's library (optional)" },
+    seed: { type: "integer", description: "Fixed seed (optional)" },
+    count: { type: "integer", description: "1-4 images (default 1)" },
+  }, required: ["prompt"] },
+  readOnly: false,
+};
 export const HISTORY_TOOLS = ["search_history", "read_history"];
+export const IMAGE_TOOLS = ["generate_image"];
 export const MEMORY_TOOLS = ["remember", "forget"];
 export const isContextTool = (name) => Object.prototype.hasOwnProperty.call(TOOL_DEFS, name);
-export function toolNames({ history = true, memory = true } = {}) { return [...(history ? HISTORY_TOOLS : []), ...(memory ? MEMORY_TOOLS : [])]; }
+export function toolNames({ history = true, memory = true, image = false } = {}) { return [...(history ? HISTORY_TOOLS : []), ...(memory ? MEMORY_TOOLS : []), ...(image ? IMAGE_TOOLS : [])]; }
 export function openAiDefs(names) { return names.map((n) => ({ type: "function", function: { name: n, description: TOOL_DEFS[n].description, parameters: TOOL_DEFS[n].parameters } })); }
 export function helperStyleDefs(names) { return names.map((n) => ({ name: n, description: TOOL_DEFS[n].description, parameters: TOOL_DEFS[n].parameters, readOnly: TOOL_DEFS[n].readOnly, source: "context", autoApprove: true })); }
 export function textToolPrompt(names) {
@@ -343,6 +359,7 @@ export function toolLabel(name, args = {}) {
   if (name === "read_history") return a.id ? `Read earlier message #${short(a.id) || a.id}` : `Read earlier messages ${a.from || "?"}–${a.to || a.from || "?"}`;
   if (name === "remember") return `Remembered: ${String(a.fact || "").slice(0, 80)}`;
   if (name === "forget") return `Forgot memory ${a.id || ""}`;
+  if (name === "generate_image") return `Image: ${String(a.prompt || "").replace(/\s+/g, " ").slice(0, 70)}`;
   return name;
 }
 
@@ -387,7 +404,7 @@ export function readHistory(msgs, args = {}) {
   return cap(out.join("\n\n"));
 }
 // Run a context tool. memoryIO: { add(fact) → row, remove(id) }. Returns { ok, content, label, memory? }.
-export async function execTool(name, args, { msgs = [], memories = [], memoryIO = null } = {}) {
+export async function execTool(name, args, { msgs = [], memories = [], memoryIO = null, imageIO = null } = {}) {
   const a = args && typeof args === "object" ? args : {};
   const label = toolLabel(name, a);
   try {
@@ -412,6 +429,12 @@ export async function execTool(name, args, { msgs = [], memories = [], memoryIO 
       await memoryIO.remove(item.id);
       memories.splice(k, 1);
       return { ok: true, content: `Deleted memory [m:${short(item.id)}].`, label, memory: { op: "remove", item } };
+    }
+    if (name === "generate_image") {
+      if (!imageIO) return { ok: false, content: "Error: image making is turned off or isn't available here.", label };
+      if (!String(a.prompt || "").trim()) return { ok: false, content: "Error: prompt is required.", label };
+      const r = await imageIO(a);   // { ok, content, image? }  (the helper's answer, already short)
+      return { ok: !!r.ok, content: r.content, label: r.ok ? (r.image?.priv ? "Image (prompt hidden)" : label) : "Image failed: " + String(r.content || "").replace(/^Error:\s*/, "").slice(0, 80), ...(r.image ? { image: r.image } : {}) };
     }
     return { ok: false, content: `Error: unknown tool "${name}".`, label };
   } catch (e) {
@@ -457,7 +480,7 @@ export async function chatToolRounds({ messages, mode, names, callOnce, exec, on
     for (const c of calls) {
       const args = safeParse(c.function.arguments) || {};
       const r = await exec(c.function.name, args);
-      log.push({ name: c.function.name, label: r.label, ok: r.ok });
+      log.push({ name: c.function.name, label: r.label, ok: r.ok, ...(r.image ? { image: r.image } : {}) });
       onTool?.({ name: c.function.name, args, label: r.label, result: r });
       if (mode === "native") msgs.push({ role: "tool", tool_call_id: c.id, content: r.content });
       else msgs.push({ role: "user", content: `<tool_result name="${c.function.name}">\n${r.content}\n</tool_result>` });
@@ -468,7 +491,7 @@ export async function chatToolRounds({ messages, mode, names, callOnce, exec, on
 
 // Which context tools a chat gets: memory tools when memory is on; history tools once older messages are summarized
 // (before that, the whole conversation is already in the prompt).
-export function chatToolNames({ hasCheckpoint, memoryOn }) { return toolNames({ history: !!hasCheckpoint, memory: !!memoryOn }); }
+export function chatToolNames({ hasCheckpoint, memoryOn, imageOn }) { return toolNames({ history: !!hasCheckpoint, memory: !!memoryOn, image: !!imageOn }); }
 
 // Some chat templates require the first non-system message to be the user's. When a checkpoint ends in the middle of
 // an agent task (one user message, many steps), start the sent list with a short placeholder user turn.

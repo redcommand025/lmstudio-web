@@ -1,0 +1,219 @@
+// "Let AI make images" (helper 1.6.5): the generate_image tool. The model calls it (in a rig run, or through
+// POST /api/images/generate from the site), and the helper makes the image on the user's ComfyUI with the same
+// workflow code as ComfyUI mode (comfy-core.js): the user's checkpoint / sampler / steps / CFG, or their imported
+// workflow, plus LoRAs from the library with their trigger words. Outputs go through the image vault when it is on.
+// Nothing here sends image bytes anywhere: the result is a few ids, and the site loads light previews itself.
+import crypto from "node:crypto";
+import * as K from "../comfy-core.js";
+import * as LC from "./lora-core.js";
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const clampInt = (v, lo, hi, d) => { const n = Math.round(Number(v)); return Number.isFinite(n) ? Math.max(lo, Math.min(hi, n)) : d; };
+const strip = (s) => String(s || "").replace(/\\/g, "/").replace(/\.(safetensors|ckpt|pt|pth)$/i, "").toLowerCase();
+export const MAX_PROMPT = 2400;
+export const DOWN_HINT = "ComfyUI isn't running. Tell the user to start ComfyUI on the rig (or turn on 'start ComfyUI when I make an image' in ComfyUI → ⚙ → GPU), then try again.";
+
+// Size from the user's own setting: SD1.5-sized models keep ~512, everything else ~1024. Explicit width/height win.
+export function pickSize(a = {}, base = {}) {
+  const side = Math.max(Number(base.width) || 0, Number(base.height) || 0);
+  const big = side >= 900 || !side;
+  const sq = big ? [1024, 1024] : [512, 512], po = big ? [832, 1216] : [512, 768], la = big ? [1216, 832] : [768, 512];
+  const w0 = Number(a.width), h0 = Number(a.height);
+  if (w0 > 0 || h0 > 0) {
+    let w = clampInt(w0 > 0 ? w0 : h0, 256, 2048, sq[0]), h = clampInt(h0 > 0 ? h0 : w0, 256, 2048, sq[1]);
+    w = Math.round(w / 8) * 8; h = Math.round(h / 8) * 8;
+    const cap = 1536 * 1536; if (w * h > cap) { const k = Math.sqrt(cap / (w * h)); w = Math.round(w * k / 8) * 8; h = Math.round(h * k / 8) * 8; }
+    return { width: w, height: h };
+  }
+  const asp = String(a.aspect || "").toLowerCase();
+  const [width, height] = /^p|tall|vert/.test(asp) ? po : /^l|wide|horiz/.test(asp) ? la : sq;
+  return { width, height };
+}
+// Validate and clean what the model sent. Throws a short message the model can act on.
+export function normArgs(a = {}, base = {}) {
+  a = a && typeof a === "object" ? a : {};
+  const prompt = String(a.prompt || "").trim().slice(0, MAX_PROMPT);
+  if (!prompt) throw new Error("prompt is required.");
+  const seedN = Number(a.seed);
+  const loras = (Array.isArray(a.loras) ? a.loras : typeof a.loras === "string" && a.loras ? [a.loras] : []).slice(0, 6).map((l) => typeof l === "string" ? { name: l } : { name: String(l?.name || ""), strength: l?.strength }).filter((l) => l.name);
+  return { prompt, negative: String(a.negative_prompt ?? a.negative ?? "").trim().slice(0, MAX_PROMPT), ...pickSize(a, base), loras, seed: Number.isFinite(seedN) && seedN >= 0 ? Math.floor(seedN) % K.MAX_SEED : -1, count: clampInt(a.count, 1, 4, 1) };
+}
+// What the user's ComfyUI settings (sent by the site) contribute. Only plain values are kept.
+export function normSettings(s = {}) {
+  s = s && typeof s === "object" ? s : {};
+  const p = s.params && typeof s.params === "object" ? s.params : {};
+  const str = (v, d = "") => (typeof v === "string" ? v.slice(0, 300) : d);
+  const out = { params: { ckpt: str(p.ckpt), sampler: str(p.sampler, "euler"), scheduler: str(p.scheduler, "normal"), steps: clampInt(p.steps, 1, 150, 20), cfg: Math.max(0, Math.min(30, Number(p.cfg) || 7)), negative: str(p.negative, K.DEFAULT_PARAMS.negative), width: clampInt(p.width, 64, 4096, 1024), height: clampInt(p.height, 64, 4096, 1024) }, advanced: null };
+  const adv = s.advanced;
+  if (s.useAdvanced && adv && K.isApiWorkflow(adv.workflow)) out.advanced = { workflow: adv.workflow, values: adv.values && typeof adv.values === "object" ? adv.values : {}, name: str(adv.name) };
+  return out;
+}
+
+export function makeImageGen({ comfyBase, vault = null, gpu = null, loras = null, canStart = null, log = console, pollMs = 700, maxWaitMs = 15 * 60_000 }) {
+  const base = () => comfyBase();
+  async function cj(path, opts = {}) {
+    const ctrl = new AbortController(); const t = setTimeout(() => ctrl.abort(), opts.timeout || 15000);
+    try {
+      const r = await fetch(base() + path, { method: opts.method || "GET", headers: opts.body ? { "Content-Type": "application/json" } : undefined, body: opts.body ? JSON.stringify(opts.body) : undefined, signal: ctrl.signal });
+      const text = await r.text(); let j = null; try { j = text ? JSON.parse(text) : null; } catch {}
+      return { ok: r.ok, status: r.status, j };
+    } finally { clearTimeout(t); }
+  }
+  // Is ComfyUI up, or can the helper start it when an image is made? (Cached 15 s: it rides on /health.)
+  let readyAt = 0, readyVal = false;
+  async function ready(fresh = false) {
+    if (!fresh && Date.now() - readyAt < 15000) return readyVal;
+    let ok = false;
+    try { ok = (await cj("/system_stats", { timeout: 2500 })).ok; } catch {}
+    if (!ok && canStart) { try { ok = !!canStart(); } catch {} }
+    readyAt = Date.now(); readyVal = ok; return ok;
+  }
+  const lastReady = () => readyVal;
+
+  async function resolveLoras(wanted, info) {
+    if (!wanted.length) return { list: [], words: [] };
+    const known = info.loras || [];
+    let lib = []; try { lib = (await loras?.list?.())?.items || []; } catch {}
+    const out = [], words = [], miss = [];
+    for (const w of wanted) {
+      const key = strip(w.name), tail = key.split("/").pop();
+      const item = lib.find((i) => strip(i.file) === key) || lib.find((i) => strip(i.name) === tail || strip(i.file).split("/").pop() === tail) || lib.find((i) => i.civitai?.name && String(i.civitai.name).toLowerCase() === key);
+      const cand = item ? strip(item.file) : key;
+      const file = known.find((n) => strip(n) === cand) || known.find((n) => strip(n).split("/").pop() === cand.split("/").pop());
+      if (!file) { miss.push(w.name); continue; }
+      const s = Number(w.strength); const strength = Number.isFinite(s) ? Math.max(-4, Math.min(4, s)) : Number(item?.strength ?? 1);
+      const clip = Number.isFinite(s) ? strength : Number(item?.clipStrength ?? strength);
+      out.push({ name: file, strength, ...(clip !== strength ? { clipStrength: clip } : {}) });
+      if (item) words.push(...LC.activeTriggers([{ name: item.file }], () => item));
+    }
+    if (miss.length) {
+      const names = (lib.length ? lib.map((i) => i.name) : known.map((n) => strip(n).split("/").pop())).slice(0, 40);
+      throw new Error(`Unknown LoRA ${miss.map((m) => `"${m}"`).join(", ")}. ${names.length ? "Available: " + names.join(", ") + "." : "The library has no LoRAs."}`);
+    }
+    return { list: out, words };
+  }
+
+  function buildWorkflow(n, st, info, lr) {
+    const prompt = LC.withTriggers(n.prompt, lr.words);
+    const adv = st.advanced;
+    if (adv) {
+      const fields = K.detectFields(adv.workflow), vals = { ...adv.values };
+      const pos = fields.find((f) => f.role === "positive") || fields.find((f) => f.kind === "text");
+      const neg = fields.find((f) => f.role === "negative");
+      if (!pos) throw new Error("The user's imported ComfyUI workflow has no prompt input to fill.");
+      vals[pos.key] = prompt;
+      if (neg && n.negative) vals[neg.key] = n.negative;
+      for (const f of fields) {
+        if (f.kind === "width" && !adv.keepSize) vals[f.key] = n.width;
+        if (f.kind === "height" && !adv.keepSize) vals[f.key] = n.height;
+        if (f.kind === "batch") vals[f.key] = n.count;
+        if (f.kind === "seed" && n.seed >= 0) vals[f.key] = n.seed;
+      }
+      let { workflow, usedSeeds } = K.applyFields(adv.workflow, vals, { randomizeSeeds: n.seed < 0 });
+      if (lr.list.length) workflow = LC.chainLoras(workflow, lr.list).workflow;
+      for (const [id, nd] of Object.entries(workflow)) if (/^SaveImage$/.test(nd.class_type)) nd.inputs.filename_prefix = "LMStudioWeb-AI";
+      const sm = K.summarizeWorkflow(workflow);
+      return { workflow, seed: Object.values(usedSeeds)[0] ?? n.seed, ckpt: sm.ckpt || "", mode: "advanced", workflowName: adv.name, positive: prompt, negative: sm.negative || "", width: sm.width || n.width, height: sm.height || n.height, steps: sm.steps, cfg: sm.cfg, sampler: sm.sampler, scheduler: sm.scheduler };
+    }
+    let ckpt = st.params.ckpt;
+    if (!info.checkpoints.length) throw new Error("ComfyUI has no checkpoints. Tell the user to put a model in ComfyUI/models/checkpoints.");
+    if (!info.checkpoints.includes(ckpt)) ckpt = info.checkpoints[0];
+    const p = { ...st.params, ckpt, positive: prompt, negative: n.negative || st.params.negative, width: n.width, height: n.height, batch: n.count, loras: lr.list, seed: n.seed, prefix: "LMStudioWeb-AI" };
+    const { workflow, seed } = K.defaultWorkflow(p);
+    return { workflow, seed, ckpt, mode: "simple", positive: prompt, negative: p.negative, width: n.width, height: n.height, steps: p.steps, cfg: p.cfg, sampler: p.sampler, scheduler: p.scheduler };
+  }
+
+  async function submit(workflow, clientId) {
+    let body = Buffer.from(JSON.stringify({ prompt: workflow, client_id: clientId })), meta = null;
+    if (vault?.active?.()) ({ body, meta } = vault.beforePrompt(body));
+    const r = await fetch(base() + "/prompt", { method: "POST", headers: { "Content-Type": "application/json" }, body, signal: AbortSignal.timeout(30000) });
+    const text = await r.text(); let j = null; try { j = JSON.parse(text); } catch {}
+    if (!r.ok || !j?.prompt_id) throw new Error("ComfyUI rejected the workflow: " + K.errorText(j || { error: text.slice(0, 200) }));
+    if (vault?.active?.()) vault.afterPrompt(j.prompt_id, meta);
+    return j.prompt_id;
+  }
+  // Wait until ComfyUI is done with the prompt. Vault on: the helper's own watcher moves the files; ask it for the ids.
+  async function wait(pid, { signal, onPhase }) {
+    const t0 = Date.now(); let lastPos = -2, seenRun = false;
+    for (;;) {
+      if (signal?.aborted) throw Object.assign(new Error("Stopped."), { aborted: true });
+      if (Date.now() - t0 > maxWaitMs) throw new Error("Timed out waiting for ComfyUI (the image may still finish in ComfyUI's queue).");
+      if (vault?.active?.()) {
+        const v = await vault.processPrompt(pid).catch(() => ({ state: "pending" }));
+        if (v.state === "done") { const all = v.images || [], outs = all.filter((x) => x.out); return { status: v.status, error: v.error, images: (outs.length ? outs : all).map((x) => ({ vault: x.vault, w: x.w, h: x.h })) }; }
+        if (v.state === "pending") { await progress(); await sleep(pollMs); continue; }
+      }
+      const h = await cj("/history/" + encodeURIComponent(pid)).catch(() => null);
+      if (h?.j?.[pid]) { const e = K.parseHistoryEntry(h.j[pid]); return { status: e.status, error: e.error, images: e.images.filter((i) => i.type !== "temp").map((i) => ({ filename: i.filename, subfolder: i.subfolder, type: i.type })) }; }
+      const q = await cj("/queue").catch(() => null);
+      if (q && !q.ok) { /* keep trying */ }
+      else if (q?.j) {
+        const run = (q.j.queue_running || []).findIndex((x) => x[1] === pid), pend = (q.j.queue_pending || []).findIndex((x) => x[1] === pid);
+        if (run < 0 && pend < 0 && !vault?.active?.()) { await sleep(500); const h2 = await cj("/history/" + encodeURIComponent(pid)).catch(() => null); if (!h2?.j?.[pid]) return { status: "error", error: "ComfyUI no longer has this job (was it restarted, or the queue cleared?)", images: [] }; continue; }
+        if (run >= 0) { if (!seenRun) { seenRun = true; onPhase?.("generating", "Generating image…"); } }
+        else if (pend >= 0 && pend !== lastPos) { lastPos = pend; onPhase?.("queued", pend ? `Waiting in ComfyUI's queue (${pend + 1} ahead)` : "Waiting in ComfyUI's queue"); }
+      } else if (!q) { throw Object.assign(new Error("Lost contact with ComfyUI while the image was being made."), { down: true }); }
+      await sleep(pollMs);
+    }
+    async function progress() { const q = await cj("/queue").catch(() => null); const run = (q?.j?.queue_running || []).some((x) => x[1] === pid); if (run && !seenRun) { seenRun = true; onPhase?.("generating", "Generating image…"); } }
+  }
+
+  // args: what the model sent. settings: the site's ComfyUI settings (see normSettings). opts: { signal, onPhase(kind, label, detail?), user }
+  // → { ok, images, seed, ... } or { ok: false, error, comfyDown? }.  `content` is the short text for the model.
+  async function generate(args, settings = {}, opts = {}) {
+    const { signal, onPhase } = opts;
+    const phase = (kind, label, detail = "") => { try { onPhase?.(kind, label, detail); } catch {} };
+    let st; try { st = normSettings(settings); } catch (e) { return fail("The ComfyUI settings sent with this chat were invalid: " + e.message); }
+    let n; try { n = normArgs(args, st.params); } catch (e) { return fail(e.message); }
+    function fail(msg, extra = {}) { return { ok: false, error: msg, content: "Error: " + msg, ...extra }; }
+    const cid = "lmw-ai-" + crypto.randomBytes(5).toString("hex");
+    let pid = null;
+    try {
+      phase("queued", "Starting image…");
+      if (gpu) {
+        const g = await gpu.beforeImage("ai", (label, detail) => phase("loading", label, detail || ""), {}).catch(() => null);
+        if (g && g.ok === false) return fail(g.error || DOWN_HINT, { comfyDown: true });
+      }
+      readyAt = 0;
+      if (!(await ready(true))) return fail(DOWN_HINT, { comfyDown: true });
+      const oi = await cj("/object_info", { timeout: 30000 });
+      if (!oi.ok) return fail(`ComfyUI answered ${oi.status} when asked about its models.`, { comfyDown: oi.status >= 500 });
+      const info = K.parseObjectInfo(oi.j || {});
+      let lr; try { lr = await resolveLoras(n.loras, info); } catch (e) { return fail(e.message); }
+      if (lr.list.length && !info.hasLora) return fail("This ComfyUI has no LoraLoader node, so LoRAs can't be used.");
+      let b; try { b = buildWorkflow(n, st, info, lr); } catch (e) { return fail(e.message); }
+      phase("queued", "Sending to ComfyUI…");
+      pid = await submit(b.workflow, cid);
+      gpu?.noteActivity?.("ai");
+      const res = await wait(pid, { signal, onPhase: (k, l, d) => phase(k, l, d) });
+      if (res.status === "interrupted") return fail("The image was stopped in ComfyUI.");
+      if (res.status !== "done" || !res.images.length) return fail(res.error || "ComfyUI finished without an image.");
+      phase("saving", `Made ${res.images.length} image${res.images.length === 1 ? "" : "s"}`);
+      const loraRows = lr.list.map((l) => ({ name: l.name, strength: l.strength, ...(l.clipStrength != null ? { clipStrength: l.clipStrength } : {}) }));
+      return {
+        ok: true, images: res.images.slice(0, 4), promptId: pid, seed: b.seed,
+        params: { mode: b.mode, ...(b.workflowName ? { workflowName: b.workflowName } : {}), source: "ai", positive: b.positive, negative: b.negative, ckpt: b.ckpt, sampler: b.sampler, scheduler: b.scheduler, steps: b.steps, cfg: b.cfg, width: b.width, height: b.height, batch: n.count, seed: b.seed, seedMode: "fixed", loras: loraRows },
+        content: `Generated ${res.images.length} image${res.images.length === 1 ? "" : "s"} (seed ${b.seed}, ${b.width}×${b.height}, ${String(b.ckpt || "workflow").replace(/\.(safetensors|ckpt)$/i, "")}). ${res.images.length === 1 ? "It is" : "They are"} shown to the user in the chat; don't try to describe ${res.images.length === 1 ? "it" : "them"}.`,
+      };
+    } catch (e) {
+      if (e.aborted || signal?.aborted) {
+        if (pid) { cj("/queue", { method: "POST", body: { delete: [pid] }, timeout: 5000 }).catch(() => {}); cj("/interrupt", { method: "POST", body: {}, timeout: 5000 }).catch(() => {}); }
+        return fail("Stopped.", { stopped: true });
+      }
+      const code = e.cause?.code || e.code;
+      if (e.down || code === "ECONNREFUSED" || code === "ECONNRESET" || code === "UND_ERR_CONNECT_TIMEOUT" || e.name === "TimeoutError") return fail(DOWN_HINT, { comfyDown: true });
+      log.warn?.(`[images] ${e.message}`);
+      return fail(String(e.message || e).slice(0, 400));
+    }
+  }
+  return { generate, ready, lastReady };
+}
+
+// The gallery row (comfy_generations: id, prompt_id, client_id, params, images) and the small record the chat message keeps.
+// hide: the vault's "hide all prompts" is on, so the row carries the sealed prompt and the record has none.
+export function packResult(res, { hide = false, sealed = null } = {}) {
+  const p = res.params, id = crypto.randomUUID();
+  const params = hide ? { ...p, positive: "", negative: "", sealed } : p;
+  const meta = { images: res.images, seed: res.seed, w: p.width, h: p.height, ckpt: p.ckpt, loras: (p.loras || []).map((l) => l.name), n: res.images.length, ...(hide ? { priv: 1 } : { prompt: p.positive, negative: p.negative }) };
+  return { row: { id, prompt_id: res.promptId, client_id: "lmw-ai", params, images: res.images }, meta };
+}

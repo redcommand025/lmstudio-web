@@ -1,0 +1,136 @@
+/* LM Studio Web — images the AI makes (helper 1.6.5+). Loaded the first time an image is shown or made.
+ * The model calls generate_image; the helper makes the picture on ComfyUI and keeps it in the gallery / vault.
+ * This file: (1) runs the tool for chats that run in this tab (POST /api/images/generate, saves the gallery row),
+ * (2) shows the result under the reply as a light preview (the full image only opens in the viewer), with the prompt,
+ * ↻ Regenerate and 🎨 Open in ComfyUI mode. Only ids are stored in the message; no image bytes. */
+window.__startAiImage = () => {
+  "use strict";
+  const L = window.LMW;
+  if (!L || window.LMWAiImage) return;
+  const { sb, esc, toast } = L;
+  const saver = () => !!window.LMWNet?.slow?.();
+  const hdr = () => ({ Authorization: "Bearer " + L.helperToken() });
+
+  // ---------- run the tool from this tab ----------
+  // → { ok, content, image? }. Phases go to the run's progress bar when it is active.
+  async function generate(convId, args, settings, opts = {}) {
+    const base = L.rigBase;
+    if (!base) return { ok: false, content: "Error: the rig helper isn't connected." };
+    const run = L.runs?.get?.(convId);
+    const phase = (ph) => { try { opts.onPhase?.(ph); if (run && L.isActive(run)) { L.pushPhase(run, { kind: "sampling", label: ph.label, detail: ph.detail || "" }); L.renderBar?.(); } } catch {} };
+    const ctl = new AbortController();
+    const outer = opts.signal || run?.ctrl?.signal;
+    if (outer) { if (outer.aborted) ctl.abort(); else outer.addEventListener("abort", () => ctl.abort(), { once: true }); }
+    let idle = 0; const bump = () => { clearTimeout(idle); idle = setTimeout(() => ctl.abort(), 120000); };
+    let result = null;
+    try {
+      bump();
+      const res = await fetch(base + "/api/images/generate", { method: "POST", headers: { ...hdr(), "Content-Type": "application/json" }, body: JSON.stringify({ args, settings }), signal: ctl.signal });
+      if (res.status === 404 || res.status === 405) return { ok: false, content: "Error: this helper can't make images. Restart it to get version 1.6.5." };
+      if (!res.ok) return { ok: false, content: "Error: the helper answered " + res.status + "." };
+      const reader = res.body.getReader(), dec = new TextDecoder(); let buf = "";
+      for (;;) {
+        const { value, done } = await reader.read(); if (done) break;
+        bump(); buf += dec.decode(value, { stream: true });
+        let i; while ((i = buf.indexOf("\n")) >= 0) {
+          const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1); if (!line) continue;
+          let ev; try { ev = JSON.parse(line); } catch { continue; }
+          if (ev.type === "phase") phase(ev); else if (ev.type === "result") result = ev;
+        }
+      }
+    } catch (e) {
+      if (ctl.signal.aborted && outer?.aborted) return { ok: false, content: "Error: Stopped." };
+      return { ok: false, content: "Error: lost the connection to the helper while the image was being made. " + (e.message || "") };
+    } finally { clearTimeout(idle); }
+    if (!result) return { ok: false, content: "Error: the helper stopped answering before the image was done." };
+    if (!result.ok) return { ok: false, content: result.content, comfyDown: !!result.comfyDown };
+    const image = result.image;
+    if (result.row && convId) {
+      const { error } = await sb.from("comfy_generations").insert({ ...result.row, conversation_id: convId, status: "done" });
+      if (error) { console.warn("[aiimage] gallery:", error.message); image.unsaved = true; } else image.gen = result.row.id;
+    } else image.unsaved = true;
+    return { ok: true, content: result.content, image };
+  }
+
+  // ---------- light previews ----------
+  const cache = new Map();   // key → blob URL
+  const keyOf = (im) => (im.vault ? "v:" + im.vault : `${im.type || "output"}|${im.subfolder || ""}|${im.filename}`);
+  async function preview(im) {
+    const k = keyOf(im);
+    if (cache.has(k)) return cache.get(k);
+    const base = L.rigBase; let sess = ""; try { sess = sessionStorage.getItem("lmw-vault-sess") || ""; } catch {}
+    const url = im.vault ? `${base}/api/comfyui/vault/img/${encodeURIComponent(im.vault)}?size=thumb`
+      : `${base}/comfyui/view?filename=${encodeURIComponent(im.filename)}&subfolder=${encodeURIComponent(im.subfolder || "")}&type=${encodeURIComponent(im.type || "output")}&preview=${encodeURIComponent(saver() ? "jpeg;55" : "jpeg;75")}`;
+    const r = await fetch(url, { headers: { ...hdr(), ...(sess ? { "X-LMW-Vault": sess } : {}) } });
+    if (r.status === 423) throw Object.assign(new Error("locked"), { locked: true });
+    if (!r.ok) throw Object.assign(new Error(r.status === 404 ? "gone" : "error"), { gone: r.status === 404 });
+    const u = URL.createObjectURL(await r.blob()); cache.set(k, u); return u;
+  }
+  const io = "IntersectionObserver" in window ? new IntersectionObserver((es) => { for (const e of es) if (e.isIntersecting) { io.unobserve(e.target); e.target._load?.(); } }, { rootMargin: "300px" }) : null;
+  function fill(btn, im, alt) {
+    const img = btn.querySelector("img");
+    const load = async () => {
+      btn.classList.add("loading");
+      try { img.src = await preview(im); img.alt = alt; btn.classList.remove("loading"); }
+      catch (e) { btn.classList.remove("loading"); btn.classList.add(e.locked ? "locked" : "gone"); btn.title = e.locked ? "Locked: tap to unlock" : e.gone ? "The image is gone from the PC" : "Couldn't load the preview. Tap to retry"; btn.dataset.state = e.locked ? "🔒 Locked" : e.gone ? "Missing on PC" : "↻ Retry"; }
+    };
+    btn._load = load; btn._retry = () => { btn.classList.remove("locked", "gone"); delete btn.dataset.state; load(); };
+    if (io) io.observe(btn); else load();
+  }
+
+  // ---------- the inline block ----------
+  const short = (s, n) => { s = String(s || "").replace(/\s+/g, " ").trim(); return s.length > n ? s.slice(0, n - 1) + "…" : s; };
+  function build(rec, convId) {
+    const n = Math.min((rec.images || []).length, 4);
+    const el = document.createElement("div");
+    el.className = "ai-img"; el._rec = rec; el._conv = convId;
+    el.dataset.key = rec.gen || keyOf(rec.images[0] || {});
+    const bits = [rec.seed != null ? `seed ${rec.seed}` : "", rec.w && rec.h ? `${rec.w}×${rec.h}` : "", rec.ckpt ? String(rec.ckpt).replace(/\.(safetensors|ckpt)$/i, "") : "", rec.loras?.length ? "LoRA " + rec.loras.map((x) => String(x).replace(/\.(safetensors|pt)$/i, "")).join(", ") : ""].filter(Boolean);
+    el.innerHTML = `<div class="ai-figs n${n}">${rec.images.slice(0, 4).map((_, i) => `<button type="button" class="ai-fig" data-a="view" data-i="${i}" aria-label="Open image ${i + 1}"><img alt="" decoding="async" /></button>`).join("")}</div>
+      <div class="ai-cap"><span class="ai-prompt" title="${rec.priv ? "" : esc(rec.prompt || "")}">${rec.priv ? "🔒 Prompt hidden" : "🖼 " + esc(short(rec.prompt, 140))}</span><span class="ai-meta muted">${esc(bits.join(" · "))}${rec.unsaved ? " · not saved to the gallery" : ""}</span></div>
+      <div class="ai-acts">${rec.priv ? "" : `<button type="button" class="ma-btn" data-a="regen" title="Make another one with the same prompt">↻ Regenerate</button>`}<button type="button" class="ma-btn" data-a="comfy" title="Load this into ComfyUI mode">🎨 Open in ComfyUI mode</button></div>
+      <div class="ai-status muted small" role="status"></div>`;
+    el.querySelectorAll(".ai-fig").forEach((b, i) => fill(b, rec.images[i], short(rec.prompt, 80)));
+    el.addEventListener("click", (e) => onClick(e, el));
+    return el;
+  }
+  async function needComfy() { if (!window.LMWComfy?.openRecord) { toast("Loading the image viewer…"); await L.lazy.need("comfy"); } return window.LMWComfy; }
+  async function onClick(e, el) {
+    const b = e.target.closest("[data-a]"); if (!b) return;
+    const rec = el._rec, convId = el._conv, st = el.querySelector(".ai-status");
+    try {
+      if (b.dataset.a === "view") {
+        if (b.classList.contains("gone") && !b.classList.contains("locked")) return;
+        if (b.dataset.state === "↻ Retry") return b._retry();
+        const C = await needComfy(); return C.openRecord(rec, Number(b.dataset.i) || 0, convId);
+      }
+      if (b.dataset.a === "comfy") {
+        await L.setMode("comfy"); const C = await needComfy();
+        if (await C.reuseRecord(rec, convId)) toast("Loaded into ComfyUI mode. Press 🎨 to run.");
+        return;
+      }
+      if (b.dataset.a === "regen") {
+        if (el.dataset.busy) return;
+        el.dataset.busy = "1"; b.disabled = true; st.textContent = "Starting…";
+        const args = { prompt: rec.prompt, negative_prompt: rec.negative || undefined, width: rec.w, height: rec.h, count: rec.n || rec.images.length, loras: (rec.loras || []).map((name) => ({ name })) };
+        const r = await generate(convId, args, window.LMWLong?.imageSettings?.() || {}, { onPhase: (ph) => { st.textContent = ph.label + (ph.detail ? " · " + ph.detail : ""); } });
+        delete el.dataset.busy; b.disabled = false;
+        if (!r.ok) { st.textContent = r.content.replace(/^Error:\s*/, ""); st.classList.add("err-text"); return; }
+        st.textContent = ""; st.classList.remove("err-text");
+        const nb = build(r.image, convId); el.after(nb);
+        const row = el.closest(".row"), msg = row?._msg;   // keep it with the reply (ids only)
+        if (msg?.id) { const tools = [...(msg.meta?.tools || []), { name: "generate_image", label: "Image: " + short(rec.prompt, 70), ok: true, image: r.image }]; msg.meta = { ...(msg.meta || {}), tools }; sb.from("messages").update({ meta: msg.meta }).eq("id", msg.id).then(({ error }) => error && console.warn("[aiimage]", error.message)); }
+      }
+    } catch (err) { delete el.dataset.busy; b.disabled = false; toast(err.message || String(err), true); }
+  }
+  // Add a block to a reply's bubble (once per image set), or into any element (an agent tool card).
+  function mountIn(host, rec, convId) {
+    if (!host || !rec?.images?.length) return null;
+    const key = rec.gen || keyOf(rec.images[0]);
+    for (const x of host.querySelectorAll(":scope > .ai-img")) if (x.dataset.key === key) return x;
+    const el = build(rec, convId); host.appendChild(el); return el;
+  }
+  function mount(row, rec, convId) { return mountIn(row?.querySelector(".bubble"), rec, convId); }
+
+  window.LMWAiImage = { generate, mount, mountIn };
+};

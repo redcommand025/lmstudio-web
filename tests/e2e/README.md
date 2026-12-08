@@ -14,4 +14,8 @@ Needs the test servers from the modes harness (site on :8096, mock LM Studio :12
   around the pinch point (CDP touch, 1x–5x), double-tap/double-click 2.5x toggle, mouse wheel + Ctrl+wheel (trackpad pinch),
   one-finger/mouse pan while zoomed with edge clamping, swipe at 1x, reset on › / → / close / reopen. Uses the grid
   pattern `tests/e2e/zoom-grid.png`. Screenshot: `/workspace/screens-lmweb/gallery-zoom.png`.
+- `node tests/e2e/ai-image.cjs desktop|mobile|nostorage` — the AI image tool (`generate_image`): inline preview, lightbox, gallery row,
+  Regenerate, Open in ComfyUI mode, setting Off, older helper, in-tab run, agent mode, ComfyUI down, rig run with the browser closed.
+  Servers: `tests/e2e/ai-image-harness/start.sh` (copy to /workspace/lmweb-ai-image-tests) (site :8396, fake LM Studio :1496 that calls the tool for "draw…", mock ComfyUI :8389,
+  helper :8999); `mobile` saves `/workspace/screens-lmweb/ai-image-tool.png`. Needs `NODE_PATH` with puppeteer-core.
 - `node tests/e2e/queue.cjs desktop|mobile|nostorage` — the message queue (“Waiting for helper…”): helper down → send → waiting rows + pill → edit/cancel → helper up → sent once each, in order, own client ids; reload while queued; send that dies on the way is taken back and re-sent once; helper `clientId` dedupe; agent mode and ComfyUI prompts. Start the servers with `/workspace/lmweb-queue-tests/start.sh` (site :8296, fake LM Studio :1396, mock ComfyUI :8289, helper :8899); the test runs its own switchable proxy on :8898. `mobile` also saves `/workspace/screens-lmweb/queue-waiting.png`.
