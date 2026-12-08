@@ -1,6 +1,7 @@
 // LoRA library for the LM Studio Web helper (1.6.0).
 //   GET  /api/loras                → library: files in ComfyUI's loras folder + per-file metadata, categories, stacks
 //   POST /api/loras/item           → { id, patch } edit categories, trigger words, auto-add, favorite, strengths, base
+//   GET  /api/loras/item/<id>      → one LoRA with the full info block (description, all tags, training tags, previews) (1.6.3)
 //   POST /api/loras/used           → { files } bump use counts / last used
 //   POST /api/loras/rescan | lookup { id } | delete { id } | categories | stacks | config { dir, civitaiKey, hfToken }
 //   GET  /api/loras/preview/<id>   → preview image (vault-encrypted at rest; needs the vault session when locked)
@@ -118,7 +119,7 @@ export function checkDownloadUrl(u, { extraHosts = [], redirect = false } = {}) 
   return url;
 }
 
-export function makeLoras({ cfg, save, dir, vault = null, comfyBase = () => "http://127.0.0.1:8188", log = console, fetchImpl = (...a) => fetch(...a), env = process.env }) {
+export function makeLoras({ cfg, save, dir, vault = null, helperInfo = () => undefined, comfyBase = () => "http://127.0.0.1:8188", log = console, fetchImpl = (...a) => fetch(...a), env = process.env }) {
   const FILE = path.join(dir, "loras.json");
   const PDIR = path.join(dir, "lora-previews");
   const CIV = (env.LMW_CIVITAI_BASE || "https://civitai.com").replace(/\/+$/, "");
@@ -280,7 +281,7 @@ export function makeLoras({ cfg, save, dir, vault = null, comfyBase = () => "htt
       if (author) it.fileAuthor = author;
       const desc = htmlToText(meta["modelspec.description"] || "", 3000);
       if (desc) it.fileDescription = desc;
-      it.trainTags = trainingTags(meta);
+      it.trainTags = trainingTags(meta).slice(0, 2000);
       it.infoV = INFO_V;
     } catch (e) { it.metaError = e.message; }
   }
@@ -471,17 +472,12 @@ export function makeLoras({ cfg, save, dir, vault = null, comfyBase = () => "htt
   }
 
   // ---------- library API ----------
-  function view(it, f) {
+  // 1.6.3: the library list is slim. Full descriptions, all tags, training tags and the preview list go to
+  // GET /api/loras/item/<id>, loaded only when the ⓘ popover or the detail sheet opens. A list of 250 LoRAs with
+  // big ss_tag_frequency was ~6 MB, which on a slow link ran past the page's 30 s timeout while the body streamed.
+  function view(it, f, full = false) {
     const c = it.civitai || null;
-    return {
-      id: it.hash || "f:" + f.rel, hash: it.hash || "", file: f.rel, size: f.size, mtime: f.mtimeMs,
-      name: path.basename(f.rel).replace(EXT, ""), addedAt: it.addedAt || f.mtimeMs, lastUsed: it.lastUsed || 0, uses: it.uses || 0,
-      categories: it.categories || [], triggers: it.triggers || [], autoAdd: it.autoAdd !== false, favorite: !!it.favorite,
-      strength: it.strength ?? 1, clipStrength: it.clipStrength ?? it.strength ?? 1, base: it.base || "", baseSrc: it.baseSrc || "",
-      civitai: c ? { found: !!c.found, name: c.name || "", version: c.version || "", url: c.url || "", tags: c.tags || [], nsfw: !!c.nsfw, description: c.description || "", baseModel: c.baseModel || "", modelId: c.modelId || null } : null,
-      preview: !!it.preview, hashing: !it.hash, source: it.source || "",
-      // ⓘ info (1.6.1): author and description from the user > Civitai / HF > the file header.
-      info: {
+    const info = {
         author: it.userAuthor ?? (c?.author || it.hf?.author || it.fileAuthor || ""), authorSrc: it.userAuthor != null ? "you" : c?.author ? "civitai" : it.hf?.author ? "hf" : it.fileAuthor ? "file" : "",
         authorUrl: it.userAuthor != null ? "" : c?.authorUrl || it.hf?.authorUrl || "",
         description: it.userDescription ?? (c?.info || c?.description || it.hf?.description || it.fileDescription || ""), descSrc: it.userDescription != null ? "you" : c?.info || c?.description ? "civitai" : it.hf?.description ? "hf" : it.fileDescription ? "file" : "",
@@ -490,15 +486,34 @@ export function makeLoras({ cfg, save, dir, vault = null, comfyBase = () => "htt
         tags: c?.found ? c.tags || [] : it.hf?.tags || [], tagsSrc: c?.found ? "civitai" : it.hf?.tags?.length ? "hf" : "",
         trainTags: it.trainTags || [],
         previews: previewCount(it),
-      },
     };
+    const allTags = c?.tags || [];
+    return {
+      id: it.hash || "f:" + f.rel, hash: it.hash || "", file: f.rel, size: f.size, mtime: f.mtimeMs,
+      name: path.basename(f.rel).replace(EXT, ""), addedAt: it.addedAt || f.mtimeMs, lastUsed: it.lastUsed || 0, uses: it.uses || 0,
+      categories: it.categories || [], triggers: it.triggers || [], autoAdd: it.autoAdd !== false, favorite: !!it.favorite,
+      strength: it.strength ?? 1, clipStrength: it.clipStrength ?? it.strength ?? 1, base: it.base || "", baseSrc: it.baseSrc || "",
+      civitai: c ? (full
+        ? { found: !!c.found, name: c.name || "", version: c.version || "", url: c.url || "", tags: c.tags || [], nsfw: !!c.nsfw, description: c.description || "", baseModel: c.baseModel || "", modelId: c.modelId || null }
+        : { found: !!c.found, name: c.name || "", nsfw: !!c.nsfw, tags: allTags.slice(0, 10) }) : null,
+      preview: !!it.preview, hashing: !it.hash, source: it.source || "",
+      // Slim summary for cards (author line) and the popover's instant first paint; the full block only in /item/<id>.
+      ...(full ? { info } : { author: info.author, previews: info.previews, trainTagCount: info.trainTags.length, tagCount: info.tags.length }),
+    };
+  }
+  function itemDetail(id) {
+    const key = String(id || "");
+    const f = scan.files.find((x) => (data.files[x.rel]?.hash || "f:" + x.rel) === key);
+    if (!f) throw Object.assign(new Error("That LoRA isn't in the library any more."), { status: 404 });
+    const h = data.files[f.rel]?.hash; const it = (h && data.items[h]) || data.items["f:" + f.rel] || {};
+    return { ok: true, item: view(h ? { ...it, hash: h } : it, f, true) };
   }
   async function list() {
     if (!scan.at || Date.now() - scan.at > 30_000) await rescan();
     await migratePlain();
     const items = scan.files.map((f) => { const h = data.files[f.rel]?.hash; const it = (h && data.items[h]) || data.items["f:" + f.rel] || {}; return view(h ? { ...it, hash: h } : it, f); });
     return {
-      ok: true, dir: scan.dir, dirHow: scan.how, dirSet: !!conf().dir, items, categories: data.categories, stacks: data.stacks,
+      ok: true, helper: helperInfo(), dir: scan.dir, dirHow: scan.how, dirSet: !!conf().dir, items, categories: data.categories, stacks: data.stacks,
       hashing: { pending: hashQ.length + (hashing ? 1 : 0), total: hashTotal }, looking: lookQ.length + (looking ? 1 : 0),
       civitaiKey: !!conf().civitaiKey, hfToken: !!conf().hfToken, jobs: jobsView(), vault: !!vault?.active?.(),
     };
@@ -523,7 +538,7 @@ export function makeLoras({ cfg, save, dir, vault = null, comfyBase = () => "htt
     if ("description" in p) { if (p.description == null) delete it.userDescription; else it.userDescription = htmlToText(String(p.description), 6000); }
     persist();
     const f = scan.files.find((x) => x.rel === it.file || data.files[x.rel]?.hash === it.hash || "f:" + x.rel === id);
-    return f ? view(it, f) : null;
+    return f ? view(it, f, true) : null;
   }
   function used(files) {
     for (const name of files || []) {
@@ -559,7 +574,7 @@ export function makeLoras({ cfg, save, dir, vault = null, comfyBase = () => "htt
     const f = scan.files.find((x) => data.files[x.rel]?.hash === id);
     if (f) { it.metaAt = 0; await readMeta(it, path.join(scan.dir, f.rel)); }
     try { await civitaiLookup(id); } catch (e) { persist(); throw Object.assign(new Error("Civitai lookup failed: " + e.message), { status: 502 }); }
-    return f ? view(it, f) : null;
+    return f ? view(it, f, true) : null;
   }
   async function remove(id, sid) {
     const f = scan.files.find((x) => data.files[x.rel]?.hash === id || "f:" + x.rel === id);
@@ -812,6 +827,8 @@ export function makeLoras({ cfg, save, dir, vault = null, comfyBase = () => "htt
       if (p === "/api/loras/browse" && req.method === "GET") return ok(await browse(Object.fromEntries(url.searchParams)));
       if (p === "/api/loras/hf" && req.method === "GET") return ok(await hfRepo(url.searchParams.get("repo")));
       if (p === "/api/loras/ckpt" && req.method === "GET") return ok(await ckptBase(url.searchParams.get("name")));
+      const im = p.match(/^\/api\/loras\/item\/(.+)$/);
+      if (im && req.method === "GET") return ok(itemDetail(im[1]));
       const pm = p.match(/^\/api\/loras\/preview\/([0-9a-f]{64})(?:\/([1-5]))?$/);
       if (pm && req.method === "GET") {
         const r = await readPreviewN(pm[1], Number(pm[2] || 0), sid);
@@ -840,5 +857,5 @@ export function makeLoras({ cfg, save, dir, vault = null, comfyBase = () => "htt
     }
   }
   function boot() { rescan().catch(() => {}); for (const j of jobs.values()) if (j.state === "paused" && !fs.existsSync(partOf(j))) jobs.delete(j.id); }
-  return { route, boot, rescan, list, patch, used, categories, stacks, browse, hfRepo, download, jobAction, ckptBase, lookup, remove, setConfig, _data: () => data, _jobs: jobs, _pump: () => Promise.all([hashing, looking]) };
+  return { route, boot, rescan, list, patch, used, categories, stacks, browse, hfRepo, download, jobAction, ckptBase, lookup, remove, setConfig, itemDetail, _data: () => data, _jobs: jobs, _pump: () => Promise.all([hashing, looking]) };
 }

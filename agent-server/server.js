@@ -25,8 +25,23 @@ import { makeStVault } from "./st-vault.js";
 import { maskServers, unmaskServer, unmaskServers, stillMasked, validateAndSanitizeServer } from "./secrets.js";
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { execFileSync } from "node:child_process";
+import zlib from "node:zlib";
 
-const VERSION = "1.6.2";
+const VERSION = "1.6.3";
+// 1.6.3: which code is this? A stale npx cache can keep running an older helper. npx github:… unpacks the repo tarball,
+// whose package.json has no commit, so the commit is stamped here on each release (and read from git when run from a clone).
+const RELEASE_COMMIT = "";
+function gitCommit() {
+  try {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    for (const d of [here, path.dirname(here)]) if (fs.existsSync(path.join(d, ".git"))) return execFileSync("git", ["-C", d, "rev-parse", "--short=7", "HEAD"], { timeout: 3000, stdio: ["ignore", "pipe", "ignore"] }).toString().trim();
+  } catch {}
+  return "";
+}
+const COMMIT = gitCommit() || RELEASE_COMMIT;
+const helperInfo = () => ({ version: VERSION, commit: COMMIT });
 // A stray rejected promise (a background ComfyUI/LM Studio call, a closed socket) must not take down the helper and every
 // rig-side run with it: Node exits on unhandled rejections by default. Log it instead.
 process.on("unhandledRejection", (e) => { try { console.warn("[helper] unhandled rejection (kept running):", (e && (e.stack || e.message)) || e); } catch {} });
@@ -150,8 +165,27 @@ function send(res, status, body, headers = {}) {
     text = JSON.stringify({ error: `The helper couldn't encode its answer: ${String(e.message || e).split("\n")[0]}` });
   }
   if (res.headersSent) { try { res.end(); } catch {} return; }
-  res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", ...headers });
-  res.end(text);
+  // 1.6.3: compress JSON over 1 KB when the browser accepts it (fetch sends Accept-Encoding and decompresses by itself).
+  let out = Buffer.from(text, "utf8");
+  const raw = out.length;
+  const ae = String(res.req?.headers?.["accept-encoding"] || "");
+  const h = { "Content-Type": "application/json; charset=utf-8", ...headers, Vary: headers.Vary ? headers.Vary + ", Accept-Encoding" : "Accept-Encoding" };
+  if (raw > 1024 && res.req?.method !== "HEAD") {
+    try {
+      if (/\bbr\b/.test(ae)) { out = zlib.brotliCompressSync(out, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 } }); h["Content-Encoding"] = "br"; }
+      else if (/\bgzip\b/.test(ae)) { out = zlib.gzipSync(out, { level: 6 }); h["Content-Encoding"] = "gzip"; }
+    } catch (e) { out = Buffer.from(text, "utf8"); delete h["Content-Encoding"]; console.warn("[helper] compression failed: " + e.message); }
+  }
+  h["Content-Length"] = out.length;
+  res.writeHead(status, h);
+  res.end(out);
+  const url = res.req?.url || "";
+  if (url.startsWith("/api/loras") && !url.startsWith("/api/loras/preview")) {
+    const ms = res._lmwT0 ? Date.now() - res._lmwT0 : 0;
+    const line = `[loras] ${res.req?.method} ${url.split("?")[0]} → ${status}, ${(raw / 1024).toFixed(0)} KB${h["Content-Encoding"] ? ` (${h["Content-Encoding"]} ${(out.length / 1024).toFixed(0)} KB)` : ""}, ${ms} ms`;
+    if (raw > 2 * 1024 * 1024) console.warn(line + "  ← large answer; on a slow link the page may time out while it downloads");
+    else if (process.env.LMW_DEBUG) console.log(line);
+  }
 }
 async function readJson(req) {
   let data = "";
@@ -179,7 +213,7 @@ function tokenOk(tok, req) {
 const vault = makeVault({ cfg, save, dir: path.join(path.dirname(CONFIG_FILE), "comfy-vault"), comfyBase: () => comfy.base(), log: { info: (m) => console.log(m), warn: (m) => console.warn(m) } });
 const comfy = makeComfy({ cfg, save, corsHeaders, tokenOk, vault, log: { info: (m) => console.log(m), warn: (m) => console.warn(m) } });
 // LoRA library (1.6.0): ~/.lmstudio-agent/loras.json, previews in the vault, downloads from Civitai / Hugging Face.
-const loras = makeLoras({ cfg, save, dir: path.dirname(CONFIG_FILE), vault, comfyBase: () => comfy.base(), log: { info: (m) => console.log(m), warn: (m) => console.warn(m) } });
+const loras = makeLoras({ cfg, save, dir: path.dirname(CONFIG_FILE), vault, helperInfo, comfyBase: () => comfy.base(), log: { info: (m) => console.log(m), warn: (m) => console.warn(m) } });
 
 const sillyTavern = makeSillyTavern({ cfg, save, configDir: path.dirname(CONFIG_FILE), corsHeaders, log: { info: (m) => console.log(m), warn: (m) => console.warn(m) } });
 const stVault = makeStVault({ vault, stDir: () => sillyTavern.dir(), log: { info: (m) => console.log(m), warn: (m) => console.warn(m) } });
@@ -364,13 +398,14 @@ async function proxyLmStudio(req, res, cors, rest) {
 }
 
 const server = http.createServer(async (req, res) => {
+  res._lmwT0 = Date.now();
   const cors = corsHeaders(req);
   if (cors === null) return send(res, 403, { error: `Origin ${req.headers.origin} is not allowed. Add it with --origin.` });
   if (req.method === "OPTIONS") { res.writeHead(204, cors); return res.end(); }
   const url = new URL(req.url, "http://x");
   const p = url.pathname.replace(/\/+$/, "") || "/";
   try {
-    if (p === "/health" || p === "/") return send(res, 200, { ok: true, name: "lmstudio-web-agent", version: VERSION, runs: true, stages: true, phases: true, modelJobs: true, effort: true, recover: true, longchat: true, comfyui: true, comfyVault: true, comfyGpu: true, sillytavern: true, loras: true }, cors);
+    if (p === "/health" || p === "/") return send(res, 200, { ok: true, name: "lmstudio-web-agent", version: VERSION, commit: COMMIT, runs: true, stages: true, phases: true, modelJobs: true, effort: true, recover: true, longchat: true, comfyui: true, comfyVault: true, comfyGpu: true, sillytavern: true, loras: true }, cors);
     if (p === "/oauth/callback" && req.method === "GET") {
       // Browser redirect from an OAuth provider. Validated by the one-time "state" value, not the helper token.
       const code = url.searchParams.get("code"), state = url.searchParams.get("state"), err = url.searchParams.get("error");
@@ -635,7 +670,7 @@ server.on("upgrade", (req, socket, head) => {
 });
 server.listen(cfg.port, cfg.host, async () => {
   const line = "─".repeat(64);
-  console.log(`\n${line}\n LM Studio Web rig helper v${VERSION}  →  http://${cfg.host}:${cfg.port}\n${line}`);
+  console.log(`\n${line}\n LM Studio Web rig helper v${VERSION}${COMMIT ? ` (${COMMIT})` : ""}  →  http://${cfg.host}:${cfg.port}\n${line}`);
   console.log(` Access token : ${cfg.token}`);
   console.log(` Workspace    : ${cfg.workspaceRoots.join(", ")}${cfg.allowOutsideWorkspace ? "  (outside access ALLOWED)" : "  (sandboxed)"}`);
   console.log(` Allowed sites: ${cfg.allowedOrigins.join(", ")}`);

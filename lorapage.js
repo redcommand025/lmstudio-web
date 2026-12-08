@@ -8,7 +8,7 @@ window.__startLoras = () => {
   const LC = () => window.LMWLoraCore;
   const CF = () => window.LMWComfy;
   const S = {
-    lib: null, err: "", loading: null, old: false, at: 0,
+    lib: null, err: "", loading: null, old: false, at: 0, helper: null, details: new Map(),
     tab: "library", el: null, detail: null, q: "",
     previews: new Map(), prevMiss: new Set(),
     browse: { src: "civitai", q: "", base: "", sort: "rated", nsfw: false, items: [], next: "", loading: false, err: "" },
@@ -16,25 +16,54 @@ window.__startLoras = () => {
   };
   const base = () => L.rigBase;
   const vsess = () => CF()?.state?.vsess || "";
+  const fmtKB = (n) => (n >= 1024 * 1024 ? (n / 1024 / 1024).toFixed(1) + " MB" : n < 1024 ? n + " B" : Math.round(n / 1024) + " KB");
+  // 1.6.3: the timeout is an IDLE timeout (reset whenever bytes arrive), and the body is read with progress counting.
+  // Before, a fixed 30 s covered the whole download, and an abort while the body streamed was swallowed: the page then
+  // said "The helper sent an empty answer (HTTP 200)" although the helper had sent everything fine.
   async function api(path, body = null, opts = {}) {
-    const ctrl = new AbortController(); const t = setTimeout(() => ctrl.abort(), opts.timeout || 20000);
+    const ctrl = new AbortController();
+    const idle = opts.timeout || 30000;
+    let t = null, timedOut = false;
+    const arm = () => { clearTimeout(t); t = setTimeout(() => { timedOut = true; ctrl.abort(); }, idle); };
+    const shown = "/api/loras" + (path.split("?")[0] || "");
+    const chunks = []; let got = 0, status = 0;
+    const slowMsg = () => `The helper's answer was too slow to arrive (${fmtKB(got)} received for ${shown}, nothing new for ${Math.round(idle / 1000)}s). The connection through the tunnel may be slow; try again.`;
+    arm();
     try {
-      const r = await fetch(base() + "/api/loras" + path, { method: body ? "POST" : "GET", signal: ctrl.signal, headers: { Authorization: "Bearer " + L.helperToken(), ...(vsess() ? { "X-LMW-Vault": vsess() } : {}), ...(body ? { "Content-Type": "application/json" } : {}) }, body: body ? JSON.stringify(body) : undefined });
-      let txt = ""; try { txt = await r.text(); } catch {}
+      let r;
+      try {
+        r = await fetch(base() + "/api/loras" + path, { method: body ? "POST" : "GET", signal: ctrl.signal, headers: { Authorization: "Bearer " + L.helperToken(), ...(vsess() ? { "X-LMW-Vault": vsess() } : {}), ...(body ? { "Content-Type": "application/json" } : {}) }, body: body ? JSON.stringify(body) : undefined });
+      } catch (e) {
+        if (timedOut) throw new Error(`The helper didn't answer within ${Math.round(idle / 1000)}s for ${shown}.`);
+        throw new Error("Couldn't reach the helper: the connection dropped before it answered.");
+      }
+      status = r.status;
+      try {
+        if (r.body && r.body.getReader) {
+          const rd = r.body.getReader();
+          for (;;) { const { done, value } = await rd.read(); if (done) break; if (value && value.length) { chunks.push(value); got += value.length; arm(); } }
+        } else { const ab = await r.arrayBuffer(); chunks.push(new Uint8Array(ab)); got += ab.byteLength; }
+      } catch (e) {
+        console.warn(`[loras] ${shown} → HTTP ${status}, body read failed after ${got} bytes: ${e.name}: ${e.message}`);
+        if (timedOut) throw new Error(slowMsg());
+        throw new Error(`The connection dropped while the helper's answer was downloading (${fmtKB(got)} received for ${shown}). Try again.`);
+      }
+      const txt = new TextDecoder().decode(chunks.length === 1 ? chunks[0] : concatBytes(chunks, got));
       let j = null, parsed = false; try { j = JSON.parse(txt); parsed = true; } catch {}
       if (!r.ok) { const e = new Error((j && typeof j === "object" && typeof j.error === "string" && j.error) || (r.status === 404 ? "old" : `Helper error ${r.status}`)); e.status = r.status; throw e; }
-      // A 2xx answer that isn't a JSON object (empty body, "null", an HTML page) would crash every LoRA view with
-      // "Cannot read properties of null (reading 'jobs')". Say what came back instead.
       if (!parsed || !j || typeof j !== "object" || Array.isArray(j)) {
-        const what = !txt.trim() ? "an empty answer" : !parsed ? `something that isn't JSON (${txt.trim().slice(0, 60).replace(/\s+/g, " ")})` : j === null ? "“null”" : Array.isArray(j) ? "a list" : `a ${typeof j}`;
-        console.warn(`[loras] ${base()}/api/loras${path} → HTTP ${r.status}, ${what}`, txt.slice(0, 300));
-        const e = new Error(`The helper sent ${what} (HTTP ${r.status}) for /api/loras${path.split("?")[0] || ""}. Check the helper's window on your PC for a “[helper]” or “[loras]” error line with the real cause (helper 1.6.2 and later print it).`);
+        const what = !txt.trim() ? "an empty answer" : !parsed ? `an answer that isn't valid JSON (${txt.trim().slice(0, 60).replace(/\s+/g, " ")})` : j === null ? "“null”" : Array.isArray(j) ? "a list" : `a ${typeof j}`;
+        console.warn(`[loras] ${shown} → HTTP ${r.status}, ${what}, ${got} bytes`, txt.slice(0, 300));
+        const e = new Error(txt.trim() && !parsed
+          ? `The helper's answer for ${shown} isn't valid JSON (${fmtKB(got)} received, HTTP ${r.status}). Starts with: ${txt.trim().slice(0, 60)}`
+          : `The helper sent ${what} (HTTP ${r.status}, ${got} bytes) for ${shown}. Check the helper's window on your PC for a “[helper]” or “[loras]” error line.`);
         e.status = r.status; e.badBody = true; throw e;
       }
+      if (j.helper) S.helper = j.helper;
       return j;
-    } catch (e) { if (e.name === "AbortError") throw new Error("The helper didn't answer in time"); throw e; }
-    finally { clearTimeout(t); }
+    } finally { clearTimeout(t); }
   }
+  function concatBytes(chunks, total) { const out = new Uint8Array(total); let o = 0; for (const c of chunks) { out.set(c, o); o += c.length; } return out; }
   const P = () => CF().prefs();
   const params = () => P().params;
   const view = () => (P().loraView ||= { layout: "grid", sort: "name", cat: "", base: "", fav: false });
@@ -136,7 +165,7 @@ window.__startLoras = () => {
 
   // ---------- previews (fetched with the helper token + vault session; blob URLs in memory only) ----------
   async function previewUrl(it) {
-    if (!(it?.preview || it?.info?.previews) || !it.hash) return null;
+    if (!(it?.preview || it?.previews || it?.info?.previews) || !it.hash) return null;
     if (S.previews.has(it.hash)) return S.previews.get(it.hash);
     if (S.prevMiss.has(it.hash)) return null;
     const p = (async () => {
@@ -198,7 +227,10 @@ window.__startLoras = () => {
     else if (S.old) body = `<div class="lp-empty"><p>The LoRA library needs helper <b>1.6.0</b>. Restart the helper on your PC (<code>npx github:redcommand025/lmstudio-web</code>) to get it.</p>${S.tab === "library" ? libraryHtml() : ""}</div>`;
     else if (S.err && !S.lib) body = `<div class="lp-empty"><p>${esc(S.err)}</p><button type="button" class="btn sm" data-l="reload">Try again</button></div>`;
     else body = S.tab === "browse" ? browseHtml() : S.tab === "downloads" ? downloadsHtml() : S.tab === "stacks" ? stacksHtml() : S.tab === "settings" ? settingsHtml() : libraryHtml();
-    el.innerHTML = `<div class="lp-head"><button type="button" class="icon-btn lp-back" data-l="close" aria-label="Close LoRA library">←</button><h2>LoRAs</h2><div class="as-tabs lp-tabs" role="tablist">${tabsHtml()}</div></div><div class="lp-body">${body}</div>`;
+    const hv = S.helper?.version || "";
+    const older = hv && hv.split(".").map(Number).reduce((a, b, i) => a || (b - ([1, 6, 3][i] || 0)) * Math.pow(1000, 2 - i), 0) < 0;
+    const note = older ? `<p class="lp-warn lp-hnotice">Your rig helper is v${esc(hv)}${S.helper.commit ? ` (${esc(S.helper.commit)})` : ""}. This page expects 1.6.3 or newer, which sends a much smaller LoRA list. Restart it on your PC with <code>npx github:redcommand025/lmstudio-web</code>.</p>` : "";
+    el.innerHTML = `<div class="lp-head"><button type="button" class="icon-btn lp-back" data-l="close" aria-label="Close LoRA library">←</button><h2>LoRAs</h2><div class="as-tabs lp-tabs" role="tablist">${tabsHtml()}</div></div>${note}<div class="lp-body">${body}</div>`;
     const b = el.querySelector(".lp-body"); if (b) b.scrollTop = y;
     if (aeKey) { const n = el.querySelector(`[data-lk="${aeKey}"]`); if (n) { n.focus(); try { if (selStart != null) n.setSelectionRange(selStart, selStart); } catch {} } }
     fillPreviews(el);
@@ -271,7 +303,7 @@ window.__startLoras = () => {
   const phHtml = (it) => `<span class="lp-ph">${esc((it.name || "?").replace(/[^\p{L}\p{N}]/gu, "").slice(0, 2).toUpperCase() || "◇")}</span>`;
 
   // ----- Detail sheet -----
-  function openDetail(id) { S.detail = { id }; paintDetail(); }
+  function openDetail(id) { S.detail = { id }; paintDetail(); loadDetail(id); }
   function closeDetail() { S.detail?.el?.remove(); S.detail?.scrim?.remove(); S.detail = null; }
   function paintDetail() {
     const d = S.detail; if (!d || !S.el) return;
@@ -568,6 +600,26 @@ window.__startLoras = () => {
     document.addEventListener("keydown", infoKey, true);
     paintInfo();
     pop.querySelector(".lp-pop-x")?.focus();
+    if (src.kind === "lib") loadDetail(src.id);
+  }
+  // 1.6.3: the library list is slim; full description, tags, training tags and previews come from /api/loras/item/<id> when opened.
+  async function loadDetail(id, force = false) {
+    if (!id || S.old) return null;
+    const c = S.details.get(id);
+    if (c && !force && (c.info || c.err) && Date.now() - (c.at || 0) < 60000) return c;
+    S.details.set(id, { ...(c || {}), loading: true });
+    if (S.info) paintInfo();
+    try {
+      const r = await api("/item/" + encodeURIComponent(id), null, { timeout: 30000 });
+      S.details.set(id, { ...(r.item || {}), at: Date.now(), loading: false });
+    } catch (e) {
+      // Helper 1.6.0–1.6.2 has no per-item endpoint: its list already carried the full info block.
+      const it = byId(id);
+      S.details.set(id, it?.info ? { ...it, at: Date.now(), loading: false } : { loading: false, err: e.status === 404 && !it ? e.message : e.message, at: Date.now() });
+    }
+    if (S.info && S.info.src.kind === "lib" && S.info.src.id === id) paintInfo();
+    if (S.detail && S.detail.id === id) paintDetail();
+    return S.details.get(id);
   }
   function closeInfo() {
     if (!S.info) return;
@@ -586,7 +638,8 @@ window.__startLoras = () => {
     const src = S.info.src;
     if (src.kind === "lib") {
       const it = byId(src.id) || {};
-      const n = it.info || {};
+      const full = S.details.get(src.id);
+      const n = full?.info || it.info || (it.author != null || it.previews != null ? { author: it.author || "", previews: it.previews || 0 } : {});
       const previews = [];
       for (let i = 0; i < (n.previews || 0); i++) previews.push({ lib: it, n: i });
       return {
@@ -594,7 +647,8 @@ window.__startLoras = () => {
         author: n.author || "", authorUrl: httpsUrl(n.authorUrl), authorSrc: n.authorSrc || "", descSrc: n.descSrc || "",
         description: n.description || "", tags: n.tags || [], tagsSrc: n.tagsSrc || "", trainTags: n.trainTags || [],
         previews, base: it.base || "", triggers: (it.triggers || []).filter((t) => t.on).map((t) => t.w), url: httpsUrl(n.url),
-        matched: !!(it.civitai?.found || it.source === "hf" || n.authorSrc === "hf"), readonly: !!it.readonly || !!it.hashing,
+        matched: !!(it.civitai?.found || full?.civitai?.found || it.source === "hf" || n.authorSrc === "hf"), readonly: !!it.readonly || !!it.hashing,
+        loading: !!(full?.loading && !full?.info), detailErr: full?.err || "",
       };
     }
     const x = S.browse.items[src.bi] || {};
@@ -620,6 +674,8 @@ window.__startLoras = () => {
       : `<span class="muted">Unknown</span>`;
     I.pop.innerHTML = `<div class="lp-pop-h"><div class="lp-pop-t"><b>${esc(d.title || "LoRA")}</b>${d.version && d.version !== d.title ? `<span class="muted small">${esc(d.version)}</span>` : ""}</div><button type="button" class="icon-btn lp-pop-x" data-i="close" aria-label="Close">✕</button></div>
       <div class="lp-pop-b">
+        ${d.kind === "lib" && d.loading ? `<p class="muted small lp-pop-loading" aria-live="polite"><span class="spinner sm"></span> Loading description and tags…</p>` : ""}
+        ${d.kind === "lib" && d.detailErr ? `<p class="lp-warn bad">${esc(d.detailErr)} <button type="button" class="lp-linkbtn" data-i="dreload">Try again</button></p>` : ""}
         <div class="lp-pop-img" data-img>${n ? "" : `<span class="lp-ph">${esc((d.title || "?").slice(0, 2).toUpperCase())}</span>`}${n > 1 ? `<button type="button" class="lp-nav prev" data-i="prev" aria-label="Previous image">‹</button><button type="button" class="lp-nav next" data-i="next" aria-label="Next image">›</button><span class="lp-nav-n">${I.idx + 1} / ${n}</span>` : ""}</div>
         <div class="lp-pop-meta">
           <div class="lp-kv"><span class="k">Author</span><span class="v">${authorHtml}</span></div>
@@ -686,6 +742,7 @@ window.__startLoras = () => {
     const b = e.target.closest("[data-i]"); if (!b || b.disabled) return;
     const I = S.info, a = b.dataset.i, d = infoData();
     if (a === "close") return closeInfo();
+    if (a === "dreload") { if (I.src.kind === "lib") { S.details.delete(I.src.id); loadDetail(I.src.id, true); } return; }
     if (a === "prev") return infoStep(-1);
     if (a === "next") return infoStep(1);
     if (a === "more") { I.more = !I.more; return paintInfo(); }
@@ -693,13 +750,13 @@ window.__startLoras = () => {
     if (a === "edit") { I.edit = !I.edit; return paintInfo(); }
     if (a === "save" || a === "reset") {
       const patch = a === "reset" ? { author: null, description: null } : { author: I.pop.querySelector('[data-ip="author"]').value.trim(), description: I.pop.querySelector('[data-ip="desc"]').value.trim() };
-      try { await api("/item", { id: d.it.id, patch }); await load(true); I.edit = false; paintInfo(); repaint(); toast("Saved"); } catch (er) { toast(er.message, true); }
+      try { const r = await api("/item", { id: d.it.id, patch }); if (r.item?.info) S.details.set(d.it.id, { ...r.item, at: Date.now() }); await load(true); I.edit = false; paintInfo(); repaint(); toast("Saved"); } catch (er) { toast(er.message, true); }
       return;
     }
     if (a === "use" && d.kind === "lib") { use(d.it, !inUse(d.it)); return paintInfo(); }
     if (a === "lookup" && d.kind === "lib") {
       b.disabled = true; b.textContent = "Looking up…";
-      try { await api("/lookup", { id: d.it.id }, { timeout: 60000 }); await load(true); paintInfo(); repaint(); } catch (er) { toast(er.message, true); paintInfo(); }
+      try { const r = await api("/lookup", { id: d.it.id }, { timeout: 60000 }); if (r.item?.info) S.details.set(d.it.id, { ...r.item, at: Date.now() }); await load(true); paintInfo(); repaint(); } catch (er) { toast(er.message, true); paintInfo(); }
       return;
     }
     if (a === "tadd" && d.kind === "lib") {

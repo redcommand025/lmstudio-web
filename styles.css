@@ -1584,3 +1584,5 @@ button.lp-collapse { background: none; border: 0; color: var(--text); padding: 0
 .lp-tq { width: 100%; }
 .lp-train { max-height: 220px; overflow-y: auto; }
 .lp-pop-foot { padding-top: 2px; }
+
+.lp-hnotice { margin: 6px 12px 0; }
