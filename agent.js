@@ -128,7 +128,7 @@ window.__startAgent = () => {
   function contextTools(ctx = A.cur) {
     const LC = window.LMWLong, C = window.LMWContext;
     if (!LC || !C || ctx?._noCtxTools) return [];
-    return C.helperStyleDefs(LC.agentToolNames(ctx));
+    return C.helperStyleDefs(LC.agentToolNames(ctx), LC.loraCatalogSync?.() || "");
   }
   function toolsForMode(ctx = A.cur) {
     const t = [...activeTools(), ...contextTools(ctx)];
@@ -411,6 +411,7 @@ window.__startAgent = () => {
     }
   }
   async function callModelOnce(ctx, onUpdate, att = {}) {
+    if (window.LMWLong?.loraCatalog) await window.LMWLong.loraCatalog().catch(() => "");
     const p = prefs(), R = window.LMWRecover;
     const protocol = textModeFor(ctx) || att.text ? "xml" : "native";
     const body = {
@@ -1029,6 +1030,7 @@ window.__startAgent = () => {
   // event stream and sends Approve/Reject. Closing the tab doesn't stop it; approvals wait until you come back.
   async function runRemote(ctx) {
     const p = prefs();
+    if (window.LMWLong?.loraCatalog) await window.LMWLong.loraCatalog().catch(() => "");   // 1.6.6: LoRA list for generate_image
     const session = await L.sessionPayload().catch(() => null);
     const LC = window.LMWLong, longRig = !!(LC && L.rigLongchat);
     ctx._noCtxTools = !longRig;

@@ -495,7 +495,7 @@ export function makeLoras({ cfg, save, dir, vault = null, helperInfo = () => und
       strength: it.strength ?? 1, clipStrength: it.clipStrength ?? it.strength ?? 1, base: it.base || "", baseSrc: it.baseSrc || "",
       civitai: c ? (full
         ? { found: !!c.found, name: c.name || "", version: c.version || "", url: c.url || "", tags: c.tags || [], nsfw: !!c.nsfw, description: c.description || "", baseModel: c.baseModel || "", modelId: c.modelId || null }
-        : { found: !!c.found, name: c.name || "", nsfw: !!c.nsfw, tags: allTags.slice(0, 10) }) : null,
+        : { found: !!c.found, name: c.name || "", nsfw: !!c.nsfw, tags: allTags.slice(0, 10), modelId: c.modelId || null }) : null,
       preview: !!it.preview, hashing: !it.hash, source: it.source || "",
       // Slim summary for cards (author line) and the popover's instant first paint; the full block only in /item/<id>.
       ...(full ? { info } : { author: info.author, previews: info.previews, trainTagCount: info.trainTags.length, tagCount: info.tags.length }),

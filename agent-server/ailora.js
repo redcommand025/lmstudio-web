@@ -1,0 +1,207 @@
+// LoRA handling for the AI image tool (helper 1.6.6). Pure functions, no I/O.
+//  - the compact LoRA list the model sees (in the generate_image description): one line per character, variants grouped
+//  - resolve what the model chose: no repeated LoRA (same file / hash / name), at most one LoRA per character, and at most
+//    one LoRA per character when the workflow already loads one
+//  - exactly one trigger word per LoRA in the prompt, never one that is already there
+import * as LC from "./lora-core.js";
+
+const stripExt = (s) => String(s || "").replace(/\\/g, "/").replace(/\.(safetensors|ckpt|pt|pth)$/i, "");
+export const fileKey = (s) => stripExt(s).toLowerCase();
+const baseName = (s) => fileKey(s).split("/").pop();
+
+// ---------- trigger words ----------
+// Comparison key: lowercase, letters and digits only ("Pixel-Wiz" = "pixel wiz" = "(pixelwiz:1.2)").
+export const trigKey = (w) => String(w || "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+// Does the prompt already contain this trigger word? Contiguous prompt words (split on spaces / punctuation, so weight
+// syntax like (word:1.2) or [word] is fine) whose letters join to the trigger's letters.
+export function promptHasTrigger(prompt, trigger) {
+  const want = trigKey(trigger);
+  if (!want) return false;
+  const toks = String(prompt || "").toLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
+  for (let i = 0; i < toks.length; i++) {
+    let acc = "";
+    for (let j = i; j < toks.length && acc.length < want.length; j++) { acc += toks[j]; if (acc === want) return true; }
+  }
+  return false;
+}
+// The LoRA's trigger words, main one first: the ones switched on in the library, then the rest.
+export function triggerWords(item) {
+  const t = Array.isArray(item?.triggers) ? item.triggers : [];
+  const out = [];
+  for (const x of [...t.filter((x) => x && x.on !== false), ...t.filter((x) => x && x.on === false)]) {
+    const w = String(x.w ?? x ?? "").trim();
+    if (w && !out.some((o) => trigKey(o) === trigKey(w))) out.push(w);
+  }
+  return out;
+}
+
+// ---------- characters ----------
+// Generic tags that many unrelated LoRAs share: never used to decide that two LoRAs are the same character.
+const GENERIC = new Set(("anime,manga,1girl,2girls,3girls,1boy,2boys,girl,girls,boy,solo,multiple girls,multiple boys,masterpiece,best quality,high quality,very aesthetic,absurdres,highres,realistic," +
+  "photorealistic,photo,style,artstyle,art style,illustration,detailed,cute,beautiful,background,simple background,white background,looking at viewer,portrait,character,concept,woman,man,female,male," +
+  "breasts,large breasts,long hair,short hair,smile,standing,sitting,outdoors,indoors,full body,upper body,score 9,score 8 up,score 7 up,source anime,rating safe,newest,high detail,ultra detailed," +
+  "8k,4k,hdr,cinematic,dramatic lighting,sketch,lineart,monochrome,comic,cartoon,pixel art,3d,render,chibi,nsfw,sfw,sexy").split(",").map(trigKey));
+const isDistinctive = (w) => { const k = trigKey(w); return k.length >= 4 && !GENERIC.has(k) && !/^\d+$/.test(k); };
+
+// Name without version / epoch / base-model / "lora" bits: "Asuka_XL_v2" and "asuka pony epoch 5" → "asuka".
+export function nameKey(name) {
+  let s = baseName(name).replace(/[_\-.+()\[\]{}]+/g, " ").toLowerCase();
+  s = s.replace(/\b(v|ver|version|epoch|ep|step|steps)\s*\d+(\.\d+)?\b/g, " ")
+    .replace(/\b\d{3,}\s*(steps?)?\b/g, " ")
+    .replace(/\b(sdxl|sd xl|xl|pony|ponyv6|illustrious|illust|il|noobai|noob|flux|sd ?1 ?5|sd15|sd ?2|sd3|lora|locon|lycoris|final|fix|fixed)\b/g, " ")
+    .replace(/\bv\d+\b/g, " ");
+  return s.replace(/\s+/g, " ").trim();
+}
+const modelIdOf = (it) => { const m = it?.civitai?.modelId ?? it?.modelId; return m ? String(m) : ""; };
+const catsOf = (it) => (it?.categories || []).map((c) => String(c).toLowerCase());
+const isCharacterCat = (it) => catsOf(it).some((c) => /char|oc\b|person|celeb/.test(c));
+
+// Group library items that are versions of the same character. Signals: the same Civitai model (different versions),
+// the same distinctive main trigger word, or the same cleaned-up name. Generic trigger words ("anime", "1girl") never
+// join two LoRAs. Returns groups: [{ key, label, items: [...] }] in library order.
+export function groupCharacters(items) {
+  const parent = items.map((_, i) => i);
+  const find = (i) => (parent[i] === i ? i : (parent[i] = find(parent[i])));
+  const union = (a, b) => { a = find(a); b = find(b); if (a !== b) parent[Math.max(a, b)] = Math.min(a, b); };
+  const byModel = new Map(), byTrig = new Map(), byName = new Map();
+  const put = (m, k, i) => { if (!k) return; if (m.has(k)) union(m.get(k), i); else m.set(k, i); };
+  items.forEach((it, i) => {
+    put(byModel, modelIdOf(it), i);
+    const main = triggerWords(it)[0];
+    if (main && isDistinctive(main) && (isCharacterCat(it) || !catsOf(it).some((c) => /style|concept|quality|slider/.test(c)))) put(byTrig, trigKey(main), i);
+    const nk = nameKey(it.name || it.file);
+    if (nk.length >= 3) put(byName, nk, i);
+  });
+  const groups = new Map();
+  items.forEach((it, i) => { const r = find(i); if (!groups.has(r)) groups.set(r, []); groups.get(r).push(it); });
+  return [...groups.values()].map((g) => ({ key: modelIdOf(g[0]) ? "m:" + modelIdOf(g[0]) : "n:" + nameKey(g[0].name || g[0].file), label: displayName(g[0].name || g[0].file), items: g }));
+}
+function displayName(n) { return stripExt(n).split("/").pop(); }
+
+// How well a LoRA fits the checkpoint: 3 same base, 2 same family, 1 unknown, 0 different family.
+export function fitScore(item, ckptBase) {
+  const m = LC.baseMatch(item?.base || "", ckptBase || "");
+  return m === "ok" ? 3 : m === "soft" ? 2 : m === "bad" ? 0 : 1;
+}
+// Best variant of a character: fits the checkpoint, then favorite, then the earlier one in `order` (choice order).
+function bestOf(cands, ckptBase) {
+  return cands.map((c, i) => ({ c, i })).sort((a, b) => fitScore(b.c.item, ckptBase) - fitScore(a.c.item, ckptBase) || (b.c.item?.favorite ? 1 : 0) - (a.c.item?.favorite ? 1 : 0) || a.i - b.i)[0].c;
+}
+
+// ---------- resolving the model's choice ----------
+function findItem(lib, name) {
+  const key = fileKey(name), tail = key.split("/").pop();
+  return lib.find((i) => fileKey(i.file) === key) || lib.find((i) => fileKey(i.name) === tail || baseName(i.file) === tail)
+    || lib.find((i) => i.civitai?.name && String(i.civitai.name).toLowerCase() === key) || null;
+}
+const idOf = (it) => it?.hash || it?.id || "";
+
+// wanted: [{ name, strength?, trigger? }] as the model sent it. known: ComfyUI's LoRA file names. existing: LoRA files the
+// workflow already loads. → { list: [{ name (ComfyUI file), strength, clipStrength? }], used: [{ name, trigger, added, strength }],
+// collapsed: [{ character, kept, dropped: [] }], missing: [] }
+export function resolveChoice({ wanted = [], lib = [], known = [], existing = [], ckptBase = "" }) {
+  const groups = groupCharacters(lib);
+  const groupOf = new Map();
+  for (const g of groups) for (const it of g.items) groupOf.set(it, g);
+  const missing = [], chosen = [];
+  const seenFiles = new Set(), seenIds = new Set(), seenNames = new Set();
+  for (const w of wanted) {
+    const item = findItem(lib, w.name);
+    const cand = item ? fileKey(item.file) : fileKey(w.name);
+    const file = known.find((n) => fileKey(n) === cand) || known.find((n) => baseName(n) === cand.split("/").pop());
+    if (!file) { missing.push(w.name); continue; }
+    const ids = [fileKey(file), item && idOf(item), baseName(file)].filter(Boolean);
+    const dup = seenFiles.has(fileKey(file)) || (item && idOf(item) && seenIds.has(idOf(item))) || seenNames.has(baseName(file));
+    if (dup) { chosen.push({ dupOf: true, file, item, w }); continue; }
+    seenFiles.add(fileKey(file)); if (item && idOf(item)) seenIds.add(idOf(item)); seenNames.add(baseName(file));
+    chosen.push({ file, item, w });
+  }
+  // Same-file duplicates: drop, keep the first strength.
+  const uniq = chosen.filter((c) => !c.dupOf);
+  const collapsed = [];
+  // Against LoRAs the workflow already loads (same file or same character).
+  const exItems = existing.map((f) => ({ file: f, item: findItem(lib, f) }));
+  const kept = [], inWorkflow = [];
+  for (const c of uniq) {
+    const g = c.item ? groupOf.get(c.item) : null;
+    const ex = exItems.find((e) => fileKey(e.file) === fileKey(c.file) || (g && e.item && groupOf.get(e.item) === g));
+    if (ex) {
+      collapsed.push({ character: g && g.items.length > 1 ? g.label : displayName(c.file), kept: displayName(ex.file) + " (already in the workflow)", dropped: [displayName(c.file)], workflow: true });
+      // Still one trigger word for it (the workflow's LoRA is loaded).
+      const words = triggerWords(ex.item || c.item);
+      const want = c.w.trigger != null ? String(c.w.trigger).trim() : "";
+      const valid = want && words.find((t) => trigKey(t) === trigKey(want));
+      inWorkflow.push({ name: displayName(ex.file), trigger: valid || words[0] || "", choseInvalid: !!(want && !valid), inWorkflow: true });
+      continue;
+    }
+    kept.push({ ...c, g });
+  }
+  // Same character among the chosen ones: keep the variant that fits the checkpoint, then favorites, then the first chosen.
+  const out = [], byGroup = new Map();
+  for (const c of kept) {
+    if (!c.g || c.g.items.length < 2) { out.push(c); continue; }
+    if (!byGroup.has(c.g)) { byGroup.set(c.g, []); out.push(c.g); }
+    byGroup.get(c.g).push(c);
+  }
+  const final = out.map((x) => {
+    if (!byGroup.has(x)) return x;
+    const cands = byGroup.get(x);
+    const best = cands.length > 1 ? bestOf(cands, ckptBase) : cands[0];
+    if (cands.length > 1) collapsed.push({ character: x.label, kept: displayName(best.file), dropped: cands.filter((c) => c !== best).map((c) => displayName(c.file)) });
+    // The trigger choice follows what the model said for the kept variant, else for any variant of that character.
+    const trig = best.w.trigger ?? cands.map((c) => c.w.trigger).find((t) => t != null);
+    return { ...best, w: { ...best.w, trigger: trig, strength: cands[0].w.strength } };
+  });
+  const list = [], used = [];
+  for (const c of final) {
+    const s = Number(c.w.strength); const strength = Number.isFinite(s) ? Math.max(-4, Math.min(4, s)) : Number(c.item?.strength ?? 1);
+    const clip = Number.isFinite(s) ? strength : Number(c.item?.clipStrength ?? strength);
+    list.push({ name: c.file, strength, ...(clip !== strength ? { clipStrength: clip } : {}) });
+    const words = triggerWords(c.item);
+    const want = c.w.trigger != null ? String(c.w.trigger).trim() : "";
+    const valid = want && words.find((t) => trigKey(t) === trigKey(want));
+    used.push({ name: displayName(c.file), trigger: valid || words[0] || "", choseInvalid: !!(want && !valid), strength });
+  }
+  return { list, used: [...used, ...inWorkflow], collapsed, missing };
+}
+
+// Put exactly one trigger word per used LoRA into the prompt (in front), skipping ones already in it. → { prompt, used }
+export function addOneTrigger(prompt, used) {
+  let text = String(prompt || "");
+  const add = [];
+  for (const u of used) {
+    if (!u.trigger) { u.added = false; u.why = "no trigger word"; continue; }
+    if (promptHasTrigger(text, u.trigger) || add.some((a) => trigKey(a) === trigKey(u.trigger))) { u.added = false; u.why = "already in the prompt"; continue; }
+    add.push(u.trigger); u.added = true;
+  }
+  if (add.length) text = text.trim() ? `${add.join(", ")}, ${text}` : add.join(", ");
+  return { prompt: text, used };
+}
+
+// The short note for the model: which LoRAs were used, the trigger word for each, and collapsed characters.
+export function loraNote(used, collapsed) {
+  const parts = [];
+  if (used.length) parts.push("LoRAs used: " + used.map((u) => `${u.name}${u.trigger ? ` (trigger "${u.trigger}"${u.added ? " added" : `, ${u.why}`}${u.choseInvalid ? "; your trigger choice wasn't one of its trigger words" : ""})` : ""}`).join("; ") + ".");
+  if (collapsed.length) parts.push("Same character, only one LoRA kept: " + collapsed.map((c) => `${c.dropped.join(", ")} → ${c.kept}`).join("; ") + ".");
+  return parts.join(" ");
+}
+
+// ---------- the list the model sees ----------
+// Compact, capped. One entry per character (variants grouped). Compatible LoRAs first. → text ("" when no LoRAs)
+export function catalogText(lib, { ckptBase = "", maxChars = 1400 } = {}) {
+  if (!lib.length) return "";
+  const groups = groupCharacters(lib).map((g) => ({ ...g, rep: g.items.length > 1 ? bestOf(g.items.map((item) => ({ item })), ckptBase).item : g.items[0] }));
+  groups.sort((a, b) => fitScore(b.rep, ckptBase) - fitScore(a.rep, ckptBase) || (b.rep.favorite ? 1 : 0) - (a.rep.favorite ? 1 : 0));
+  const head = `LoRAs in the user's library${ckptBase ? ` (checkpoint: ${ckptBase}; fitting ones first)` : ""}. Pick LoRAs whose trigger words match what is wanted; one LoRA per character. Format: name [category · base] triggers. `;
+  const lines = []; let len = head.length, skipped = 0;
+  for (const g of groups) {
+    const it = g.rep;
+    const cat = (it.categories || [])[0] || "";
+    const meta = [cat, it.base || ""].filter(Boolean).join(" · ");
+    const tw = triggerWords(it).slice(0, 3);
+    const line = `${displayName(it.name || it.file)}${meta ? ` [${meta}]` : ""}${tw.length ? ` triggers: ${tw.join(", ")}` : ""}${g.items.length > 1 ? ` (${g.items.length} versions, use this one)` : ""}`;
+    if (len + line.length + 3 > maxChars) { skipped++; continue; }
+    lines.push(line); len += line.length + 3;
+  }
+  return head + lines.join("; ") + (skipped ? `; …and ${skipped} more` : "") + ".";
+}

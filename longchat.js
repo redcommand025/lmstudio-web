@@ -41,6 +41,25 @@ window.__startLong = () => {
     return { params: { ckpt: q.ckpt, sampler: q.sampler, scheduler: q.scheduler, steps: q.steps, cfg: q.cfg, negative: q.negative, width: q.width, height: q.height },
       useAdvanced: !!(p.useAdvanced && a?.workflow), advanced: p.useAdvanced && a?.workflow ? { workflow: a.workflow, values: a.values || {}, name: a.name || "" } : null };
   }
+  // 1.6.6: the compact LoRA list for the generate_image description (helper endpoint; older helpers → ""). Cached 2 min per checkpoint.
+  const loraCat = new Map(); let loraCatText = "";
+  // For synchronous callers (agent mode builds its tool list synchronously): the last list fetched; starts a fetch if stale.
+  function loraCatalogSync() {
+    if (!imageOn()) return "";
+    const ckpt = String(imageSettings().params.ckpt || ""), c = loraCat.get(ckpt);
+    if (!c || Date.now() - c.at >= 120000) loraCatalog();
+    return loraCatText;
+  }
+  async function loraCatalog() {
+    if (!imageOn()) return "";
+    const ckpt = String(imageSettings().params.ckpt || "");
+    const c = loraCat.get(ckpt);
+    if (c && Date.now() - c.at < 120000) return c.p;
+    const p = L.rigFetch("/api/images/loras?ckpt=" + encodeURIComponent(ckpt), { timeout: 8000 }).then((r) => (r.ok ? r.json() : null)).then((j) => String(j?.text || "")).catch(() => "");
+    loraCat.set(ckpt, { at: Date.now(), p });
+    p.then((t) => { loraCatText = t; });
+    return p;
+  }
   const agentImageOn = () => imageOn() && !((state.settings.agent_prefs || {}).disabledTools || []).includes("generate_image");
   async function savePrefs(patch) {
     const p = { ...(state.settings.context_prefs || {}), ...patch };
@@ -147,19 +166,20 @@ window.__startLong = () => {
     const mem = memBlock(convId, st);
     let mode = chatMode(model);
     const allNames = mode === "off" ? [] : C.toolNames({ history: true, memory: memOn, image: imageOn() });
+    const cat = allNames.includes("generate_image") ? await loraCatalog() : "";
     const base = (state.settings.system_prompt || "").trim();
-    const sysT = C.est(C.composeSystem(base, mode === "text" ? C.textToolPrompt(allNames) : ""));
-    const toolsT = mode === "native" ? C.est(JSON.stringify(C.openAiDefs(allNames))) : 0;
+    const sysT = C.est(C.composeSystem(base, mode === "text" ? C.textToolPrompt(allNames, cat) : ""));
+    const toolsT = mode === "native" ? C.est(JSON.stringify(C.openAiDefs(allNames, cat))) : 0;
     const msgs = messages.filter((m) => m.role === "user" || m.role === "assistant");
     const res = await C.prepare({ msgs, checkpoints: cks, ctxLen: len, settings: st, agent: false, model, fixedFor: (cp) => sysT + mem.tokens + C.est(C.summaryBlock(cp)) + toolsT, io: siteIO(convId, model, run) });
     if (convId) state.ckpts.set(convId, res.checkpoints);
     const names = mode === "off" ? [] : C.chatToolNames({ hasCheckpoint: !!res.cpInfo, memoryOn: memOn, imageOn: imageOn() });
     if (!names.length) mode = "off";
-    const sys = C.composeSystem(base, mode === "text" ? C.textToolPrompt(names) : "", mem.text, C.summaryBlock(res.cpInfo));
+    const sys = C.composeSystem(base, mode === "text" ? C.textToolPrompt(names, cat) : "", mem.text, C.summaryBlock(res.cpInfo));
     const history = [...(sys ? [{ role: "system", content: sys }] : []), ...C.withLeadingUser(res.list).map((m) => ({ role: m.role, content: m.role === "assistant" ? C.stripThink(m.content) : m.content }))];
-    setBreak(run, { ctxLen: len, system: sysT, memory: mem.tokens, summary: C.est(C.summaryBlock(res.cpInfo)), messages: res.messageTokens, tools: mode === "native" ? C.est(JSON.stringify(C.openAiDefs(names))) : 0, covered: res.cpInfo ? res.cpInfo.idx + 1 : 0, dropped: res.dropped });
+    setBreak(run, { ctxLen: len, system: sysT, memory: mem.tokens, summary: C.est(C.summaryBlock(res.cpInfo)), messages: res.messageTokens, tools: mode === "native" ? C.est(JSON.stringify(C.openAiDefs(names, cat))) : 0, covered: res.cpInfo ? res.cpInfo.idx + 1 : 0, dropped: res.dropped });
     if (res.compacted && run?.pane) decorate(run.pane);
-    return { history, names, mode, res };
+    return { history, names, mode, res, loraCatalog: cat };
   }
   function ctxPayload(convId, model, kind) {
     const memOn = memoryOn(convId);
@@ -508,7 +528,7 @@ window.__startLong = () => {
   }
 
   window.LMWLong = {
-    prefs, memoryOn, chatMode, imageOn, imageSettings, loadMemories, loadCkpts,
+    prefs, memoryOn, chatMode, imageOn, imageSettings, loraCatalog, loraCatalogSync, loadMemories, loadCkpts,
     prepareChat, rigChatPayload, ctxPayload, agentPrepare, agentToolNames, execTool,
     onRunEvent, onOpen, decorate, addChip, showSummary, openCtxPop, compactNow, openMemory, adoptPending, copyCheckpoint,
     estimateChat, estimateAgent,

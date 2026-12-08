@@ -6,6 +6,7 @@
 import crypto from "node:crypto";
 import * as K from "../comfy-core.js";
 import * as LC from "./lora-core.js";
+import * as AL from "./ailora.js";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const clampInt = (v, lo, hi, d) => { const n = Math.round(Number(v)); return Number.isFinite(n) ? Math.max(lo, Math.min(hi, n)) : d; };
@@ -35,7 +36,7 @@ export function normArgs(a = {}, base = {}) {
   const prompt = String(a.prompt || "").trim().slice(0, MAX_PROMPT);
   if (!prompt) throw new Error("prompt is required.");
   const seedN = Number(a.seed);
-  const loras = (Array.isArray(a.loras) ? a.loras : typeof a.loras === "string" && a.loras ? [a.loras] : []).slice(0, 6).map((l) => typeof l === "string" ? { name: l } : { name: String(l?.name || ""), strength: l?.strength }).filter((l) => l.name);
+  const loras = (Array.isArray(a.loras) ? a.loras : typeof a.loras === "string" && a.loras ? [a.loras] : []).slice(0, 6).map((l) => typeof l === "string" ? { name: l } : { name: String(l?.name || ""), strength: l?.strength, ...(l && (l.trigger ?? l.trigger_word) != null ? { trigger: String(l.trigger ?? l.trigger_word).slice(0, 120) } : {}) }).filter((l) => l.name);
   return { prompt, negative: String(a.negative_prompt ?? a.negative ?? "").trim().slice(0, MAX_PROMPT), ...pickSize(a, base), loras, seed: Number.isFinite(seedN) && seedN >= 0 ? Math.floor(seedN) % K.MAX_SEED : -1, count: clampInt(a.count, 1, 4, 1) };
 }
 // What the user's ComfyUI settings (sent by the site) contribute. Only plain values are kept.
@@ -70,31 +71,46 @@ export function makeImageGen({ comfyBase, vault = null, gpu = null, loras = null
   }
   const lastReady = () => readyVal;
 
-  async function resolveLoras(wanted, info) {
-    if (!wanted.length) return { list: [], words: [] };
-    const known = info.loras || [];
-    let lib = []; try { lib = (await loras?.list?.())?.items || []; } catch {}
-    const out = [], words = [], miss = [];
-    for (const w of wanted) {
-      const key = strip(w.name), tail = key.split("/").pop();
-      const item = lib.find((i) => strip(i.file) === key) || lib.find((i) => strip(i.name) === tail || strip(i.file).split("/").pop() === tail) || lib.find((i) => i.civitai?.name && String(i.civitai.name).toLowerCase() === key);
-      const cand = item ? strip(item.file) : key;
-      const file = known.find((n) => strip(n) === cand) || known.find((n) => strip(n).split("/").pop() === cand.split("/").pop());
-      if (!file) { miss.push(w.name); continue; }
-      const s = Number(w.strength); const strength = Number.isFinite(s) ? Math.max(-4, Math.min(4, s)) : Number(item?.strength ?? 1);
-      const clip = Number.isFinite(s) ? strength : Number(item?.clipStrength ?? strength);
-      out.push({ name: file, strength, ...(clip !== strength ? { clipStrength: clip } : {}) });
-      if (item) words.push(...LC.activeTriggers([{ name: item.file }], () => item));
+  async function libItems() { try { return (await loras?.list?.())?.items || []; } catch { return []; } }
+  // Base model of a checkpoint (for "prefer LoRAs that fit"). Cached; falls back to a guess from the name.
+  const baseCache = new Map();
+  async function ckptBaseOf(ckpt) {
+    const k = String(ckpt || ""); if (!k) return "";
+    if (baseCache.has(k)) return baseCache.get(k);
+    let b = ""; try { b = (await loras?.ckptBase?.(k))?.base || ""; } catch {}
+    if (!b) b = LC.baseFromName(k);
+    baseCache.set(k, b); return b;
+  }
+  // LoRA files an imported workflow already loads.
+  const workflowLoras = (wf) => Object.values(wf || {}).filter((n) => /^LoraLoader/.test(n?.class_type || "")).map((n) => String(n.inputs?.lora_name || "")).filter(Boolean);
+
+  // 1.6.6: no repeated LoRA, one LoRA per character, one trigger word per LoRA (ailora.js).
+  async function resolveLoras(wanted, info, st) {
+    const lib = await libItems();
+    const ckpt = st.advanced ? (K.summarizeWorkflow(st.advanced.workflow).ckpt || st.params.ckpt) : st.params.ckpt;
+    const ckptBase = await ckptBaseOf(ckpt);
+    const existing = st.advanced ? workflowLoras(st.advanced.workflow) : [];
+    const r = AL.resolveChoice({ wanted, lib, known: info.loras || [], existing, ckptBase });
+    if (r.missing.length) {
+      const names = (lib.length ? AL.groupCharacters(lib).map((g) => g.items[0].name) : (info.loras || []).map((n) => strip(n).split("/").pop())).slice(0, 40);
+      throw new Error(`Unknown LoRA ${r.missing.map((m) => `"${m}"`).join(", ")}. ${names.length ? "Available: " + names.join(", ") + "." : "The library has no LoRAs."}`);
     }
-    if (miss.length) {
-      const names = (lib.length ? lib.map((i) => i.name) : known.map((n) => strip(n).split("/").pop())).slice(0, 40);
-      throw new Error(`Unknown LoRA ${miss.map((m) => `"${m}"`).join(", ")}. ${names.length ? "Available: " + names.join(", ") + "." : "The library has no LoRAs."}`);
-    }
-    return { list: out, words };
+    return r;
+  }
+
+  // The compact LoRA list for the generate_image description (cached 60 s per checkpoint).
+  let catCache = { key: null, at: 0, text: "" };
+  async function catalog(ckpt = "") {
+    const key = String(ckpt || "");
+    if (catCache.key === key && Date.now() - catCache.at < 60000) return catCache.text;
+    const lib = await libItems();
+    const text = AL.catalogText(lib, { ckptBase: await ckptBaseOf(key) });
+    catCache = { key, at: Date.now(), text };
+    return text;
   }
 
   function buildWorkflow(n, st, info, lr) {
-    const prompt = LC.withTriggers(n.prompt, lr.words);
+    const prompt = AL.addOneTrigger(n.prompt, lr.used).prompt;
     const adv = st.advanced;
     if (adv) {
       const fields = K.detectFields(adv.workflow), vals = { ...adv.values };
@@ -179,7 +195,7 @@ export function makeImageGen({ comfyBase, vault = null, gpu = null, loras = null
       const oi = await cj("/object_info", { timeout: 30000 });
       if (!oi.ok) return fail(`ComfyUI answered ${oi.status} when asked about its models.`, { comfyDown: oi.status >= 500 });
       const info = K.parseObjectInfo(oi.j || {});
-      let lr; try { lr = await resolveLoras(n.loras, info); } catch (e) { return fail(e.message); }
+      let lr; try { lr = await resolveLoras(n.loras, info, st); } catch (e) { return fail(e.message); }
       if (lr.list.length && !info.hasLora) return fail("This ComfyUI has no LoraLoader node, so LoRAs can't be used.");
       let b; try { b = buildWorkflow(n, st, info, lr); } catch (e) { return fail(e.message); }
       phase("queued", "Sending to ComfyUI…");
@@ -193,7 +209,7 @@ export function makeImageGen({ comfyBase, vault = null, gpu = null, loras = null
       return {
         ok: true, images: res.images.slice(0, 4), promptId: pid, seed: b.seed,
         params: { mode: b.mode, ...(b.workflowName ? { workflowName: b.workflowName } : {}), source: "ai", positive: b.positive, negative: b.negative, ckpt: b.ckpt, sampler: b.sampler, scheduler: b.scheduler, steps: b.steps, cfg: b.cfg, width: b.width, height: b.height, batch: n.count, seed: b.seed, seedMode: "fixed", loras: loraRows },
-        content: `Generated ${res.images.length} image${res.images.length === 1 ? "" : "s"} (seed ${b.seed}, ${b.width}×${b.height}, ${String(b.ckpt || "workflow").replace(/\.(safetensors|ckpt)$/i, "")}). ${res.images.length === 1 ? "It is" : "They are"} shown to the user in the chat; don't try to describe ${res.images.length === 1 ? "it" : "them"}.`,
+        content: [`Generated ${res.images.length} image${res.images.length === 1 ? "" : "s"} (seed ${b.seed}, ${b.width}×${b.height}, ${String(b.ckpt || "workflow").replace(/\.(safetensors|ckpt)$/i, "")}). ${res.images.length === 1 ? "It is" : "They are"} shown to the user in the chat; don't try to describe ${res.images.length === 1 ? "it" : "them"}.`, AL.loraNote(lr.used, lr.collapsed)].filter(Boolean).join(" "),
       };
     } catch (e) {
       if (e.aborted || signal?.aborted) {
@@ -206,7 +222,7 @@ export function makeImageGen({ comfyBase, vault = null, gpu = null, loras = null
       return fail(String(e.message || e).slice(0, 400));
     }
   }
-  return { generate, ready, lastReady };
+  return { generate, ready, lastReady, catalog };
 }
 
 // The gallery row (comfy_generations: id, prompt_id, client_id, params, images) and the small record the chat message keeps.

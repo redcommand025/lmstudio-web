@@ -31,7 +31,7 @@ export function startMockComfy(port = 0, opts = {}) {
   reset();
   const OBJECT_INFO = {
     CheckpointLoaderSimple: { input: { required: { ckpt_name: [["sd_xl_base_1.0.safetensors", "dreamshaper_8.safetensors"]] } }, output: ["MODEL", "CLIP", "VAE"], category: "loaders" },
-    LoraLoader: { input: { required: { model: ["MODEL"], clip: ["CLIP"], lora_name: [["add_detail.safetensors", "pixel_art.safetensors"]], strength_model: ["FLOAT", { default: 1 }], strength_clip: ["FLOAT", { default: 1 }] } }, output: ["MODEL", "CLIP"] },
+    LoraLoader: { input: { required: { model: ["MODEL"], clip: ["CLIP"], lora_name: [["add_detail.safetensors", "pixel_art.safetensors", ...(opts.loras || [])]], strength_model: ["FLOAT", { default: 1 }], strength_clip: ["FLOAT", { default: 1 }] } }, output: ["MODEL", "CLIP"] },
     KSampler: { input: { required: { model: ["MODEL"], seed: ["INT", { default: 0 }], steps: ["INT", { default: 20 }], cfg: ["FLOAT", { default: 8 }], sampler_name: [["euler", "euler_ancestral", "dpmpp_2m", "dpmpp_2m_sde"]], scheduler: [["normal", "karras", "exponential", "simple"]], positive: ["CONDITIONING"], negative: ["CONDITIONING"], latent_image: ["LATENT"], denoise: ["FLOAT", { default: 1 }] } } },
     CLIPTextEncode: { input: { required: { text: ["STRING", { multiline: true }], clip: ["CLIP"] } } },
     EmptyLatentImage: { input: { required: { width: ["INT", { default: 512 }], height: ["INT", { default: 512 }], batch_size: ["INT", { default: 1 }] } } },

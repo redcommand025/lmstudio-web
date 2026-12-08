@@ -334,7 +334,7 @@ TOOL_DEFS.generate_image = {
     negative_prompt: { type: "string", description: "What to avoid (optional)" },
     aspect: { type: "string", enum: ["square", "portrait", "landscape"], description: "Shape (default square)" },
     width: { type: "integer", description: "Pixels, optional (overrides aspect)" }, height: { type: "integer", description: "Pixels, optional" },
-    loras: { type: "array", items: { type: "object", properties: { name: { type: "string" }, strength: { type: "number" } }, required: ["name"] }, description: "LoRA names from the user's library (optional)" },
+    loras: { type: "array", items: { type: "object", properties: { name: { type: "string" }, strength: { type: "number" }, trigger: { type: "string", description: "One of this LoRA's trigger words (optional)" } }, required: ["name"] }, description: "LoRAs from the library list (optional). One per character; repeats are ignored." },
     seed: { type: "integer", description: "Fixed seed (optional)" },
     count: { type: "integer", description: "1-4 images (default 1)" },
   }, required: ["prompt"] },
@@ -345,13 +345,26 @@ export const IMAGE_TOOLS = ["generate_image"];
 export const MEMORY_TOOLS = ["remember", "forget"];
 export const isContextTool = (name) => Object.prototype.hasOwnProperty.call(TOOL_DEFS, name);
 export function toolNames({ history = true, memory = true, image = false } = {}) { return [...(history ? HISTORY_TOOLS : []), ...(memory ? MEMORY_TOOLS : []), ...(image ? IMAGE_TOOLS : [])]; }
-export function openAiDefs(names) { return names.map((n) => ({ type: "function", function: { name: n, description: TOOL_DEFS[n].description, parameters: TOOL_DEFS[n].parameters } })); }
-export function helperStyleDefs(names) { return names.map((n) => ({ name: n, description: TOOL_DEFS[n].description, parameters: TOOL_DEFS[n].parameters, readOnly: TOOL_DEFS[n].readOnly, source: "context", autoApprove: true })); }
-export function textToolPrompt(names) {
+// imageCatalog: the compact LoRA list (helper 1.6.6) appended to the generate_image description.
+const LORA_MARK = "LoRAs in the user's library";
+const descOf = (n, imageCatalog) => TOOL_DEFS[n].description + (n === "generate_image" && imageCatalog ? " " + imageCatalog : "");
+export function openAiDefs(names, imageCatalog = "") { return names.map((n) => ({ type: "function", function: { name: n, description: descOf(n, imageCatalog), parameters: TOOL_DEFS[n].parameters } })); }
+export function helperStyleDefs(names, imageCatalog = "") { return names.map((n) => ({ name: n, description: descOf(n, imageCatalog), parameters: TOOL_DEFS[n].parameters, readOnly: TOOL_DEFS[n].readOnly, source: "context", autoApprove: true })); }
+// Add the LoRA list to generate_image entries of a tool list the site built (agent runs). Already-listed ones are left alone.
+export function withImageCatalog(tools, imageCatalog) {
+  if (!imageCatalog || !Array.isArray(tools)) return tools;
+  return tools.map((t) => {
+    const f = t?.function && typeof t.function === "object" ? t.function : t;
+    if (f?.name !== "generate_image" || String(f.description || "").includes(LORA_MARK)) return t;
+    const nf = { ...f, description: String(f.description || "") + " " + imageCatalog };
+    return t.function ? { ...t, function: nf } : nf;
+  });
+}
+export function textToolPrompt(names, imageCatalog = "") {
   if (!names.length) return "";
   return ["TOOLS", "You can call these tools by writing a tool call block, exactly in this format (JSON inside the tags):", "<tool_call>", '{"name": "tool_name", "arguments": {"param": "value"}}', "</tool_call>",
     "Write at most one tool call per reply, put it at the end, then STOP and wait. The result comes back in a <tool_result> block. If you don't need a tool, just answer normally.", "",
-    ...names.map((n) => `## ${n}\n${TOOL_DEFS[n].description}\nParameters (JSON Schema): ${JSON.stringify(TOOL_DEFS[n].parameters)}`)].join("\n");
+    ...names.map((n) => `## ${n}\n${descOf(n, imageCatalog)}\nParameters (JSON Schema): ${JSON.stringify(TOOL_DEFS[n].parameters)}`)].join("\n");
 }
 export function toolLabel(name, args = {}) {
   const a = args && typeof args === "object" ? args : {};

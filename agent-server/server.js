@@ -30,7 +30,7 @@ import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 import zlib from "node:zlib";
 
-const VERSION = "1.6.5";
+const VERSION = "1.6.6";
 // 1.6.3: which code is this? A stale npx cache can keep running an older helper. npx github:… unpacks the repo tarball,
 // whose package.json has no commit, so the commit is stamped here on each release (and read from git when run from a clone).
 const RELEASE_COMMIT = "";
@@ -240,6 +240,7 @@ sillyTavern.setGpu(gpu, { lmBegin: () => { lmInflight++; let done = false; retur
 const imagegen = makeImageGen({ comfyBase: () => comfy.base(), vault, gpu, loras, canStart: () => !!(gpu.conf().startOnGenerate && comfyProc.canStart()), log: { info: (m) => console.log(m), warn: (m) => console.warn(m) } });
 const imageIO = {
   generate: (a, s, o) => imagegen.generate(a, s, o),
+  catalog: (ckpt) => imagegen.catalog(ckpt),
   // Row for the gallery (comfy_generations) + the small record kept in the chat message. With "hide all prompts" the prompt is sealed.
   pack: async (res) => { const vs = vault.status(""); const hide = !!(vs.active && vs.allPrompts); let sealed = null; if (hide) sealed = vault.seal([JSON.stringify({ positive: res.params.positive, negative: res.params.negative, workflow: null })]).sealed[0]; return packResult(res, { hide, sealed }); },
 };
@@ -586,6 +587,8 @@ const server = http.createServer(async (req, res) => {
     if (p === "/api/tools" && req.method === "GET") return send(res, 200, { tools: toolList() }, cors);
     if (p === "/api/tools/call" && req.method === "POST") return await handleToolCall(req, res, cors);
     if (p === "/api/images/generate" && req.method === "POST") return await handleImageGenerate(req, res, cors);
+    // 1.6.6: the compact LoRA list (one entry per character, with trigger words) for chats that run in the tab.
+    if (p === "/api/images/loras" && req.method === "GET") return send(res, 200, { ok: true, text: await imagegen.catalog(url.searchParams.get("ckpt") || "") }, cors);
     if (p === "/api/tools/preview" && req.method === "POST") return await handlePreview(req, res, cors);
     if (p === "/api/tools/abort" && req.method === "POST") {
       const { id } = await readJson(req);

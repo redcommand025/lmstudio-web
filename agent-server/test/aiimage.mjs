@@ -17,6 +17,7 @@ import * as C from "../context-core.js";
 import * as I from "../imagegen.js";
 import { startMockComfy } from "./mock-comfy.mjs";
 import { makeSafetensors } from "./mock-civitai.mjs";
+import * as AL from "../ailora.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const TOKEN = "aiimage-token";
@@ -53,6 +54,68 @@ const b64 = (o) => Buffer.from(JSON.stringify(o)).toString("base64url");
   const pkh = I.packResult({ images: [{ vault: "v1" }], seed: 5, promptId: "p1", params: { positive: "secret fox", negative: "n", width: 512, height: 768, ckpt: "m", loras: [] } }, { hide: true, sealed: "SEALED" });
   ok(pk.meta.prompt === "secret fox" && pk.row.params.positive === "secret fox" && /^[0-9a-f-]{36}$/.test(pk.row.id), "packResult: row + record with the prompt");
   ok(!JSON.stringify(pkh).includes("secret fox") && pkh.row.params.sealed === "SEALED" && pkh.meta.priv === 1, "packResult with hidden prompts: nothing readable in the row or the record");
+}
+
+
+// ---------- 1b) LoRAs: one per character, one trigger word (1.6.6) ----------
+{
+  const lib = [
+    { name: "asuka_xl", file: "asuka_xl.safetensors", hash: "h1", base: "SDXL", categories: ["Character"], triggers: [{ w: "asuka langley", on: true }, { w: "souryuu", on: true }, { w: "red plugsuit", on: false }] },
+    { name: "asuka_pony_v2", file: "chars/asuka_pony_v2.safetensors", hash: "h2", base: "Pony", triggers: [{ w: "asuka langley", on: true }] },
+    { name: "Asuka Illustrious", file: "Asuka Illustrious.safetensors", hash: "h3", base: "Illustrious", favorite: true, triggers: [{ w: "asuka soryu", on: true }] },
+    { name: "rei_v1", file: "rei_v1.safetensors", hash: "h4", civitai: { modelId: 77 }, triggers: [{ w: "ayanami rei", on: true }] },
+    { name: "rei_v3_alt", file: "rei_v3_alt.safetensors", hash: "h5", civitai: { modelId: 77 }, triggers: [{ w: "rei ayanami blue", on: true }] },
+    { name: "anime_style_a", file: "anime_style_a.safetensors", hash: "h6", categories: ["Style"], triggers: [{ w: "anime", on: true }] },
+    { name: "anime_style_b", file: "anime_style_b.safetensors", hash: "h7", categories: ["Style"], triggers: [{ w: "anime", on: true }] },
+    { name: "dup_copy", file: "dup_copy.safetensors", hash: "h8", triggers: [] },
+  ];
+  const known = lib.map((l) => l.file);
+  const names = (r) => r.list.map((l) => l.name);
+  const gs = AL.groupCharacters(lib).map((g) => g.items.map((i) => i.name));
+  ok(gs.some((g) => g.length === 3 && g.includes("asuka_xl") && g.includes("asuka_pony_v2") && g.includes("Asuka Illustrious")), "character grouping: shared distinctive trigger + cleaned-up name join 3 Asuka LoRAs", gs);
+  ok(gs.some((g) => g.length === 2 && g.includes("rei_v1") && g.includes("rei_v3_alt")), "character grouping: same Civitai model id joins versions", gs);
+  ok(gs.filter((g) => g.some((n) => /anime_style/.test(n))).length === 2, "character grouping: a generic trigger word (anime) doesn't merge style LoRAs", gs);
+
+  let r = AL.resolveChoice({ wanted: [{ name: "asuka_xl", strength: 0.7 }, { name: "ASUKA_XL.safetensors", strength: 0.3 }, { name: "chars/asuka_pony_v2" }], lib, known });
+  ok(r.list.length === 1 && r.list[0].strength === 0.7, "dedupe: same LoRA by name (any case) / file → once, first strength kept", r.list);
+
+  r = AL.resolveChoice({ wanted: [{ name: "asuka_pony_v2", strength: 0.4 }, { name: "Asuka Illustrious" }, { name: "asuka_xl" }], lib, known, ckptBase: "SDXL" });
+  ok(names(r).join() === "asuka_xl.safetensors" && r.list[0].strength === 0.4, "same character: one LoRA kept, the one that fits the checkpoint (SDXL), first chosen strength", { l: r.list, c: r.collapsed });
+  ok(r.collapsed.length === 1 && r.collapsed[0].dropped.length === 2, "…and the collapse is recorded", r.collapsed);
+  r = AL.resolveChoice({ wanted: [{ name: "asuka_pony_v2" }, { name: "asuka_xl" }, { name: "Asuka Illustrious" }], lib, known, ckptBase: "Flux" });
+  ok(names(r).join() === "Asuka Illustrious.safetensors", "same character, none fits the checkpoint → the favorite", names(r));
+  r = AL.resolveChoice({ wanted: [{ name: "asuka_pony_v2" }, { name: "asuka_xl" }], lib: lib.map((l) => ({ ...l, favorite: false })), known, ckptBase: "" });
+  ok(names(r).join() === "chars/asuka_pony_v2.safetensors", "same character, no fit, no favorite → the first chosen", names(r));
+  r = AL.resolveChoice({ wanted: [{ name: "asuka_pony_v2" }], lib, known, existing: ["asuka_xl.safetensors"] });
+  ok(r.list.length === 0 && r.collapsed[0]?.workflow, "a LoRA of a character the workflow already loads isn't added again", r);
+  r = AL.resolveChoice({ wanted: [{ name: "rei_v3_alt" }, { name: "rei_v1" }], lib, known });
+  ok(r.list.length === 1, "same Civitai model, two versions chosen → one", names(r));
+
+  // triggers
+  const trig = (prompt, wanted, extra = {}) => { const rr = AL.resolveChoice({ wanted, lib, known, ...extra }); const t = AL.addOneTrigger(prompt, rr.used); return { ...t, note: AL.loraNote(t.used, rr.collapsed) }; };
+  let t = trig("a girl in a city", [{ name: "asuka_xl" }]);
+  ok(t.prompt === "asuka langley, a girl in a city", "one trigger word per LoRA: the main one, not all of them", t.prompt);
+  t = trig("a girl", [{ name: "asuka_xl", trigger: "Souryuu" }]);
+  ok(t.prompt === "Souryuu, a girl" || t.prompt === "souryuu, a girl", "the model's trigger choice is used when it is one of the LoRA's trigger words", t.prompt);
+  t = trig("a girl", [{ name: "asuka_xl", trigger: "evangelion" }]);
+  ok(t.prompt === "asuka langley, a girl" && t.used[0].choseInvalid, "an invalid trigger choice falls back to the main trigger word", t);
+  t = trig("portrait of asuka langley smiling", [{ name: "asuka_xl" }]);
+  ok(t.prompt === "portrait of asuka langley smiling", "a trigger word already in the prompt isn't added again", t.prompt);
+  t = trig("portrait of (Asuka-Langley:1.2) smiling", [{ name: "asuka_xl" }]);
+  ok(t.prompt === "portrait of (Asuka-Langley:1.2) smiling", "…also with weight syntax and punctuation: (Asuka-Langley:1.2)", t.prompt);
+  t = trig("ASUKA  LANGLEY!", [{ name: "asuka_xl" }]);
+  ok(t.prompt === "ASUKA  LANGLEY!", "…case-insensitive, extra spaces", t.prompt);
+  ok(!AL.promptHasTrigger("pixel wizard", "pixelwiz") && AL.promptHasTrigger("a pixelwiz fox", "pixel wiz"), "trigger matching compares whole words, not substrings");
+  t = trig("a girl", [{ name: "asuka_pony_v2" }, { name: "asuka_xl" }, { name: "rei_v1" }], { ckptBase: "SDXL" });
+  ok(t.prompt === "asuka langley, ayanami rei, a girl", "two characters → one trigger each", t.prompt);
+  ok(/LoRAs used: asuka_xl \(trigger "asuka langley" added\); rei_v1 \(trigger "ayanami rei" added\)/.test(t.note) && /Same character, only one LoRA kept: asuka_pony_v2 → asuka_xl/.test(t.note), "the text result lists LoRAs used, trigger words, and collapsed characters", t.note);
+
+  const cat = AL.catalogText(lib, { ckptBase: "SDXL" });
+  ok(/asuka_xl \[Character · SDXL\] triggers: asuka langley, souryuu, red plugsuit \(3 versions, use this one\)/.test(cat) && (cat.match(/asuka/gi) || []).length < 6, "the list the model sees groups the versions of a character into one entry", cat);
+  ok(AL.catalogText(lib, { maxChars: 260 }).length <= 300 && /more/.test(AL.catalogText(lib, { maxChars: 260 })), "the list is capped in length", AL.catalogText(lib, { maxChars: 260 }));
+  const d = C.openAiDefs(["generate_image"], cat)[0].function.description;
+  ok(d.includes("LoRAs in the user's library") && C.textToolPrompt(["generate_image"], cat).includes("LoRAs in the user's library") && C.withImageCatalog(C.openAiDefs(["generate_image"]), cat)[0].function.description.includes(cat), "the LoRA list is added to the generate_image description (native, text-tag, site-built agent tools)");
+  ok(JSON.stringify(C.withImageCatalog(C.withImageCatalog(C.openAiDefs(["generate_image"]), cat), cat)).split("LoRAs in the user's library").length === 2, "…only once");
 }
 
 // ---------- 2) fake Supabase ----------
@@ -105,10 +168,11 @@ const lmsUrl = `http://127.0.0.1:${lms.address().port}`;
 
 // ---------- 4) mock ComfyUI + helper (with a LoRA in the library) ----------
 const cdir = fs.mkdtempSync(path.join(os.tmpdir(), "lmw-aiimg-comfy-"));
-const mock = await startMockComfy(0, { dir: cdir });
+const mock = await startMockComfy(0, { dir: cdir, loras: ["asuka_xl.safetensors", "asuka_pony_v2.safetensors", "asuka_illustrious.safetensors"] });
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "lmw-aiimg-"));
 const ldir = path.join(home, "loras"); fs.mkdirSync(ldir); fs.mkdirSync(path.join(home, "ws"));
 fs.writeFileSync(path.join(ldir, "pixel_art.safetensors"), makeSafetensors({ "modelspec.trigger_phrase": "pixelwiz" }));
+for (const [f, trig] of [["asuka_xl", "asuka langley, souryuu"], ["asuka_pony_v2", "asuka langley"], ["asuka_illustrious", "asuka soryu"]]) fs.writeFileSync(path.join(ldir, f + ".safetensors"), makeSafetensors({ "modelspec.trigger_phrase": trig }, undefined, 4096 + f.length));
 const port = await freePort();
 const mk = (extra = {}) => ({ port, host: "127.0.0.1", token: TOKEN, workspaceRoots: [path.join(home, "ws")], allowedOrigins: ["http://localhost:8080"], proxyLmStudio: true, lmstudioUrl: lmsUrl, lmstudioToken: "", browser: { enabled: false }, loras: { dir: ldir }, ...extra });
 fs.writeFileSync(path.join(home, "config.json"), JSON.stringify(mk()));
@@ -129,9 +193,9 @@ const startChat = (text, extra = {}) => { const conv = uuid(), u = { id: uuid(),
 const lastPrompts = () => Object.values(mock.state().history).map((h) => h.prompt[2]);
 
 try {
-  await until(() => /rig helper v1\.6\.5/.test(out), 10000);
+  await until(() => /rig helper v1\.6\.6/.test(out), 10000);
   const health = (await fetch(H + "/health").then((r) => r.json()));
-  ok(health.version === "1.6.5" && health.aiImage === true, "helper 1.6.5 advertises aiImage in /health");
+  ok(health.version === "1.6.6" && health.aiImage === true, "helper 1.6.6 advertises aiImage in /health");
   await sleep(300);
   ok((await fetch(H + "/health").then((r) => r.json())).aiImageReady === true, "…and aiImageReady once ComfyUI answers");
   ok((await api("/api/info")).json.features.includes("ai-image"), "/api/info lists the ai-image feature");
@@ -190,7 +254,7 @@ try {
   SCEN.current = { prompt: "x", loras: [{ name: "nope_lora" }] };
   const d = await startChat("draw with lora"); const rd = await waitRun(d.json.run.id);
   const dm = lmLog.chats.at(-1).messages.find((m) => m.role === "tool");
-  ok(rd?.status === "done" && /Unknown LoRA "nope_lora"\. Available: pixel_art/.test(dm?.content || ""), "unknown LoRA → error naming the available ones", dm?.content);
+  ok(rd?.status === "done" && /Unknown LoRA "nope_lora"\. Available: .*pixel_art/.test(dm?.content || ""), "unknown LoRA → error naming the available ones", dm?.content);
 
   // ---- E) ComfyUI down ----
   await api("/api/comfyui/config", { url: "http://127.0.0.1:9" });
@@ -232,6 +296,24 @@ try {
   await api(`/api/runs/${h.json.run.id}/stop`, {});
   const rh = await waitRun(h.json.run.id, 20000);
   ok(["stopped", "done", "error"].includes(rh?.status) && mock.state().interrupts > before, "Stop interrupts the job in ComfyUI", { status: rh?.status, interrupts: mock.state().interrupts - before });
+
+
+  // ---- J) 1.6.6: LoRA list for the model, one LoRA per character, one trigger word ----
+  await until(async () => ((await api("/api/loras")).json.items || []).filter((i) => /^asuka/i.test(i.name) && i.hash).length === 3, 15000);
+  const cat = (await api("/api/images/loras?ckpt=sd_xl_base_1.0.safetensors")).json;
+  ok(/LoRAs in the user's library/.test(cat.text) && /\(3 versions, use this one\)/.test(cat.text) && /pixelwiz/.test(cat.text), "GET /api/images/loras: compact list, the 3 Asuka versions as one entry", cat.text);
+  lmLog.chats.length = 0;
+  SCEN.current = { prompt: "a girl in a city", loras: [{ name: "asuka_pony_v2", strength: 0.5 }, { name: "asuka_illustrious" }, { name: "ASUKA_XL" }] };
+  const j = await startChat("draw asuka"); await waitRun(j.json.run.id);
+  const jreq = lmLog.chats[0];
+  ok(/LoRAs in the user's library/.test(JSON.stringify(jreq.tools || []) ), "rig chat: LM Studio sees the LoRA list in the generate_image description");
+  const jwf = Object.values(mock.state().history).map((h) => h.prompt[2]).filter((p) => Object.values(p).some((n) => n.class_type === "LoraLoader" && /asuka/i.test(n.inputs.lora_name)));
+  const jloads = jwf.length ? Object.values(jwf.at(-1)).filter((n) => n.class_type === "LoraLoader").map((n) => n.inputs.lora_name) : [];
+  ok(jloads.length === 1, "three Asuka LoRAs chosen → only one loaded in ComfyUI", jloads);
+  const jtext = jwf.length ? Object.values(jwf.at(-1)).filter((n) => n.class_type === "CLIPTextEncode").map((n) => n.inputs.text).find((t) => /city/.test(t)) : "";
+  ok((jtext.match(/asuka/gi) || []).length === 1 && /^asuka \w+, a girl in a city$/.test(jtext), "exactly one trigger word in the prompt", jtext);
+  const jtool = lmLog.chats.slice(1).flatMap((c) => c.messages).find((m) => m.role === "tool" && /LoRAs used/.test(m.content));
+  ok(jtool && /LoRAs used: \S+ \(trigger "asuka \w+" added\)/.test(jtool.content) && /Same character, only one LoRA kept:/.test(jtool.content), "the tool result tells the model the LoRA used, its trigger word, and the collapsed character", jtool?.content);
 
   // ---- I) vault on: results are vault ids, never plain files ----
   const det = (await api("/api/comfyui/vault/detect", {})).json;

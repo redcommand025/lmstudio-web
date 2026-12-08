@@ -649,17 +649,18 @@ export class RunEngine {
     const t0 = Number(o.temperature ?? 0.7);
     // Long-chat handling (helper 1.2.4+): the helper builds the prompt itself (summary checkpoint + memory + recent
     // messages), compacting first when needed, so it works with no browser tab open.
-    let messages = o.messages || [], mode = "off", names = [];
+    let messages = o.messages || [], mode = "off", names = [], cat = "";
     if (r.ctx) {
       await this._ctxLoad(r);
       const x = r.ctx, thread = r.thread || [];
       mode = x.chatMode;
-      const textP = mode === "text" ? C.textToolPrompt(C.toolNames({ history: true, memory: x.memoryOn, image: x.imageOn })) : "";
+      cat = x.imageOn ? await this._loraCatalog(r) : "";
+      const textP = mode === "text" ? C.textToolPrompt(C.toolNames({ history: true, memory: x.memoryOn, image: x.imageOn }), cat) : "";
       const base = C.composeSystem(String(o.system || ""), textP);
-      const b = await this._prepareCtx(r, thread, base, mode === "native" ? C.est(JSON.stringify(C.openAiDefs(C.toolNames({ history: true, memory: x.memoryOn, image: x.imageOn })))) : 0, false);
+      const b = await this._prepareCtx(r, thread, base, mode === "native" ? C.est(JSON.stringify(C.openAiDefs(C.toolNames({ history: true, memory: x.memoryOn, image: x.imageOn }), cat))) : 0, false);
       if (r.stage === "compacting") this._stage(r, "thinking");
       names = mode === "off" ? [] : C.chatToolNames({ hasCheckpoint: !!b.cpInfo, memoryOn: x.memoryOn, imageOn: x.imageOn });
-      const sys = C.composeSystem(String(o.system || ""), mode === "text" ? C.textToolPrompt(names) : "", b.memText, C.summaryBlock(b.cpInfo));
+      const sys = C.composeSystem(String(o.system || ""), mode === "text" ? C.textToolPrompt(names, cat) : "", b.memText, C.summaryBlock(b.cpInfo));
       messages = [...(sys ? [{ role: "system", content: sys }] : []), ...C.withLeadingUser(b.list.filter((m) => m.role === "user" || m.role === "assistant")).map((m) => ({ role: m.role, content: m.role === "assistant" ? C.stripThink(m.content) : m.content }))];
       if (!names.length) mode = "off";
     }
@@ -675,7 +676,7 @@ export class RunEngine {
         if (i > 0) { content = ""; reasoning = ""; usage = null; calls = []; this._retryNote(r, i, "LM Studio couldn't read the model's output. Retrying…"); }
         try {
           const body = applyEffort({ model: r.model, messages: msgs, stream: true, stream_options: { include_usage: true }, temperature: retryTemp(t0, i) }, i === 2 ? null : r.effort);
-          if (native && i < 2) { body.tools = C.openAiDefs(names); body.tool_choice = "auto"; }
+          if (native && i < 2) { body.tools = C.openAiDefs(names, cat); body.tool_choice = "auto"; }
           usage = await this._stream(r, body, (d) => {
             for (const tc of d.tool_calls || []) {
               const k = tc.index ?? calls.length;
@@ -1035,9 +1036,22 @@ export class RunEngine {
       return { ok: false, content: `Error: ${e.message || e}`, ms: Date.now() - started };
     } finally { r.ctrl = null; }
   }
+  // 1.6.6: the compact LoRA list (names + trigger words, one entry per character) for the generate_image description.
+  async _loraCatalog(r) {
+    try { return (await this.hooks?.image?.catalog?.(r.ctx?.image?.params?.ckpt || "")) || ""; } catch { return ""; }
+  }
   async _runAgent(r) {
     await this._gpuReady(r);
     const o = r.opts;
+    if (r.ctx?.imageOn && !r.loraCatDone) {
+      r.loraCatDone = true;
+      const cat = await this._loraCatalog(r);
+      if (cat) {
+        o.tools = C.withImageCatalog(o.tools, cat);
+        if (typeof o.systemXml === "string" && o.systemXml.includes("## generate_image") && !o.systemXml.includes("LoRAs in the user's library")) o.systemXml = o.systemXml.replace("## generate_image\n", "## generate_image\n" + cat + "\n");
+        if (o.protocol === "xml" && typeof o.system === "string" && o.system.includes("## generate_image") && !o.system.includes("LoRAs in the user's library")) o.system = o.system.replace("## generate_image\n", "## generate_image\n" + cat + "\n");
+      }
+    }
     r.history = (o.history || []).map((m) => ({ id: m.id || null, created_at: m.created_at || null, role: m.role, content: m.content || "", tool_calls: m.tool_calls || null, tool_call_id: m.tool_call_id || null, name: m.name || null, meta: m.meta || null }));
     const allowed = new Set(Array.isArray(o.allowed) ? o.allowed : (o.tools || []).map((t) => t.function?.name).filter(Boolean));
     const maxSteps = Math.max(1, Math.min(200, Number(o.maxSteps) || 25));

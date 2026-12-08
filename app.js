@@ -2071,6 +2071,7 @@ function startApp() {
       const R = window.LMWRecover, t0 = Number(state.settings.temperature ?? 0.7);
       const C = window.LMWContext;
       const names = prep?.names || [], mode = prep?.mode || "off";
+      const lcat = prep?.loraCatalog || "";   // 1.6.6: LoRA list in the generate_image description
       // One model call; the same silent peg-native retries as before (the last try drops effort and native tools).
       const callOnce = async (msgs, { native, round }) => {
         if (round > 0) { clearTimeout(timer); timer = 0; content = ""; reasoning = ""; thinkOpen = false; mdEl.innerHTML = ""; setProgress(run, "thinking"); }
@@ -2086,7 +2087,7 @@ function startApp() {
               noteRunEvent(run, { type: "delta", data: { content: c, reasoning: r } });
               // Timer-based throttle keeps painting even when this chat (or the browser tab) is in the background.
               if (!timer) timer = setTimeout(paint, 50);
-            }, attempt >= 2 ? null : run.effortReq, { temperature: R ? R.retryTemp(t0, attempt) : t0, tools: native && attempt < 2 && C ? C.openAiDefs(names) : null, calls });
+            }, attempt >= 2 ? null : run.effortReq, { temperature: R ? R.retryTemp(t0, attempt) : t0, tools: native && attempt < 2 && C ? C.openAiDefs(names, lcat) : null, calls });
             break;
           } catch (e) {
             if (!e.peg || ctrl.signal.aborted) throw e;

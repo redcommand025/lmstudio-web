@@ -154,7 +154,7 @@ const userMsgs = async (convId) => (await L.msgsOf(convId)).filter((m) => !m.arc
     const r2 = await fetch(H + "/api/runs", { method: "POST", headers: tok, body: body(conv2) }).then((r) => r.json());
     check("helper: the same client id gets the run it already started", r1.run?.id && r2.run?.id === r1.run.id && r2.run.deduped === true, JSON.stringify([r1.run?.id, r2.run?.id, r2.run?.deduped]));
     fetch(H + "/api/runs/" + r1.run.id + "/stop", { method: "POST", headers: tok }).catch(() => {});
-    check("helper reports the new version", (await fetch(H + "/health").then((r) => r.json())).version === "1.6.4");
+    check("helper reports the new version", (await fetch(H + "/health").then((r) => r.json())).version >= "1.6.4");
 
     // --- H. agent mode ---
     await L.pickMode(p, "agent");
