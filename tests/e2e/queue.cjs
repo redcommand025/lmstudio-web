@@ -10,7 +10,7 @@ const L = require("./lib.cjs");
 const { check, sleep, admin } = L;
 const ARG = process.argv[2] || "desktop";
 const MOBILE = ARG === "mobile", NOSTORE = ARG === "nostorage";
-const UPSTREAM = 8899, PORT = 8898;
+const UPSTREAM = Number(process.env.QUEUE_UPSTREAM) || 8899, PORT = Number(process.env.QUEUE_PROXY) || 8898;
 
 // ---- switchable proxy ----
 const px = { mode: "up", runPosts: [], chat: 0, comfy: 0 };
