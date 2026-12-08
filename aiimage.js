@@ -44,7 +44,8 @@ window.__startAiImage = () => {
     } finally { clearTimeout(idle); }
     if (!result) return { ok: false, content: "Error: the helper stopped answering before the image was done." };
     if (!result.ok) return { ok: false, content: result.content, comfyDown: !!result.comfyDown };
-    const image = result.image;
+    const image = result.image && typeof result.image === "object" ? result.image : null;
+    if (!image || !Array.isArray(image.images) || !image.images.length) return { ok: true, content: result.content || "Image made.", image: null };
     if (result.row && convId) {
       const { error } = await sb.from("comfy_generations").insert({ ...result.row, conversation_id: convId, status: "done" });
       if (error) { console.warn("[aiimage] gallery:", error.message); image.unsaved = true; } else image.gen = result.row.id;
@@ -58,7 +59,7 @@ window.__startAiImage = () => {
   async function preview(im) {
     const k = keyOf(im);
     if (cache.has(k)) return cache.get(k);
-    const base = L.rigBase; let sess = ""; try { sess = sessionStorage.getItem("lmw-vault-sess") || ""; } catch {}
+    const base = L.rigBase; let sess = window.LMWComfy?.state?.vsess || ""; if (!sess) try { sess = sessionStorage.getItem("lmw-vault-sess") || ""; } catch {}
     const url = im.vault ? `${base}/api/comfyui/vault/img/${encodeURIComponent(im.vault)}?size=thumb`
       : `${base}/comfyui/view?filename=${encodeURIComponent(im.filename)}&subfolder=${encodeURIComponent(im.subfolder || "")}&type=${encodeURIComponent(im.type || "output")}&preview=${encodeURIComponent(saver() ? "jpeg;55" : "jpeg;75")}`;
     const r = await fetch(url, { headers: { ...hdr(), ...(sess ? { "X-LMW-Vault": sess } : {}) } });
@@ -75,8 +76,20 @@ window.__startAiImage = () => {
       catch (e) { btn.classList.remove("loading"); btn.classList.add(e.locked ? "locked" : "gone"); btn.title = e.locked ? "Locked: tap to unlock" : e.gone ? "The image is gone from the PC" : "Couldn't load the preview. Tap to retry"; btn.dataset.state = e.locked ? "🔒 Locked" : e.gone ? "Missing on PC" : "↻ Retry"; }
     };
     btn._load = load; btn._retry = () => { btn.classList.remove("locked", "gone"); delete btn.dataset.state; load(); };
+    btn._vault = !!im.vault;
     if (io) io.observe(btn); else load();
   }
+
+  // The vault locked (idle timer or 🔒): protected previews leave the screen and memory, like the gallery's.
+  function onLocked() {
+    for (const [k, u] of [...cache]) if (k.startsWith("v:")) { URL.revokeObjectURL(u); cache.delete(k); }
+    document.querySelectorAll(".ai-img .ai-fig").forEach((b) => {
+      if (!b._vault) return;
+      b.querySelector("img")?.removeAttribute("src");
+      b.classList.remove("gone", "loading"); b.classList.add("locked"); b.dataset.state = "🔒 Locked"; b.title = "Locked: tap to unlock";
+    });
+  }
+  function onUnlocked() { document.querySelectorAll(".ai-img .ai-fig.locked").forEach((b) => b._retry?.()); }
 
   // ---------- the inline block ----------
   const short = (s, n) => { s = String(s || "").replace(/\s+/g, " ").trim(); return s.length > n ? s.slice(0, n - 1) + "…" : s; };
@@ -102,7 +115,9 @@ window.__startAiImage = () => {
       if (b.dataset.a === "view") {
         if (b.classList.contains("gone") && !b.classList.contains("locked")) return;
         if (b.dataset.state === "↻ Retry") return b._retry();
-        const C = await needComfy(); return C.openRecord(rec, Number(b.dataset.i) || 0, convId);
+        const C = await needComfy(); await C.openRecord(rec, Number(b.dataset.i) || 0, convId);
+        if (b.classList.contains("locked") && !C.vaultLocked?.()) onUnlocked();
+        return;
       }
       if (b.dataset.a === "comfy") {
         await L.setMode("comfy"); const C = await needComfy();
@@ -117,6 +132,7 @@ window.__startAiImage = () => {
         delete el.dataset.busy; b.disabled = false;
         if (!r.ok) { st.textContent = r.content.replace(/^Error:\s*/, ""); st.classList.add("err-text"); return; }
         st.textContent = ""; st.classList.remove("err-text");
+        if (!r.image) { st.textContent = "The helper finished but sent no picture back."; return; }
         const nb = build(r.image, convId); el.after(nb);
         const row = el.closest(".row"), msg = row?._msg;   // keep it with the reply (ids only)
         if (msg?.id) { const tools = [...(msg.meta?.tools || []), { name: "generate_image", label: "Image: " + short(rec.prompt, 70), ok: true, image: r.image }]; msg.meta = { ...(msg.meta || {}), tools }; sb.from("messages").update({ meta: msg.meta }).eq("id", msg.id).then(({ error }) => error && console.warn("[aiimage]", error.message)); }
@@ -132,5 +148,5 @@ window.__startAiImage = () => {
   }
   function mount(row, rec, convId) { return mountIn(row?.querySelector(".bubble"), rec, convId); }
 
-  window.LMWAiImage = { generate, mount, mountIn };
+  window.LMWAiImage = { generate, mount, mountIn, onLocked, onUnlocked };
 };

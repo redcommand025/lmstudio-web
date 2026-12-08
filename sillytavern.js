@@ -3,6 +3,8 @@
  * helper's sign-in gateway (127.0.0.1:8766, published with a second Tailscale Funnel on :8443). SillyTavern keeps its
  * own chats, characters and settings on the PC; nothing of it is stored in this site's account. */
 window.__startST = () => {
+  const lmwAsk = (t, o) => (window.lmwConfirm ? window.lmwConfirm(t, o) : Promise.resolve(confirm(t)));
+  const lmwAskText = (t, o = {}) => (window.lmwPrompt ? window.lmwPrompt(t, o) : Promise.resolve(prompt(t, o.value || "")));
   const L = window.LMW;
   const { state, esc, toast, $ } = L;
   const S = { st: null, err: "", errKind: "", busy: "", timer: null, logSeq: 0, logLines: [], pane: null, revealed: null, reach: null, reachAt: 0, lastFetch: 0 };
@@ -231,19 +233,19 @@ window.__startST = () => {
     else if (a === "start") act("start");
     else if (a === "stop") act("stop", "SillyTavern stopped");
     else if (a === "restart") act("restart");
-    else if (a === "preset") { if (confirm(`Set SillyTavern's API back to LM Studio (${S.st?.lmstudioUrl || ""})? Reload any open SillyTavern tab afterwards.`)) act("preset", "SillyTavern now points at LM Studio. Reload its tab."); }
-    else if (a === "update") { if (confirm("Update SillyTavern to the latest release? It restarts if it's running. Your characters, chats and settings are kept.")) act("update", "Updating SillyTavern…"); }
+    else if (a === "preset") { lmwAsk(`Set SillyTavern's API back to LM Studio (${S.st?.lmstudioUrl || ""})? Reload any open SillyTavern tab afterwards.`).then((ok) => ok && act("preset", "SillyTavern now points at LM Studio. Reload its tab.")); }
+    else if (a === "update") { lmwAsk("Update SillyTavern to the latest release? It restarts if it's running. Your characters, chats and settings are kept.", { ok: "Update" }).then((ok) => ok && act("update", "Updating SillyTavern…")); }
     else if (a === "open") openST();
     else if (a === "openhere") openHere();
     else if (a === "check") checkReach();
     else if (a === "refresh") refresh(true);
-    else if (a === "stvmigrate") { if (confirm("Encrypt every image already in SillyTavern's images folder" + (S.st?.vault?.stExtra ? ", backgrounds and persona avatars" : "") + "? Each file is replaced by a lock picture with the same name; SillyTavern shows the real image only in an unlocked browser.")) stvMigrate(); }
+    else if (a === "stvmigrate") { lmwAsk("Encrypt every image already in SillyTavern's images folder" + (S.st?.vault?.stExtra ? ", backgrounds and persona avatars" : "") + "? Each file is replaced by a lock picture with the same name; SillyTavern shows the real image only in an unlocked browser.", { ok: "Encrypt" }).then((ok) => ok && stvMigrate()); }
     else if (a === "settings") L.openSettings();
     else if (a === "showlogs") { const d = S.pane.querySelector(".st-logs"); d.open = true; d.scrollIntoView({ block: "nearest" }); }
     else if (a === "copyfunnel") L.copyText(S.st.funnel).then((ok) => toast(ok ? "Command copied" : "Couldn't copy", !ok));
     else if (a === "reveal") reveal();
     else if (a === "copypw") L.copyText(S.revealed?.password || "").then((ok) => toast(ok ? "Password copied" : "Couldn't copy", !ok));
-    else if (a === "rotate") { if (confirm("Make a new gateway user name and password? Every browser signed in to SillyTavern through the gateway is signed out.")) { S.revealed = null; saveCfg({ rotateCredentials: true }, "New sign-in made"); } }
+    else if (a === "rotate") { lmwAsk("Make a new gateway user name and password? Every browser signed in to SillyTavern through the gateway is signed out.", { ok: "Make new sign-in", danger: true }).then((ok) => { if (ok) { S.revealed = null; saveCfg({ rotateCredentials: true }, "New sign-in made"); } }); }
     else if (a === "saveports") { const port = Number(S.pane.querySelector(".st-port").value), pub = Number(S.pane.querySelector(".st-pub").value); saveCfg({ port, publicPort: pub }, "Saved"); }
   }
   function onChange(e) {

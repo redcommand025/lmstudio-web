@@ -104,6 +104,8 @@ whenReady(() => ensureLibs().then(startApp).catch((e) => { console.error(e); boo
 
 function startApp() {
   "use strict";
+  const lmwAsk = (t, o) => (window.lmwConfirm ? window.lmwConfirm(t, o) : Promise.resolve(confirm(t)));
+  const lmwAskText = (t, o = {}) => (window.lmwPrompt ? window.lmwPrompt(t, o) : Promise.resolve(prompt(t, o.value || "")));
   const $ = (s) => document.querySelector(s);
   const cfg = window.APP_CONFIG || {};
   // Copy OAuth error params before createClient: detectSessionInUrl may clear the hash.
@@ -1742,7 +1744,7 @@ function startApp() {
     input.addEventListener("click", (e) => e.stopPropagation());
   }
   async function confirmDelete(c) {
-    if (!confirm(`Delete "${c.title}"? This can't be undone.`)) return;
+    if (!(await lmwAsk(`Delete "${c.title}"? This can't be undone.`, { ok: "Delete", danger: true }))) return;
     try {
       const r = runs.get(c.id);
       if (isActive(r)) r.stop?.();
@@ -1776,11 +1778,15 @@ function startApp() {
     updateSend();
     $("#input").focus();
   }
+  let openSeq = 0;
   async function openConversation(id) {
     if (id === state.currentId && state.pane?.isConnected) { closeSidebar(); return; }
     const cm = state.conversations.find((x) => x.id === id);
+    // Two quick taps while a mode's code downloads (slow link): the later tap wins, not the one whose wait ended last.
+    const seq = ++openSeq;
     if (cm && convMode(cm) !== state.mode) { await setMode(convMode(cm), { keepFilter: true }); if (state.mode !== convMode(cm)) return; }
     else if (cm && MODE_GROUP[convMode(cm)] && !lazy.ready(MODE_GROUP[convMode(cm)])) await lazy.need(MODE_GROUP[convMode(cm)]).catch(() => {});
+    if (seq !== openSeq) return;
     leaveCurrent();
     state.currentId = id;
     window.LMWModels?.onConversationChange();
@@ -2305,7 +2311,7 @@ function startApp() {
     await refreshModels(true);
   }
   async function doUnload(m) {
-    if (!confirm(`Unload ${m.name} from your rig's memory?`)) return;
+    if (!(await lmwAsk(`Unload ${m.name} from your rig's memory?`, { ok: "Unload" }))) return;
     state.busyModels.add(m.key);
     renderModelList();
     try {

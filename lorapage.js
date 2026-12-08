@@ -92,7 +92,9 @@ window.__startLoras = () => {
       }
       catch (e) { if (e.status === 404 || e.message === "old") { S.old = true; S.err = ""; } else S.err = e.message; }
       if (S.loading === mine) S.loading = null;
-      if (S.lib?.hashing?.pending || S.lib?.looking) setTimeout(() => { if (S.el || C().panel) load(true).then(repaint); }, 2500);
+      // One follow-up poll at a time while the rig hashes / looks up LoRAs (before, every load started its own chain, so
+      // edits during hashing multiplied the list downloads), slower when hidden or on a slow link.
+      if ((S.lib?.hashing?.pending || S.lib?.looking) && !S.hashT) S.hashT = setTimeout(() => { S.hashT = null; if (S.el || C().panel) load(true).then(repaint); }, L.pollDelay ? L.pollDelay(2500, true) * (window.LMWNet?.slow?.() ? 2 : 1) : 2500);
       return S.lib;
     })();
     return S.loading;
@@ -159,13 +161,18 @@ window.__startLoras = () => {
     CF().savePrefs(); CF().paint(); if (S.el) paint();
     toast(`Stack “${st.name}” on${missing.length ? ` · ${missing.length} LoRA${missing.length > 1 ? "s" : ""} not found on the rig` : ""}`, !!missing.length);
   }
+  // 1.6.7: stacks change by one op ({add} / {update} / {remove}) on the rig's current list. Before, the page sent its
+  // whole (possibly old) list: a stack saved before the library had loaded (slow link) wiped every other stack, and one
+  // saved on another device was lost. "stacks" is still sent for helpers older than 1.6.7.
   async function saveStack(name, loras) {
-    const list = (S.lib?.stacks || []).slice();
-    list.push({ name, loras: loras.map((l) => ({ name: l.name, strength: Number(l.strength ?? 1), clipStrength: Number(l.clipStrength ?? l.strength ?? 1) })), at: Date.now() });
-    const r = await api("/stacks", { stacks: list }); if (S.lib) S.lib.stacks = r.stacks;
+    if (!S.lib) await load(true);
+    if (!S.lib) throw new Error(S.err || "The LoRA library hasn't loaded yet. Try again.");
+    const st = { name, loras: loras.map((l) => ({ name: l.name, strength: Number(l.strength ?? 1), clipStrength: Number(l.clipStrength ?? l.strength ?? 1) })), at: Date.now() };
+    const list = (S.lib.stacks || []).slice(); list.push(st);
+    const r = await api("/stacks", { stacks: list, op: { add: st } }); S.loadSeq++; if (S.lib && Array.isArray(r.stacks)) S.lib.stacks = r.stacks;
     toast(`Stack “${name}” saved`); repaint();
   }
-  async function setStacks(list) { const r = await api("/stacks", { stacks: list }); S.loadSeq++; if (S.lib && Array.isArray(r.stacks)) S.lib.stacks = r.stacks; repaint(); }
+  async function setStacks(list, op) { const r = await api("/stacks", { stacks: list, ...(op ? { op } : {}) }); S.loadSeq++; if (S.lib && Array.isArray(r.stacks)) S.lib.stacks = r.stacks; repaint(); }
   // Trigger words for the next image (comfy.js puts them in the prompt and shows them as chips).
   function triggers() { return LC() ? LC().activeTriggers(params().loras.filter((l) => l.name), byName) : []; }
   function removeTrigger(w, lora) {
@@ -526,18 +533,21 @@ window.__startLoras = () => {
   }
   async function pollJobs(now = false) {
     clearTimeout(S.jobsT);
+    const gen = S.jobsGen = (S.jobsGen || 0) + 1; // a newer pollJobs() replaces this chain (no doubled 1 s polls)
+    const every = () => (document.hidden ? 10000 : window.LMWNet?.slow?.() ? 3000 : 1000);
     const tick = async () => {
+      if (gen !== S.jobsGen) return;
       let r = null; try { r = await api("/jobs", null, { timeout: 9000 }); } catch {}
       if (r) {
         const wasDone = new Set((S.jobs || []).filter((j) => j.state === "done").map((j) => j.id));
         if (!Array.isArray(r.jobs)) r.jobs = [];
         S.jobs = r.jobs;
         if (r.jobs.some((j) => j.state === "done" && !wasDone.has(j.id))) { await load(true); CF().loadObj?.(true); }
-        if (S.el) { if (S.tab === "downloads") paint(); else S.el.querySelector(".lp-tabs").innerHTML = tabsHtml(); }
+        if (S.el) { if (S.tab === "downloads") paint(); else { const tb = S.el.querySelector(".lp-tabs"); if (tb) tb.innerHTML = tabsHtml(); } }
       }
-      if (S.el && (S.jobs || []).some((j) => ["queued", "downloading", "verifying"].includes(j.state))) S.jobsT = setTimeout(tick, 1000);
+      if (gen === S.jobsGen && S.el && (S.jobs || []).some((j) => ["queued", "downloading", "verifying"].includes(j.state))) S.jobsT = setTimeout(tick, every());
     };
-    if (now) tick(); else S.jobsT = setTimeout(tick, 1000);
+    if (now) tick(); else S.jobsT = setTimeout(tick, every());
   }
 
   // ----- Stacks -----
@@ -587,12 +597,12 @@ window.__startLoras = () => {
     if (ask.kind === "stackren") {
       const n = val2("stackrename", ask.id).trim();
       if (!n) { S.ask = ask; toast("Type a name for the stack", true); return; }
-      if (stk && n !== stk.name) await setStacks(S.lib.stacks.map((x) => (x.id === stk.id ? { ...x, name: n } : x))).catch((er) => toast(er.message, true));
+      if (stk && n !== stk.name) await setStacks(S.lib.stacks.map((x) => (x.id === stk.id ? { ...x, name: n } : x)), { update: { id: stk.id, name: n } }).catch((er) => toast(er.message, true));
       paint(); return;
     }
-    if (ask.kind === "stackdel") { if (stk) await setStacks(S.lib.stacks.filter((x) => x.id !== stk.id)).catch((er) => toast(er.message, true)); paint(); return; }
+    if (ask.kind === "stackdel") { if (stk) await setStacks(S.lib.stacks.filter((x) => x.id !== stk.id), { remove: stk.id }).catch((er) => toast(er.message, true)); paint(); return; }
     if (ask.kind === "stackupd") {
-      if (stk) await setStacks(S.lib.stacks.map((x) => (x.id === stk.id ? { ...x, loras: params().loras.filter((l) => l.name).map((l) => ({ name: l.name, strength: l.strength ?? 1, clipStrength: l.clipStrength ?? l.strength ?? 1 })) } : x))).catch((er) => toast(er.message, true));
+      if (stk) { const ls = params().loras.filter((l) => l.name).map((l) => ({ name: l.name, strength: l.strength ?? 1, clipStrength: l.clipStrength ?? l.strength ?? 1 })); await setStacks(S.lib.stacks.map((x) => (x.id === stk.id ? { ...x, loras: ls } : x)), { update: { id: stk.id, loras: ls } }).catch((er) => toast(er.message, true)); }
       paint(); return;
     }
     if (ask.kind === "loradel") {

@@ -223,6 +223,32 @@ window.__startActions = () => {
       wrap.querySelector('[data-r="1"]').focus();
     });
   }
+  // Native confirm()/prompt() are blocked on some browsers (kiosk / no-storage Chrome): they return false/null at once, so
+  // the action silently did nothing. These are on-page replacements: lmwConfirm(text) → true/false, lmwPrompt(text) → string|null.
+  function askBox(text, { title = "", ok = "OK", danger = false, input = null } = {}) {
+    return new Promise((resolve) => {
+      const wrap = document.createElement("div");
+      wrap.className = "modal ma-confirm lmw-ask"; wrap.setAttribute("role", "dialog"); wrap.setAttribute("aria-modal", "true");
+      const field = !input ? "" : input.multiline ? `<textarea class="lmw-ask-in" rows="6" spellcheck="false"></textarea>` : `<input class="lmw-ask-in" type="text" autocomplete="off" />`;
+      wrap.innerHTML = `<div class="modal-card">${title ? "<h2></h2>" : ""}<div class="ma-confirm-body"><p></p>${field}</div><div class="modal-actions"><span class="spacer"></span><button type="button" class="btn" data-r="0">Cancel</button><button type="button" class="btn ${danger ? "danger" : "primary"}" data-r="1"></button></div></div>`;
+      if (title) wrap.querySelector("h2").textContent = title;
+      wrap.querySelector(".ma-confirm-body p").textContent = text;
+      wrap.querySelector('[data-r="1"]').textContent = ok;
+      const inp = wrap.querySelector(".lmw-ask-in");
+      if (inp) { inp.value = input.value || ""; if (input.placeholder) inp.placeholder = input.placeholder; if (input.maxLength) inp.maxLength = input.maxLength; }
+      const done = (v) => { document.removeEventListener("keydown", key, true); wrap.remove(); resolve(inp ? (v ? inp.value : null) : !!v); };
+      const key = (e) => {
+        if (e.key === "Escape") { e.stopPropagation(); e.preventDefault(); done(false); }
+        else if (e.key === "Enter" && inp && e.target === inp && (!input.multiline || e.ctrlKey || e.metaKey)) { e.preventDefault(); e.stopPropagation(); done(true); }
+      };
+      document.addEventListener("keydown", key, true);
+      wrap.addEventListener("click", (e) => { if (e.target === wrap) done(false); const b = e.target.closest("[data-r]"); if (b) done(b.dataset.r === "1"); });
+      document.body.appendChild(wrap);
+      (inp || wrap.querySelector('[data-r="1"]')).focus();
+    });
+  }
+  window.lmwConfirm = (text, o = {}) => askBox(text, { ok: "OK", ...o });
+  window.lmwPrompt = (text, o = {}) => askBox(text, { ok: "OK", ...o, input: { value: o.value || "", multiline: !!o.multiline, placeholder: o.placeholder || "", maxLength: o.maxLength || 0 } });
   const toolCount = (rows) => rows.filter((m) => m.role === "tool").length;
   const sideEffectNote = (n) => `<p class="ma-warn">⚠️ The agent already ran <b>${n}</b> tool call${n === 1 ? "" : "s"} after this point (file edits, terminal commands, browser steps…). Those changes already happened on your machine and <b>won't be undone</b>. Running again may repeat or conflict with them.</p>`;
 

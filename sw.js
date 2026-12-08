@@ -3,10 +3,11 @@
  * - Page (index.html): network first, cached copy if the network is down or takes over 3 s (it carries every file's version).
  * - Versioned files (min/*, vendor/*, skills/* with ?v=): cache first. A new version has a new URL, so they never go stale.
  * - Everything else, and every request to Supabase, the rig helper, LM Studio, ComfyUI or SillyTavern: never touched. */
-const ASSETS = /* build:assets */["min/styles.css?v=ed601ed3c3","vendor/supabase.slim.min.js?v=ff454de7ff","vendor/marked.umd.min.js?v=4d31a4e7ba","vendor/purify.min.js?v=f69a46022a","min/config.js?v=97d99e6a62","min/recover.js?v=5752d7701c","min/app.js?v=df7b219914","min/models.js?v=40c407510a","min/actions.js?v=ee3ef39f0e","min/longchat.js?v=8ad488c409","min/outbox.js?v=4e1f3b3aed","min/mcp-catalog.js?v=d1f729256d","min/skills-catalog.js?v=d05fa2c8bf","min/agent.js?v=0f04619ce5","min/comfy.js?v=45f40b19a5","min/comfygpu.js?v=c3cf80365e","min/lorapage.js?v=48beae8fa5","min/sillytavern.js?v=65f98db8c6","min/aiimage.js?v=eea44570a9","min/agent-server/context-core.js?v=0a5decbcfa","min/agent-server/phases.js?v=d330a6fff3","min/comfy-core.js?v=7a75167090","min/agent-server/lora-core.js?v=c507c55325"]/* /build:assets */;
-const BOOT = /* build:boot */["min/styles.css?v=ed601ed3c3","vendor/supabase.slim.min.js?v=ff454de7ff","vendor/marked.umd.min.js?v=4d31a4e7ba","vendor/purify.min.js?v=f69a46022a","min/config.js?v=97d99e6a62","min/recover.js?v=5752d7701c","min/app.js?v=df7b219914","min/models.js?v=40c407510a","min/actions.js?v=ee3ef39f0e","min/longchat.js?v=8ad488c409","min/outbox.js?v=4e1f3b3aed","min/agent-server/context-core.js?v=0a5decbcfa","min/agent-server/phases.js?v=d330a6fff3"]/* /build:boot */;
+const ASSETS = /* build:assets */["min/styles.css?v=aba415db91","vendor/supabase.slim.min.js?v=ff454de7ff","vendor/marked.umd.min.js?v=4d31a4e7ba","vendor/purify.min.js?v=f69a46022a","min/config.js?v=97d99e6a62","min/recover.js?v=5752d7701c","min/app.js?v=a88082a52b","min/models.js?v=40c407510a","min/actions.js?v=4d03a1a655","min/longchat.js?v=7080044a9c","min/outbox.js?v=e4aa9a9943","min/mcp-catalog.js?v=d1f729256d","min/skills-catalog.js?v=d05fa2c8bf","min/agent.js?v=d251f9d5cc","min/comfy.js?v=25e11f006f","min/comfygpu.js?v=5b045aae1e","min/lorapage.js?v=d1785b6bb5","min/sillytavern.js?v=8753bb0ac6","min/aiimage.js?v=cb47a35625","min/agent-server/context-core.js?v=0a5decbcfa","min/agent-server/phases.js?v=d330a6fff3","min/comfy-core.js?v=7a75167090","min/agent-server/lora-core.js?v=c507c55325"]/* /build:assets */;
+const BOOT = /* build:boot */["min/styles.css?v=aba415db91","vendor/supabase.slim.min.js?v=ff454de7ff","vendor/marked.umd.min.js?v=4d31a4e7ba","vendor/purify.min.js?v=f69a46022a","min/config.js?v=97d99e6a62","min/recover.js?v=5752d7701c","min/app.js?v=a88082a52b","min/models.js?v=40c407510a","min/actions.js?v=4d03a1a655","min/longchat.js?v=7080044a9c","min/outbox.js?v=e4aa9a9943","min/agent-server/context-core.js?v=0a5decbcfa","min/agent-server/phases.js?v=d330a6fff3"]/* /build:boot */;
 const SHELL = "lmw-shell-v1", FILES = "lmw-files-v1";
 const scopeUrl = (p) => new URL(p, self.registration.scope).href;
+const KEEP = new Set(ASSETS.map(scopeUrl));
 
 self.addEventListener("install", (e) => {
   self.skipWaiting();
@@ -39,7 +40,9 @@ async function file(req) {
     const hit = await c.match(req);
     if (hit) return hit;
     const res = await fetch(req);
-    if (res.ok && res.type === "basic") c.put(req, res.clone()).catch(() => {});
+    // Only this build's files are kept: GitHub Pages ignores ?v=, so an old page (shown after 3 s on a slow link) asking
+    // for an old version gets today's file, which must not be saved under the old version's name.
+    if (res.ok && res.type === "basic" && (!/\/(min|vendor)\//.test(new URL(req.url).pathname) || KEEP.has(req.url))) c.put(req, res.clone()).catch(() => {});
     return res;
   } catch (e) { return fetch(req); }
 }

@@ -938,6 +938,9 @@ body.run-active .msg-actions .needs-idle { opacity: .35; }
 @keyframes ma-up { from { transform: translateY(40px); opacity: 0; } to { transform: none; opacity: 1; } }
 .ma-confirm { z-index: 90; }
 .ma-confirm .modal-card { max-width: 440px; }
+.lmw-ask { z-index: 140; }
+.lmw-ask-in { display: block; width: 100%; box-sizing: border-box; margin: 4px 0 6px; font: inherit; font-size: 15px; }
+textarea.lmw-ask-in { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; resize: vertical; }
 .ma-confirm-body p { margin: 0 0 10px; line-height: 1.5; color: var(--muted); font-size: 14px; }
 .ma-warn { background: #f5a5241a; border: 1px solid #f5a52455; color: #ffe2b0 !important; padding: 9px 12px; border-radius: 10px; }
 .ma-confirm .modal-actions .spacer { flex: 1; }

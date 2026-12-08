@@ -3,6 +3,8 @@
  * workflow with its editable inputs. Jobs live in ComfyUI's queue, so they keep going with this tab closed: every job is
  * saved in Supabase (comfy_generations) and re-checked against ComfyUI's /history when the page comes back. */
 window.__startComfy = () => {
+  const lmwAsk = (t, o) => (window.lmwConfirm ? window.lmwConfirm(t, o) : Promise.resolve(confirm(t)));
+  const lmwAskText = (t, o = {}) => (window.lmwPrompt ? window.lmwPrompt(t, o) : Promise.resolve(prompt(t, o.value || "")));
   const L = window.LMW;
   const { state, esc, toast, $, sb } = L;
   const K = () => window.LMWComfyCore;
@@ -75,6 +77,7 @@ window.__startComfy = () => {
   function dropVaultBlobs() {
     for (const [k, u] of [...C.blobs]) if (k.startsWith("vault:")) { URL.revokeObjectURL(u); C.blobs.delete(k); }
     C.open.clear();
+    try { window.LMWAiImage?.onLocked?.(); } catch {} // the AI's images in chats are protected too
   }
   function onLocked() {
     if (!C.vault) return;
@@ -763,7 +766,7 @@ window.__startComfy = () => {
   }
   async function delGen(g, opts = {}) {
     const vids = (g.images || []).filter((im) => im.vault).map((im) => im.vault);
-    if (opts.confirm !== false && !confirm(vids.length ? "Delete this generation? Its protected image files are deleted from the PC too." : "Delete this generation from the chat? (The files stay in ComfyUI's output folder.)")) return false;
+    if (opts.confirm !== false && !(await lmwAsk(vids.length ? "Delete this generation? Its protected image files are deleted from the PC too." : "Delete this generation from the chat? (The files stay in ComfyUI's output folder.)", { ok: "Delete", danger: true }))) return false;
     if (vids.length) {
       if (vLocked() && !(await openUnlock())) return false;
       try { await vapi("/delete", { ids: vids }); } catch (e) { toast(e.message || String(e), true); return false; }
@@ -1196,12 +1199,12 @@ window.__startComfy = () => {
     else if (a === "addlora") { p.loras.push({ name: "", strength: 1, clipStrength: 1 }); savePrefs(); paintPanel(); C.panel?.pop.querySelector(`.cf-lora[data-i="${p.loras.length - 1}"] select`)?.focus(); }
     else if (a === "lorainfo") { window.LMWLoras?.openInfo?.(b.dataset.name, b); }
     else if (a === "loralib") { closePanel(); window.LMWLoras?.open?.("library"); }
-    else if (a === "stacksave") { const n = prompt("Name this LoRA stack", ""); if (n && n.trim()) window.LMWLoras?.saveStack(n.trim(), p.loras.filter((l) => l.name)).catch((er) => toast(er.message, true)); }
+    else if (a === "stacksave") { const n = await lmwAskText("Name this LoRA stack", { ok: "Save stack", maxLength: 60 }); if (n && n.trim()) window.LMWLoras?.saveStack(n.trim(), p.loras.filter((l) => l.name)).catch((er) => toast(er.message, true)); }
     else if (a === "dellora") { p.loras.splice(Number(b.closest(".cf-lora").dataset.i), 1); savePrefs(); paintPanel(); }
     else if (a === "clearinit") { p.init = null; savePrefs(); paintPanel(); }
     else if (a === "reloadinfo") { await loadObjectInfo(true); toast("Models reloaded from ComfyUI"); }
     else if (a === "saveurl") saveUrl(C.panel.pop.querySelector(".cf-url").value);
-    else if (a === "wfpaste") { const t = prompt("Paste the workflow JSON (ComfyUI → Workflow → Export (API)):"); if (t) importWorkflow(t, "Pasted workflow"); }
+    else if (a === "wfpaste") { const t = await lmwAskText("Paste the workflow JSON (ComfyUI → Workflow → Export (API)):", { ok: "Import", multiline: true }); if (t) importWorkflow(t, "Pasted workflow"); }
     else if (a === "wfclear") { P.advanced = null; P.useAdvanced = false; savePrefs(); paintPanel(); }
     else if (a === "wfsave") {
       const name = C.panel.pop.querySelector(".cf-wf-name").value.trim() || P.advanced.name || "Workflow";
@@ -1210,7 +1213,7 @@ window.__startComfy = () => {
       const { data, error } = await q;
       if (error) return toast(error.message, true);
       P.advanced.name = name; P.advanced.savedId = data.id; savePrefs(); await loadWorkflows(); paintPanel(); toast("Workflow saved");
-    } else if (a === "wfdel") { if (!confirm("Delete this saved workflow?")) return; await sb.from("comfy_workflows").delete().eq("id", P.advanced.savedId); delete P.advanced.savedId; savePrefs(); await loadWorkflows(); paintPanel(); }
+    } else if (a === "wfdel") { if (!(await lmwAsk("Delete this saved workflow?", { ok: "Delete", danger: true }))) return; await sb.from("comfy_workflows").delete().eq("id", P.advanced.savedId); delete P.advanced.savedId; savePrefs(); await loadWorkflows(); paintPanel(); }
   }
 
   // ---------- privacy (image vault) ----------
@@ -1317,7 +1320,7 @@ window.__startComfy = () => {
       if (r) { setSess(""); toast("Encrypted (key on PC) is on"); C.pv = {}; paintPanel(); }
       return;
     }
-    if (a === "voff") { if (!confirm("Turn protection off? New images will be plain files again.")) return; const r = await privacySet({ mode: "off" }); if (r) { toast("Protection is off for new images"); C.pv = {}; paintPanel(); } return; }
+    if (a === "voff") { if (!(await lmwAsk("Turn protection off? New images will be plain files again.", { ok: "Turn off", danger: true }))) return; const r = await privacySet({ mode: "off" }); if (r) { toast("Protection is off for new images"); C.pv = {}; paintPanel(); } return; }
     if (a === "vchpw") {
       const cur = panelVal(".vp-cur"), pw = panelVal(".vp-pw"), pw2 = panelVal(".vp-pw2");
       if (pw.length < 8) return toast("Use at least 8 characters", true);
@@ -1404,6 +1407,7 @@ window.__startComfy = () => {
           if (C.vault) C.vault.unlocked = true;
           done(true);
           await loadVault(); ensureOpen(); repaintAll();
+          try { window.LMWAiImage?.onUnlocked?.(); } catch {}
           toast(rec ? "Unlocked with the recovery key. Set a new password in ⚙ → Privacy." : "Unlocked");
         } catch (x) {
           errEl.textContent = x.status === 429 ? `Too many wrong tries. Wait ${x.retryAfter || 60} s and try again.` : x.status === 403 ? (rec ? "That recovery key is wrong." : "Wrong password.") + (x.retryAfter ? ` Wait ${x.retryAfter} s before the next try.` : "") : x.message;
@@ -1427,7 +1431,7 @@ window.__startComfy = () => {
     ov.addEventListener("click", async (e) => {
       const a = e.target.closest("[data-r]")?.dataset.r;
       if (a === "copy") { const ok = await L.copyText(key); toast(ok ? "Recovery key copied" : "Couldn't copy. Select it and copy by hand.", !ok); }
-      if (a === "done") { if (confirm("Did you save the recovery key? It won't be shown again.")) ov.remove(); }
+      if (a === "done") { if (await lmwAsk("Did you save the recovery key? It won't be shown again.", { ok: "Yes, I saved it" })) ov.remove(); }
     });
   }
   async function allRows(cols) {
@@ -1444,7 +1448,7 @@ window.__startComfy = () => {
     const v = C.vault;
     if (!protOn()) return toast("Turn protection on first", true);
     if (!v.outputDir) return toast("Set ComfyUI's output folder first (Auto-detect)", true);
-    if (!confirm(`Encrypt ${all ? "every image in ComfyUI's output folder" : "the images this site made"} and delete the plain files? ${v.hidePrompts ? "Their prompts and chat titles are hidden in your account too. " : ""}ComfyUI's own history will show them as missing.`)) return;
+    if (!(await lmwAsk(`Encrypt ${all ? "every image in ComfyUI's output folder" : "the images this site made"} and delete the plain files? ${v.hidePrompts ? "Their prompts and chat titles are hidden in your account too. " : ""}ComfyUI's own history will show them as missing.`, { ok: "Encrypt" }))) return;
     const set = (o) => { C.mig = { ...(C.mig || {}), ...o }; if (C.panel?.tab === "privacy") paintPanel(); };
     set({ state: "running", msg: "Reading your image records…", done: 0, total: 0 });
     try {
@@ -1502,7 +1506,7 @@ window.__startComfy = () => {
     } catch (e) { set({ state: "error", msg: "✗ " + (e.message || e) }); }
   }
   async function removeThumbs() {
-    if (!confirm("Remove every stored image thumbnail from your account? Images still show from your PC when the helper is on.")) return;
+    if (!(await lmwAsk("Remove every stored image thumbnail from your account? Images still show from your PC when the helper is on.", { ok: "Remove", danger: true }))) return;
     const { error, count } = await sb.from("comfy_generations").update({ thumb: null }, { count: "exact" }).not("thumb", "is", null);
     if (error) return toast(error.message, true);
     for (const g of C.gens.values()) g.thumb = null;
@@ -2041,6 +2045,8 @@ window.__startComfy = () => {
     const toggleZoom = (x, y) => { if (zoomed()) resetZoom(true); else zoomTo(2.5, x, y, x, y, Z, true); };
     stage.addEventListener("pointerdown", (e) => {
       if (e.pointerType === "mouse" && e.button) return;
+      // Buttons on the stage (🔒 Unlock, Retry): capturing the pointer would send their click to the stage instead.
+      if (e.target.closest("button, a, input, select, textarea")) return;
       try { stage.setPointerCapture(e.pointerId); } catch {}
       pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
       if (pts.size === 1) gest = { id: e.pointerId, x: e.clientX, y: e.clientY, t: performance.now(), tx: Z.tx, ty: Z.ty, moved: false, multi: false };
@@ -2163,7 +2169,7 @@ window.__startComfy = () => {
   async function galBulkDelete() {
     const ids = [...new Set([...G.selected].map((k) => k.slice(0, k.lastIndexOf("#"))))];
     if (!ids.length) return;
-    if (!confirm(`Delete ${ids.length} generation${ids.length === 1 ? "" : "s"} from the gallery and their chats? ${protOn() || C.vault?.count ? "Protected image files are deleted from the PC too; others stay in ComfyUI's output folder." : "The files stay in ComfyUI's output folder."}`)) return;
+    if (!(await lmwAsk(`Delete ${ids.length} generation${ids.length === 1 ? "" : "s"} from the gallery and their chats? ${protOn() || C.vault?.count ? "Protected image files are deleted from the PC too; others stay in ComfyUI's output folder." : "The files stay in ComfyUI's output folder."}`, { ok: "Delete", danger: true }))) return;
     if (vLocked() && !(await openUnlock())) return;
     let n = 0;
     for (const id of ids) {

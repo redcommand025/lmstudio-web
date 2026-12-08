@@ -152,7 +152,7 @@ window.__startOutbox = () => {
   }
   function schedule(ms) {
     clearTimeout(timer); timer = 0;
-    if (!state.user || !items.some((i) => !busy.has(ck(i)))) return;
+    if (!state.user || !items.some((i) => !busy.has(ck(i)) && canRun(i))) return; // the rest waits for decorate()/nudge()
     timer = setTimeout(tick, ms ?? delay());
   }
   function nudge(force) {

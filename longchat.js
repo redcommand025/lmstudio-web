@@ -55,7 +55,14 @@ window.__startLong = () => {
     const ckpt = String(imageSettings().params.ckpt || "");
     const c = loraCat.get(ckpt);
     if (c && Date.now() - c.at < 120000) return c.p;
-    const p = L.rigFetch("/api/images/loras?ckpt=" + encodeURIComponent(ckpt), { timeout: 8000 }).then((r) => (r.ok ? r.json() : null)).then((j) => String(j?.text || "")).catch(() => "");
+    // The helper's own address (not the LM Studio address: with a separate LM Studio URL, or ".../lmstudio", this went to
+    // LM Studio, got a 404, and the model never saw the LoRA list).
+    const hb = L.rigBase;
+    const p = !hb ? Promise.resolve("") : (async () => {
+      const ctrl = new AbortController(), t = setTimeout(() => ctrl.abort(), window.LMWNet?.slow?.() ? 16000 : 8000);
+      try { const r = await fetch(hb + "/api/images/loras?ckpt=" + encodeURIComponent(ckpt), { headers: { Authorization: "Bearer " + L.helperToken() }, signal: ctrl.signal }); const j = r.ok ? await r.json() : null; return String(j?.text || ""); }
+      catch { return ""; } finally { clearTimeout(t); }
+    })();
     loraCat.set(ckpt, { at: Date.now(), p });
     p.then((t) => { loraCatText = t; });
     return p;

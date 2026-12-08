@@ -2,6 +2,8 @@
  * and the helper-managed ComfyUI process. One state shared by the ComfyUI mode strip and ⚙ panel, the mode menu and the
  * SillyTavern panel. Everything real happens on the rig (works with this tab closed); this file only shows it and sends the buttons. */
 window.__startGpu = () => {
+  const lmwAsk = (t, o) => (window.lmwConfirm ? window.lmwConfirm(t, o) : Promise.resolve(confirm(t)));
+  const lmwAskText = (t, o = {}) => (window.lmwPrompt ? window.lmwPrompt(t, o) : Promise.resolve(prompt(t, o.value || "")));
   const L = window.LMW;
   const { state, esc, toast } = L;
   const G = { gpu: null, proc: null, old: false, down: false, pend: "", last: null, sig: "", logs: [], logSeq: 0, timer: 0, fetching: null, fetchedAt: 0, kickUntil: 0, detectNote: "" };
@@ -106,7 +108,7 @@ window.__startGpu = () => {
   };
   async function doFree(interrupt) {
     if (G.pend) return;
-    if (!interrupt && G.gpu?.busy) { if (!confirm("ComfyUI is making an image. Stop it, clear its queue and unload?")) return; interrupt = true; }
+    if (!interrupt && G.gpu?.busy) { if (!(await lmwAsk("ComfyUI is making an image. Stop it, clear its queue and unload?", { ok: "Stop and unload", danger: true }))) return; interrupt = true; }
     G.pend = "free"; changed(); schedule();
     try {
       const r = await post("/api/comfyui/gpu/free", { interrupt });
@@ -278,11 +280,11 @@ window.__startGpu = () => {
   function click(b, ev) {
     const a = b.dataset.gx, root = b.closest(".gx") || document;
     if (a === "free") doFree(false);
-    else if (a === "stopfree") { if (confirm("Stop the image being made, clear ComfyUI's queue and unload its models?")) doFree(true); }
+    else if (a === "stopfree") { lmwAsk("Stop the image being made, clear ComfyUI's queue and unload its models?", { ok: "Stop and unload", danger: true }).then((ok) => ok && doFree(true)); }
     else if (a === "load") doLoad();
     else if (a === "pstart") proc("start");
-    else if (a === "pstop") { if (confirm("Stop ComfyUI? Any image in progress is lost.")) proc("stop"); }
-    else if (a === "prestart") { if (confirm("Restart ComfyUI? Any image in progress is lost.")) proc("restart"); }
+    else if (a === "pstop") { lmwAsk("Stop ComfyUI? Any image in progress is lost.", { ok: "Stop ComfyUI", danger: true }).then((ok) => ok && proc("stop")); }
+    else if (a === "prestart") { lmwAsk("Restart ComfyUI? Any image in progress is lost.", { ok: "Restart ComfyUI", danger: true }).then((ok) => ok && proc("restart")); }
     else if (a === "pdetect") { const v = root.querySelector(".gx-path")?.value?.trim(); proc("detect", v ? { path: v } : {}); }
     else if (a === "psavecmd") setProc({ command: root.querySelector(".gx-cmd")?.value || "", cwd: root.querySelector(".gx-cwd")?.value || "" }, "Command saved");
     ev?.stopPropagation?.();

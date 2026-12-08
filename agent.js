@@ -5,6 +5,8 @@
 // Started by app.js (window.__startAgent) once the core app and window.LMW are ready.
 window.__startAgent = () => {
   "use strict";
+  const lmwAsk = (t, o) => (window.lmwConfirm ? window.lmwConfirm(t, o) : Promise.resolve(confirm(t)));
+  const lmwAskText = (t, o = {}) => (window.lmwPrompt ? window.lmwPrompt(t, o) : Promise.resolve(prompt(t, o.value || "")));
   const L = window.LMW;
   if (!L) return;
   const { $, esc, toast, show, setMsg, state } = L;
@@ -1524,7 +1526,9 @@ window.__startAgent = () => {
     return p;
   }
   $("#ap-all").addEventListener("change", (e) => {
-    if (e.target.checked && !confirm("Auto-approve EVERYTHING? The agent will write files, run commands and use MCP tools on your rig without asking (dangerous-looking commands still ask). Only do this in a disposable workspace.")) e.target.checked = false;
+    if (!e.target.checked) return;
+    e.target.checked = false;
+    lmwAsk("Auto-approve EVERYTHING? The agent will write files, run commands and use MCP tools on your rig without asking (dangerous-looking commands still ask). Only do this in a disposable workspace.", { ok: "Auto-approve everything", danger: true }).then((ok) => { if (ok) { e.target.checked = true; e.target.dispatchEvent(new Event("input", { bubbles: true })); } });
   });
   $("#as-save").addEventListener("click", async () => {
     try {
@@ -1734,9 +1738,9 @@ window.__startAgent = () => {
     const q = (sel, fn) => el.querySelectorAll(sel).forEach((b) => b.addEventListener(b.type === "checkbox" ? "change" : "click", () => fn(b)));
     const enc = encodeURIComponent;
     q("[data-mcp-restart]", (b) => mcpAction(`/api/mcp/servers/${enc(b.dataset.mcpRestart)}/restart`, "POST", null, b, "Reconnect"));
-    q("[data-mcp-del]", (b) => confirm(`Remove “${b.dataset.mcpDel}”? Its saved token/login on the rig is deleted too.`) && mcpAction(`/api/mcp/servers/${enc(b.dataset.mcpDel)}`, "DELETE", null, b, "Remove"));
+    q("[data-mcp-del]", (b) => lmwAsk(`Remove “${b.dataset.mcpDel}”? Its saved token/login on the rig is deleted too.`, { ok: "Remove", danger: true }).then((ok) => ok && mcpAction(`/api/mcp/servers/${enc(b.dataset.mcpDel)}`, "DELETE", null, b, "Remove")));
     q("[data-mcp-toggle]", (b) => mcpAction(`/api/mcp/servers/${enc(b.dataset.mcpToggle)}`, "PATCH", { disabled: !b.checked }));
-    q("[data-mcp-signout]", (b) => confirm(`Sign out of “${b.dataset.mcpSignout}”? The saved login on the rig is deleted.`) && mcpAction(`/api/mcp/servers/${enc(b.dataset.mcpSignout)}/oauth/signout`, "POST", null, b, "Sign out"));
+    q("[data-mcp-signout]", (b) => lmwAsk(`Sign out of “${b.dataset.mcpSignout}”? The saved login on the rig is deleted.`, { ok: "Sign out" }).then((ok) => ok && mcpAction(`/api/mcp/servers/${enc(b.dataset.mcpSignout)}/oauth/signout`, "POST", null, b, "Sign out")));
     q("[data-mcp-signin]", (b) => oauthSignIn(b.dataset.mcpSignin, b));
     q("[data-mcp-relay]", (b) => relayPrompt());
     q("[data-mcp-edit]", (b) => openSetup(CAT.PRESETS.find((p) => p.id === b.dataset.mcpEdit)));
@@ -1780,8 +1784,8 @@ window.__startAgent = () => {
     if (!r.ok) throw new Error(r.error || `The sign-in page answered ${r.status}: ${r.message || ""}`);
     return r;
   }
-  function relayPrompt() {
-    const url = prompt("Paste the full address of the localhost page your browser landed on after approving Google sign-in (it starts with http://localhost:8000/oauth2callback?…):");
+  async function relayPrompt() {
+    const url = await lmwAskText("Paste the full address of the localhost page your browser landed on after approving Google sign-in (it starts with http://localhost:8000/oauth2callback?…):", { ok: "Send to the rig", placeholder: "http://localhost:…" });
     if (!url) return;
     relayCallback(url.trim()).then((r) => toast("✓ Sign-in finished on the rig. Ask the agent again." + (r.message ? "" : ""))).catch((e) => toast(e.message, true));
   }
