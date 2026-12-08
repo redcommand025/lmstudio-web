@@ -43,7 +43,7 @@ const SHOT = (n) => `/workspace/screens-lmweb/lora-${n}${MOBILE ? "-mobile" : NO
   check("training tag filter", await p.evaluate(() => document.querySelectorAll(".lp-pop .lp-tag.train").length === 1));
   await p.evaluate(() => { const i = document.querySelector('.lp-pop [data-ip="tq"]'); i.value = ""; i.dispatchEvent(new Event("input", { bubbles: true })); }); await sleep(200);
   await p.evaluate(() => [...document.querySelectorAll('.lp-pop [data-i="tadd"]')].find((b) => b.dataset.t === "intricate")?.click()); await sleep(600);
-  const lib = await fetch("http://127.0.0.1:8799/api/loras", { headers: { Authorization: "Bearer modes-token" } }).then((r) => r.json());
+  const lib = await fetch(L.HELPER + "/api/loras", { headers: { Authorization: "Bearer modes-token" } }).then((r) => r.json());
   check("tap a training tag adds it to the trigger words (saved on the rig)", lib.items.find((x) => x.name === "add_detail").triggers.some((w) => w.w === "intricate" && w.on));
   await p.evaluate(() => [...document.querySelectorAll('.lp-pop [data-i="tprompt"]')].find((b) => b.dataset.t === "detailed")?.click()); await sleep(300);
   check("＋P adds the tag to the prompt", await p.$eval("#input", (e) => /detailed/.test(e.value)));

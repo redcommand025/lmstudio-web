@@ -6,7 +6,7 @@
 const L = require("./lib.cjs");
 const MODE = process.argv[2] || "desktop";
 const MOBILE = MODE === "mobile", NOSTORE = MODE === "nostorage";
-const COMFY = "http://127.0.0.1:8189";
+const COMFY = process.env.COMFY || "http://127.0.0.1:8189";
 const { check, sleep } = L;
 const SHOT = (n) => `/workspace/screens-lmweb/lora-${n}${MOBILE ? "-mobile" : NOSTORE ? "-nostorage" : ""}.png`;
 (async () => {

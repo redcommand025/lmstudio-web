@@ -13,6 +13,7 @@ window.__startLoras = () => {
     previews: new Map(), prevMiss: new Set(),
     browse: { src: "civitai", q: "", base: "", sort: "rated", nsfw: false, items: [], next: "", loading: false, err: "" },
     jobs: [], jobsT: null, info: null, xpv: new Map(), ckpt: { name: "", base: "", src: "" }, ckptReq: "",
+    ask: null, hfPick: null, loadSeq: 0,
   };
   const base = () => L.rigBase;
   const vsess = () => CF()?.state?.vsess || "";
@@ -76,16 +77,21 @@ window.__startLoras = () => {
   // ---------- library data ----------
   async function load(force = false) {
     if (!base()) { S.err = "Connect the rig helper in Settings first."; return null; }
-    if (S.loading) return S.loading;
+    // Share an in-flight list request, unless something was edited after it started (then it's stale: fetch again).
+    if (S.loading && (!force || S.loadingSeq === S.loadSeq)) return S.loading;
     if (S.lib && !force && Date.now() - S.at < 15000) return S.lib;
-    S.loading = (async () => {
+    // A forced reload while another list request is still on its way (slow link) starts a new request; the older
+    // answer is dropped when it arrives, so it can't bring back a category / edit that was changed meanwhile.
+    const seq = S.loadingSeq = S.loadSeq;
+    const mine = S.loading = (async () => {
       try {
         const lib = await api(force === "rescan" ? "?rescan=1" : "", null, { timeout: 30000 });
+        if (seq !== S.loadSeq) return S.lib;
         for (const k of ["items", "jobs", "categories", "stacks"]) if (!Array.isArray(lib[k])) lib[k] = k === "jobs" ? (Array.isArray(S.jobs) ? S.jobs : []) : [];
         S.lib = lib; S.err = ""; S.old = false; S.at = Date.now(); S.jobs = lib.jobs;
       }
       catch (e) { if (e.status === 404 || e.message === "old") { S.old = true; S.err = ""; } else S.err = e.message; }
-      S.loading = null;
+      if (S.loading === mine) S.loading = null;
       if (S.lib?.hashing?.pending || S.lib?.looking) setTimeout(() => { if (S.el || C().panel) load(true).then(repaint); }, 2500);
       return S.lib;
     })();
@@ -99,6 +105,13 @@ window.__startLoras = () => {
   }
   function byName(name) { const n = norm(name); return items().find((x) => norm(x.file) === n) || null; }
   function byId(id) { return items().find((x) => x.id === id) || null; }
+  // An open detail / popover follows its LoRA when the id changes from "f:<file>" to the SHA256 once hashing finishes
+  // (before, the detail sheet closed by itself and the edits in it were lost).
+  function resolveId(id, file) {
+    if (byId(id)) return id;
+    if (file) { const x = items().find((y) => norm(y.file) === norm(file)); if (x) return x.id; }
+    return id;
+  }
   function repaint() { if (S.el) paint(); CF()?.lorasChanged?.(); }
 
   // ---------- checkpoint base ----------
@@ -152,7 +165,7 @@ window.__startLoras = () => {
     const r = await api("/stacks", { stacks: list }); if (S.lib) S.lib.stacks = r.stacks;
     toast(`Stack “${name}” saved`); repaint();
   }
-  async function setStacks(list) { const r = await api("/stacks", { stacks: list }); if (S.lib) S.lib.stacks = r.stacks; repaint(); }
+  async function setStacks(list) { const r = await api("/stacks", { stacks: list }); S.loadSeq++; if (S.lib && Array.isArray(r.stacks)) S.lib.stacks = r.stacks; repaint(); }
   // Trigger words for the next image (comfy.js puts them in the prompt and shows them as chips).
   function triggers() { return LC() ? LC().activeTriggers(params().loras.filter((l) => l.name), byName) : []; }
   function removeTrigger(w, lora) {
@@ -205,7 +218,7 @@ window.__startLoras = () => {
     if (S.tab === "browse" && !S.browse.items.length && S.lib) search();
   }
   function onKey(e) {
-    if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); if (S.detail) closeDetail(); else close(); return; }
+    if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); if (S.ask) { S.ask = null; paint(); } else if (S.detail) closeDetail(); else close(); return; }
     if (e.key === "Enter" && e.target.dataset?.enter) {
       e.preventDefault();
       if (e.target.dataset.lk === "bq") { S.browse.q = e.target.value; search(); return; }
@@ -218,10 +231,48 @@ window.__startLoras = () => {
     return [["library", "Library"], ["browse", "Browse"], ["downloads", `Downloads${act ? ` <b>${act}</b>` : ""}`], ["stacks", "Stacks"], ["settings", "⚙"]]
       .map(([k, n]) => `<button type="button" class="as-tab ${S.tab === k ? "active" : ""}" role="tab" aria-selected="${S.tab === k}" data-l="tab" data-t="${k}" ${k === "settings" ? 'aria-label="LoRA settings" title="LoRA settings"' : ""}>${n}</button>`).join("");
   }
+  // ---------- keep what the user typed across re-renders ----------
+  // paint() / paintDetail() rebuild their HTML from state. Background answers (checkpoint base, the lazy item details,
+  // hashing / Civitai lookups, download polling) repaint too, and on a slow link they can land seconds after the page
+  // opened, while the user is typing a new category or a trigger word. Before, that wiped the typed text, so pressing
+  // "Add" afterwards did nothing. Now every input/textarea/select value (and focus + caret) is carried over.
+  const FIELD_SEL = "input[data-lk], textarea[data-lk], select[data-lk], input[data-d], select[data-d], input[data-ip], textarea[data-ip]";
+  function fieldKey(el) {
+    const d = el.dataset;
+    const scope = el.closest("[data-cat]")?.dataset.cat ?? el.closest("[data-st]")?.dataset.st ?? "";
+    return (d.lk != null ? "lk:" + d.lk : d.d != null ? "d:" + d.d : "ip:" + d.ip) + (scope !== "" ? "|" + scope : "");
+  }
+  function snapFields(roots) {
+    const ae = document.activeElement, out = [];
+    for (const root of roots) {
+      if (!root) continue;
+      for (const el of root.querySelectorAll(FIELD_SEL)) {
+        let start = null, end = null;
+        try { start = el.selectionStart; end = el.selectionEnd; } catch {}
+        out.push({ root, key: fieldKey(el), value: el.value, checked: el.checked, type: el.type, focused: el === ae, start, end });
+      }
+    }
+    return out;
+  }
+  function restoreFields(snap) {
+    for (const f of snap) {
+      if (!f.root.isConnected) continue;
+      const el = [...f.root.querySelectorAll(FIELD_SEL)].find((x) => fieldKey(x) === f.key);
+      if (!el || el.type !== f.type) continue;
+      if (el.type === "checkbox" || el.type === "radio") el.checked = f.checked;
+      else if (el.value !== f.value) el.value = f.value;
+      if (f.focused && document.activeElement !== el) {
+        try { el.focus({ preventScroll: true }); } catch { try { el.focus(); } catch {} }
+        try { if (f.start != null) el.setSelectionRange(f.start, f.end ?? f.start); } catch {}
+      }
+    }
+  }
+  // Forget a draft (after it was saved / added) so the next render shows the field empty / from data.
+  function dropDraft(key) { for (const root of [S.el, S.detail?.el, S.info?.pop]) { const el = root && [...root.querySelectorAll(FIELD_SEL)].find((x) => fieldKey(x) === key); if (el) el.value = ""; } }
   function paint() {
     const el = S.el; if (!el) return;
     const y = el.querySelector(".lp-body")?.scrollTop || 0;
-    const ae = document.activeElement, aeKey = ae?.dataset?.lk || "", selStart = ae?.selectionStart;
+    const snap = snapFields([el, S.detail?.el, S.info?.pop]);
     let body = "";
     if (!base()) body = `<div class="lp-empty"><p>Connect the rig helper in Settings to manage LoRAs.</p></div>`;
     else if (S.old) body = `<div class="lp-empty"><p>The LoRA library needs helper <b>1.6.0</b>. Restart the helper on your PC (<code>npx github:redcommand025/lmstudio-web</code>) to get it.</p>${S.tab === "library" ? libraryHtml() : ""}</div>`;
@@ -232,10 +283,10 @@ window.__startLoras = () => {
     const note = older ? `<p class="lp-warn lp-hnotice">Your rig helper is v${esc(hv)}${S.helper.commit ? ` (${esc(S.helper.commit)})` : ""}. This page expects 1.6.3 or newer, which sends a much smaller LoRA list. Restart it on your PC with <code>npx github:redcommand025/lmstudio-web</code>.</p>` : "";
     el.innerHTML = `<div class="lp-head"><button type="button" class="icon-btn lp-back" data-l="close" aria-label="Close LoRA library">←</button><h2>LoRAs</h2><div class="as-tabs lp-tabs" role="tablist">${tabsHtml()}</div></div>${note}<div class="lp-body">${body}</div>`;
     const b = el.querySelector(".lp-body"); if (b) b.scrollTop = y;
-    if (aeKey) { const n = el.querySelector(`[data-lk="${aeKey}"]`); if (n) { n.focus(); try { if (selStart != null) n.setSelectionRange(selStart, selStart); } catch {} } }
     fillPreviews(el);
     if (S.detail) paintDetail();
     if (S.info) paintInfo();
+    restoreFields(snap);
   }
 
   // ----- Library -----
@@ -303,11 +354,13 @@ window.__startLoras = () => {
   const phHtml = (it) => `<span class="lp-ph">${esc((it.name || "?").replace(/[^\p{L}\p{N}]/gu, "").slice(0, 2).toUpperCase() || "◇")}</span>`;
 
   // ----- Detail sheet -----
-  function openDetail(id) { S.detail = { id }; paintDetail(); loadDetail(id); }
+  function openDetail(id) { S.detail = { id, file: byId(id)?.file || "" }; paintDetail(); loadDetail(id); }
   function closeDetail() { S.detail?.el?.remove(); S.detail?.scrim?.remove(); S.detail = null; }
   function paintDetail() {
     const d = S.detail; if (!d || !S.el) return;
+    d.id = resolveId(d.id, d.file);
     const it = byId(d.id); if (!it) return closeDetail();
+    d.file = it.file || d.file;
     if (!d.el) {
       d.scrim = document.createElement("div"); d.scrim.className = "lp-scrim"; d.scrim.addEventListener("click", closeDetail);
       d.el = document.createElement("div"); d.el.className = "lp-detail" + (L.isPhoneUi() ? " sheet" : ""); d.el.setAttribute("role", "dialog"); d.el.setAttribute("aria-label", "LoRA details");
@@ -322,6 +375,7 @@ window.__startLoras = () => {
     const cats = (S.lib?.categories || []).filter((c) => !(it.categories || []).includes(c));
     const srcLabel = { civitai: "Civitai", file: "file", tags: "captions", user: "you" };
     const y = d.el.querySelector(".lp-d-body")?.scrollTop || 0;
+    const snap = snapFields([d.el]);
     d.el.innerHTML = `<div class="lp-d-head"><div class="lp-thumb sm" data-pv="${esc(it.id)}">${phHtml(it)}</div><div class="lp-d-title"><b>${esc(it.name)}</b><span class="muted small">${esc(it.file)}${it.size ? " · " + fmtBytes(it.size) : ""}${it.uses ? ` · used ${it.uses}×` : ""}</span></div><button type="button" class="icon-btn" data-l="dclose" aria-label="Close">✕</button></div>
       <div class="lp-d-body">
         ${ro ? `<p class="muted small">${it.hashing ? "Reading this file… details appear in a moment." : "Restart the helper to 1.6.0 to edit LoRA details."}</p>` : ""}
@@ -344,13 +398,40 @@ window.__startLoras = () => {
           ${sugg.length ? `<div class="lp-sugg"><span class="muted small">Suggested from Civitai:</span>${sugg.map((c) => `<button type="button" class="lp-cat sugg" data-l="cpick" data-c="${esc(c)}" ${ro ? "disabled" : ""}>＋ ${esc(c)}</button>`).join("")}</div>` : ""}</div>
         ${civ?.found ? `<div class="cf-sec"><div class="cf-sec-h">On Civitai</div><p class="small">${esc(civ.name)}${civ.version ? ` · ${esc(civ.version)}` : ""}${httpsUrl(civ.url) ? ` · <a href="${esc(httpsUrl(civ.url))}" target="_blank" rel="noopener noreferrer">Open page ↗</a>` : ""}</p>${civ.description ? `<p class="lp-desc small">${esc(civ.description)}</p>` : ""}</div>` : ""}
         <div class="cf-sec lp-d-row">${it.hash ? `<button type="button" class="btn sm" data-l="lookup" data-id="${esc(it.id)}" ${ro ? "disabled" : ""}>↻ Read file + look up on Civitai</button>` : ""}<span class="spacer"></span><button type="button" class="btn sm danger" data-l="delete" data-id="${esc(it.id)}" ${it.readonly ? "disabled" : ""}>🗑 Delete file</button></div>
+        ${asking("loradel", it.id) ? askHtml(`Delete ${it.file} from the PC? This removes the LoRA file from ComfyUI's loras folder and can't be undone.`, "Delete file") : ""}
       </div>`;
     const nb = d.el.querySelector(".lp-d-body"); if (nb) nb.scrollTop = y;
     fillPreviews(d.el);
+    restoreFields(snap);
   }
-  async function patch(it, p) {
-    try { const r = await api("/item", { id: it.id, patch: p }); if (r.item) { const i = S.lib.items.findIndex((x) => x.id === it.id); if (i >= 0) S.lib.items[i] = r.item; if (S.detail && S.detail.id === it.id) S.detail.id = r.item.id; } const cs = new Set(S.lib.categories); for (const c of p.categories || []) if (!cs.has(c)) S.lib.categories.push(c); repaint(); }
-    catch (e) { toast(e.message, true); }
+  // Edits of one LoRA go to the helper one after another: two quick edits (e.g. default strength, then ★) sent in
+  // parallel could be saved in the other order on a slow link, and the older answer would undo the newer edit.
+  const patchQ = new Map();
+  function patch(it, p) {
+    const key = it.file || it.id;
+    const run = (patchQ.get(key) || Promise.resolve()).catch(() => {}).then(() => patchNow(byName(it.file) || it, p));
+    patchQ.set(key, run);
+    run.finally(() => { if (patchQ.get(key) === run) patchQ.delete(key); }).catch(() => {});
+    return run;
+  }
+  async function patchNow(it, p) {
+    try {
+      const r = await api("/item", { id: it.id, patch: p });
+      S.loadSeq++; // a list request that started before this edit is stale now
+      const i = S.lib.items.findIndex((x) => x.id === it.id);
+      if (r.item) { if (i >= 0) S.lib.items[i] = r.item; if (S.detail && S.detail.id === it.id) S.detail.id = r.item.id; }
+      else if (i >= 0) {
+        // The helper saved it but couldn't send the item back (e.g. the file list changed): apply the edit locally.
+        const cur = S.lib.items[i], upd = { ...cur };
+        for (const k of ["categories", "triggers", "autoAdd", "favorite", "strength", "clipStrength"]) if (k in p) upd[k] = p[k];
+        if ("base" in p) upd.base = p.base;
+        S.lib.items[i] = upd;
+      }
+      const cs = new Set(S.lib.categories); for (const c of p.categories || []) if (!cs.has(c)) S.lib.categories.push(c);
+      repaint();
+      return true;
+    }
+    catch (e) { toast(e.message, true); return false; }
   }
 
   // ----- Browse -----
@@ -388,7 +469,8 @@ window.__startLoras = () => {
         <div class="lp-meta">${xb ? `<span class="lp-base ${m === "bad" ? "bad" : m === "soft" ? "soft" : ""}" title="${m === "bad" ? esc(`Your checkpoint is ${cb}`) : ""}">${m === "bad" ? "⚠ " : ""}${esc(xb)}</span>` : ""}${(x.versions?.length || 0) > 1 ? `<select data-lb="ver" data-bi="${i}" aria-label="Version">${x.versions.map((y, k) => `<option value="${k}" ${k === vi ? "selected" : ""}>${esc(y.name)}</option>`).join("")}</select>` : ""}</div>
         <div class="lp-trig">${words.slice(0, 4).map((w) => `<span class="lp-tw">${esc(w)}</span>`).join("")}</div>
         ${x.description ? `<p class="lp-desc small clamp">${esc(x.description)}</p>` : ""}
-        <div class="lp-d-row">${inst ? `<span class="lp-inst">✓ Installed</span>` : busy ? `<span class="muted small">Downloading…</span>` : x.src === "hf" ? `<button type="button" class="btn sm primary" data-l="install" data-bi="${i}">⬇ Install</button>` : f ? `<button type="button" class="btn sm primary" data-l="install" data-bi="${i}">⬇ Install${f.size ? " · " + fmtBytes(f.size) : ""}</button>` : `<span class="muted small">No .safetensors file</span>`}${httpsUrl(x.url) ? `<a class="small" href="${esc(httpsUrl(x.url))}" target="_blank" rel="noopener noreferrer">Page ↗</a>` : ""}</div></div></div>`;
+        <div class="lp-d-row">${inst ? `<span class="lp-inst">✓ Installed</span>` : busy ? `<span class="muted small">Downloading…</span>` : x.src === "hf" ? `<button type="button" class="btn sm primary" data-l="install" data-bi="${i}">⬇ Install</button>` : f ? `<button type="button" class="btn sm primary" data-l="install" data-bi="${i}">⬇ Install${f.size ? " · " + fmtBytes(f.size) : ""}</button>` : `<span class="muted small">No .safetensors file</span>`}${httpsUrl(x.url) ? `<a class="small" href="${esc(httpsUrl(x.url))}" target="_blank" rel="noopener noreferrer">Page ↗</a>` : ""}</div>
+        ${S.hfPick && S.hfPick.id === x.id ? `<div class="lp-ask lp-hfpick" role="group" aria-label="Pick a file"><span>This repo has ${S.hfPick.files.length} files. Pick one:</span>${S.hfPick.files.map((y, k) => `<button type="button" class="btn sm" data-l="hffile" data-bi="${i}" data-k="${k}">${esc(y.path)}${y.size ? " · " + fmtBytes(y.size) : ""}</button>`).join("")}<button type="button" class="btn sm" data-l="hfcancel">Cancel</button></div>` : ""}</div></div>`;
     };
     return tools + `<div class="lp-grid browse">${b.items.map(card).join("")}</div>${b.next ? `<div class="lp-more"><button type="button" class="btn sm" data-l="more" ${b.loading ? "disabled" : ""}>${b.loading ? "Loading…" : "Load more"}</button></div>` : ""}`;
   }
@@ -412,10 +494,12 @@ window.__startLoras = () => {
         const r = await api("/hf?repo=" + encodeURIComponent(x.id), null, { timeout: 30000 });
         if (!r.files.length) return toast("That repo has no .safetensors file", true);
         f = r.files[0];
-        if (r.files.length > 1) {
-          const pick = prompt(`This repo has ${r.files.length} files. Type the number to install:\n` + r.files.map((y, i) => `${i + 1}. ${y.path} (${fmtBytes(y.size)})`).join("\n"), "1");
-          if (!pick) return; f = r.files[Number(pick) - 1]; if (!f) return toast("No such file", true);
+        if (r.files.length > 1 && !x.hfFile) {
+          // Several files: pick inline on the card (no native prompt()).
+          S.hfPick = { id: x.id, files: r.files };
+          paint(); return;
         }
+        if (x.hfFile) { f = r.files.find((y) => y.path === x.hfFile) || f; delete x.hfFile; }
         meta = { name: x.id, base: r.base || x.base, triggers: r.triggers, image: r.image, url: x.url, tags: x.tags, categories: cats };
       } else {
         const v = x.versions[Number(x.vSel || 0)];
@@ -466,7 +550,10 @@ window.__startLoras = () => {
         <div class="cf-inline lp-addrow"><input type="text" data-lk="stackname" data-enter="1" placeholder="Name this combo, e.g. Anime + detail" maxlength="60" ${cur.length ? "" : "disabled"}/><button type="button" class="btn sm primary" data-l="stacksave" ${cur.length ? "" : "disabled"}>Save stack</button></div></div>
       ${st.map((s) => `<div class="lp-stack" data-st="${esc(s.id)}"><div class="lp-job-h"><b>${esc(s.name)}</b><span class="muted small">${s.loras.length} LoRA${s.loras.length === 1 ? "" : "s"}</span></div>
         <div class="lp-trig">${s.loras.map((l) => { const ok = !C().obj || C().obj.loras.some((x) => norm(x) === norm(l.name)); return `<span class="lp-tw ${ok ? "" : "miss"}" title="${ok ? "" : "Not found on the rig"}">${esc(short(l.name))} ${l.strength}</span>`; }).join("")}</div>
-        <div class="lp-d-row"><button type="button" class="btn sm primary" data-l="stackon">Turn on</button><button type="button" class="btn sm" data-l="stackadd">Add to current</button><button type="button" class="btn sm" data-l="stackupd" ${cur.length ? "" : "disabled"} title="Replace with the LoRAs on now">Update</button><button type="button" class="btn sm" data-l="stackren">Rename</button><button type="button" class="btn sm danger" data-l="stackdel">Delete</button></div></div>`).join("")}
+        <div class="lp-d-row"><button type="button" class="btn sm primary" data-l="stackon">Turn on</button><button type="button" class="btn sm" data-l="stackadd">Add to current</button><button type="button" class="btn sm" data-l="stackupd" ${cur.length ? "" : "disabled"} title="Replace with the LoRAs on now">Update</button><button type="button" class="btn sm" data-l="stackren">Rename</button><button type="button" class="btn sm danger" data-l="stackdel">Delete</button></div>
+        ${asking("stackren", s.id) ? `<div class="cf-inline lp-addrow lp-ask"><input type="text" data-lk="stackrename" data-enter="1" value="${esc(s.name)}" maxlength="60" aria-label="Stack name"/><button type="button" class="btn sm primary" data-l="askyes">Save name</button><button type="button" class="btn sm" data-l="askno">Cancel</button></div>` : ""}
+        ${asking("stackdel", s.id) ? askHtml(`Delete the stack “${s.name}”? The LoRA files stay.`, "Delete") : ""}
+        ${asking("stackupd", s.id) ? askHtml(`Replace “${s.name}” with the LoRAs that are on now?`, "Replace", false) : ""}</div>`).join("")}
       ${st.length ? "" : `<p class="muted small">Stacks are named LoRA combos with their strengths, like “anime style + detail tweaker”. Turn one on in one click here or from ⚙ Settings.</p>`}</div>`;
   }
 
@@ -486,6 +573,37 @@ window.__startLoras = () => {
       <div class="cf-sec"><div class="cf-sec-h">Previews</div><p class="muted small">${l.vault ? "🔒 Preview images are encrypted in the image vault on the PC and shown only while it's unlocked." : "Preview images are kept in the helper's private folder (~/.lmstudio-agent/lora-previews), not in ComfyUI. Turn on image protection (⚙ Settings → Privacy) to encrypt them."}</p></div>
     </div>`;
   }
+
+  async function doAsk() {
+    const ask = S.ask; if (!ask) return;
+    S.ask = null;
+    if (ask.kind === "catdel") {
+      const c = ask.id;
+      if (view().cat === c) { view().cat = ""; saveView(); }
+      if (await catOp({ remove: c })) toast(`Category “${c}” deleted`); else paint();
+      return;
+    }
+    const stk = (S.lib?.stacks || []).find((x) => x.id === ask.id);
+    if (ask.kind === "stackren") {
+      const n = val2("stackrename", ask.id).trim();
+      if (!n) { S.ask = ask; toast("Type a name for the stack", true); return; }
+      if (stk && n !== stk.name) await setStacks(S.lib.stacks.map((x) => (x.id === stk.id ? { ...x, name: n } : x))).catch((er) => toast(er.message, true));
+      paint(); return;
+    }
+    if (ask.kind === "stackdel") { if (stk) await setStacks(S.lib.stacks.filter((x) => x.id !== stk.id)).catch((er) => toast(er.message, true)); paint(); return; }
+    if (ask.kind === "stackupd") {
+      if (stk) await setStacks(S.lib.stacks.map((x) => (x.id === stk.id ? { ...x, loras: params().loras.filter((l) => l.name).map((l) => ({ name: l.name, strength: l.strength ?? 1, clipStrength: l.clipStrength ?? l.strength ?? 1 })) } : x))).catch((er) => toast(er.message, true));
+      paint(); return;
+    }
+    if (ask.kind === "loradel") {
+      const it = byId(ask.id);
+      if (!it) { paint(); return; }
+      try { await api("/delete", { id: it.id }); use(it, false); closeDetail(); await load(true); CF().loadObj?.(true); paint(); toast("LoRA deleted"); } catch (er) { toast(er.message, true); paintDetail(); }
+      return;
+    }
+    paint();
+  }
+  function val2(k, st) { const row = [...(S.el?.querySelectorAll("[data-st]") || [])].find((e) => e.dataset.st === st); return row?.querySelector(`[data-lk="${k}"]`)?.value ?? ""; }
 
   // ---------- events ----------
   async function onClick(e) {
@@ -508,9 +626,24 @@ window.__startLoras = () => {
       case "rescan": toast("Rescanning the loras folder…"); await load("rescan"); CF().loadObj?.(true); return paint();
       case "cat": v.cat = v.cat === b.dataset.c ? "" : b.dataset.c; saveView(); return paint();
       case "catmanage": S.catEdit = !S.catEdit; return paint();
-      case "catadd": { const n = val("catnew").trim(); if (n) await catOp({ add: n }); S.el.querySelector('[data-lk="catnew"]')?.focus(); return; }
-      case "catren": { const from = b.closest("[data-cat]").dataset.cat, to = val("cat" + b.dataset.i).trim(); if (to && to !== from) { await catOp({ rename: { from, to } }); if (view().cat === from) { view().cat = to; saveView(); } } return; }
-      case "catdel": { const c = b.closest("[data-cat]").dataset.cat; if (confirm(`Delete the category “${c}”? The LoRAs in it stay in your library.`)) { if (view().cat === c) { view().cat = ""; saveView(); } await catOp({ remove: c }); } return; }
+      case "catadd": {
+        const n = val("catnew").trim();
+        if (!n) { toast("Type a name for the new category", true); S.el.querySelector('[data-lk="catnew"]')?.focus(); return; }
+        const dup = (S.lib?.categories || []).find((c) => c.toLowerCase() === n.toLowerCase());
+        if (dup) { toast(`The category “${dup}” already exists`); return; }
+        if (await catOp({ add: n })) { dropDraft("lk:catnew"); toast(`Category “${n}” added`); }
+        S.el.querySelector('[data-lk="catnew"]')?.focus(); return;
+      }
+      case "catren": {
+        const from = b.closest("[data-cat]").dataset.cat, to = val("cat" + b.dataset.i).trim();
+        if (!to) { toast("Type a new name for the category", true); return; }
+        if (to === from) return;
+        if (await catOp({ rename: { from, to } })) { if (view().cat === from) { view().cat = to; saveView(); } toast(`Renamed “${from}” to “${to}”`); }
+        return;
+      }
+      case "catdel": { const c = b.closest("[data-cat]").dataset.cat; S.ask = { kind: "catdel", id: c }; paint(); return; }
+      case "askno": S.ask = null; paint(); return;
+      case "askyes": return doAsk();
       case "detail": if (it) openDetail(it.id); return;
       case "info": if (b.closest("[data-bi]")) openInfo({ kind: "browse", bi: Number(b.closest("[data-bi]").dataset.bi) }, b); else if (it) openInfo({ kind: "lib", id: it.id }, b); return;
       case "use": if (it) { use(it, !inUse(it)); paint(); } return;
@@ -519,23 +652,32 @@ window.__startLoras = () => {
       case "wdel": if (it) { await patch(it, { triggers: it.triggers.filter((_, i) => i !== Number(b.dataset.i)) }); } return;
       case "wadd": { const nw = LC().splitWords(S.detail?.el?.querySelector('[data-lk="neww"]')?.value); if (it && nw.length) await patch(it, { triggers: [...it.triggers, ...nw.map((w) => ({ w, on: true, src: "user" }))] }); S.detail?.el?.querySelector('[data-lk="neww"]')?.focus(); return; }
       case "cdel": if (it) await patch(it, { categories: it.categories.filter((c) => c !== b.dataset.c) }); return;
-      case "cpick": if (it) await patch(it, { categories: [...(it.categories || []), b.dataset.c] }); return;
-      case "cadd": { const c = String(S.detail?.el?.querySelector('[data-lk="newc"]')?.value || "").trim(); if (it && c) await patch(it, { categories: [...(it.categories || []), c] }); return; }
+      case "cpick": if (it && !(it.categories || []).includes(b.dataset.c) && await patch(it, { categories: [...(it.categories || []), b.dataset.c] })) toast(`Added to “${b.dataset.c}”`); return;
+      case "cadd": {
+        const c = String(S.detail?.el?.querySelector('[data-lk="newc"]')?.value || "").trim();
+        if (!it) return toast("This LoRA isn't in the library any more.", true);
+        if (!c) { toast("Type a category name, or tap one of your categories below", true); S.detail?.el?.querySelector('[data-lk="newc"]')?.focus(); return; }
+        if ((it.categories || []).some((x) => x.toLowerCase() === c.toLowerCase())) { toast(`Already in “${c}”`); dropDraft("lk:newc"); return; }
+        if (await patch(it, { categories: [...(it.categories || []), c] })) { dropDraft("lk:newc"); toast(`Added to “${c}”`); }
+        return;
+      }
       case "lookup": if (it) { toast("Reading the file and checking Civitai…"); try { await api("/lookup", { id: it.id }, { timeout: 60000 }); await load(true); repaint(); toast(byId(it.id)?.civitai?.found ? "Found on Civitai" : "Not on Civitai; read what the file has"); } catch (er) { toast(er.message, true); } } return;
-      case "delete": if (it && confirm(`Delete ${it.file} from the PC? This removes the LoRA file from ComfyUI's loras folder and can't be undone.`)) { try { await api("/delete", { id: it.id }); use(it, false); closeDetail(); await load(true); CF().loadObj?.(true); paint(); toast("LoRA deleted"); } catch (er) { toast(er.message, true); } } return;
+      case "delete": if (it) { S.ask = { kind: "loradel", id: it.id }; paintDetail(); } return;
       case "src": S.browse.src = b.dataset.s; S.browse.items = []; return search();
       case "search": S.browse.q = val("bq"); return search();
       case "more": return search(true);
       case "basematch": S.browse.base = ckptBase(); return search();
       case "install": if (bx) { b.disabled = true; await install(bx); } return;
+      case "hffile": { const x = S.browse.items[Number(b.dataset.bi)]; const f = S.hfPick?.files[Number(b.dataset.k)]; S.hfPick = null; if (x && f) { x.hfFile = f.path; await install(x); } else paint(); return; }
+      case "hfcancel": S.hfPick = null; paint(); return;
       case "jcancel": case "jresume": case "jdiscard": try { const r = await api(`/jobs/${job}/${a.slice(1)}`, {}); if (Array.isArray(r.jobs)) S.jobs = r.jobs; paint(); pollJobs(true); } catch (er) { toast(er.message, true); } return;
       case "jshow": S.tab = "library"; S.q = (b.dataset.f || "").replace(/\.safetensors$/i, ""); paint(); return;
       case "stacksave": { const n = val("stackname").trim(); if (!n) { toast("Give the stack a name", true); S.el.querySelector('[data-lk="stackname"]')?.focus(); return; } try { await saveStack(n, params().loras.filter((l) => l.name)); } catch (er) { toast(er.message, true); } return; }
       case "stackon": if (stk) applyStack(stk, "replace"); return;
       case "stackadd": if (stk) applyStack(stk, "add"); return;
-      case "stackupd": if (stk && confirm(`Replace “${stk.name}” with the LoRAs that are on now?`)) await setStacks(S.lib.stacks.map((s) => (s.id === stk.id ? { ...s, loras: params().loras.filter((l) => l.name).map((l) => ({ name: l.name, strength: l.strength ?? 1, clipStrength: l.clipStrength ?? l.strength ?? 1 })) } : s))).catch((er) => toast(er.message, true)); return;
-      case "stackren": if (stk) { const n = prompt("Stack name", stk.name); if (n && n.trim()) await setStacks(S.lib.stacks.map((s) => (s.id === stk.id ? { ...s, name: n.trim() } : s))).catch((er) => toast(er.message, true)); } return;
-      case "stackdel": if (stk && confirm(`Delete the stack “${stk.name}”? The LoRA files stay.`)) await setStacks(S.lib.stacks.filter((s) => s.id !== stk.id)).catch((er) => toast(er.message, true)); return;
+      case "stackupd": if (stk) { S.ask = { kind: "stackupd", id: stk.id }; paint(); } return;
+      case "stackren": if (stk) { S.ask = { kind: "stackren", id: stk.id }; paint(); S.el.querySelector(`[data-st="${CSS.escape(stk.id)}"] [data-lk="stackrename"]`)?.focus(); } return;
+      case "stackdel": if (stk) { S.ask = { kind: "stackdel", id: stk.id }; paint(); } return;
       case "setdir": case "autodir": try { S.lib = await api("/config", { dir: a === "autodir" ? "" : val("dir") }, { timeout: 30000 }); toast("Folder saved"); CF().loadObj?.(true); paint(); } catch (er) { toast(er.message, true); } return;
       case "setkey": case "clearkey": try { const k = a === "clearkey" ? "" : val("civkey").trim(); if (a === "setkey" && !k) return toast("Paste the key first", true); S.lib = await api("/config", { civitaiKey: k }, { timeout: 30000 }); toast(k ? "Civitai key saved on the PC" : "Civitai key removed"); paint(); } catch (er) { toast(er.message, true); } return;
       case "sethf": case "clearhf": try { const k = a === "clearhf" ? "" : val("hftok").trim(); if (a === "sethf" && !k) return toast("Paste the token first", true); S.lib = await api("/config", { hfToken: k }, { timeout: 30000 }); toast(k ? "Token saved on the PC" : "Token removed"); paint(); } catch (er) { toast(er.message, true); } return;
@@ -563,10 +705,25 @@ window.__startLoras = () => {
   function catEditHtml() {
     const cats = S.lib?.categories || [];
     return `<div class="lp-catedit"><div class="lp-job-h"><b>Categories</b><button type="button" class="icon-btn" data-l="catmanage" aria-label="Close">✕</button></div>
-      ${cats.map((c, i) => `<div class="cf-inline lp-addrow" data-cat="${esc(c)}"><input type="text" data-lk="cat${i}" value="${esc(c)}" maxlength="40" aria-label="Category name"/><button type="button" class="btn sm" data-l="catren" data-i="${i}">Rename</button><button type="button" class="btn sm danger" data-l="catdel">Delete</button></div>`).join("") || `<p class="muted small">No categories yet.</p>`}
+      ${cats.map((c, i) => asking("catdel", c)
+        ? `<div class="lp-ask" data-cat="${esc(c)}" role="group" aria-label="Delete category"><span>Delete the category “${esc(c)}”? The LoRAs in it stay in your library.</span><button type="button" class="btn sm danger" data-l="askyes">Delete</button><button type="button" class="btn sm" data-l="askno">Cancel</button></div>`
+        : `<div class="cf-inline lp-addrow" data-cat="${esc(c)}"><input type="text" data-lk="cat${i}" value="${esc(c)}" maxlength="40" aria-label="Category name"/><button type="button" class="btn sm" data-l="catren" data-i="${i}">Rename</button><button type="button" class="btn sm danger" data-l="catdel">Delete</button></div>`).join("") || `<p class="muted small">No categories yet.</p>`}
       <div class="cf-inline lp-addrow"><input type="text" data-lk="catnew" data-enter="1" placeholder="New category" maxlength="40"/><button type="button" class="btn sm primary" data-l="catadd">Add</button></div></div>`;
   }
-  async function catOp(body) { try { await api("/categories", body); await load(true); paint(); } catch (er) { toast(er.message, true); } }
+  async function catOp(body) {
+    try {
+      const r = await api("/categories", body);
+      // Show the helper's new category list right away; the full reload afterwards is only for the LoRAs' own lists.
+      if (S.lib && Array.isArray(r.categories)) { S.lib.categories = r.categories; S.loadSeq++; paint(); }
+      await load(true); paint(); return true;
+    } catch (er) { toast(er.message, true); return false; }
+  }
+  // Inline yes/no (and rename) instead of native confirm()/prompt(): some browsers (kiosk / no-storage Chrome) never
+  // show native dialogs, so those buttons silently did nothing.
+  const asking = (kind, id) => !!S.ask && S.ask.kind === kind && S.ask.id === id;
+  function askHtml(text, yes, danger = true) {
+    return `<div class="lp-ask" role="group"><span>${esc(text)}</span><button type="button" class="btn sm ${danger ? "danger" : "primary"}" data-l="askyes">${esc(yes)}</button><button type="button" class="btn sm" data-l="askno">Cancel</button></div>`;
+  }
 
   // ---------- ⓘ info popover (1.6.1): author, previews, description, tags ----------
   // Descriptions arrive as plain text with \u0002href\u0003text\u0004 markers for links (only http/https, made by the helper).
@@ -672,6 +829,7 @@ window.__startLoras = () => {
     const authorHtml = d.author
       ? (d.authorUrl ? `<a href="${esc(d.authorUrl)}" target="_blank" rel="noopener noreferrer">${esc(d.author)}</a>` : esc(d.author)) + (d.authorSrc && d.authorSrc !== "civitai" && d.authorSrc !== "hf" ? ` <span class="muted small">(from ${esc(srcLabel[d.authorSrc] || d.authorSrc)})</span>` : "")
       : `<span class="muted">Unknown</span>`;
+    const snap = snapFields([I.pop]);
     I.pop.innerHTML = `<div class="lp-pop-h"><div class="lp-pop-t"><b>${esc(d.title || "LoRA")}</b>${d.version && d.version !== d.title ? `<span class="muted small">${esc(d.version)}</span>` : ""}</div><button type="button" class="icon-btn lp-pop-x" data-i="close" aria-label="Close">✕</button></div>
       <div class="lp-pop-b">
         ${d.kind === "lib" && d.loading ? `<p class="muted small lp-pop-loading" aria-live="polite"><span class="spinner sm"></span> Loading description and tags…</p>` : ""}
@@ -696,6 +854,7 @@ window.__startLoras = () => {
         </div>
       </div>`;
     const de = I.pop.querySelector("[data-desc]"); if (de) de.appendChild(richNodes(desc));
+    restoreFields(snap);
     paintTrain();
     showInfoImage();
   }
