@@ -2544,6 +2544,7 @@ function startApp() {
   try { window.__startAgent?.(); } catch (e) { console.error("Agent mode failed to start:", e); }
   try { window.__startComfy?.(); } catch (e) { console.error("ComfyUI mode failed to start:", e); }
   try { window.__startGpu?.(); } catch (e) { console.error("GPU controls failed to start:", e); }
+  try { window.__startLoras?.(); } catch (e) { console.error("LoRA library failed to start:", e); }
   try { window.__startST?.(); } catch (e) { console.error("SillyTavern mode failed to start:", e); }
 
   let currentUserId = null;

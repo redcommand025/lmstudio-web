@@ -79,7 +79,7 @@ window.__startComfy = () => {
   function onLocked() {
     if (!C.vault) return;
     const was = C.vault.unlocked;
-    C.vault.unlocked = false; setSess(""); dropVaultBlobs();
+    C.vault.unlocked = false; setSess(""); dropVaultBlobs(); window.LMWLoras?.onLocked?.();
     if (was || true) repaintAll();
   }
   function repaintAll() {
@@ -123,7 +123,7 @@ window.__startComfy = () => {
   function prefs() {
     if (!C.prefs) {
       const p = state.settings.comfy_prefs || {};
-      C.prefs = { params: { ...K().DEFAULT_PARAMS, ...(p.params || {}) }, useAdvanced: !!p.useAdvanced, advanced: p.advanced || null, helper: p.helper !== false, galleryTab: p.galleryTab === "gallery" ? "gallery" : "chats", expandModel: p.expandModel || "", expandSys: typeof p.expandSys === "string" ? p.expandSys : "", expandNeg: !!p.expandNeg };
+      C.prefs = { params: { ...K().DEFAULT_PARAMS, ...(p.params || {}) }, useAdvanced: !!p.useAdvanced, advanced: p.advanced || null, helper: p.helper !== false, galleryTab: p.galleryTab === "gallery" ? "gallery" : "chats", expandModel: p.expandModel || "", expandSys: typeof p.expandSys === "string" ? p.expandSys : "", expandNeg: !!p.expandNeg, loraView: p.loraView && typeof p.loraView === "object" ? { ...p.loraView } : null };
       C.prefs.params.loras = Array.isArray(C.prefs.params.loras) ? C.prefs.params.loras : [];
     }
     return C.prefs;
@@ -131,7 +131,7 @@ window.__startComfy = () => {
   let saveT = null;
   function savePrefs() {
     clearTimeout(saveT);
-    saveT = setTimeout(() => { const p = prefs(); L.saveSettings({ comfy_prefs: { params: { ...p.params, positive: "", init: protOn() ? null : p.params.init }, useAdvanced: p.useAdvanced, advanced: p.advanced, helper: p.helper, galleryTab: p.galleryTab || "chats", expandModel: p.expandModel || "", expandSys: p.expandSys || "", expandNeg: !!p.expandNeg } }).catch((e) => console.warn("ComfyUI prefs:", e)); }, 700);
+    saveT = setTimeout(() => { const p = prefs(); L.saveSettings({ comfy_prefs: { params: { ...p.params, positive: "", init: protOn() ? null : p.params.init }, useAdvanced: p.useAdvanced, advanced: p.advanced, helper: p.helper, galleryTab: p.galleryTab || "chats", expandModel: p.expandModel || "", expandSys: p.expandSys || "", expandNeg: !!p.expandNeg, ...(p.loraView ? { loraView: { layout: p.loraView.layout, sort: p.loraView.sort, cat: p.loraView.cat, base: p.loraView.base, fav: !!p.loraView.fav } } : {}) } }).catch((e) => console.warn("ComfyUI prefs:", e)); }, 700);
     paintStrip();
   }
 
@@ -460,21 +460,29 @@ window.__startComfy = () => {
     if (p.seed != null) bits.push(`seed ${p.seed}`);
     return bits.join(" · ");
   }
+  const LCore = () => window.LMWLoraCore;
+  const loraRow = (l) => ({ name: l.name, strength: Number(l.strength ?? 1), ...(l.clipStrength != null && Number(l.clipStrength) !== Number(l.strength ?? 1) ? { clipStrength: Number(l.clipStrength) } : {}) });
   function build(text) {
     const P = prefs();
     if (P.useAdvanced && P.advanced?.workflow) {
       const adv = P.advanced, vals = { ...(adv.values || {}) };
       const fields = adv.fields || K().detectFields(adv.workflow);
       const pos = fields.find((f) => f.role === "positive") || fields.find((f) => f.kind === "text");
+      // LoRAs from the library / Simple tab chained into the imported workflow, with their trigger words.
+      const extra = adv.applyLoras ? P.params.loras.filter((l) => l.name && l.on !== false) : [];
+      if (extra.length) text = LCore().withTriggers(text, window.LMWLoras?.triggers?.() || []);
       if (pos) vals[pos.key] = text;
-      const { workflow, usedSeeds } = K().applyFields(adv.workflow, vals, { randomizeSeeds: adv.seedMode !== "fixed" });
+      let { workflow, usedSeeds } = K().applyFields(adv.workflow, vals, { randomizeSeeds: adv.seedMode !== "fixed" });
+      if (extra.length) workflow = LCore().chainLoras(workflow, extra).workflow;
       const sm = K().summarizeWorkflow(workflow);
       const seed = Object.values(usedSeeds)[0];
-      return { workflow, params: { mode: "advanced", workflowName: adv.name || "", positive: text, negative: sm.negative, ckpt: sm.ckpt, steps: sm.steps, cfg: sm.cfg, sampler: sm.sampler, scheduler: sm.scheduler, width: sm.width, height: sm.height, seed, seeds: usedSeeds } };
+      return { workflow, params: { mode: "advanced", workflowName: adv.name || "", positive: text, negative: sm.negative, ckpt: sm.ckpt, steps: sm.steps, cfg: sm.cfg, sampler: sm.sampler, scheduler: sm.scheduler, width: sm.width, height: sm.height, seed, seeds: usedSeeds, ...(extra.length ? { loras: extra.map(loraRow) } : {}) } };
     }
-    const p = { ...P.params, positive: text };
+    const on = P.params.loras.filter((l) => l.name && l.on !== false);
+    if (on.length && LCore()) text = LCore().withTriggers(text, window.LMWLoras?.triggers?.() || []);
+    const p = { ...P.params, positive: text, loras: on };
     const { workflow, seed } = K().defaultWorkflow({ ...p, seed: p.seedMode === "fixed" ? p.seed : -1 });
-    const params = { mode: "simple", positive: text, negative: p.negative, ckpt: p.ckpt, sampler: p.sampler, scheduler: p.scheduler, steps: p.steps, cfg: p.cfg, width: p.width, height: p.height, batch: p.batch, seed, seedMode: p.seedMode, loras: p.loras.filter((l) => l.name), denoise: p.denoise, init: p.init ? { name: p.init.name, subfolder: p.init.subfolder, preview: p.init.preview } : null };
+    const params = { mode: "simple", positive: text, negative: p.negative, ckpt: p.ckpt, sampler: p.sampler, scheduler: p.scheduler, steps: p.steps, cfg: p.cfg, width: p.width, height: p.height, batch: p.batch, seed, seedMode: p.seedMode, loras: on.map(loraRow), denoise: p.denoise, init: p.init ? { name: p.init.name, subfolder: p.init.subfolder, preview: p.init.preview } : null };
     if (!params.init) delete params.denoise;
     return { workflow, params };
   }
@@ -499,6 +507,7 @@ window.__startComfy = () => {
         if (P.useAdvanced && P.advanced) for (const [k, b] of C.fupBlobs) { const up = await uploadImage(b, "init.png"); P.advanced.values = { ...(P.advanced.values || {}), [k]: up.subfolder ? `${up.subfolder}/${up.name}` : up.name }; }
       } catch (e) { toast(e.message || String(e), true); return false; }
     }
+    if (!opts.built && P.params.loras.some((l) => l.name)) await window.LMWLoras?.ensure?.();
     let built;
     try { built = opts.built || build(text); } catch (e) { toast(e.message || String(e), true); return false; }
     let rowParams = built.params, rowWf = built.workflow;
@@ -534,6 +543,7 @@ window.__startComfy = () => {
       const c = state.conversations.find((x) => x.id === convId); if (c) c.run_status = "running";
       L.bumpConversation(convId);
       phase(g, { kind: "queued", label: "Queued", detail: j.number != null ? "" : "" });
+      if (built.params.loras?.length) window.LMWLoras?.used?.(built.params.loras.map((l) => l.name));
       refreshQueueSoon();
     } catch (e) {
       const msg = e.body ? K().errorText(e.body) : e.message || String(e);
@@ -769,7 +779,14 @@ window.__startComfy = () => {
       parts.push(chip("panel-steps", `${p.steps} steps · CFG ${p.cfg}`, "Steps and CFG"));
       parts.push(chip("panel-seed", p.seedMode === "fixed" ? `🌱 ${p.seed}` : "🎲 Random", "Seed"));
       if (p.batch > 1) parts.push(chip("panel-batch", `×${p.batch}`, "Batch"));
-      if (p.loras.filter((l) => l.name).length) parts.push(chip("panel-lora", `LoRA ×${p.loras.filter((l) => l.name).length}`, "LoRAs"));
+    }
+    const trigChips = [];
+    {
+      const on = p.loras.filter((l) => l.name && l.on !== false), LW = window.LMWLoras;
+      const show = !(P.useAdvanced && P.advanced?.workflow) || P.advanced.applyLoras;
+      const bad = show && LW ? on.some((l) => { const it = LW.byName(l.name); return it && LW.matchNote(it)?.cls === "bad"; }) : false;
+      parts.push(chip("loras", show && on.length ? `${bad ? "⚠ " : "🧬 "}LoRA ×${on.length}` : "🧬 LoRAs", bad ? "A LoRA doesn't match your checkpoint. Open the LoRA library" : "LoRA library", bad ? "warn" : ""));
+      if (show && on.length && LW) for (const t of LW.triggers()) trigChips.push(`<span class="cf-chip cf-trig" title="Trigger word for ${esc(t.lora)}, added to your prompt"><span>${esc(t.w)}</span><button type="button" data-a="trig" data-w="${esc(t.w)}" data-l="${esc(t.lora)}" aria-label="Don't add ${esc(t.w)}">✕</button></span>`);
     }
     { const gc = window.LMWGpu?.chipHtml?.(); if (gc) parts.push(gc); }
     parts.push(chip("panel", "⚙ Settings", "All image settings"));
@@ -777,7 +794,7 @@ window.__startComfy = () => {
       ? `<button type="button" class="cf-chip" disabled aria-busy="true">✨ Writing…</button>`
       : chip("expand", "✨ Expand idea", "Turn a short idea into a detailed prompt with your LM Studio model"));
     parts.push(chip("queue", `Queue${nq ? ` <b>${nq}</b>` : ""}`, "ComfyUI's queue"));
-    el.innerHTML = `${window.LMWGpu?.lineHtml?.() || ""}<div class="cf-strip-in">${parts.join("")}</div>`;
+    el.innerHTML = `${window.LMWGpu?.lineHtml?.() || ""}<div class="cf-strip-in">${parts.concat(trigChips).join("")}</div>`;
   }
   $("#comfy-strip")?.addEventListener("click", (e) => {
     const b = e.target.closest("[data-a]"); if (!b) return;
@@ -785,6 +802,8 @@ window.__startComfy = () => {
     if (a === "expand") return expandIdea(b);
     if (a === "queue") return openQueue(b);
     if (a === "gpu") return window.LMWGpu?.chipClick?.();
+    if (a === "loras") return window.LMWLoras?.open?.("library");
+    if (a === "trig") return window.LMWLoras?.removeTrigger?.(b.dataset.w, b.dataset.l);
     if (a.startsWith("panel")) openPanel(a.split("-")[1] || "");
   });
 
@@ -980,11 +999,24 @@ window.__startComfy = () => {
     pop.addEventListener("keydown", (e) => { if (e.key === "Escape") { e.preventDefault(); closePanel(); $("#input").focus(); } });
     loadObjectInfo();
     paintPanel();
-    const f = { ckpt: ".cf-f-ckpt", size: ".cf-f-size", steps: ".cf-f-steps", seed: ".cf-f-seedmode", batch: ".cf-f-batch", lora: ".cf-add-lora", img2img: ".cf-f-denoise" }[focus];
+    const f = { ckpt: ".cf-f-ckpt", size: ".cf-f-size", steps: ".cf-f-steps", seed: ".cf-f-seedmode", batch: ".cf-f-batch", lora: ".cf-add-lora", loras: ".cf-add-lora", img2img: ".cf-f-denoise" }[focus];
     (f && pop.querySelector(f) || pop.querySelector("select, input, textarea, button"))?.focus();
   }
   function closePanel() { if (!C.panel) return; C.panel.pop.remove(); C.panel.scrim.remove(); C.panel = null; paintStrip(); }
   const opt = (list, cur) => { const l = list.includes(cur) || !cur ? list : [cur, ...list]; return l.map((v) => `<option value="${esc(v)}" ${v === cur ? "selected" : ""}>${esc(v)}</option>`).join(""); };
+  // LoRAs for the next image: on/off, file, model + CLIP strength, base-model warning, stacks and trigger words.
+  function loraSecHtml(p, o) {
+    const LW = window.LMWLoras, stacks = LW?.stacks || [];
+    const trig = LW ? LW.triggers() : [];
+    const rows = p.loras.map((l, i) => {
+      const it = LW?.byName(l.name), m = it ? LW.matchNote(it) : null;
+      return `<div class="cf-lora ${l.on === false ? "off" : ""}" data-i="${i}"><input type="checkbox" data-lk="on" ${l.on !== false ? "checked" : ""} aria-label="Use this LoRA"/><select data-lk="name"><option value="">Pick a LoRA…</option>${opt(o.loras, l.name)}</select><input type="number" step="0.05" min="-4" max="4" data-lk="strength" value="${esc(l.strength ?? 1)}" aria-label="Model strength" title="Model strength"/><input type="number" step="0.05" min="-4" max="4" data-lk="clipStrength" value="${esc(l.clipStrength ?? l.strength ?? 1)}" aria-label="CLIP strength" title="CLIP strength"/><button type="button" class="icon-btn" data-p="dellora" aria-label="Remove LoRA">✕</button></div>${m ? `<div class="cf-lora-warn ${m.cls}">⚠ ${esc(m.text)}</div>` : ""}`;
+    }).join("");
+    return `<div class="cf-sec"><div class="cf-sec-h cf-inline">LoRAs <span class="muted small">model · CLIP</span><span class="spacer"></span><button type="button" class="btn sm" data-p="loralib">🧬 LoRA library</button></div>${rows}
+      <div class="row-btns"><button type="button" class="btn sm cf-add-lora" data-p="addlora" ${o.loras.length ? "" : "disabled"}>＋ Add LoRA</button>${stacks.length ? `<select class="cf-stack-pick" data-p="stackpick" aria-label="Turn on a saved stack"><option value="">Turn on a stack…</option>${stacks.map((st) => `<option value="${esc(st.id)}">${esc(st.name)} (${st.loras.length})</option>`).join("")}</select>` : ""}${p.loras.some((l) => l.name) && LW && !LW.old ? `<button type="button" class="btn sm" data-p="stacksave">Save as stack</button>` : ""}</div>
+      ${o.loras.length ? "" : `<span class="muted small">No LoRAs in ComfyUI/models/loras. Find some in the library's Browse tab.</span>`}
+      ${trig.length ? `<div class="small cf-trig-note">Adds to your prompt: ${trig.map((t) => `<span class="lp-tw">${esc(t.w)}</span>`).join(" ")}</div>` : ""}</div>`;
+  }
   function paintPanel() {
     const pn = C.panel; if (!pn) return;
     const P = prefs(), p = P.params, o = C.obj || { checkpoints: [], samplers: [], schedulers: [], loras: [], hasLora: false };
@@ -1005,7 +1037,7 @@ window.__startComfy = () => {
         <label class="cf-l">Scheduler<select data-k="scheduler">${opt(o.schedulers, p.scheduler)}</select></label>
         <label class="cf-l">Seed<span class="cf-inline"><select class="cf-f-seedmode" data-k="seedMode"><option value="random" ${p.seedMode !== "fixed" ? "selected" : ""}>Random</option><option value="fixed" ${p.seedMode === "fixed" ? "selected" : ""}>Fixed</option></select><input type="number" min="0" data-k="seed" value="${p.seed >= 0 ? esc(p.seed) : ""}" placeholder="random" ${p.seedMode === "fixed" ? "" : "disabled"}/><button type="button" class="btn sm" data-p="dice" title="New random seed">🎲</button></span></label>
       </div>
-      ${o.hasLora || p.loras.length ? `<div class="cf-sec"><div class="cf-sec-h">LoRAs</div>${p.loras.map((l, i) => `<div class="cf-lora" data-i="${i}"><select data-lk="name"><option value="">Pick a LoRA…</option>${opt(o.loras, l.name)}</select><input type="number" step="0.05" min="-4" max="4" data-lk="strength" value="${esc(l.strength ?? 1)}" aria-label="Strength"/><button type="button" class="icon-btn" data-p="dellora" aria-label="Remove LoRA">✕</button></div>`).join("")}<button type="button" class="btn sm cf-add-lora" data-p="addlora" ${o.loras.length ? "" : "disabled"}>＋ Add LoRA</button>${o.loras.length ? "" : `<span class="muted small"> No LoRAs in ComfyUI/models/loras</span>`}</div>` : ""}
+      ${o.hasLora || p.loras.length ? loraSecHtml(p, o) : ""}
       <div class="cf-sec"><div class="cf-sec-h">Image to image</div>
         ${p.init ? `<div class="cf-init-row"><img src="${esc(p.init.preview || "")}" alt="Start image"/><div><div class="small">${esc(p.init.name)}${p.init.w ? ` · ${p.init.w}×${p.init.h}` : ""}</div><label class="cf-l">Denoise <b class="cf-dn">${Number(p.denoise).toFixed(2)}</b><input class="cf-f-denoise" type="range" min="0.05" max="1" step="0.01" data-k="denoise" value="${esc(p.denoise)}"/></label><span class="muted small">Low keeps the picture, high changes more.</span></div><button type="button" class="icon-btn" data-p="clearinit" aria-label="Stop using the start image">✕</button></div>`
           : `<label class="btn sm cf-upload">Upload a start image…<input type="file" accept="image/*" data-p="initfile" hidden/></label><span class="muted small"> or press ↺ on any result</span>`}
@@ -1036,6 +1068,8 @@ window.__startComfy = () => {
           <label class="cf-l">Seed<select data-p="advseed"><option value="random" ${adv.seedMode !== "fixed" ? "selected" : ""}>Random each run</option><option value="fixed" ${adv.seedMode === "fixed" ? "selected" : ""}>Fixed</option></select></label>
           ${fields.length ? fields.map(fieldHtml).join("") : `<p class="muted">No editable inputs found; it runs as is.</p>`}
           ${pos ? "" : `<p class="msg error small">No prompt input found: the message box text won't be used.</p>`}
+          <div class="cf-sec"><label class="row-check"><input type="checkbox" data-p="advloras" ${adv.applyLoras ? "checked" : ""}/> Add my LoRAs to this workflow (${p.loras.filter((l) => l.name && l.on !== false).length} on, with their trigger words)</label>
+          ${adv.applyLoras ? loraSecHtml(p, o) : `<p class="muted small">LoRA nodes are chained after the workflow's model loader. LoRAs it already loads aren't added twice.</p>`}</div>
           <div class="row-btns"><input type="text" class="cf-wf-name" placeholder="Name" value="${esc(adv.name || "")}"/><button type="button" class="btn sm" data-p="wfsave">Save to my workflows</button>${adv.savedId ? `<button type="button" class="btn sm" data-p="wfdel">Delete saved</button>` : ""}<button type="button" class="btn sm" data-p="wfclear">Remove</button></div></div>` : ""}`;
     } else if (tab === "gpu") {
       body = window.LMWGpu ? window.LMWGpu.panelHtml() : "";
@@ -1077,12 +1111,28 @@ window.__startComfy = () => {
       else p[k] = t.value;
       return savePrefs();
     }
-    if (t.dataset.lk) { const i = Number(t.closest(".cf-lora").dataset.i); p.loras[i] = { ...p.loras[i], [t.dataset.lk]: t.dataset.lk === "strength" ? parseFloat(t.value) || 0 : t.value }; return savePrefs(); }
+    if (t.dataset.lk) {
+      const i = Number(t.closest(".cf-lora").dataset.i), k = t.dataset.lk, cur = p.loras[i] || {};
+      if (k === "on") { if (e.type !== "change") return; p.loras[i] = { ...cur, on: t.checked }; savePrefs(); return paintPanel(); }
+      if (k === "name") {
+        if (e.type !== "change") return;
+        const it = window.LMWLoras?.byName(t.value);
+        const { words, ...rest } = cur; void words;
+        p.loras[i] = { ...rest, name: t.value, ...(it ? { strength: Number(it.strength ?? 1), clipStrength: Number(it.clipStrength ?? it.strength ?? 1) } : {}) };
+        savePrefs(); return paintPanel();
+      }
+      const n = parseFloat(t.value);
+      p.loras[i] = { ...cur, [k]: Number.isFinite(n) ? n : 0, ...(k === "strength" && (cur.clipStrength == null || cur.clipStrength === cur.strength) && Number.isFinite(n) ? { clipStrength: n } : {}) };
+      if (k === "strength" && e.type === "change") { savePrefs(); return paintPanel(); }
+      return savePrefs();
+    }
     if (t.dataset.fk) { const adv = P.advanced; adv.values = { ...(adv.values || {}), [t.dataset.fk]: t.value }; return savePrefs(); }
     if (t.dataset.p === "expandsys") { P.expandSys = t.value; return savePrefs(); }
     if (e.type !== "change") return;
     if (t.dataset.p === "expandmodel") { P.expandModel = t.value; return savePrefs(); }
     if (t.dataset.p === "expandneg") { P.expandNeg = t.checked; return savePrefs(); }
+    if (t.dataset.p === "advloras") { P.advanced.applyLoras = t.checked; savePrefs(); return paintPanel(); }
+    if (t.dataset.p === "stackpick" && t.value) { const st = (window.LMWLoras?.stacks || []).find((x) => x.id === t.value); if (st) window.LMWLoras.applyStack(st, "replace"); return; }
     if (t.dataset.p === "vchoice") { C.pv = { ...(C.pv || {}), choice: t.value }; return paintPanel(); }
     if (t.dataset.p === "vhide") return privacySet({ hidePrompts: t.checked });
     if (t.dataset.p === "vpreview") return privacySet({ usePreview: t.checked });
@@ -1122,7 +1172,9 @@ window.__startComfy = () => {
     if (a === "expandreset") { P.expandSys = ""; savePrefs(); paintPanel(); toast("Instruction reset to the default"); return; }
     if (a.startsWith("v")) return privacyClick(a, b);
     if (a === "dice") { p.seed = K().randomSeed(); p.seedMode = "fixed"; savePrefs(); paintPanel(); }
-    else if (a === "addlora") { p.loras.push({ name: C.obj?.loras?.[0] || "", strength: 1 }); savePrefs(); paintPanel(); }
+    else if (a === "addlora") { p.loras.push({ name: "", strength: 1, clipStrength: 1 }); savePrefs(); paintPanel(); C.panel?.pop.querySelector(`.cf-lora[data-i="${p.loras.length - 1}"] select`)?.focus(); }
+    else if (a === "loralib") { closePanel(); window.LMWLoras?.open?.("library"); }
+    else if (a === "stacksave") { const n = prompt("Name this LoRA stack", ""); if (n && n.trim()) window.LMWLoras?.saveStack(n.trim(), p.loras.filter((l) => l.name)).catch((er) => toast(er.message, true)); }
     else if (a === "dellora") { p.loras.splice(Number(b.closest(".cf-lora").dataset.i), 1); savePrefs(); paintPanel(); }
     else if (a === "clearinit") { p.init = null; savePrefs(); paintPanel(); }
     else if (a === "reloadinfo") { await loadObjectInfo(true); toast("Models reloaded from ComfyUI"); }
@@ -1480,7 +1532,7 @@ window.__startComfy = () => {
     const tabs = $("#side-tabs");
     if (tabs) {
       tabs.classList.toggle("hidden", state.mode !== "comfy");
-      tabs.querySelectorAll("[data-tab]").forEach((b) => b.setAttribute("aria-selected", b.dataset.tab === G.tab ? "true" : "false"));
+      tabs.querySelectorAll("[data-tab]").forEach((b) => { if (b.dataset.tab !== "loras") b.setAttribute("aria-selected", b.dataset.tab === G.tab ? "true" : "false"); });
     }
     $("#gallery-tools")?.classList.toggle("hidden", !on);
     $("#gallery-list")?.classList.toggle("hidden", !on);
@@ -1512,6 +1564,7 @@ window.__startComfy = () => {
     G.wired = true;
     $("#side-tabs")?.addEventListener("click", (e) => {
       const b = e.target.closest("[data-tab]"); if (!b) return;
+      if (b.dataset.tab === "loras") { if (L.isPhoneUi()) { $("#sidebar")?.classList.remove("open"); $("#scrim")?.classList.remove("open"); } return window.LMWLoras?.open?.("library"); }
       setSideTab(b.dataset.tab);
     });
     let qT = null;
@@ -2060,8 +2113,8 @@ window.__startComfy = () => {
       if (P.useAdvanced && P.advanced?.workflow) return `ComfyUI ${C.info.version || ""} · ${P.advanced.name || "workflow"}`;
       return `ComfyUI ${C.info.version || ""} · ${(P.params.ckpt || "no checkpoint").replace(/\.(safetensors|ckpt|pt)$/i, "")}`;
     },
-    activate() { prefs(); paintStrip(); probe(true); $("#empty")?.classList.add("hidden"); galActivate(); },
-    deactivate() { closePanel(); closeQueue(); closeLightbox(); paintStrip(); galDeactivate(); },
+    activate() { prefs(); paintStrip(); probe(true); $("#empty")?.classList.add("hidden"); galActivate(); window.LMWLoras?.load?.().then(() => paintStrip()).catch(() => {}); },
+    deactivate() { closePanel(); closeQueue(); closeLightbox(); window.LMWLoras?.close?.(); paintStrip(); galDeactivate(); },
     reset, open, submit, probe: () => probe(false),
     // GPU memory (comfygpu.js): what to warm up, and repaint hooks.
     loadSpec() {
@@ -2073,9 +2126,10 @@ window.__startComfy = () => {
           if (n?.class_type === "CheckpointLoaderSimple" && !ckpt) ckpt = String(v[`${id}.ckpt_name`] ?? n.inputs?.ckpt_name ?? "");
           else if (/^LoraLoader/.test(n?.class_type || "") && typeof (v[`${id}.lora_name`] ?? n.inputs?.lora_name) === "string") loras.push({ name: v[`${id}.lora_name`] ?? n.inputs.lora_name, strength: Number(v[`${id}.strength_model`] ?? n.inputs.strength_model ?? 1), clipStrength: Number(v[`${id}.strength_clip`] ?? n.inputs.strength_clip ?? 1) });
         }
+        if (P.advanced.applyLoras) for (const l of (P.params.loras || []).filter((x) => x.name && x.on !== false)) if (!loras.some((x) => x.name === l.name)) loras.push({ name: l.name, strength: Number(l.strength ?? 1), clipStrength: Number(l.clipStrength ?? l.strength ?? 1) });
         return { ckpt, loras };
       }
-      return { ckpt: P.params.ckpt || "", loras: (P.params.loras || []).filter((l) => l.name).map((l) => ({ name: l.name, strength: Number(l.strength ?? 1), clipStrength: Number(l.clipStrength ?? l.strength ?? 1) })) };
+      return { ckpt: P.params.ckpt || "", loras: (P.params.loras || []).filter((l) => l.name && l.on !== false).map((l) => ({ name: l.name, strength: Number(l.strength ?? 1), clipStrength: Number(l.clipStrength ?? l.strength ?? 1) })) };
     },
     loadObj: (f) => loadObjectInfo(f),
     gpuChanged() {
@@ -2084,6 +2138,10 @@ window.__startComfy = () => {
       if (C.panel?.tab === "gpu") { const b = C.panel.pop.querySelector(".cf-panel-body"), y = b ? b.scrollTop : 0, ae = document.activeElement; const key = ae?.dataset?.gxk; paintPanel(); const nb = C.panel?.pop.querySelector(".cf-panel-body"); if (nb) nb.scrollTop = y; if (key) C.panel?.pop.querySelector(`[data-gxk="${key}"]`)?.focus?.(); }
     },
     onSidebar: galOnSidebar, goToGen: galGoTo,
+    // LoRA library page (lorapage.js)
+    prefs: () => prefs(), savePrefs: () => savePrefs(),
+    paint() { paintStrip(); if (C.panel && C.panel.tab !== "gpu") paintPanel(); },
+    lorasChanged() { if (state.mode === "comfy") paintStrip(); if (C.panel && (C.panel.tab === "simple" || C.panel.tab === "advanced")) paintPanel(); },
     get state() { return C; },
   };
   // Pick up jobs that finished while every tab was closed, even before the user opens ComfyUI mode (for the sidebar dots).

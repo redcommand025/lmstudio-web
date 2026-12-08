@@ -274,7 +274,7 @@ export function makeVault({ cfg, save, dir, comfyBase, log = console }) {
   function status(secret) {
     const c = conf(), d = dirs();
     let dirOk = false; try { dirOk = !!d.output && fs.statSync(d.output).isDirectory(); } catch {}
-    const items = Object.values(index.items);
+    const items = Object.values(index.items).filter((x) => !x.lora);
     const f = c.fails;
     return {
       mode: c.mode, active: active(), hasKeys: !!c.keys.pub,
@@ -376,10 +376,12 @@ export function makeVault({ cfg, save, dir, comfyBase, log = console }) {
     const f = path.join(dir, id + ".bin"), tmp = f + ".tmp";
     await fsp.writeFile(tmp, sealed, { mode: 0o600 });
     await fsp.rename(tmp, f);
-    index.items[id] = { at: Date.now(), w, h, out: !!meta.out, size: sealed.length, ...(meta.st ? { st: 1 } : {}) };
+    index.items[id] = { at: Date.now(), w, h, out: !!meta.out, size: sealed.length, ...(meta.st ? { st: 1 } : {}), ...(meta.lora ? { lora: 1 } : {}) };
     return { id, w, h, out: !!meta.out };
   }
   // SillyTavern images (st-vault.js): same keys, same envelope.
+  // LoRA library previews (loras.js): same keys, same envelope, not counted as gallery images.
+  async function storePrivate(buf, meta = {}) { const r = await storeImage(buf, { ...meta, lora: true }); saveIndex(); return r; }
   async function storeBuffer(buf, meta = {}) { const r = await storeImage(buf, { ...meta, st: true }); saveIndex(); return r; }
   async function vaultFile(file, meta) {
     const buf = await fsp.readFile(file);
@@ -652,5 +654,5 @@ export function makeVault({ cfg, save, dir, comfyBase, log = console }) {
   const migration = () => job || { state: "idle" };
 
   const stItems = () => Object.entries(index.items).filter(([, v]) => v.st).map(([id, v]) => ({ id, at: v.at }));
-  return { storeBuffer, stItems, watchForeign, conf, status, setConfig, detect, testDir, unlock, lock, changePassword, readItem, deleteItems, seal, unseal, processPrompt, beforePrompt, afterPrompt, afterUpload, sweep, boot, active, needsSession, issueTicket, consumeTicket, migrate, migration, dir };
+  return { storeBuffer, storePrivate, stItems, watchForeign, conf, status, setConfig, detect, testDir, unlock, lock, changePassword, readItem, deleteItems, seal, unseal, processPrompt, beforePrompt, afterPrompt, afterUpload, sweep, boot, active, needsSession, issueTicket, consumeTicket, migrate, migration, dir };
 }

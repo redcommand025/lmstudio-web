@@ -19,13 +19,14 @@ import { makeComfyGpu } from "./comfygpu.js";
 import { makeComfyProc } from "./comfyproc.js";
 import { makeGpuMeter, fixtureRunner } from "./gpumem.js";
 import { makeVault } from "./vault.js";
+import { makeLoras } from "./loras.js";
 import { makeSillyTavern } from "./sillytavern.js";
 import { makeStVault } from "./st-vault.js";
 import { maskServers, unmaskServer, unmaskServers, stillMasked, validateAndSanitizeServer } from "./secrets.js";
 import fs from "node:fs";
 import path from "node:path";
 
-const VERSION = "1.5.1";
+const VERSION = "1.6.0";
 // A stray rejected promise (a background ComfyUI/LM Studio call, a closed socket) must not take down the helper and every
 // rig-side run with it: Node exits on unhandled rejections by default. Log it instead.
 process.on("unhandledRejection", (e) => { try { console.warn("[helper] unhandled rejection (kept running):", (e && (e.stack || e.message)) || e); } catch {} });
@@ -165,6 +166,8 @@ function tokenOk(tok, req) {
 
 const vault = makeVault({ cfg, save, dir: path.join(path.dirname(CONFIG_FILE), "comfy-vault"), comfyBase: () => comfy.base(), log: { info: (m) => console.log(m), warn: (m) => console.warn(m) } });
 const comfy = makeComfy({ cfg, save, corsHeaders, tokenOk, vault, log: { info: (m) => console.log(m), warn: (m) => console.warn(m) } });
+// LoRA library (1.6.0): ~/.lmstudio-agent/loras.json, previews in the vault, downloads from Civitai / Hugging Face.
+const loras = makeLoras({ cfg, save, dir: path.dirname(CONFIG_FILE), vault, comfyBase: () => comfy.base(), log: { info: (m) => console.log(m), warn: (m) => console.warn(m) } });
 
 const sillyTavern = makeSillyTavern({ cfg, save, configDir: path.dirname(CONFIG_FILE), corsHeaders, log: { info: (m) => console.log(m), warn: (m) => console.warn(m) } });
 const stVault = makeStVault({ vault, stDir: () => sillyTavern.dir(), log: { info: (m) => console.log(m), warn: (m) => console.warn(m) } });
@@ -355,7 +358,7 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://x");
   const p = url.pathname.replace(/\/+$/, "") || "/";
   try {
-    if (p === "/health" || p === "/") return send(res, 200, { ok: true, name: "lmstudio-web-agent", version: VERSION, runs: true, stages: true, phases: true, modelJobs: true, effort: true, recover: true, longchat: true, comfyui: true, comfyVault: true, comfyGpu: true, sillytavern: true }, cors);
+    if (p === "/health" || p === "/") return send(res, 200, { ok: true, name: "lmstudio-web-agent", version: VERSION, runs: true, stages: true, phases: true, modelJobs: true, effort: true, recover: true, longchat: true, comfyui: true, comfyVault: true, comfyGpu: true, sillytavern: true, loras: true }, cors);
     if (p === "/oauth/callback" && req.method === "GET") {
       // Browser redirect from an OAuth provider. Validated by the one-time "state" value, not the helper token.
       const code = url.searchParams.get("code"), state = url.searchParams.get("state"), err = url.searchParams.get("error");
@@ -403,6 +406,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (p === "/api/comfyui/ws-ticket" && req.method === "POST") return send(res, 200, vault.issueTicket(), { ...cors, "Cache-Control": "no-store" });
     if (p.startsWith("/api/comfyui/vault")) return await vaultRoute(req, res, cors, p, url);
+    if (p === "/api/loras" || p.startsWith("/api/loras/")) return await loras.route(req, res, url, { send, readJson, cors });
     if (p === "/api/sillytavern" && req.method === "GET") return send(res, 200, { ...sillyTavern.status(), vault: stVault.status() }, cors);
     if (p.startsWith("/api/sillytavern/vault")) {
       const nc = { ...cors, "Cache-Control": "private, no-store" };
@@ -627,12 +631,14 @@ server.listen(cfg.port, cfg.host, async () => {
   console.log(` ComfyUI      : proxied at /comfyui → ${comfy.base()}`);
   { const g = gpu.conf(), pr = comfyProc.status(); console.log(` GPU memory   : ${g.autoFreeMin ? `free ComfyUI after ${g.autoFreeMin} min idle` : "auto-free off"} · make room with LM Studio ${g.makeRoom.enabled ? "ON" : "off"} · ComfyUI launch: ${pr.launch ? pr.launch.label : pr.mode === "manual" ? "manual" : "not set"}`); }
   { const vs = vault.status(""); console.log(` Image vault  : ${vs.active ? (vs.mode === "password" ? "password protected (locked until you unlock it on the site)" : "encrypted") + ` · ${vs.count} image${vs.count === 1 ? "" : "s"}${vs.allPrompts ? " · all ComfyUI prompts" : ""}${vs.stImages ? " · SillyTavern images" : ""}` : "off"}`); }
+  console.log(` LoRA library : ${cfg.loras?.dir ? cfg.loras.dir : "loras folder found from ComfyUI"} · Civitai key ${cfg.loras?.civitaiKey ? "set" : "not set"}`);
   console.log(` SillyTavern  : ${sillyTavern.status().installed ? "installed" : "not installed"} · gateway http://127.0.0.1:${sillyTavern.conf().gatewayPort}${sillyTavern.conf().autostart ? " · autostart on" : ""}`);
   console.log(` Config file  : ${CONFIG_FILE}${created ? "  (created)" : ""}`);
   console.log(`${line}\n Next: expose this port with a stable https URL (Tailscale Funnel is recommended):\n   tailscale funnel --bg ${cfg.port}\n or a tunnel such as cloudflared. Then paste the https address and this access token\n into the site → Settings → Rig address.\n${line}\n`);
   sillyTavern.boot();
   comfyProc.boot().catch(() => {});
   vault.boot();
+  loras.boot();
   stVault.refresh();
   await mcp.syncAll(cfg.mcpServers);
 });

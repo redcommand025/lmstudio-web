@@ -403,6 +403,21 @@ ComfyUI keeps its checkpoint in VRAM after an image so the next one is fast. Tha
 
 SillyTavern's browser-side preferences (its `localStorage`, kept by the gateway in no-storage browsers) are now one shared store in `~/.lmstudio-agent/sillytavern-ls.json`, so a new sign-in link keeps them.
 
+### 🧬 LoRA library: categories, trigger words, Browse + install (helper v1.6.0+)
+
+In ComfyUI mode press **LoRAs** in the sidebar (or the 🧬 chip above the message box) for a full-screen library:
+
+- **Library** — every LoRA in ComfyUI's `models/loras` folder (subfolders too) as a grid or list. Search (names, trigger words, categories), filter by category, base model, ★ favorites or *On*, and sort by name, date added, last used, most used, size or base model. **＋ Use** turns a LoRA on for the next image with its default strength.
+- **Categories** you make, rename and delete (✎ Categories). *Pokemon_anthro* and *Pokemon_feral* are there to start with; delete them like any other and they stay deleted. When a LoRA is on Civitai its tags show up as one-tap suggestions.
+- **Trigger words, auto-filled.** The helper reads only the `.safetensors` header (kohya `ss_tag_frequency`, `ss_output_name`, `modelspec.trigger_phrase`) and looks the file up on Civitai by its SHA256 (`trainedWords`, base model, tags, a preview image). You can select, add or remove words per LoRA. With **Auto-add** on, the selected words of every LoRA that's on are put in front of your prompt (only once, and not if the prompt already has them) and shown as chips above the message box: ✕ on a chip drops it for the next images, and turning the LoRA off removes its chips.
+- **Base model tags** (SD 1.5, SDXL, Pony, Illustrious, NoobAI, Flux, SD 3/3.5…) from Civitai, the file's metadata or its tensor names, editable. The checkpoint gets one too (from its header or its name), and a LoRA made for another model family is flagged ⚠ on its card, in ⚙ Settings and on the LoRA chip (Pony on SDXL is a soft note).
+- **Favorites and default strength** (model and CLIP) per LoRA.
+- **Stacks** — save the LoRAs that are on (with strengths) as a named combo and turn it on again in one click, from the Stacks tab or ⚙ Settings → Simple.
+- **Browse** Civitai (LoRA type, search, base model, sort, NSFW on/off) or Hugging Face (models tagged `lora`). Cards show the preview, base model, trigger words, downloads and rating; **Install** downloads straight to the rig's loras folder. The **Downloads** tab shows progress; Pause / Resume (continues where it stopped) / Discard; the file's SHA256 is checked before it's put in place. Some Civitai files need an **API key** (civitai.com → Account settings → API keys): paste it in the LoRA ⚙ tab. It's kept in the helper config and never sent back to the browser. Gated Hugging Face repos need an `hf_…` token the same way.
+- **Imported workflows**: ⚙ Settings → Advanced → *Add my LoRAs to this workflow* chains LoraLoader nodes after the workflow's model loader (CheckpointLoader, or UNETLoader + CLIPLoader for Flux), skipping LoRAs it already loads, and adds the trigger words to its prompt.
+
+Where things live: `~/.lmstudio-agent/loras.json` (categories, words, favorites, strengths, stacks, hash cache, keyed by SHA256; nothing in browser storage, so it works on devices without storage). Preview images go through the image vault when protection is on (encrypted, shown only while unlocked) and otherwise sit in `~/.lmstudio-agent/lora-previews`, never in a ComfyUI folder. The loras folder is found from ComfyUI (its `--base-directory`, `extra_model_paths.yaml`, the usual install folders, matched against ComfyUI's own list); set it by hand in the LoRA ⚙ tab if needed. Downloads only accept `.safetensors` files with a plain file name, only start from civitai.com / huggingface.co (their https CDN redirects are followed, private addresses refused), and need the helper token like every other helper call.
+
 ## Development
 
 No build step. Serve the folder locally:

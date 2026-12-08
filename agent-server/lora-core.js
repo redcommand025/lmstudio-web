@@ -1,0 +1,189 @@
+// LM Studio Web — LoRA library core (1.6.0). Pure ES module shared by the helper (agent-server/loras.js) and the site
+// (window.LMWLoraCore): base-model names and families, trigger words from safetensors metadata, the prompt trigger
+// insertion, and adding a LoRA chain to an imported API-format workflow.
+
+// ---------- base models ----------
+// Canonical labels the site shows. Families decide whether a LoRA can load on a checkpoint at all.
+export const BASES = ["SD 1.5", "SD 2.x", "SDXL", "Pony", "Illustrious", "NoobAI", "Flux", "SD 3", "SD 3.5", "Wan", "Hunyuan", "Other"];
+const FAMILY = { "SD 1.5": "sd1", "SD 2.x": "sd2", SDXL: "sdxl", Pony: "sdxl", Illustrious: "sdxl", NoobAI: "sdxl", Flux: "flux", "SD 3": "sd3", "SD 3.5": "sd35", Wan: "wan", Hunyuan: "hunyuan" };
+export const familyOf = (base) => FAMILY[normBase(base)] || "";
+
+// Map anything (Civitai baseModel, kohya ss_base_model_version, modelspec.architecture, a file name) to a label.
+export function normBase(s) {
+  const t = String(s || "").toLowerCase().replace(/[_-]+/g, " ").trim();
+  if (!t) return "";
+  if (BASES.map((b) => b.toLowerCase()).includes(t)) return BASES.find((b) => b.toLowerCase() === t);
+  if (/pony/.test(t)) return "Pony";
+  if (/illustrious|\bilxl\b|\bil\b/.test(t)) return "Illustrious";
+  if (/noob/.test(t)) return "NoobAI";
+  if (/flux/.test(t)) return "Flux";
+  if (/sd ?3\.5|sd35|stable diffusion 3\.5|3 5 (large|medium)/.test(t)) return "SD 3.5";
+  if (/\bsd ?3\b|stable diffusion 3|sd3/.test(t)) return "SD 3";
+  if (/\bwan\b|wan ?2|wan video/.test(t)) return "Wan";
+  if (/hunyuan/.test(t)) return "Hunyuan";
+  if (/xl|sdxl|stable diffusion xl|playground v2/.test(t)) return "SDXL";
+  if (/sd ?2(\.\d)?|v2 |sd v2|stable diffusion v2|768 v/.test(t)) return "SD 2.x";
+  if (/sd ?1(\.\d)?|sd v1|stable diffusion v1|\bv1\b|sd15/.test(t)) return "SD 1.5";
+  return "";
+}
+// From a file name only (weak guess, used for checkpoints the helper can't read).
+export function baseFromName(name) {
+  const n = String(name || "").toLowerCase().replace(/\\/g, "/").split("/").pop();
+  if (/pony/.test(n)) return "Pony";
+  if (/illustrious|(^|[^a-z])il(xl)?[^a-z]/.test(n)) return "Illustrious";
+  if (/noob/.test(n)) return "NoobAI";
+  if (/flux/.test(n)) return "Flux";
+  if (/sd3\.?5|sd35/.test(n)) return "SD 3.5";
+  if (/sd3/.test(n)) return "SD 3";
+  if (/xl|sdxl|juggernaut|realvisxl|dreamshaperxl/.test(n)) return "SDXL";
+  if (/sd15|sd_1\.5|sd1\.5|v1-5|1\.5/.test(n)) return "SD 1.5";
+  return "";
+}
+// From the tensor names in a safetensors header (reliable for both checkpoints and LoRAs).
+export function baseFromKeys(keys) {
+  const ks = Array.isArray(keys) ? keys : [];
+  const has = (re) => ks.some((k) => re.test(k));
+  if (has(/double_blocks|single_blocks|lora_unet_double|lora_transformer_single_transformer|transformer\.single_transformer_blocks/)) return "Flux";
+  if (has(/joint_blocks|lora_unet_joint_blocks|transformer\.transformer_blocks\.\d+\.attn\.add_q_proj/)) return "SD 3";
+  if (has(/conditioner\.embedders\.1|lora_te2_|text_encoder_2|lora_unet_input_blocks_4_1_transformer_blocks_1_|label_emb\.0/)) return "SDXL";
+  if (has(/cond_stage_model\.model\.transformer|lora_te_text_model_encoder_layers_23/)) return "SD 2.x";
+  if (has(/cond_stage_model\.transformer|lora_te_text_model|lora_unet_down_blocks|model\.diffusion_model\.input_blocks/)) return "SD 1.5";
+  return "";
+}
+// Base model of a safetensors header's metadata (kohya / modelspec), refined with what its tensors say.
+export function baseFromMeta(meta = {}, keys = []) {
+  const m = meta || {};
+  const sd = String(m.ss_sd_model_name || m["modelspec.title"] || "");
+  const sdb = normBase(sd);
+  if (["Pony", "Illustrious", "NoobAI"].includes(sdb)) return sdb;
+  return normBase(m["modelspec.architecture"]) || normBase(m.ss_base_model_version) || (m.ss_v2 === "True" ? "SD 2.x" : "") || baseFromKeys(keys) || sdb;
+}
+// How well a LoRA fits the checkpoint: "ok", "soft" (same family, different flavour: Pony on SDXL), "bad", or "" (unknown).
+export function baseMatch(loraBase, ckptBase) {
+  const a = normBase(loraBase), b = normBase(ckptBase);
+  if (!a || !b || a === "Other" || b === "Other") return "";
+  if (a === b) return "ok";
+  const fa = familyOf(a), fb = familyOf(b);
+  if (fa && fa === fb) return "soft";
+  return "bad";
+}
+
+// ---------- trigger words ----------
+const clean = (w) => String(w || "").replace(/\s+/g, " ").replace(/^[\s,]+|[\s,]+$/g, "").trim();
+export function splitWords(s) { return String(s || "").split(/[,\n]/).map(clean).filter((w) => w && w.length <= 120); }
+// words: [{ w, on, src }]. Sources: "file" (modelspec / output name), "tags" (training captions), "civitai", "user".
+export function triggersFromMeta(meta = {}) {
+  const m = meta || {};
+  const out = [];
+  const add = (w, on, src) => { w = clean(w); if (!w || out.some((x) => x.w.toLowerCase() === w.toLowerCase())) return; out.push({ w, on, src }); };
+  for (const w of splitWords(m["modelspec.trigger_phrase"] || m.trigger_phrase || m["ss_trigger_words"] || "")) add(w, true, "file");
+  let freq = null;
+  try { freq = typeof m.ss_tag_frequency === "string" ? JSON.parse(m.ss_tag_frequency) : m.ss_tag_frequency; } catch {}
+  if (freq && typeof freq === "object") {
+    const tot = new Map();
+    for (const set of Object.values(freq)) if (set && typeof set === "object") for (const [tag, n] of Object.entries(set)) { const t = clean(tag); if (t) tot.set(t, (tot.get(t) || 0) + (Number(n) || 0)); }
+    const top = [...tot.entries()].sort((a, b) => b[1] - a[1]).slice(0, 12);
+    // The tag in (nearly) every caption is usually the trigger token kohya users add.
+    const max = top[0]?.[1] || 0;
+    top.forEach(([t, n], i) => add(t, !out.length && i === 0 && n >= max * 0.9, "tags"));
+  }
+  if (m.ss_output_name && !out.some((x) => x.on)) add(m.ss_output_name, false, "file");
+  return out;
+}
+export function mergeWords(...lists) {
+  const out = [];
+  for (const l of lists) for (const x of l || []) {
+    const w = clean(x?.w ?? x); if (!w) continue;
+    const i = out.findIndex((y) => y.w.toLowerCase() === w.toLowerCase());
+    if (i < 0) out.push({ w, on: x?.on ?? true, src: x?.src || "user" });
+    else if (x?.on && x.src === "civitai" && out[i].src === "tags") out[i] = { ...out[i], on: true, src: "civitai" };
+  }
+  return out;
+}
+
+// The words a generation adds for its enabled LoRAs. loras: [{ name, on?, words? }], lib(name) → library item or null.
+// Per generation, entry.words (when set) overrides the library selection; library autoAdd === false adds nothing.
+export function activeTriggers(loras, lib) {
+  const out = [];
+  for (const l of loras || []) {
+    if (!l || !l.name || l.on === false) continue;
+    const it = lib ? lib(l.name) : null;
+    if (it && it.autoAdd === false && !Array.isArray(l.words)) continue;
+    const words = Array.isArray(l.words) ? l.words : (it?.triggers || []).filter((x) => x.on).map((x) => x.w);
+    for (const w of words) { const c = clean(w); if (c && !out.some((o) => o.w.toLowerCase() === c.toLowerCase())) out.push({ w: c, lora: l.name }); }
+  }
+  return out;
+}
+const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+export function hasWord(text, w) { return new RegExp(`(^|[^\\p{L}\\p{N}_])${esc(w)}(?=$|[^\\p{L}\\p{N}_])`, "iu").test(String(text || "")); }
+// Prepend the trigger words the prompt doesn't already contain (no duplicates; empty words skipped).
+export function withTriggers(text, words) {
+  const t = String(text || "");
+  const add = [];
+  for (const x of words || []) { const w = clean(x?.w ?? x); if (w && !hasWord(t, w) && !add.some((a) => a.toLowerCase() === w.toLowerCase())) add.push(w); }
+  if (!add.length) return t;
+  return t.trim() ? `${add.join(", ")}, ${t}` : add.join(", ");
+}
+
+// ---------- workflows ----------
+const isLink = (v) => Array.isArray(v) && v.length === 2 && typeof v[0] === "string" && Number.isInteger(v[1]);
+// Insert a LoraLoader chain right after the model source of an API-format workflow and point everything that used the
+// source's MODEL / CLIP at the end of the chain. Works for CheckpointLoader* and UNETLoader + (Dual)CLIPLoader graphs.
+// LoRAs the workflow already loads (same file) are skipped. Returns { workflow, added }.
+export function chainLoras(wf, loras) {
+  const out = JSON.parse(JSON.stringify(wf || {}));
+  const list = (loras || []).filter((l) => l && l.name && l.on !== false);
+  if (!list.length) return { workflow: out, added: 0 };
+  const entries = Object.entries(out);
+  const have = new Set(entries.filter(([, n]) => /^LoraLoader/.test(n?.class_type || "")).map(([, n]) => String(n.inputs?.lora_name || "")));
+  let model = null, clip = null;
+  const ck = entries.find(([, n]) => /CheckpointLoader/.test(n?.class_type || ""));
+  if (ck) { model = [ck[0], 0]; clip = [ck[0], 1]; }
+  else {
+    const un = entries.find(([, n]) => /UNETLoader|UnetLoaderGGUF|DiffusionModelLoader/i.test(n?.class_type || ""));
+    if (un) model = [un[0], 0];
+    const cl = entries.find(([, n]) => /CLIPLoader/i.test(n?.class_type || ""));
+    if (cl) clip = [cl[0], 0];
+  }
+  if (!model) throw new Error("Couldn't find the model loader in this workflow, so LoRAs can't be added to it.");
+  const srcModel = model, srcClip = clip;
+  let nid = Math.max(100, ...Object.keys(out).map((k) => Number(k) || 0)) + 1;
+  const mine = new Set();
+  let added = 0;
+  for (const l of list) {
+    if (have.has(l.name)) continue;
+    const id = String(nid++); mine.add(id);
+    const s = Number(l.strength ?? 1);
+    if (clip) { out[id] = { class_type: "LoraLoader", inputs: { lora_name: l.name, strength_model: s, strength_clip: Number(l.clipStrength ?? s), model, clip }, _meta: { title: "LoRA " + l.name } }; model = [id, 0]; clip = [id, 1]; }
+    else { out[id] = { class_type: "LoraLoaderModelOnly", inputs: { lora_name: l.name, strength_model: s, model }, _meta: { title: "LoRA " + l.name } }; model = [id, 0]; }
+    added++;
+  }
+  if (!added) return { workflow: out, added: 0 };
+  const same = (a, b) => a && b && a[0] === b[0] && a[1] === b[1];
+  for (const [id, n] of Object.entries(out)) {
+    if (mine.has(id) || !n?.inputs) continue;
+    for (const [k, v] of Object.entries(n.inputs)) {
+      if (!isLink(v)) continue;
+      if (same(v, srcModel)) n.inputs[k] = model;
+      else if (srcClip && same(v, srcClip)) n.inputs[k] = clip;
+    }
+  }
+  return { workflow: out, added };
+}
+
+// ---------- download safety (helper side, exported for tests) ----------
+export const DOWNLOAD_HOSTS = ["civitai.com", "huggingface.co", "hf.co"];
+export const hostAllowed = (host, extra = []) => {
+  const h = String(host || "").toLowerCase().replace(/\.$/, "");
+  return [...DOWNLOAD_HOSTS, ...extra].some((d) => h === d || h.endsWith("." + d));
+};
+// A plain file name for the loras folder: no folders, no traversal, .safetensors only.
+export function safeLoraName(name) {
+  let n = String(name || "").normalize("NFC").trim();
+  if (!n || /[\\/]/.test(n) || n.includes("\0") || /^\.+/.test(n) || n.includes("..")) throw new Error("That file name isn't allowed.");
+  n = n.replace(/[<>:"|?*\x00-\x1f]/g, "_");
+  if (!/\.safetensors$/i.test(n)) throw new Error("Only .safetensors LoRA files can be downloaded.");
+  if (n.length > 180) throw new Error("That file name is too long.");
+  if (/^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(n)) throw new Error("That file name isn't allowed.");
+  return n;
+}

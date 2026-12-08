@@ -9,3 +9,4 @@ Needs the test servers from the modes harness (site on :8096, mock LM Studio :12
 - `node tests/e2e/gpu-memory.cjs desktop|mobile` — GPU tab with measured numbers. Start the helper with
   `LMW_GPUMEM_FIXTURE=tests/e2e/gpumem-win.json` (a Windows/WDDM nvidia-smi + PowerShell fixture).
 - `node tests/e2e/expand-idea.cjs desktop|mobile|desktop nostorage` — ComfyUI ✨ Expand idea: think tags, Harmony, quotes/preamble, reasoning-only error + Retry, peg-native retry, Undo, Make room on, and the Connection-tab settings.
+- `node tests/e2e/lora-library.cjs desktop|mobile|nostorage` — LoRA library: grid/list, sort, starter categories, base-model warnings, auto-filled trigger words, favorites, default strength, trigger chips in the prompt, stacks, Browse + install with a Civitai key, downloads, escaping, the generated workflow. Start fresh servers first with `/workspace/lmweb-lora-tests/start.sh` (adds a mock Civitai/HF on :8190, `agent-server/test/mock-civitai.mjs`).

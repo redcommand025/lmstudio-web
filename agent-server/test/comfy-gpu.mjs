@@ -36,8 +36,8 @@ const cstate = () => fetch(C + "/__state").then((r) => r.json()).catch(() => nul
 const up = async () => !!(await cstate());
 helper = spawn(process.execPath, [path.join(here, "..", "server.js"), "--port", String(port), "--config", path.join(home, "config.json"), "--comfyui-url", C, "--lmstudio-url", `http://127.0.0.1:${lmPort}`, "--origin", "http://localhost:9999", "--no-sillytavern"], { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, LMW_GPU_TICK_MS: "250" } });
 helper.stdout.on("data", (d) => (out += d)); helper.stderr.on("data", (d) => (out += d));
-await until(() => /rig helper v1\.5\.\d+/.test(out), 8000);
-ok(/rig helper v1\.5\.\d+/.test(out), "helper 1.5.x starts");
+await until(() => /rig helper v1\.([5-9]|\d{2,})\.\d+/.test(out), 8000);
+ok(/rig helper v1\.([5-9]|\d{2,})\.\d+/.test(out), "helper 1.5+ starts");
 const wf = (text, steps = 3, ckpt = "dreamshaper_8.safetensors") => ({
   "4": { class_type: "CheckpointLoaderSimple", inputs: { ckpt_name: ckpt } },
   "5": { class_type: "EmptyLatentImage", inputs: { width: 512, height: 512, batch_size: 1 } },
