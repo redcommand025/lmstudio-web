@@ -1594,3 +1594,16 @@ button.lp-collapse { background: none; border: 0; color: var(--text); padding: 0
 #mode-btn.loading { opacity: .65; cursor: progress; }
 #mode-btn.loading .mb-ic { animation: lmw-pulse 1s ease-in-out infinite; }
 @keyframes lmw-pulse { 50% { opacity: .3; } }
+
+/* ---------- Message queue: messages waiting for the helper (outbox.js) ---------- */
+.row.ob-row .bubble { opacity: .78; border-style: dashed; }
+.ob-meta { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; justify-content: flex-end; font-size: 12px; color: var(--muted); }
+.ob-st { margin-right: 4px; }
+.ob-row.sending .ob-st { color: var(--accent-2); }
+.ob-b { background: none; border: 0; color: var(--accent-2); font: inherit; padding: 4px 8px; border-radius: 8px; cursor: pointer; min-height: 28px; }
+.ob-b:hover:not(:disabled), .ob-b:focus-visible { background: var(--hover); outline: none; }
+.ob-b:disabled { opacity: .4; cursor: default; }
+.ob-edit { width: min(100%, 560px); box-sizing: border-box; resize: vertical; background: var(--panel-2); color: var(--text); border: 1px solid var(--border); border-radius: 12px; padding: 8px 12px; font: inherit; }
+.ob-pill { display: block; margin: 0 auto 6px; padding: 3px 12px; border-radius: 999px; border: 1px solid var(--border); background: var(--panel-2); color: var(--muted); font: inherit; font-size: 12px; cursor: pointer; }
+.ob-pill.hidden { display: none; }
+@media (max-width: 820px) { .ob-b { min-height: 40px; padding: 8px 12px; } .ob-pill { min-height: 32px; } }

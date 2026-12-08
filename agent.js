@@ -781,28 +781,45 @@ window.__startAgent = () => {
   // ---------- Agent loop ----------
   function setBusy(ctx, b) { ctx.busy = b; L.updateSend(); }
 
-  async function submit(text) {
-    const ctx = A.cur;
+  // Makes the task's conversation (first message of a new task). Returns false (after showing why) when it can't.
+  async function ensureConv(ctx, text) {
+    if (ctx.id) return true;
+    try {
+      const title = text.replace(/\s+/g, " ").slice(0, 60) + (text.length > 60 ? "…" : "");
+      const c = await L.createConversation(title, ctx.model, "agent");
+      ctx.id = c.id;
+      if (A.cur === ctx) state.currentId = c.id; // still looking at it
+      const ov = ctx.skillOverrides && Object.keys(ctx.skillOverrides).length ? { skills: { ...ctx.skillOverrides } } : null;
+      if (ov) {
+        c.agent_settings = ov;
+        L.updateConversation(c.id, { agent_settings: ov }).catch((err) => toast(err.message, true));
+      }
+      L.renderSidebar();
+      return true;
+    } catch (e) { toast(e.message, true); return false; }
+  }
+
+  // opts.ctx: the task to send to (a message that was waiting for the helper may belong to a task that isn't open now);
+  // opts.fromQueue: sent by the message queue (returns "retry" if the helper still can't be reached).
+  async function submit(text, opts = {}) {
+    const ctx = opts.ctx || A.cur, OB = window.LMWOutbox;
+    ctx.model = state.model;
+    // The helper can't be reached (or earlier messages are still waiting): keep the message and send it when it's back.
+    if (!opts.fromQueue && OB && helperBase() && (OB.pending(ctx.id, "agent") || !(await OB.probe()))) {
+      if (!(await ensureConv(ctx, text))) { L.$("#input").value = text; return; }
+      OB.holdAgent(ctx, text);
+      return true;
+    }
     if (!A.helperOk) {
       const ok = await connectHelper(true);
-      if (!ok) { openAgentSettings("connection"); toast(helperBase() ? "Can't reach the rig helper" : "Connect the rig helper first", true); L.$("#input").value = text; return; }
+      if (!ok) {
+        if (opts.fromQueue) return "retry";
+        openAgentSettings("connection"); toast(helperBase() ? "Can't reach the rig helper" : "Connect the rig helper first", true); L.$("#input").value = text; return;
+      }
     }
-    ctx.model = state.model;
-    if (!ctx.id) {
-      try {
-        const title = text.replace(/\s+/g, " ").slice(0, 60) + (text.length > 60 ? "…" : "");
-        const c = await L.createConversation(title, ctx.model, "agent");
-        ctx.id = c.id;
-        if (A.cur === ctx) state.currentId = c.id; // still looking at it
-        const ov = ctx.skillOverrides && Object.keys(ctx.skillOverrides).length ? { skills: { ...ctx.skillOverrides } } : null;
-        if (ov) {
-          c.agent_settings = ov;
-          L.updateConversation(c.id, { agent_settings: ov }).catch((err) => toast(err.message, true));
-        }
-        L.renderSidebar();
-      } catch (e) { toast(e.message, true); return; }
-    }
+    if (!(await ensureConv(ctx, text))) return;
     ctx.pendingText = text;
+    ctx.sendId = opts.clientId || null;
     await ensureSkillBodies();
     if (A.helperOk) await scanWorkspaceHints();
     const msg = { role: "user", content: text };
@@ -811,7 +828,9 @@ window.__startAgent = () => {
     ctx.pane.appendChild(userRow(text, msg));
     scrollDown(ctx, true);
     await persist(ctx, msg);
+    opts.onAccepted?.();
     await runLoop(ctx);
+    return true;
   }
 
   async function runLoop(ctx) {
@@ -1022,7 +1041,7 @@ window.__startAgent = () => {
       allowed: toolsForMode(ctx).map((t) => t.name),
       maxSteps: Math.max(1, Number(p.maxSteps) || 25), toolOutputLimit: p.toolOutputLimit,
       autoApprove: p.autoApprove, disabledTools: p.disabledTools, planAct: A.planAct,
-      afterTs: ctx.lastTs || null, session,
+      afterTs: ctx.lastTs || null, session, clientId: ctx.sendId || undefined,
     };
     if (!longRig && LC) {
       // Older helper: compact here once before starting, so at least the start of the run fits.
@@ -1824,7 +1843,9 @@ window.__startAgent = () => {
     // Show a fresh, empty task in the given pane (a running task elsewhere is left alone).
     reset(pane) { A.cur = newCtx(null, [], pane || L.mountPane(L.newPane())); renderUsage(); setEmpty(); },
     // Show a saved task that isn't running.
-    open(conv, messages, pane) { A.cur = newCtx(conv.id, messages.map((m) => ({ ...m })), pane || L.mountPane(L.newPane())); A.cur.skillOverrides = { ...(conv.agent_settings?.skills || {}) }; renderUsage(); renderHistory(A.cur); window.LMWLong?.onOpen(conv.id, null, A.cur); },
+    // A task that isn't shown (a queued message for a chat that isn't open): same as open() but leaves the view alone.
+    makeCtx(conv, messages) { const c = newCtx(conv.id, messages.map((m) => ({ ...m })), L.newPane()); c.skillOverrides = { ...(conv.agent_settings?.skills || {}) }; renderHistory(c); return c; },
+    open(conv, messages, pane) { A.cur = newCtx(conv.id, messages.map((m) => ({ ...m })), pane || L.mountPane(L.newPane())); A.cur.skillOverrides = { ...(conv.agent_settings?.skills || {}) }; renderUsage(); renderHistory(A.cur); window.LMWOutbox?.decorate(A.cur.pane, conv.id); window.LMWLong?.onOpen(conv.id, null, A.cur); },
     // Show a task that is running (or finished in the background); its pane is already mounted.
     attach(ctx) { A.cur = ctx; renderUsage(); setEmpty(); L.updateSend(); },
     // Re-attach to a task still running on the rig (after a reload, or started on another device).

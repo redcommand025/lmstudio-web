@@ -360,6 +360,9 @@ export class RunEngine {
     if (!kind) throw Object.assign(new Error('kind must be "chat" or "agent"'), { status: 400 });
     if (!body.convId || !/^[0-9a-f-]{36}$/i.test(body.convId)) throw Object.assign(new Error("convId is required"), { status: 400 });
     if (!body.model) throw Object.assign(new Error("model is required"), { status: 400 });
+    // The site's queue re-sends a message after a dropped connection; the same clientId gets the run it already started.
+    const cid = typeof body.clientId === "string" && /^[\w-]{8,64}$/.test(body.clientId) ? body.clientId : null;
+    if (cid) { const dup = [...this.runs.values()].find((r) => r.opts?.clientId === cid && r.convId === body.convId); if (dup) return { ...this.summary(dup), deduped: true }; }
     const active = [...this.runs.values()].filter((r) => ACTIVE.has(r.status));
     if (active.some((r) => r.convId === body.convId)) throw Object.assign(new Error("This conversation already has a run in progress."), { status: 409 });
     if (active.length >= MAX_ACTIVE) throw Object.assign(new Error(`The rig is already running ${MAX_ACTIVE} prompts. Wait for one to finish or stop one.`), { status: 429 });

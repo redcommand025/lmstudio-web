@@ -358,8 +358,10 @@ function startApp() {
     try {
       const init = { ...rest, headers: { ...rigHeaders(rest.body !== undefined), ...(rest.headers || {}) } };
       res = timeout ? await fetchWithTimeout(base + path, init, timeout) : await fetch(base + path, init);
+      window.LMWOutbox?.seen(true);
     } catch (e) {
       if (e.name === "AbortError") throw e;
+      window.LMWOutbox?.seen(false);
       if (e.name === "TimeoutError") throw new RigError(`Your rig at ${base} didn't answer within ${Math.round(timeout / 1000)}s. Is LM Studio's server and your tunnel running?`, "network");
       throw new RigError(networkHelp(base), "network");
     }
@@ -1266,6 +1268,7 @@ function startApp() {
     try {
       res = await fetch(helperBase() + path, { method, body: opts.body, signal: ctrl.signal, headers: { "Content-Type": "application/json", Authorization: "Bearer " + helperToken(), ...(opts.headers || {}) } });
       clearTimeout(t);
+      window.LMWOutbox?.seen(true);
       const idle = () => { clearTimeout(t); t = setTimeout(() => { why = "idle"; ctrl.abort(); }, 25000); };
       idle();
       if (res.body && res.body.getReader) {
@@ -1274,6 +1277,7 @@ function startApp() {
         text += dec.decode();
       } else text = await res.text();
     } catch (e) {
+      if (why === "first" || (!why && e.name !== "AbortError")) window.LMWOutbox?.seen(false);
       if (why) {
         const err = new Error(why === "first" ? `Request timed out after ${Math.round(ms / 1000)}s (slow connection, or the rig is offline)` : `The helper's answer stalled partway (${Math.round(text.length / 1024)} KB arrived). Slow connection? Try again.`);
         err.name = "TimeoutError"; err.partial = why === "idle"; throw err;
@@ -1291,8 +1295,8 @@ function startApp() {
     const base = helperBase();
     if (!base || !isHelperPassthrough()) { rig.ok = false; rig.base = base; return false; }
     if (!force && rig.base === base && Date.now() - rig.checkedAt < 60000) return rig.ok;
-    try { const { json } = await probeJson(base + "/health", "", 6000); rig.ok = !!(json && json.runs); rig.longchat = !!(json && json.longchat); rig.phases = !!(json && json.phases); }
-    catch { if (rig.base !== base) rig.ok = false; } // keep the last answer through a network blip
+    try { const { json } = await probeJson(base + "/health", "", 6000); window.LMWOutbox?.seen(true); rig.ok = !!(json && json.runs); rig.longchat = !!(json && json.longchat); rig.phases = !!(json && json.phases); }
+    catch { window.LMWOutbox?.seen(false); if (rig.base !== base) rig.ok = false; } // keep the last answer through a network blip
     rig.base = base; rig.checkedAt = Date.now();
     return rig.ok;
   }
@@ -1412,7 +1416,7 @@ function startApp() {
       const session = await sessionPayload().catch(() => null);
       const display = run.messages.filter((m) => m !== h.asst).map((m) => ({ role: m.role, content: m.content, model: m.model || null }));
       started = (await rigApi("/api/runs", { method: "POST", timeout: 20000, body: JSON.stringify({
-        kind: "chat", convId: h.convId, model: h.model, temperature: Number(state.settings.temperature ?? 0.7), effort: run.effortReq || undefined,
+        kind: "chat", convId: h.convId, model: h.model, clientId: h.clientId || undefined, temperature: Number(state.settings.temperature ?? 0.7), effort: run.effortReq || undefined,
         messages: h.history, display, afterTs: h.afterTs || null, session,
         ...(h.rigBuilds ? window.LMWLong.rigChatPayload(h.convId, run.messages.filter((m) => m !== h.asst), h.model) : {}),
       }) })).run;
@@ -1797,6 +1801,7 @@ function startApp() {
       // A live (or finished-but-unopened) run: show its pane exactly as it is.
       r.unseen = false;
       mountPane(r.pane);
+      window.LMWOutbox?.decorate(r.pane, id);
       if (r.kind === "agent") window.Agent.attach(r);
       else {
         state.chatRun = r; state.messages = r.messages;
@@ -1880,6 +1885,7 @@ function startApp() {
     if (state.mode === "st") return window.LMWST?.mount(pane);
     show("#empty", state.messages.length === 0);
     for (const m of state.messages) if (m.role !== "system") pane.appendChild(messageRow(m));
+    window.LMWOutbox?.decorate(pane, state.currentId);
     window.LMWActions?.refreshPane(pane);
     box.scrollTop = box.scrollHeight;
   }
@@ -1949,15 +1955,20 @@ function startApp() {
     return meta;
   }
   // opts: { resend: re-answer the last user message (Retry), model, level (effort override), cont: assistant message to continue (runs in this tab), row }
+  // opts.target ({ convId, pane, messages }): a message that was waiting for the helper, sent for a chat that isn't open now.
+  // opts.clientId: the queue's id for this message (the helper dedupes runs on it); opts.fromQueue: skip the queue check.
   async function send(text, opts = {}) {
     opts = { ...opts, resend: opts.resend || opts.retry };
     const model = opts.model || state.model;
-    const pane = state.pane && state.pane.isConnected ? state.pane : mountPane(newPane());
-    const messages = state.messages;
+    // The rig can't be reached (or earlier messages are still waiting): keep the message and send it when it's back.
+    if (!opts.fromQueue && !opts.resend && !opts.cont && text && window.LMWOutbox && await window.LMWOutbox.holdChat(text, { model: opts.model, level: opts.level })) return;
+    const target = opts.target || null;
+    const pane = target ? target.pane : state.pane && state.pane.isConnected ? state.pane : mountPane(newPane());
+    const messages = target ? target.messages : state.messages;
     const cont = opts.cont || null;
-    let convId = state.currentId;
+    let convId = target ? target.convId : state.currentId;
     const run = { id: convId, kind: "chat", status: "running", pane, messages, model, usage: null, effortReq: window.LMWModels?.requestFor(model, opts.level || null) || null, stop: () => run.ctrl?.abort() };
-    state.chatRun = run;
+    if (!target) state.chatRun = run;
     updateSend();
     try {
       if (!convId) {
@@ -1976,20 +1987,20 @@ function startApp() {
     setProgress(run, "thinking");
     const useRig = cont ? false : state.settings.agent_url ? await detectRigRuns().catch(() => false) && rigRunsUsable() : false;
 
-    let savedUser = null;
+    let savedUser = null, userMsg = null, userRow = null, saving = null;
     if (opts.resend || cont) {
       // Retry / Continue (opts.retry is the error-recovery Retry button): the prompt is already in the thread and the database.
       const um = [...messages].reverse().find((m) => m.role === "user");
       if (um?.created_at) savedUser = { created_at: um.created_at };
     } else {
-      const userMsg = { role: "user", content: text };
+      userMsg = { role: "user", content: text };
       messages.push(userMsg);
       if (isShown(pane)) show("#empty", false);
-      pane.appendChild(messageRow(userMsg));
+      pane.appendChild(userRow = messageRow(userMsg));
       // Rig runs save the reply from the rig, so the user's message must be in the DB first (and gives the order).
       const adopt = (r) => { if (r) { userMsg.id = r.id; userMsg.created_at = r.created_at; } return r; };
-      if (useRig) savedUser = adopt(await insertMessage(convId, "user", text, model).catch((err) => { toast("Couldn't save message: " + err.message, true); return null; }));
-      else insertMessage(convId, "user", text, model).then(adopt).catch((err) => toast("Couldn't save message: " + err.message, true));
+      if (useRig) savedUser = adopt(await (saving = insertMessage(convId, "user", text, model)).catch((err) => { toast("Couldn't save message: " + err.message, true); return null; }));
+      else (saving = insertMessage(convId, "user", text, model)).then(adopt).catch((err) => toast("Couldn't save message: " + err.message, true));
       bumpConversation(convId);
     }
 
@@ -2031,7 +2042,7 @@ function startApp() {
     }
     if (isShown(pane)) box.scrollTop = box.scrollHeight;
 
-    if (useRig && await startChatOnRig(run, { history, asst, row, mdEl, convId, model, afterTs: savedUser?.created_at, rigBuilds })) return;
+    if (useRig && await startChatOnRig(run, { history, asst, row, mdEl, convId, model, afterTs: savedUser?.created_at, rigBuilds, clientId: opts.clientId })) { opts.onAccepted?.(); return; }
     if (rigBuilds && !prep && LC) { // the rig refused (older helper): build the long-chat prompt here after all
       try { prep = await LC.prepareChat({ run, convId, messages: messages.filter((m) => m !== asst), model }); if (prep?.history) history = prep.history; } catch {}
     }
@@ -2063,7 +2074,7 @@ function startApp() {
             calls = [];
             notePrompt(run, msgs, model);
             usage = await streamChat(msgs, model, ctrl.signal, ({ content: c, reasoning: r }) => {
-              if ((r || c) && !tFirst) tFirst = Date.now();
+              if ((r || c) && !tFirst) { tFirst = Date.now(); opts.onAccepted?.(); }
               if (r) { reasoning += r; thinkOpen = true; }
               if (c) { if (thinkOpen) thinkOpen = false; content += c; }
               noteRunEvent(run, { type: "delta", data: { content: c, reasoning: r } });
@@ -2096,6 +2107,13 @@ function startApp() {
         if (!content && !reasoning) {
           clearTimeout(timer);
           mdEl.classList.remove("cursor");
+          // Never reached the rig: take the message back out of the thread and let the queue send it when the rig is back.
+          if (!cont && userMsg && err.kind === "network" && window.LMWOutbox && await window.LMWOutbox.requeueFailed({ err, text, model, level: opts.level, clientId: opts.clientId, convId, pane, userMsg, userRow, row, asst, messages, saving })) {
+            run.status = null; run.prog = null; runs.delete(convId); lastRuns.delete(convId); hideStage(run); // nothing ran: no "Stopped" in the progress bar
+            if (state.chatRun === run) state.chatRun = null;
+            updateSend(); updateRunIndicators();
+            return;
+          }
           if (cont) { asst.content = base; mdEl.innerHTML = renderMarkdown(base); decorateCode(row); toast(msg, true); }
           else {
             mdEl.innerHTML = `<div class="err-text">${esc(msg)}</div>`;
@@ -2711,8 +2729,10 @@ function startApp() {
     window.Agent?.init();
     prefetchFeatures();
     pollRigRuns(); // re-attach to anything still running on the rig, and pick up results that finished while away
+    window.LMWOutbox?.start(); // messages that were waiting for the helper (this tab or before a reload)
   }
   let enterAuth = function () {
+    window.LMWOutbox?.stop();
     stopAllRuns();
     state.user = null; state.conversations = []; state.messages = []; state.currentId = null; state.models = []; state.model = "";
     show("#boot", false); show("#app-view", false); show("#auth-view", true);
@@ -2722,6 +2742,7 @@ function startApp() {
   try { window.__startModels?.(); } catch (e) { console.error("Model tools failed to start:", e); }
   try { window.__startActions?.(); } catch (e) { console.error("Message actions failed to start:", e); }
   try { window.__startLong?.(); } catch (e) { console.error("Long-chat tools failed to start:", e); }
+  try { window.__startOutbox?.(); } catch (e) { console.error("Message queue failed to start:", e); }
   // Feature code that is already on the page (old index.html / tests) starts right away; the rest arrives lazily.
   for (const n of ["__startAgent", "__startComfy", "__startGpu", "__startLoras", "__startST"]) lazy.startFn(n);
 

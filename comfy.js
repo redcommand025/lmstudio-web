@@ -496,6 +496,10 @@ window.__startComfy = () => {
   }
   async function submit(text, opts = {}) {
     if (!base()) { toast("Connect the rig helper first (Settings)", true); L.openSettings(); return false; }
+    // The helper can't be reached (or earlier prompts are still waiting): keep the prompt and send it when it's back.
+    // The settings in use at that moment are the ones it runs with.
+    const OB = window.LMWOutbox, here = C.conv?.id || null;
+    if (!opts.fromQueue && OB && (OB.pending(here, "comfy") || !(await OB.probe()))) { OB.holdComfy(text, here, C.pane); return true; }
     let info = await probe(true);
     if (!info?.ok && C.infoKind !== "old" && window.LMWGpu) {
       // ComfyUI is off: start it when the helper manages it (setting: start when I make an image), then carry on.
@@ -623,6 +627,7 @@ window.__startComfy = () => {
     $("#empty")?.classList.add("hidden");
     pane.replaceChildren();
     paintEmpty();
+    window.LMWOutbox?.decorate(pane, null, "comfy");
     probe();
   }
   async function open(c, pane, opts = {}) {
@@ -641,6 +646,7 @@ window.__startComfy = () => {
     for (const row of data || []) { const g = addGen(row); pane.appendChild(cardEl(g)); if (PENDING.includes(g.status) && g.prompt_id && !L.isActive(C.runs.get(c.id))) { startRun(g); checkHistory(g); } }
     if (!data?.length) paintEmpty(true);
     else if (C.info && !C.info.ok) paintEmpty(true);
+    window.LMWOutbox?.decorate(pane, c.id, "comfy");
     if (opts.highlight) {
       const el = pane.querySelector(`.cf-card[data-id="${opts.highlight}"]`);
       if (el) { el.scrollIntoView({ block: "center" }); el.classList.add("cf-flash"); }
@@ -2235,7 +2241,7 @@ window.__startComfy = () => {
     },
     activate() { prefs(); paintStrip(); probe(true); $("#empty")?.classList.add("hidden"); galActivate(); window.LMWLoras?.load?.().then(() => paintStrip()).catch(() => {}); },
     deactivate() { closePanel(); closeQueue(); closeLightbox(); window.LMWLoras?.close?.(); paintStrip(); galDeactivate(); },
-    reset, open, submit, probe: () => probe(false),
+    reset, open, submit, probe: () => probe(false), convId: () => C.conv?.id || null, helperDown: () => C.infoKind === "down",
     // GPU memory (comfygpu.js): what to warm up, and repaint hooks.
     loadSpec() {
       const P = prefs();
