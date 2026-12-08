@@ -12,7 +12,7 @@ window.__startLoras = () => {
     tab: "library", el: null, detail: null, q: "",
     previews: new Map(), prevMiss: new Set(),
     browse: { src: "civitai", q: "", base: "", sort: "rated", nsfw: false, items: [], next: "", loading: false, err: "" },
-    jobs: [], jobsT: null, ckpt: { name: "", base: "", src: "" }, ckptReq: "",
+    jobs: [], jobsT: null, info: null, xpv: new Map(), ckpt: { name: "", base: "", src: "" }, ckptReq: "",
   };
   const base = () => L.rigBase;
   const vsess = () => CF()?.state?.vsess || "";
@@ -123,7 +123,7 @@ window.__startLoras = () => {
 
   // ---------- previews (fetched with the helper token + vault session; blob URLs in memory only) ----------
   async function previewUrl(it) {
-    if (!it?.preview || !it.hash) return null;
+    if (!(it?.preview || it?.info?.previews) || !it.hash) return null;
     if (S.previews.has(it.hash)) return S.previews.get(it.hash);
     if (S.prevMiss.has(it.hash)) return null;
     const p = (async () => {
@@ -170,7 +170,7 @@ window.__startLoras = () => {
       e.target.closest(".lp-addrow")?.querySelector("button[data-l]")?.click();
     }
   }
-  function close() { closeDetail(); S.el?.remove(); S.el = null; document.body.classList.remove("lora-open"); clearTimeout(S.jobsT); S.jobsT = null; CF()?.paint?.(); }
+  function close() { closeDetail(); closeInfo(); S.el?.remove(); S.el = null; document.body.classList.remove("lora-open"); clearTimeout(S.jobsT); S.jobsT = null; CF()?.paint?.(); }
   function tabsHtml() {
     const act = (S.jobs || []).filter((j) => ["queued", "downloading", "verifying"].includes(j.state)).length;
     return [["library", "Library"], ["browse", "Browse"], ["downloads", `Downloads${act ? ` <b>${act}</b>` : ""}`], ["stacks", "Stacks"], ["settings", "⚙"]]
@@ -190,6 +190,7 @@ window.__startLoras = () => {
     if (aeKey) { const n = el.querySelector(`[data-lk="${aeKey}"]`); if (n) { n.focus(); try { if (selStart != null) n.setSelectionRange(selStart, selStart); } catch {} } }
     fillPreviews(el);
     if (S.detail) paintDetail();
+    if (S.info) paintInfo();
   }
 
   // ----- Library -----
@@ -240,11 +241,13 @@ window.__startLoras = () => {
         <div class="lp-thumb sm" data-pv="${esc(it.id)}">${phHtml(it)}</div>
         <button type="button" class="lp-main" data-l="detail"><span class="lp-name">${esc(it.name)}</span><span class="muted small">${[it.base ? "" : "", (it.categories || []).join(", "), it.size ? fmtBytes(it.size) : "", it.uses ? `used ${it.uses}×` : ""].filter(Boolean).map(esc).join(" · ")}</span></button>
         ${baseBadge(it)}
+        <button type="button" class="lp-info" data-l="info" aria-label="Info: author, preview and description" title="Info: author, preview and description">ⓘ</button>
         <button type="button" class="icon-btn lp-star ${it.favorite ? "on" : ""}" data-l="star" aria-pressed="${!!it.favorite}" aria-label="Favorite" ${it.readonly ? "disabled" : ""}>${it.favorite ? "★" : "☆"}</button>
         <button type="button" class="btn sm lp-use ${on ? "on" : ""}" data-l="use" aria-pressed="${on}">${on ? "✓ On" : "＋ Use"}</button></div>`;
       return `<div class="lp-card ${on ? "on" : ""}" data-id="${esc(it.id)}">
         <button type="button" class="lp-thumb" data-l="detail" data-pv="${esc(it.id)}" aria-label="Details for ${esc(it.name)}">${phHtml(it)}</button>
         <button type="button" class="icon-btn lp-star ${it.favorite ? "on" : ""}" data-l="star" aria-pressed="${!!it.favorite}" aria-label="Favorite" ${it.readonly ? "disabled" : ""}>${it.favorite ? "★" : "☆"}</button>
+        <button type="button" class="lp-info grid" data-l="info" aria-label="Info: author, preview and description" title="Info: author, preview and description">ⓘ</button>
         <div class="lp-card-b"><button type="button" class="lp-name" data-l="detail" title="${esc(it.file)}">${esc(it.name)}</button>
         <div class="lp-meta">${baseBadge(it)}${it.hashing ? `<span class="muted small">reading…</span>` : ""}</div>
         <div class="lp-trig">${trig.map((t) => `<span class="lp-tw">${esc(t.w)}</span>`).join("")}</div>
@@ -334,7 +337,7 @@ window.__startLoras = () => {
       const busy = f && active.has(f.name.toLowerCase());
       const inst = x.installed || (f?.sha256 && items().some((it) => it.hash && it.hash === f.sha256));
       return `<div class="lp-card lp-bcard" data-bi="${i}">
-        <div class="lp-thumb">${img ? `<img src="${esc(img)}" alt="" loading="lazy" referrerpolicy="no-referrer"/>` : `<span class="lp-ph">${esc((x.name || "?").slice(0, 2).toUpperCase())}</span>`}${x.nsfw ? `<span class="lp-nsfw">NSFW</span>` : ""}</div>
+        <div class="lp-thumb">${img ? `<img src="${esc(img)}" alt="" loading="lazy" referrerpolicy="no-referrer"/>` : `<span class="lp-ph">${esc((x.name || "?").slice(0, 2).toUpperCase())}</span>`}${x.nsfw ? `<span class="lp-nsfw">NSFW</span>` : ""}<button type="button" class="lp-info grid" data-l="info" aria-label="Info: author, preview and description" title="Info: author, preview and description">ⓘ</button></div>
         <div class="lp-card-b"><span class="lp-name" title="${esc(x.name)}">${esc(x.name)}</span>
         <span class="muted small">${x.creator ? "by " + esc(x.creator) + " · " : ""}⬇ ${fmtNum(x.downloads)}${x.rating ? ` · ★ ${x.rating.toFixed(1)}` : x.likes ? ` · ♥ ${fmtNum(x.likes)}` : ""}</span>
         <div class="lp-meta">${xb ? `<span class="lp-base ${m === "bad" ? "bad" : m === "soft" ? "soft" : ""}" title="${m === "bad" ? esc(`Your checkpoint is ${cb}`) : ""}">${m === "bad" ? "⚠ " : ""}${esc(xb)}</span>` : ""}${(x.versions?.length || 0) > 1 ? `<select data-lb="ver" data-bi="${i}" aria-label="Version">${x.versions.map((y, k) => `<option value="${k}" ${k === vi ? "selected" : ""}>${esc(y.name)}</option>`).join("")}</select>` : ""}</div>
@@ -462,6 +465,7 @@ window.__startLoras = () => {
       case "catren": { const from = b.closest("[data-cat]").dataset.cat, to = val("cat" + b.dataset.i).trim(); if (to && to !== from) { await catOp({ rename: { from, to } }); if (view().cat === from) { view().cat = to; saveView(); } } return; }
       case "catdel": { const c = b.closest("[data-cat]").dataset.cat; if (confirm(`Delete the category “${c}”? The LoRAs in it stay in your library.`)) { if (view().cat === c) { view().cat = ""; saveView(); } await catOp({ remove: c }); } return; }
       case "detail": if (it) openDetail(it.id); return;
+      case "info": if (b.closest("[data-bi]")) openInfo({ kind: "browse", bi: Number(b.closest("[data-bi]").dataset.bi) }, b); else if (it) openInfo({ kind: "lib", id: it.id }, b); return;
       case "use": if (it) { use(it, !inUse(it)); paint(); } return;
       case "star": if (it && !it.readonly) { await patch(it, { favorite: !it.favorite }); } return;
       case "wtoggle": if (it) { const t = it.triggers.map((x, i) => (i === Number(b.dataset.i) ? { ...x, on: !x.on } : x)); await patch(it, { triggers: t }); } return;
@@ -516,5 +520,182 @@ window.__startLoras = () => {
       <div class="cf-inline lp-addrow"><input type="text" data-lk="catnew" data-enter="1" placeholder="New category" maxlength="40"/><button type="button" class="btn sm primary" data-l="catadd">Add</button></div></div>`;
   }
   async function catOp(body) { try { await api("/categories", body); await load(true); paint(); } catch (er) { toast(er.message, true); } }
-  window.LMWLoras = { open, close, load, ensure: () => (S.lib || S.old ? Promise.resolve(S.lib) : load().catch(() => null)), byName, triggers, removeTrigger, used, ckptBase, matchNote, applyStack, saveStack, get stacks() { return S.lib?.stacks || []; }, get lib() { return S.lib; }, get old() { return S.old; }, onLocked: () => { dropPreviews(); if (S.el) paint(); }, get isOpen() { return !!S.el; } };
+
+  // ---------- ⓘ info popover (1.6.1): author, previews, description, tags ----------
+  // Descriptions arrive as plain text with \u0002href\u0003text\u0004 markers for links (only http/https, made by the helper).
+  // They're turned into DOM nodes here (text nodes + <a>), never innerHTML.
+  function richNodes(s) {
+    const frag = document.createDocumentFragment();
+    const re = /\u0002([^\u0003]*)\u0003([^\u0004]*)\u0004/g;
+    let last = 0, m;
+    const str = String(s || "");
+    while ((m = re.exec(str))) {
+      if (m.index > last) frag.appendChild(document.createTextNode(str.slice(last, m.index)));
+      const href = httpsUrl(m[1]);
+      if (href) { const a = document.createElement("a"); a.href = href; a.target = "_blank"; a.rel = "noopener noreferrer"; a.textContent = m[2] || href; frag.appendChild(a); }
+      else frag.appendChild(document.createTextNode(m[2] || m[1]));
+      last = m.index + m[0].length;
+    }
+    if (last < str.length) frag.appendChild(document.createTextNode(str.slice(last)));
+    return frag;
+  }
+  const plainOf = (s) => String(s || "").replace(/\u0002([^\u0003]*)\u0003([^\u0004]*)\u0004/g, (m, h, t) => t || h);
+  function openInfo(src, anchor) {
+    closeInfo();
+    const pop = document.createElement("div");
+    pop.className = "lp-pop" + (L.isPhoneUi() ? " sheet" : "");
+    pop.setAttribute("role", "dialog"); pop.setAttribute("aria-label", "LoRA info");
+    const scrim = document.createElement("div"); scrim.className = "lp-pop-scrim"; scrim.addEventListener("click", closeInfo);
+    document.body.appendChild(scrim); document.body.appendChild(pop);
+    S.info = { src, pop, scrim, anchor, idx: 0, more: false, trainOpen: false, tq: "", edit: false, focusBack: document.activeElement };
+    pop.addEventListener("click", onInfoClick);
+    pop.addEventListener("input", (e) => { if (e.target.dataset.ip === "tq") { S.info.tq = e.target.value; paintTrain(); } });
+    document.addEventListener("keydown", infoKey, true);
+    paintInfo();
+    pop.querySelector(".lp-pop-x")?.focus();
+  }
+  function closeInfo() {
+    if (!S.info) return;
+    S.info.pop.remove(); S.info.scrim.remove(); document.removeEventListener("keydown", infoKey, true);
+    try { S.info.focusBack?.focus?.(); } catch {}
+    S.info = null;
+  }
+  function infoKey(e) {
+    if (!S.info) return;
+    if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeInfo(); }
+    else if (e.key === "ArrowLeft" && !/input|textarea/i.test(e.target.tagName)) infoStep(-1);
+    else if (e.key === "ArrowRight" && !/input|textarea/i.test(e.target.tagName)) infoStep(1);
+  }
+  // The data the popover shows, for a library item or a Browse result.
+  function infoData() {
+    const src = S.info.src;
+    if (src.kind === "lib") {
+      const it = byId(src.id) || {};
+      const n = it.info || {};
+      const previews = [];
+      for (let i = 0; i < (n.previews || 0); i++) previews.push({ lib: it, n: i });
+      return {
+        kind: "lib", it, title: n.modelName || it.name || "", fileName: it.file || "", version: n.versionName || "",
+        author: n.author || "", authorUrl: httpsUrl(n.authorUrl), authorSrc: n.authorSrc || "", descSrc: n.descSrc || "",
+        description: n.description || "", tags: n.tags || [], tagsSrc: n.tagsSrc || "", trainTags: n.trainTags || [],
+        previews, base: it.base || "", triggers: (it.triggers || []).filter((t) => t.on).map((t) => t.w), url: httpsUrl(n.url),
+        matched: !!(it.civitai?.found || it.source === "hf" || n.authorSrc === "hf"), readonly: !!it.readonly || !!it.hashing,
+      };
+    }
+    const x = S.browse.items[src.bi] || {};
+    const vi = Number(x.vSel || 0), v = x.versions?.[vi] || null;
+    const imgs = (x.images && x.images.length ? x.images : [v?.image || x.image]).map(httpsUrl).filter(Boolean);
+    return {
+      kind: "browse", x, title: x.name || "", fileName: "", version: v?.name || "",
+      author: x.creator || (x.src === "hf" ? String(x.id || "").split("/")[0] : ""), authorUrl: httpsUrl(x.authorUrl), authorSrc: x.src,
+      description: x.info || x.description || "", tags: x.tags || [], tagsSrc: x.src, trainTags: [],
+      previews: imgs.map((u) => ({ url: u })), base: (v?.base || x.base) || "", triggers: (v ? v.triggers : x.triggers) || [], url: httpsUrl(x.url), matched: true, readonly: true,
+    };
+  }
+  function paintInfo() {
+    const I = S.info; if (!I) return;
+    const d = infoData();
+    const srcLabel = { civitai: "Civitai", hf: "Hugging Face", file: "the file", you: "you" };
+    const desc = d.description || "";
+    const long = plainOf(desc).length > 420;
+    const n = d.previews.length;
+    I.idx = Math.max(0, Math.min(I.idx, n - 1));
+    const authorHtml = d.author
+      ? (d.authorUrl ? `<a href="${esc(d.authorUrl)}" target="_blank" rel="noopener noreferrer">${esc(d.author)}</a>` : esc(d.author)) + (d.authorSrc && d.authorSrc !== "civitai" && d.authorSrc !== "hf" ? ` <span class="muted small">(from ${esc(srcLabel[d.authorSrc] || d.authorSrc)})</span>` : "")
+      : `<span class="muted">Unknown</span>`;
+    I.pop.innerHTML = `<div class="lp-pop-h"><div class="lp-pop-t"><b>${esc(d.title || "LoRA")}</b>${d.version && d.version !== d.title ? `<span class="muted small">${esc(d.version)}</span>` : ""}</div><button type="button" class="icon-btn lp-pop-x" data-i="close" aria-label="Close">✕</button></div>
+      <div class="lp-pop-b">
+        <div class="lp-pop-img" data-img>${n ? "" : `<span class="lp-ph">${esc((d.title || "?").slice(0, 2).toUpperCase())}</span>`}${n > 1 ? `<button type="button" class="lp-nav prev" data-i="prev" aria-label="Previous image">‹</button><button type="button" class="lp-nav next" data-i="next" aria-label="Next image">›</button><span class="lp-nav-n">${I.idx + 1} / ${n}</span>` : ""}</div>
+        <div class="lp-pop-meta">
+          <div class="lp-kv"><span class="k">Author</span><span class="v">${authorHtml}</span></div>
+          ${d.base ? `<div class="lp-kv"><span class="k">Base model</span><span class="v">${esc(d.base)}</span></div>` : ""}
+          ${d.fileName ? `<div class="lp-kv"><span class="k">File</span><span class="v">${esc(d.fileName)}</span></div>` : ""}
+          ${d.url ? `<div class="lp-kv"><span class="k">Source</span><span class="v"><a href="${esc(d.url)}" target="_blank" rel="noopener noreferrer">${/huggingface/.test(d.url) ? "Hugging Face" : "Civitai"} page ↗</a></span></div>` : ""}
+        </div>
+        ${d.triggers.length ? `<div class="lp-pop-sec"><div class="lp-pop-sh">Trigger words</div><div class="lp-words">${d.triggers.map((w) => `<span class="lp-word on"><span class="lbl">${esc(w)}</span></span>`).join("")}</div></div>` : ""}
+        <div class="lp-pop-sec"><div class="lp-pop-sh">Description${d.descSrc ? ` <span class="muted small">from ${esc(srcLabel[d.descSrc] || d.descSrc)}</span>` : ""}${d.kind === "lib" && !d.readonly ? `<span class="spacer"></span><button type="button" class="btn sm" data-i="edit">${I.edit ? "Cancel" : "✎ Edit"}</button>` : ""}</div>
+          ${I.edit ? `<label class="cf-l">Author<input type="text" data-ip="author" maxlength="120" value="${esc(d.author)}"/></label><label class="cf-l">Description<textarea rows="6" data-ip="desc" maxlength="6000">${esc(plainOf(desc))}</textarea></label><div class="lp-d-row"><button type="button" class="btn sm primary" data-i="save">Save</button>${d.it?.info?.editedAuthor || d.it?.info?.editedDescription ? `<button type="button" class="btn sm" data-i="reset">Use the online / file text</button>` : ""}</div>`
+            : desc ? `<div class="lp-pop-desc ${long && !I.more ? "clamp" : ""}" data-desc></div>${long ? `<button type="button" class="lp-linkbtn" data-i="more">${I.more ? "Show less" : "Show more"}</button>` : ""}` : `<p class="muted small">No description${d.matched ? "" : " — this LoRA wasn't found on Civitai. You can write your own with ✎ Edit"}.</p>`}</div>
+        ${d.tags.length ? `<div class="lp-pop-sec"><div class="lp-pop-sh">Tags <span class="muted small">${d.tags.length}${d.tagsSrc ? " · " + esc(srcLabel[d.tagsSrc] || d.tagsSrc) : ""}</span></div><div class="lp-words">${d.tags.map((t) => `<span class="lp-tag">${esc(t)}</span>`).join("")}</div></div>` : ""}
+        ${d.trainTags.length ? `<div class="lp-pop-sec"><button type="button" class="lp-pop-sh lp-collapse" data-i="train" aria-expanded="${I.trainOpen}">${I.trainOpen ? "▾" : "▸"} Training tags <span class="muted small">${d.trainTags.length} · from the file</span></button>
+          ${I.trainOpen ? `<input type="search" class="search lp-tq" data-ip="tq" placeholder="Filter tags" value="${esc(I.tq)}" aria-label="Filter training tags"/><div class="lp-words lp-train" data-train></div><p class="muted small">Tap a tag to add it to this LoRA's trigger words; ＋P adds it straight to your prompt.</p>` : ""}</div>` : ""}
+        <div class="lp-d-row lp-pop-foot">
+          ${d.kind === "lib" ? `<button type="button" class="btn sm lp-use ${inUse(d.it) ? "on" : ""}" data-i="use">${inUse(d.it) ? "✓ On for the next image" : "＋ Use in the next image"}</button>` : ""}
+          ${d.kind === "lib" && d.it?.hash && !d.readonly ? `<button type="button" class="btn sm" data-i="lookup">↻ Look up again</button>` : ""}
+        </div>
+      </div>`;
+    const de = I.pop.querySelector("[data-desc]"); if (de) de.appendChild(richNodes(desc));
+    paintTrain();
+    showInfoImage();
+  }
+  function paintTrain() {
+    const I = S.info; const box = I?.pop.querySelector("[data-train]"); if (!box) return;
+    const d = infoData(), q = I.tq.trim().toLowerCase();
+    const list = d.trainTags.filter((t) => !q || t.t.toLowerCase().includes(q)).slice(0, 600);
+    const have = new Set((d.it?.triggers || []).map((t) => t.w.toLowerCase()));
+    box.innerHTML = list.map((t) => `<span class="lp-tag train ${have.has(t.t.toLowerCase()) ? "have" : ""}"><button type="button" data-i="tadd" data-t="${esc(t.t)}" title="Add to trigger words">${esc(t.t)}</button><span class="n">${fmtNum(t.n)}</span><button type="button" data-i="tprompt" data-t="${esc(t.t)}" title="Add to the prompt" aria-label="Add ${esc(t.t)} to the prompt">＋P</button></span>`).join("") || `<span class="muted small">No tags match.</span>`;
+  }
+  async function showInfoImage() {
+    const I = S.info; const box = I?.pop.querySelector("[data-img]"); if (!box) return;
+    const d = infoData(); const pv = d.previews[I.idx];
+    box.querySelectorAll("img, .lp-lockmsg").forEach((e) => e.remove());
+    if (!pv) return;
+    const put = (u) => { if (!I || S.info !== I || !box.isConnected) return; const img = document.createElement("img"); img.alt = ""; img.src = u; box.insertBefore(img, box.firstChild); };
+    if (pv.url) return put(pv.url);
+    const u = await libPreview(pv.lib, pv.n);
+    if (u === "locked") { const s = document.createElement("span"); s.className = "lp-lockmsg"; s.textContent = "🔒 Unlock the gallery to see previews"; box.insertBefore(s, box.firstChild); }
+    else if (typeof u === "string") put(u);
+  }
+  async function libPreview(it, n) {
+    if (!it?.hash) return null;
+    const key = it.hash + "#" + n;
+    if (S.xpv.has(key)) return S.xpv.get(key);
+    if (n === 0) { const u = await previewUrl(it); S.xpv.delete(key); return u; }
+    const p = (async () => {
+      const r = await fetch(base() + "/api/loras/preview/" + it.hash + "/" + n, { headers: { Authorization: "Bearer " + L.helperToken(), ...(vsess() ? { "X-LMW-Vault": vsess() } : {}) } });
+      if (r.status === 423) { S.xpv.delete(key); return "locked"; }
+      if (!r.ok) { S.xpv.delete(key); return null; }
+      return URL.createObjectURL(await r.blob());
+    })().catch(() => { S.xpv.delete(key); return null; });
+    S.xpv.set(key, p);
+    return p;
+  }
+  function infoStep(d) { const I = S.info; if (!I) return; const n = infoData().previews.length; if (n < 2) return; I.idx = (I.idx + d + n) % n; paintInfo(); }
+  function addToPrompt(w) {
+    const inp = $("#input"); if (!inp) return;
+    const t = LC().withTriggers(inp.value, [w]);
+    inp.value = t; inp.dispatchEvent(new Event("input", { bubbles: true }));
+    toast(`Added “${w}” to the prompt`);
+  }
+  async function onInfoClick(e) {
+    const b = e.target.closest("[data-i]"); if (!b || b.disabled) return;
+    const I = S.info, a = b.dataset.i, d = infoData();
+    if (a === "close") return closeInfo();
+    if (a === "prev") return infoStep(-1);
+    if (a === "next") return infoStep(1);
+    if (a === "more") { I.more = !I.more; return paintInfo(); }
+    if (a === "train") { I.trainOpen = !I.trainOpen; return paintInfo(); }
+    if (a === "edit") { I.edit = !I.edit; return paintInfo(); }
+    if (a === "save" || a === "reset") {
+      const patch = a === "reset" ? { author: null, description: null } : { author: I.pop.querySelector('[data-ip="author"]').value.trim(), description: I.pop.querySelector('[data-ip="desc"]').value.trim() };
+      try { await api("/item", { id: d.it.id, patch }); await load(true); I.edit = false; paintInfo(); repaint(); toast("Saved"); } catch (er) { toast(er.message, true); }
+      return;
+    }
+    if (a === "use" && d.kind === "lib") { use(d.it, !inUse(d.it)); return paintInfo(); }
+    if (a === "lookup" && d.kind === "lib") {
+      b.disabled = true; b.textContent = "Looking up…";
+      try { await api("/lookup", { id: d.it.id }, { timeout: 60000 }); await load(true); paintInfo(); repaint(); } catch (er) { toast(er.message, true); paintInfo(); }
+      return;
+    }
+    if (a === "tadd" && d.kind === "lib") {
+      const w = b.dataset.t;
+      const ex = (d.it.triggers || []).find((t) => t.w.toLowerCase() === w.toLowerCase());
+      if (ex?.on) return toast(`“${w}” is already a trigger word`);
+      await patch(d.it, { triggers: ex ? d.it.triggers.map((t) => (t === ex ? { ...t, on: true } : t)) : [...(d.it.triggers || []), { w, on: true, src: "user" }] });
+      toast(`Added “${w}” to the trigger words`); paintTrain(); return;
+    }
+    if (a === "tprompt") return addToPrompt(b.dataset.t);
+  }
+
+  window.LMWLoras = { open, close, load, openInfo: (name, anchor) => { const it = byName(name); if (it && !it.readonly) openInfo({ kind: "lib", id: it.id }, anchor); else toast("No info for this LoRA yet", true); }, openInfoId: (id, anchor) => openInfo({ kind: "lib", id }, anchor), ensure: () => (S.lib || S.old ? Promise.resolve(S.lib) : load().catch(() => null)), byName, triggers, removeTrigger, used, ckptBase, matchNote, applyStack, saveStack, get stacks() { return S.lib?.stacks || []; }, get lib() { return S.lib; }, get old() { return S.old; }, onLocked: () => { dropPreviews(); if (S.el) paint(); }, get isOpen() { return !!S.el; } };
 };

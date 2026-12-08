@@ -87,12 +87,12 @@ const ph = lst.items.find((x) => x.name === "pixel_hero"), mine = lst.items.find
 ok(ph.hash === civ.sha(civ.files["1001"]), "keyed by the file's SHA256");
 ok(ph.triggers.some((t) => t.w === "pixel hero" && t.on && t.src === "civitai") && ph.triggers.some((t) => t.w === "8bit" && t.on), "Civitai trainedWords auto-filled (split on commas)");
 ok(ph.base === "SDXL" && ph.civitai.tags.includes("pixel art") && ph.civitai.url.includes("/models/101"), "Civitai base model, tags and link");
-ok(ph.civitai.description === "Great pixel art & more", "Civitai description stored as plain text");
+ok(/^Model page: artist bad/.test(ph.civitai.description) && !/[<>]/.test(ph.civitai.description), "Civitai model description stored as plain text: " + JSON.stringify(ph.civitai.description));
 ok(ph.preview, "preview image saved");
 ok(mine.base === "Pony" && mine.triggers[0].w === "mytok" && mine.triggers[0].on && mine.civitai?.found === false, "unknown file: header triggers + Pony from ss_sd_model_name, Civitai says not found");
 ok(path.sep === "/" ? mine.file === "styles/mine.safetensors" : true, "subfolder file name matches ComfyUI's lora_name");
 const pv = fs.readdirSync(path.join(home, "lora-previews"));
-ok(pv.length === 1 && fs.statSync(path.join(home, "lora-previews", pv[0])).mode & 0o777 & 0o077 ? false : pv.length === 1, "vault off: preview kept privately under ~/.lmstudio-agent/lora-previews (0600)");
+ok(pv.length >= 1 && pv.filter((n) => !/-\d+\.img$/.test(n)).length === 1 && (fs.statSync(path.join(home, "lora-previews", pv[0])).mode & 0o077) === 0, "vault off: preview kept privately under ~/.lmstudio-agent/lora-previews (0600)");
 // hash cache: same size + mtime → not re-hashed; touched → re-hashed
 const pf = path.join(ldir, "pixel_hero.safetensors"), stt = fs.statSync(pf);
 const swapped = Buffer.from(civ.files["1001"]); swapped[swapped.length - 1] ^= 0xff; fs.writeFileSync(pf, swapped); fs.utimesSync(pf, stt.atime, stt.mtime);
@@ -227,5 +227,53 @@ ok((await api("/api/loras/item", { id: "nope", patch: {} })).status === 404, "un
 ok((await api("/api/loras/categories", { add: "Characters" })).j.categories.includes("Characters"), "category route");
 helper.kill(); await new Promise((r) => helper.once("exit", r));
 await civ.close(); await mock.close?.();
+// ---------- 1.6.1: ⓘ info (author, description with safe links, tags, training tags, extra previews, backfill) ----------
+{
+  const { htmlToBlocks, mdToBlocks } = await import("../loras.js");
+  const b1 = htmlToBlocks('<p>Hi <a href="https://civitai.com/user/bob">Bob</a>, <a href="javascript:alert(1)">bad</a> <a href="java&#115;cript:alert(1)">bad2</a></p><script>alert(1)</script><iframe src="https://evil"></iframe><!-- c --><img src=x onerror=alert(1)><style>p{}</style>');
+  ok(b1.includes("\u0002https://civitai.com/user/bob\u0003Bob\u0004") && !/javascript/i.test(b1) && !/<|alert\(1\)|evil|c --/.test(b1) && /bad/.test(b1), "htmlToBlocks keeps http(s) links as markers, drops javascript: links, scripts, iframes, comments: " + JSON.stringify(b1));
+  const m1 = mdToBlocks("---\nlicense: mit\n---\n# Title\n\nSome **bold** and [docs](https://example.com/d) [x](javascript:1)\n\n![img](a.png)\n\n```\ncode\n```");
+  ok(m1.includes("\u0002https://example.com/d\u0003docs\u0004") && !/license|javascript|!\[|code|\*\*/.test(m1), "mdToBlocks: front matter, images, code fences dropped, links kept: " + JSON.stringify(m1));
+}
+// backfill: a 1.6.0-style loras.json without author/description/tag list
+{
+  const civ2 = await startMockCivitai(0);
+  const env2 = { LMW_CIVITAI_BASE: civ2.base, LMW_HF_BASE: civ2.base, LMW_LORA_TEST_HOSTS: `127.0.0.1:${civ2.port}` };
+  const h2 = tmp("lmw-lorabf-"), l2 = path.join(h2, "loras"); fs.mkdirSync(l2);
+  const file = makeSafetensors({ "modelspec.author": "Header Author", ss_tag_frequency: JSON.stringify({ a: { "pikachu": 30, "anthro": 20 }, b: { "pikachu": 5, "fur": 3 } }) }, ["lora_te2_x"], 2048);
+  fs.writeFileSync(path.join(l2, "pixel_hero.safetensors"), civ2.files["1001"]);
+  fs.writeFileSync(path.join(l2, "local_only.safetensors"), file);
+  const B1 = makeLoras({ cfg: { loras: { dir: l2 } }, save() {}, dir: h2, env: env2, log: {} });
+  await B1.list(); await until(async () => { await B1._pump(); return (await B1.list()).items.every((x) => x.hash && x.civitai); }, 10000);
+  await new Promise((r) => setTimeout(r, 600));
+  // downgrade the saved data to what 1.6.0 wrote
+  const saved = JSON.parse(fs.readFileSync(path.join(h2, "loras.json"), "utf8"));
+  for (const it of Object.values(saved.items)) { delete it.infoV; delete it.trainTags; delete it.fileAuthor; if (it.civitai) { delete it.civitai.infoV; delete it.civitai.author; delete it.civitai.info; delete it.civitai.images; } }
+  fs.writeFileSync(path.join(h2, "loras.json"), JSON.stringify(saved));
+  const before = civ2.st.hits.filter((x) => x.includes("by-hash")).length;
+  const B2 = makeLoras({ cfg: { loras: { dir: l2 } }, save() {}, dir: h2, env: env2, log: {} });
+  await B2.list();
+  await until(async () => { await B2._pump(); const l = await B2.list(); return l.items.every((x) => x.info && (x.info.trainTags.length || x.name === "pixel_hero")); }, 10000);
+  await new Promise((r) => setTimeout(r, 800));
+  const l = await B2.list();
+  const px = l.items.find((x) => x.name === "pixel_hero"), lo = l.items.find((x) => x.name === "local_only");
+  ok(px.info.author === "artist" && px.info.authorUrl === "https://civitai.com/user/artist" && px.info.authorSrc === "civitai", "backfill: Civitai creator stored as author");
+  ok(/Model page: /.test(px.info.description) && / bad/.test(px.info.description) && px.info.description.includes("\u0002https://civitai.com/user/artist\u0003artist\u0004") && !/javascript|<script/.test(px.info.description) && px.info.description.includes("Second paragraph"), "backfill: description stored as safe text with link markers");
+  ok(JSON.stringify(px.info.tags) === JSON.stringify(["pixel art", "style", "game"]), "backfill: all Civitai tags stored");
+  ok(px.info.previews === 2, "preview list: 2 images (video skipped), got " + px.info.previews);
+  ok(lo.info.author === "Header Author" && lo.info.authorSrc === "file", "file header author (modelspec.author) used when not on Civitai");
+  ok(lo.info.trainTags[0]?.t === "pikachu" && lo.info.trainTags[0]?.n === 35 && lo.info.trainTags.length === 3, "training tags merged across datasets, sorted by count: " + JSON.stringify(lo.info.trainTags));
+  const d2 = B2._data();
+  ok(Object.values(d2.files).every((f) => f.hash), "backfill used the cached hashes");
+  // user edits
+  const ed = B2.patch(lo.id, { author: "Me", description: "<b>My</b> notes & stuff" });
+  ok(ed.info.author === "Me" && ed.info.authorSrc === "you" && ed.info.description === "My notes & stuff", "editable author/description saved as plain text");
+  const rs = B2.patch(lo.id, { author: null });
+  ok(rs.info.author === "Header Author", "reset goes back to the file's author");
+  // extra preview serving
+  const p2 = await B2._read ? null : null;
+  await civ2.close();
+}
+
 console.log(fails ? `\n${fails} FAILED` : "\nALL PASS");
 process.exit(fails ? 1 : 0);

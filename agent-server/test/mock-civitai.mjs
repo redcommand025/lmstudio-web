@@ -31,7 +31,7 @@ export function startMockCivitai(port = 0, opts = {}) {
   const base = () => `http://127.0.0.1:${srv.address().port}`;
   const versionFor = (vid) => ({
     "1001": { id: 1001, modelId: 101, name: "v1.0", baseModel: "SDXL 1.0", trainedWords: ["pixel hero, 8bit"], model: { name: "Pixel Hero", type: "LORA", nsfw: false }, description: "<p>Great <b>pixel</b> art &amp; more<script>alert(1)</script></p>",
-      images: [{ url: base() + "/img/101.png", type: "image", nsfwLevel: 1 }], files: [{ id: 5001, name: "pixel_hero.safetensors", sizeKB: files["1001"].length / 1024, primary: true, hashes: { SHA256: sha(files["1001"]).toUpperCase() }, downloadUrl: base() + "/api/download/models/1001" }] },
+      images: [{ url: base() + "/img/101.png", type: "image", nsfwLevel: 1 }, { url: base() + "/img/102.png", type: "image", nsfwLevel: 1 }, { url: base() + "/img/103.mp4", type: "video" }], files: [{ id: 5001, name: "pixel_hero.safetensors", sizeKB: files["1001"].length / 1024, primary: true, hashes: { SHA256: sha(files["1001"]).toUpperCase() }, downloadUrl: base() + "/api/download/models/1001" }] },
     "1002": { id: 1002, modelId: 102, name: "v2", baseModel: "Flux.1 D", trainedWords: ["glowfx"], model: { name: "Glow FX", type: "LORA", nsfw: false }, description: "Glow",
       images: [{ url: base() + "/img/102.png", type: "image", nsfwLevel: 1 }], files: [{ id: 5002, name: "glow_fx.safetensors", sizeKB: files["1002"].length / 1024, primary: true, hashes: { SHA256: sha(files["1002"]).toUpperCase() }, downloadUrl: base() + "/api/download/models/1002" }] },
   })[vid];
@@ -47,7 +47,7 @@ export function startMockCivitai(port = 0, opts = {}) {
       for (const v of ["1001", "1002"]) if (sha(files[v]) === h) return send(res, 200, versionFor(v));
       return send(res, 404, { error: "Model not found" });
     }
-    if ((m = u.pathname.match(/^\/api\/v1\/models\/(\d+)$/))) return send(res, 200, { id: Number(m[1]), name: m[1] === "101" ? "Pixel Hero" : "Model " + m[1], tags: ["pixel art", "style", "game"], nsfw: false, description: "<p>Model page</p>" });
+    if ((m = u.pathname.match(/^\/api\/v1\/models\/(\d+)$/))) return send(res, 200, { id: Number(m[1]), name: m[1] === "101" ? "Pixel Hero" : "Model " + m[1], tags: ["pixel art", "style", "game"], nsfw: false, description: "<p>Model page: <a href=\"https://civitai.com/user/artist\">artist</a> <a href=\"javascript:alert(1)\">bad</a></p><script>window.x=1</script><p>Second paragraph.</p>", creator: { username: "artist" } });
     if (u.pathname === "/api/v1/models") {
       const items = [101, 102].map((id) => { const v = versionFor(String(id + 900)); return { id, name: v.model.name, type: "LORA", nsfw: false, creator: { username: "tester" }, tags: ["style"], description: v.description, stats: { downloadCount: id * 10, rating: 4.8, ratingCount: 12, thumbsUpCount: 50 }, modelVersions: [v] }; })
         .filter((x) => !u.searchParams.get("query") || x.name.toLowerCase().includes(u.searchParams.get("query").toLowerCase()))
@@ -72,6 +72,7 @@ export function startMockCivitai(port = 0, opts = {}) {
       let o = start; const t = setInterval(() => { if (res.destroyed) return clearInterval(t); const n = Math.min(buf.length, o + 16384); res.write(buf.subarray(o, n)); o = n; if (o >= buf.length) { clearInterval(t); res.end(); } }, delay);
       return;
     }
+    if (u.pathname === "/someone/hfrepo/raw/main/README.md") return send(res, 200, "---\nlicense: mit\n---\n# HF style\n\nA **nice** style. See [docs](https://example.com/d).\n\n![x](a.png)", "text/plain");
     if ((m = u.pathname.match(/^\/img\/(\d+)\.png$/))) return send(res, 200, solidPng(48, 32, [m[1] === "101" ? 200 : 20, 120, 60]), "image/png");
     if (u.pathname === "/api/models") return send(res, 200, [{ id: "someone/hfrepo", author: "someone", downloads: 77, likes: 5, tags: ["lora", "base_model:stabilityai/stable-diffusion-xl-base-1.0", "base_model:adapter:stabilityai/stable-diffusion-xl-base-1.0"] }]);
     if (u.pathname === "/api/models/someone/hfrepo") return send(res, 200, { id: "someone/hfrepo", cardData: { instance_prompt: "hfstyle", base_model: "stabilityai/stable-diffusion-xl-base-1.0" }, tags: ["lora"], siblings: [{ rfilename: "style.safetensors", lfs: { size: files.hf.length, sha256: sha(files.hf) } }, { rfilename: "README.md" }] });

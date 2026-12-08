@@ -26,7 +26,7 @@ import { maskServers, unmaskServer, unmaskServers, stillMasked, validateAndSanit
 import fs from "node:fs";
 import path from "node:path";
 
-const VERSION = "1.6.0";
+const VERSION = "1.6.1";
 // A stray rejected promise (a background ComfyUI/LM Studio call, a closed socket) must not take down the helper and every
 // rig-side run with it: Node exits on unhandled rejections by default. Log it instead.
 process.on("unhandledRejection", (e) => { try { console.warn("[helper] unhandled rejection (kept running):", (e && (e.stack || e.message)) || e); } catch {} });

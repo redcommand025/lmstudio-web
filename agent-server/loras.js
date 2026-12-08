@@ -23,6 +23,7 @@ export const STARTER_CATEGORIES = ["Pokemon_anthro", "Pokemon_feral"];
 const EXT = /\.(safetensors|pt|ckpt)$/i;
 const MAX_HEADER = 100 * 1024 * 1024;
 const MAX_PREVIEW = 12 * 1024 * 1024;
+export const INFO_V = 2; // bumps when the stored info (author, description, tags, preview list) gains fields
 
 // ---------- safetensors ----------
 // Reads only the 8-byte length and the JSON header, never the tensors.
@@ -55,6 +56,39 @@ export async function sha256File(file, signal) {
 }
 
 // ---------- plain text from Civitai's HTML ----------
+// Like htmlToText, but http(s) links are kept as \u0002href\u0003text\u0004 markers so the site can show them as
+// links (anchors only, only http/https). Everything else comes out as plain text: no tags, scripts or styles.
+export function htmlToBlocks(html, max = 6000) {
+  let s = String(html || "");
+  s = s.replace(/<!--[\s\S]*?-->/g, " ").replace(/<(script|style|iframe|object|embed|svg|math)\b[\s\S]*?<\/\1\s*>/gi, " ").replace(/<(script|style|iframe|object|embed)\b[^>]*>/gi, " ");
+  const links = [];
+  s = s.replace(/<a\b([^>]*)>([\s\S]*?)<\/a>/gi, (m, attrs, inner) => {
+    const h = /\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(attrs);
+    let href = h ? (h[1] ?? h[2] ?? h[3] ?? "") : "";
+    href = href.replace(/&amp;/gi, "&").trim();
+    try { const u = new URL(href); href = /^https?:$/.test(u.protocol) ? u.toString() : ""; } catch { href = ""; }
+    const text = inner.replace(/<[^>]*>/g, "");
+    if (!href) return text;
+    const i = links.push({ href, text }) - 1;
+    return `\u0002${i}\u0003`;
+  });
+  s = htmlToText(s, Infinity);
+  s = s.replace(/\u0002(\d+)\u0003/g, (m, i) => { const l = links[Number(i)]; return `\u0002${l.href}\u0003${l.text || l.href}\u0004`; });
+  return s.length > max ? s.slice(0, max).replace(/\u0002[^\u0004]*$/, "") + "…" : s;
+}
+
+// Markdown model cards → the same safe text (+ link markers). Images, HTML and code fences are dropped.
+export function mdToBlocks(md, max = 8000) {
+  let s = String(md || "").replace(/^\uFEFF?\s*---\r?\n[\s\S]*?\r?\n---[^\n]*\r?\n?/, "");
+  s = s.replace(/```[\s\S]*?```/g, " ").replace(/!\[[^\]]*\]\([^)]*\)/g, " ");
+  const links = [];
+  s = s.replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (m, text, href) => { try { const u = new URL(href); if (!/^https?:$/.test(u.protocol)) return text; const i = links.push({ href: u.toString(), text }) - 1; return `\u0002${i}\u0003`; } catch { return text; } });
+  s = s.replace(/<[^>]*>/g, " ").replace(/^#{1,6}\s*/gm, "").replace(/(\*\*|__)(.*?)\1/g, "$2").replace(/`([^`]*)`/g, "$1");
+  s = htmlToText(s, Infinity);
+  s = s.replace(/\u0002(\d+)\u0003/g, (m, i) => { const l = links[Number(i)]; return `\u0002${l.href}\u0003${l.text || l.href}\u0004`; });
+  return s.length > max ? s.slice(0, max).replace(/\u0002[^\u0004]*$/, "") + "…" : s;
+}
+
 export function htmlToText(html, max = 1200) {
   let s = String(html || "");
   s = s.replace(/<(script|style)[\s\S]*?<\/\1>/gi, " ").replace(/<br\s*\/?>/gi, "\n").replace(/<\/(p|div|li|h\d)>/gi, "\n").replace(/<li[^>]*>/gi, "• ").replace(/<[^>]*>/g, "");
@@ -181,12 +215,23 @@ export function makeLoras({ cfg, save, dir, vault = null, comfyBase = () => "htt
   let scan = { files: [], dir: "", how: "", at: 0 };
   const hashQ = []; let hashing = null; let hashTotal = 0;
   const lookQ = []; let looking = null;
+  const full_of = (f) => path.join(scan.dir, f.rel);
+  const needsInfoLookup = (it) => !!it.hash && (!it.civitai || (it.civitai.found && it.civitai.infoV !== INFO_V));
+  // Backfill (1.6.1): entries saved by 1.6.0 have no author / description / tag list. The header is re-read (header only,
+  // no rehash) and Civitai is asked again by the cached hash.
+  const bfQ = []; let bfRun = null;
+  function backfillLater(hash, full, online) { if (!bfQ.some((x) => x.hash === hash)) bfQ.push({ hash, full, online }); if (bfRun) return; bfRun = (async () => { while (bfQ.length) { const x = bfQ.shift(); const it = data.items[x.hash]; if (!it) continue; if (it.infoV !== INFO_V) await readMeta(it, x.full); if (needsInfoLookup(it) || x.online) queueLookup(x.hash, "backfill"); } })().finally(() => { bfRun = null; }); }
   async function rescan(force = false) {
     const d = await detectDir(force);
     scan = { files: d.dir ? walk(d.dir) : [], dir: d.dir || "", how: d.how || "", at: Date.now() };
     for (const f of scan.files) {
       const c = data.files[f.rel];
-      if (c && c.size === f.size && c.mtimeMs === f.mtimeMs && c.hash) { ensureItem(c.hash, f); continue; }
+      if (c && c.size === f.size && c.mtimeMs === f.mtimeMs && c.hash) {
+        const it = ensureItem(c.hash, f);
+        if (it.infoV !== INFO_V && /\.safetensors$/i.test(f.rel)) backfillLater(c.hash, full_of(f), false);
+        else if (needsInfoLookup(it)) queueLookup(c.hash, "backfill");
+        continue;
+      }
       if (!hashQ.some((x) => x.rel === f.rel)) { hashQ.push(f); hashTotal++; }
     }
     pumpHash();
@@ -231,9 +276,16 @@ export function makeLoras({ cfg, save, dir, vault = null, comfyBase = () => "htt
       const b = LC.baseFromMeta(meta, keys);
       if (b && (!it.base || it.baseSrc !== "user")) { it.base = b; it.baseSrc = "file"; }
       if (meta.ss_output_name) it.outputName = String(meta.ss_output_name).slice(0, 120);
+      const author = String(meta["modelspec.author"] || meta.ss_author || "").trim().slice(0, 120);
+      if (author) it.fileAuthor = author;
+      const desc = htmlToText(meta["modelspec.description"] || "", 3000);
+      if (desc) it.fileDescription = desc;
+      it.trainTags = trainingTags(meta);
+      it.infoV = INFO_V;
     } catch (e) { it.metaError = e.message; }
   }
-  function queueLookup(hash) { if (!lookQ.includes(hash)) lookQ.push(hash); pumpLook(); }
+  const lookupWhy = new Map();
+  function queueLookup(hash, reason = "") { if (reason) lookupWhy.set(hash, reason); if (!lookQ.includes(hash)) lookQ.push(hash); pumpLook(); }
   async function pumpLook() {
     if (looking) return;
     looking = (async () => { while (lookQ.length) { const h = lookQ.shift(); try { await civitaiLookup(h); } catch (e) { log.warn?.(`[loras] Civitai lookup failed: ${e.message}`); } await new Promise((r) => setTimeout(r, 300)); } })().finally(() => { looking = null; });
@@ -248,21 +300,43 @@ export function makeLoras({ cfg, save, dir, vault = null, comfyBase = () => "htt
       return { status: r.status, ok: r.ok, j };
     } finally { clearTimeout(t); }
   }
+  // All tags of a Civitai model, in its order, as plain text.
+  const tagList = (tags) => [...new Set((tags || []).map((t) => (typeof t === "string" ? t : t?.name)).filter(Boolean).map((t) => htmlToText(String(t), 60)).filter(Boolean))].slice(0, 100);
   async function civitaiLookup(hash) {
     const it = data.items[hash]; if (!it) return null;
     const r = await getJson(`${CIV}/api/v1/model-versions/by-hash/${hash}`, civHeaders());
-    if (r.status === 404 || (r.ok && !r.j?.id)) { it.civitai = { found: false, at: Date.now() }; persist(); return it; }
+    if (r.status === 404 || (r.ok && !r.j?.id)) { it.civitai = { found: false, at: Date.now(), infoV: INFO_V }; persist(); return it; }
     if (!r.ok) throw new Error(`Civitai answered ${r.status}`);
     const v = r.j;
-    let tags = [], desc = v.description || "", nsfw = !!v.model?.nsfw;
-    if (v.modelId) { try { const m = await getJson(`${CIV}/api/v1/models/${v.modelId}`, civHeaders()); if (m.ok && m.j) { tags = (m.j.tags || []).map((t) => (typeof t === "string" ? t : t?.name)).filter(Boolean).slice(0, 20); desc = desc || m.j.description || ""; nsfw = nsfw || !!m.j.nsfw; } } catch {} }
-    it.civitai = { found: true, at: Date.now(), modelId: v.modelId, versionId: v.id, name: String(v.model?.name || "").slice(0, 200), version: String(v.name || "").slice(0, 120), url: v.modelId ? `https://civitai.com/models/${v.modelId}?modelVersionId=${v.id}` : "", tags: tags.map((t) => String(t).slice(0, 40)), nsfw, description: htmlToText(desc, 1500), baseModel: String(v.baseModel || "") };
+    let tags = [], desc = v.description || "", nsfw = !!v.model?.nsfw, creator = v.creator?.username || "";
+    if (v.modelId) { try { const m = await getJson(`${CIV}/api/v1/models/${v.modelId}`, civHeaders()); if (m.ok && m.j) { tags = tagList(m.j.tags); desc = m.j.description || desc; nsfw = nsfw || !!m.j.nsfw; creator = creator || m.j.creator?.username || ""; } } catch {} }
+    creator = htmlToText(String(creator || ""), 80);
+    it.civitai = { found: true, at: Date.now(), infoV: INFO_V, modelId: v.modelId, versionId: v.id, name: htmlToText(String(v.model?.name || ""), 200), version: htmlToText(String(v.name || ""), 120), url: v.modelId ? `https://civitai.com/models/${v.modelId}?modelVersionId=${v.id}` : "", tags, nsfw,
+      description: htmlToText(desc, 1500), info: htmlToBlocks(desc, 8000),
+      author: creator, authorUrl: creator ? `https://civitai.com/user/${encodeURIComponent(creator)}` : "",
+      images: imageList(v.images || []), baseModel: String(v.baseModel || "") };
     it.triggers = LC.mergeWords(it.triggers, (v.trainedWords || []).flatMap((w) => LC.splitWords(w)).map((w) => ({ w, on: true, src: "civitai" })));
     const b = LC.normBase(v.baseModel);
     if (b && it.baseSrc !== "user") { it.base = b; it.baseSrc = "civitai"; }
     if (!it.preview) await savePreviewFrom(it, v.images || []).catch((e) => log.warn?.(`[loras] preview: ${e.message}`));
+    await saveExtraPreviews(it, it.civitai.images).catch(() => {});
     persist();
     return it;
+  }
+  // Up to 6 non-video preview images, SFW first, stored as URLs (served through the helper later, never fetched by the browser).
+  function imageList(images) {
+    const imgs = (images || []).filter((x) => x && typeof x.url === "string" && (x.type || "image") === "image" && /^https?:\/\//.test(x.url));
+    const lvl = (x) => (x.nsfwLevel != null ? Number(x.nsfwLevel) : x.nsfw && x.nsfw !== "None" ? 4 : 1);
+    return [...imgs.filter((x) => lvl(x) <= 1), ...imgs.filter((x) => lvl(x) > 1)].slice(0, 6).map((x) => { let u = x.url; if (/image\.civitai\.com/.test(u)) u = u.replace(/\/(width|original)=[^/]*\//, "/width=450/"); return u; });
+  }
+  // The full training tag list from a safetensors header (kohya ss_tag_frequency), merged over all datasets, most frequent first.
+  function trainingTags(meta = {}) {
+    let freq = null;
+    try { freq = typeof meta.ss_tag_frequency === "string" ? JSON.parse(meta.ss_tag_frequency) : meta.ss_tag_frequency; } catch {}
+    if (!freq || typeof freq !== "object") return [];
+    const tot = new Map();
+    for (const set of Object.values(freq)) if (set && typeof set === "object") for (const [tag, n] of Object.entries(set)) { const t = htmlToText(tag, 120); if (t) tot.set(t, (tot.get(t) || 0) + (Number(n) || 0)); }
+    return [...tot.entries()].sort((a, b) => b[1] - a[1]).slice(0, 2000).map(([t, n]) => ({ t, n }));
   }
   function pickImage(images) {
     const imgs = (images || []).filter((x) => x && typeof x.url === "string" && (x.type || "image") === "image");
@@ -302,6 +376,70 @@ export function makeLoras({ cfg, save, dir, vault = null, comfyBase = () => "htt
     it.preview = null;
     try { if (p.vault && vault) await vault.deleteItems([p.vault], sid); } catch {}
     try { if (p.file) fs.unlinkSync(path.join(PDIR, path.basename(p.file))); } catch {}
+    for (const r of it.more || []) { try { if (r?.vault && vault) await vault.deleteItems([r.vault], sid); } catch {} try { if (r?.file) fs.unlinkSync(path.join(PDIR, path.basename(r.file))); } catch {} }
+    it.more = []; it.moreUrls = [];
+  }
+  const previewCount = (it) => (it.preview ? 1 + (it.more || []).filter(Boolean).length : 0);
+  const PVNAME = /^[0-9a-f]{64}(-\d+)?\.img$/;
+  async function storeAt(it, buf, slot) {
+    // slot 0 = it.preview; slots 1.. = it.more
+    const old = slot === 0 ? it.preview : (it.more || [])[slot - 1];
+    if (old?.vault && vault) await vault.deleteItems([old.vault], "").catch(() => {});
+    if (old?.file) { try { fs.rmSync(path.join(PDIR, path.basename(old.file))); } catch {} }
+    let ref;
+    if (vault?.active?.()) { const r = await vault.storePrivate(buf, { lora: true }); ref = { vault: r.id }; }
+    else {
+      fs.mkdirSync(PDIR, { recursive: true, mode: 0o700 });
+      const name = `${it.hash}${slot ? "-" + slot : ""}.img`;
+      fs.writeFileSync(path.join(PDIR, name), buf, { mode: 0o600 });
+      ref = { file: name };
+    }
+    if (slot === 0) it.preview = ref; else { it.more ||= []; it.more[slot - 1] = ref; }
+    persist();
+  }
+  // Hugging Face: repo owner = author; description from the model card (README.md), stored as sanitised text.
+  const hfQ = []; let hfRun = null;
+  function hfInfoLater(hash, repo) { hfQ.push({ hash, repo }); if (hfRun) return; hfRun = (async () => { while (hfQ.length) { const x = hfQ.shift(); try { await hfInfo(x.hash, x.repo); } catch {} } })().finally(() => { hfRun = null; }); }
+  async function hfInfo(hash, repo) {
+    const it = data.items[hash]; if (!it) return;
+    let readme = "";
+    try {
+      const ctrl = new AbortController(); const t = setTimeout(() => ctrl.abort(), 15000);
+      const r = await fetchImpl(`${HF}/${repo}/raw/main/README.md`, { headers: conf().hfToken ? { Authorization: "Bearer " + conf().hfToken } : {}, signal: ctrl.signal });
+      clearTimeout(t);
+      if (r.ok) readme = await r.text();
+    } catch {}
+    readme = readme.replace(/^\uFEFF?\s*---\r?\n[\s\S]*?\r?\n---[^\n]*\r?\n?/, ""); // YAML front matter
+    const desc = mdToBlocks(readme, 8000);
+    it.hf = { ...(it.hf || {}), ...(desc ? { description: desc } : {}), infoV: INFO_V };
+    persist();
+  }
+  async function readRef(ref, sid) {
+    if (ref.vault) { const x = await vault.readItem(ref.vault, sid); return { body: x.image, mime: x.meta.mime || "image/jpeg" }; }
+    return { body: fs.readFileSync(path.join(PDIR, path.basename(ref.file))), mime: "" };
+  }
+  async function saveExtraPreviews(it, urls) {
+    // images 2..6 of the Civitai list
+    const list = (urls || []).slice(1, 6);
+    const have = it.moreUrls || [];
+    if (JSON.stringify(have) === JSON.stringify(list) && (it.more || []).length === list.length) return;
+    for (let i = list.length; i < (it.more || []).length; i++) { const r = it.more[i]; if (r?.vault && vault) await vault.deleteItems([r.vault], "").catch(() => {}); if (r?.file) { try { fs.rmSync(path.join(PDIR, path.basename(r.file))); } catch {} } }
+    const next = [];
+    for (let i = 0; i < list.length; i++) {
+      if (have[i] === list[i] && it.more?.[i]) { next.push(it.more[i]); continue; }
+      try { const buf = await fetchImage(list[i]); await storeAt(it, buf, i + 1); next.push(it.more[i]); } catch { next.push(null); }
+    }
+    const kept = next.map((r, i) => [r, list[i]]).filter(([r]) => r);
+    it.more = kept.map(([r]) => r); it.moreUrls = kept.map(([, u]) => u); persist();
+  }
+  async function readPreviewN(id, n, sid) {
+    if (!n) return readPreview(id, sid);
+    const it = data.items[id]; const ref = it?.more?.[n - 1];
+    if (!ref) throw Object.assign(new Error("No preview"), { status: 404 });
+    const r = await readRef(ref, sid);
+    const buf = r.body;
+    const mime = r.mime || (buf[0] === 0x89 ? "image/png" : buf[0] === 0xff ? "image/jpeg" : buf.subarray(8, 12).toString() === "WEBP" ? "image/webp" : "application/octet-stream");
+    return { body: buf, mime };
   }
   async function readPreview(id, sid) {
     const it = data.items[id]; if (!it?.preview) throw Object.assign(new Error("No preview"), { status: 404 });
@@ -317,12 +455,15 @@ export function makeLoras({ cfg, save, dir, vault = null, comfyBase = () => "htt
   let migrating = null;
   function migratePlain() {
     if (!vault?.active?.() || migrating) return migrating || Promise.resolve();
-    const todo = Object.values(data.items).filter((it) => it.preview?.file);
+    const todo = Object.values(data.items).filter((it) => it.preview?.file || (it.more || []).some((r) => r?.file));
     if (!todo.length) return Promise.resolve();
     migrating = (async () => {
       for (const it of todo) {
-        const f = path.join(PDIR, path.basename(it.preview.file));
-        try { const buf = fs.readFileSync(f); const r = await vault.storePrivate(buf, { lora: true }); buf.fill(0); it.preview = { vault: r.id }; fs.rmSync(f, { force: true }); } catch (e) { log.warn?.("[loras] couldn't move a preview into the vault: " + e.message); }
+        for (const ref of [it.preview, ...(it.more || [])]) {
+          if (!ref?.file) continue;
+          const f = path.join(PDIR, path.basename(ref.file));
+          try { const buf = fs.readFileSync(f); const r = await vault.storePrivate(buf, { lora: true }); buf.fill(0); if (ref === it.preview) it.preview = { vault: r.id }; else { ref.vault = r.id; delete ref.file; } fs.rmSync(f, { force: true }); } catch (e) { log.warn?.("[loras] couldn't move a preview into the vault: " + e.message); }
+        }
       }
       persist();
     })().finally(() => { migrating = null; });
@@ -339,6 +480,17 @@ export function makeLoras({ cfg, save, dir, vault = null, comfyBase = () => "htt
       strength: it.strength ?? 1, clipStrength: it.clipStrength ?? it.strength ?? 1, base: it.base || "", baseSrc: it.baseSrc || "",
       civitai: c ? { found: !!c.found, name: c.name || "", version: c.version || "", url: c.url || "", tags: c.tags || [], nsfw: !!c.nsfw, description: c.description || "", baseModel: c.baseModel || "", modelId: c.modelId || null } : null,
       preview: !!it.preview, hashing: !it.hash, source: it.source || "",
+      // ⓘ info (1.6.1): author and description from the user > Civitai / HF > the file header.
+      info: {
+        author: it.userAuthor ?? (c?.author || it.hf?.author || it.fileAuthor || ""), authorSrc: it.userAuthor != null ? "you" : c?.author ? "civitai" : it.hf?.author ? "hf" : it.fileAuthor ? "file" : "",
+        authorUrl: it.userAuthor != null ? "" : c?.authorUrl || it.hf?.authorUrl || "",
+        description: it.userDescription ?? (c?.info || c?.description || it.hf?.description || it.fileDescription || ""), descSrc: it.userDescription != null ? "you" : c?.info || c?.description ? "civitai" : it.hf?.description ? "hf" : it.fileDescription ? "file" : "",
+        editedAuthor: it.userAuthor != null, editedDescription: it.userDescription != null,
+        modelName: c?.name || it.hf?.name || "", versionName: c?.version || "", url: c?.url || it.hf?.url || "",
+        tags: c?.found ? c.tags || [] : it.hf?.tags || [], tagsSrc: c?.found ? "civitai" : it.hf?.tags?.length ? "hf" : "",
+        trainTags: it.trainTags || [],
+        previews: previewCount(it),
+      },
     };
   }
   async function list() {
@@ -366,6 +518,9 @@ export function makeLoras({ cfg, save, dir, vault = null, comfyBase = () => "htt
     if ("strength" in p) it.strength = num(p.strength, 1);
     if ("clipStrength" in p) it.clipStrength = num(p.clipStrength, 1);
     if ("base" in p) { it.base = LC.normBase(p.base) || ""; it.baseSrc = it.base ? "user" : ""; }
+    // User's own author / description (null = go back to what Civitai / the file says)
+    if ("author" in p) { if (p.author == null) delete it.userAuthor; else it.userAuthor = htmlToText(String(p.author), 120); }
+    if ("description" in p) { if (p.description == null) delete it.userDescription; else it.userDescription = htmlToText(String(p.description), 6000); }
     persist();
     const f = scan.files.find((x) => x.rel === it.file || data.files[x.rel]?.hash === it.hash || "f:" + x.rel === id);
     return f ? view(it, f) : null;
@@ -482,6 +637,8 @@ export function makeLoras({ cfg, save, dir, vault = null, comfyBase = () => "htt
           downloads: Number(m.stats?.downloadCount) || 0, rating: Number(m.stats?.rating) || 0, ratingCount: Number(m.stats?.ratingCount) || 0, likes: Number(m.stats?.thumbsUpCount) || 0,
           description: htmlToText(m.description, 600), url: `https://civitai.com/models/${m.id}`,
           base: v0.base || "", triggers: v0.triggers || [], image: /^https:\/\//.test(v0.image || "") ? v0.image : "", versions,
+          info: htmlToBlocks(m.description, 8000), authorUrl: m.creator?.username ? `https://civitai.com/user/${encodeURIComponent(String(m.creator.username))}` : "",
+          images: [...new Set((m.modelVersions || []).slice(0, 3).flatMap((v) => imageList(v.images || [])))].slice(0, 6),
           installed: versions.some((v) => v.files.some((f) => f.sha256 && inst.has(f.sha256))),
         };
       });
@@ -497,7 +654,7 @@ export function makeLoras({ cfg, save, dir, vault = null, comfyBase = () => "htt
     let items = (Array.isArray(r.j) ? r.j : []).map((m) => {
       const tags = (m.tags || []).map(String);
       const bm = tags.find((t) => t.startsWith("base_model:") && !t.startsWith("base_model:adapter:")) || tags.find((t) => t.startsWith("base_model:")) || "";
-      return { src: "hf", id: String(m.id || m.modelId || ""), name: String(m.id || "").split("/").pop().slice(0, 200), creator: String(m.author || String(m.id || "").split("/")[0]).slice(0, 80), nsfw: tags.includes("not-for-all-audiences"), tags: tags.filter((t) => !/[:/]/.test(t)).slice(0, 10), downloads: Number(m.downloads) || 0, likes: Number(m.likes) || 0, rating: 0, url: `https://huggingface.co/${m.id}`, base: LC.normBase(bm.replace(/^base_model:(adapter:)?/, "")) || "", triggers: [], image: "", description: "", installed: false };
+      return { src: "hf", id: String(m.id || m.modelId || ""), name: String(m.id || "").split("/").pop().slice(0, 200), creator: String(m.author || String(m.id || "").split("/")[0]).slice(0, 80), nsfw: tags.includes("not-for-all-audiences"), tags: tags.filter((t) => !/[:/]/.test(t)).slice(0, 10), downloads: Number(m.downloads) || 0, likes: Number(m.likes) || 0, rating: 0, url: `https://huggingface.co/${m.id}`, authorUrl: `https://huggingface.co/${encodeURIComponent(String(m.author || String(m.id || "").split("/")[0]))}`, info: "", base: LC.normBase(bm.replace(/^base_model:(adapter:)?/, "")) || "", triggers: [], image: "", description: "", installed: false };
     });
     if (q.base) items = items.filter((x) => !x.base || x.base === q.base);
     if (q.nsfw !== "1") items = items.filter((x) => !x.nsfw);
@@ -541,7 +698,8 @@ export function makeLoras({ cfg, save, dir, vault = null, comfyBase = () => "htt
     const meta = {
       name: String(bm.name || "").slice(0, 200), base: LC.normBase(bm.base) || "", triggers: (bm.triggers || []).slice(0, 30).map((w) => String(w).slice(0, 120)),
       image: typeof bm.image === "string" && /^https:\/\//.test(bm.image) ? bm.image : "", url: typeof bm.url === "string" && /^https:\/\/(civitai\.com|huggingface\.co)\//.test(bm.url) ? bm.url : "",
-      tags: (bm.tags || []).slice(0, 20).map((t) => String(t).slice(0, 40)), categories: (bm.categories || []).slice(0, 10).map((t) => String(t).slice(0, 40)),
+      tags: (bm.tags || []).slice(0, 100).map((t) => String(t).slice(0, 60)), categories: (bm.categories || []).slice(0, 10).map((t) => String(t).slice(0, 40)),
+      author: htmlToText(String(bm.author || ""), 80), description: htmlToBlocks(String(bm.description || ""), 8000),
     };
     const job = { id: crypto.randomBytes(6).toString("hex"), src, url: url.toString(), fileName, sha256: sha, size: Number(b.size) || 0, meta, dir: d, state: "queued", got: 0, total: Number(b.size) || 0, at: Date.now() };
     jobs.set(job.id, job); persistJobs();
@@ -607,7 +765,14 @@ export function makeLoras({ cfg, save, dir, vault = null, comfyBase = () => "htt
       await readMeta(it, dest);
       if (scan.dir === job.dir && !scan.files.some((x) => x.rel === f.rel)) scan.files.push(f);
       if (job.src === "civitai") queueLookup(hash);
-      else if (job.meta.image) storePreview(it, await fetchImage(job.meta.image)).catch(() => {});
+      else if (job.meta.image) await storePreview(it, await fetchImage(job.meta.image)).catch(() => {});
+      if (job.src === "hf") {
+        const repo = /^https:\/\/huggingface\.co\/([^/]+\/[^/?#]+)/.exec(job.meta.url || "")?.[1] || "";
+        const owner = repo.split("/")[0] || job.meta.author || "";
+        it.hf = { ...(it.hf || {}), author: owner, authorUrl: owner ? `https://huggingface.co/${encodeURIComponent(owner)}` : "", name: job.meta.name || repo, url: job.meta.url || (repo ? `https://huggingface.co/${repo}` : ""), tags: job.meta.tags || [], ...(job.meta.description ? { description: job.meta.description } : {}), at: Date.now(), infoV: INFO_V };
+        persist();
+        if (repo) hfInfoLater(hash, repo);
+      }
       persist();
       log.info?.(`[loras] downloaded ${job.fileName}`);
     } catch (e) {
@@ -637,9 +802,9 @@ export function makeLoras({ cfg, save, dir, vault = null, comfyBase = () => "htt
       if (p === "/api/loras/browse" && req.method === "GET") return ok(await browse(Object.fromEntries(url.searchParams)));
       if (p === "/api/loras/hf" && req.method === "GET") return ok(await hfRepo(url.searchParams.get("repo")));
       if (p === "/api/loras/ckpt" && req.method === "GET") return ok(await ckptBase(url.searchParams.get("name")));
-      const pm = p.match(/^\/api\/loras\/preview\/([0-9a-f]{64})$/);
+      const pm = p.match(/^\/api\/loras\/preview\/([0-9a-f]{64})(?:\/([1-5]))?$/);
       if (pm && req.method === "GET") {
-        const r = await readPreview(pm[1], sid);
+        const r = await readPreviewN(pm[1], Number(pm[2] || 0), sid);
         res.writeHead(200, { ...nc, "Content-Type": r.mime, "Content-Length": r.body.length, "X-Content-Type-Options": "nosniff" });
         return res.end(r.body);
       }
