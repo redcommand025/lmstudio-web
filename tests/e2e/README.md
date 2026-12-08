@@ -10,3 +10,7 @@ Needs the test servers from the modes harness (site on :8096, mock LM Studio :12
   `LMW_GPUMEM_FIXTURE=tests/e2e/gpumem-win.json` (a Windows/WDDM nvidia-smi + PowerShell fixture).
 - `node tests/e2e/expand-idea.cjs desktop|mobile|desktop nostorage` — ComfyUI ✨ Expand idea: think tags, Harmony, quotes/preamble, reasoning-only error + Retry, peg-native retry, Undo, Make room on, and the Connection-tab settings.
 - `node tests/e2e/lora-library.cjs desktop|mobile|nostorage` — LoRA library: grid/list, sort, starter categories, base-model warnings, auto-filled trigger words, favorites, default strength, trigger chips in the prompt, stacks, Browse + install with a Civitai key, downloads, escaping, the generated workflow. Start fresh servers first with `/workspace/lmweb-lora-tests/start.sh` (adds a mock Civitai/HF on :8190, `agent-server/test/mock-civitai.mjs`).
+- `node tests/e2e/gallery-zoom.cjs mobile|desktop` — zoom in the image viewer (gallery + in-chat lightbox): two-finger pinch
+  around the pinch point (CDP touch, 1x–5x), double-tap/double-click 2.5x toggle, mouse wheel + Ctrl+wheel (trackpad pinch),
+  one-finger/mouse pan while zoomed with edge clamping, swipe at 1x, reset on › / → / close / reopen. Uses the grid
+  pattern `tests/e2e/zoom-grid.png`. Screenshot: `/workspace/screens-lmweb/gallery-zoom.png`.

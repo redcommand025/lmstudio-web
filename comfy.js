@@ -1881,8 +1881,10 @@ window.__startComfy = () => {
     el?.scrollIntoView({ block: "center" }); el?.classList.add("cf-flash");
   }
 
+  let zoomRO = null;
   function closeLightbox() {
     if (!G.lb) return;
+    zoomRO?.disconnect(); zoomRO = null;
     G.lb.ov.remove();
     document.removeEventListener("keydown", G.lb.key, true);
     G.lb = null;
@@ -1909,6 +1911,7 @@ window.__startComfy = () => {
       ov.querySelector(".cf-lb-next").style.display = many ? "" : "none";
     };
     const cur = () => list[idx];
+    let shownKey = null;
     const paintMeta = () => {
       const { g: gg, i: ii, im } = cur();
       const p = prm(gg);
@@ -1942,6 +1945,8 @@ window.__startComfy = () => {
     const paintImg = async () => {
       const { g: gg, i: ii, im, pending } = cur();
       miss.style.position = ""; miss.style.bottom = ""; miss.style.inset = ""; miss.style.flex = "";
+      // A new image starts at 1x (a repaint of the same image, e.g. vault lock/unlock, keeps the zoom).
+      const zk = im ? imKey(im) : "none:" + idx; if (zk !== shownKey) { shownKey = zk; resetZoom(); }
       navBtns();
       paintMeta();
       miss.classList.add("hidden"); img.classList.remove("hidden"); img.removeAttribute("src");
@@ -1977,19 +1982,118 @@ window.__startComfy = () => {
         } else { img.classList.add("hidden"); miss.classList.remove("hidden"); miss.textContent = "Full-size image needs the PC"; }
       }
     };
-    const go = (d) => { if (list.length < 2) return; idx = (idx + d + list.length) % list.length; paintImg(); };
+    const go = (d) => { if (list.length < 2) return; idx = (idx + d + list.length) % list.length; resetZoom(); paintImg(); };
     const key = (e) => {
       if (e.key === "Escape") { e.stopPropagation(); closeLightbox(); }
       else if (e.key === "ArrowRight") { e.preventDefault(); go(1); }
       else if (e.key === "ArrowLeft") { e.preventDefault(); go(-1); }
     };
-    let sx = 0, sy = 0, tracking = false;
-    stage.addEventListener("pointerdown", (e) => { if (e.button) return; tracking = true; sx = e.clientX; sy = e.clientY; try { stage.setPointerCapture(e.pointerId); } catch {} });
-    stage.addEventListener("pointerup", (e) => {
-      if (!tracking) return; tracking = false;
-      const dx = e.clientX - sx, dy = e.clientY - sy;
-      if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy) * 1.2) go(dx < 0 ? 1 : -1);
+    // Pinch / double-tap zoom + pan (Pointer Events, no library). Transform: translate(tx,ty) scale(s), origin at the image centre.
+    const Z = { s: 1, tx: 0, ty: 0 };
+    const pts = new Map(); // active pointers on the stage
+    let gest = null, pinch = null, lastTap = { t: 0, x: 0, y: 0 };
+    const zoomed = () => Z.s > 1.01;
+    const span = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+    // Stage box and the image's layout box (untransformed) in client coordinates. offsetLeft is from the stage's padding edge.
+    const geom = () => {
+      const r = stage.getBoundingClientRect();
+      const sl = r.left + stage.clientLeft, st = r.top + stage.clientTop;
+      const il = sl + img.offsetLeft, it = st + img.offsetTop, iw = img.offsetWidth, ih = img.offsetHeight;
+      return { sl, st, sw: stage.clientWidth, sh: stage.clientHeight, il, it, iw, ih, cx: il + iw / 2, cy: it + ih / 2 };
+    };
+    const clampZoom = () => {
+      if (!img.offsetWidth) return;
+      const g = geom();
+      // Per axis: smaller than the stage → stays fully inside it; larger → the stage stays covered (no gaps).
+      const lim = (t, start, size, s0, ss) => {
+        const half = (size * Z.s) / 2, c = start + size / 2;
+        // Scaled image smaller than the stage on this axis → keep it fully inside the stage (centred if it was).
+        if (size * Z.s <= ss + 0.5) return Math.min(s0 + ss - (c + half), Math.max(s0 - (c - half), t));
+        return Math.min(s0 - (c - half), Math.max(s0 + ss - (c + half), t));
+      };
+      Z.tx = lim(Z.tx, g.il, g.iw, g.sl, g.sw);
+      Z.ty = lim(Z.ty, g.it, g.ih, g.st, g.sh);
+      if (Z.s <= 1.001) { Z.s = 1; Z.tx = 0; Z.ty = 0; }
+    };
+    const applyZoom = (animate = false) => {
+      img.classList.toggle("zoom-anim", animate);
+      img.style.transform = Z.s === 1 && !Z.tx && !Z.ty ? "" : `translate(${Z.tx.toFixed(2)}px, ${Z.ty.toFixed(2)}px) scale(${Z.s.toFixed(4)})`;
+      stage.classList.toggle("zoomed", zoomed());
+      stage.dataset.zoom = Z.s.toFixed(3);
+    };
+    // Scale to ns, so the image point that was under (mx,my) with transform `from` ends up under (nx,ny).
+    const zoomTo = (ns, mx, my, nx = mx, ny = my, from = Z, animate = false) => {
+      ns = Math.min(5, Math.max(1, ns));
+      const g = geom();
+      const k = ns / from.s;
+      Z.tx = nx - g.cx - k * (mx - g.cx - from.tx);
+      Z.ty = ny - g.cy - k * (my - g.cy - from.ty);
+      Z.s = ns;
+      clampZoom(); applyZoom(animate);
+    };
+    const resetZoom = (animate = false) => { Z.s = 1; Z.tx = 0; Z.ty = 0; pts.clear(); gest = pinch = null; applyZoom(animate); };
+    const toggleZoom = (x, y) => { if (zoomed()) resetZoom(true); else zoomTo(2.5, x, y, x, y, Z, true); };
+    stage.addEventListener("pointerdown", (e) => {
+      if (e.pointerType === "mouse" && e.button) return;
+      try { stage.setPointerCapture(e.pointerId); } catch {}
+      pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (pts.size === 1) gest = { id: e.pointerId, x: e.clientX, y: e.clientY, t: performance.now(), tx: Z.tx, ty: Z.ty, moved: false, multi: false };
+      else if (pts.size === 2) {
+        const [a, b] = [...pts.values()];
+        pinch = { d: span(a, b) || 1, mx: (a.x + b.x) / 2, my: (a.y + b.y) / 2, s: Z.s, tx: Z.tx, ty: Z.ty };
+        if (gest) gest.multi = true;
+        lastTap.t = 0;
+      }
     });
+    stage.addEventListener("pointermove", (e) => {
+      if (!pts.has(e.pointerId)) return;
+      pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (pts.size >= 2 && pinch) {
+        const [a, b] = [...pts.values()];
+        // Always relative to the pinch start, so the two fingers' staggered moves don't drift.
+        zoomTo(pinch.s * (span(a, b) / pinch.d), pinch.mx, pinch.my, (a.x + b.x) / 2, (a.y + b.y) / 2, pinch);
+        return;
+      }
+      if (gest && gest.id === e.pointerId) {
+        const dx = e.clientX - gest.x, dy = e.clientY - gest.y;
+        if (Math.hypot(dx, dy) > 8) gest.moved = true;
+        if (zoomed()) { Z.tx = gest.tx + dx; Z.ty = gest.ty + dy; clampZoom(); applyZoom(); }
+      }
+    });
+    const endPtr = (e, cancelled) => {
+      if (!pts.has(e.pointerId)) return;
+      pts.delete(e.pointerId);
+      if (pts.size < 2) pinch = null;
+      if (pts.size === 1) { // a finger lifted after a pinch: the other one continues as a pan
+        const [id, p] = [...pts.entries()][0];
+        gest = { id, x: p.x, y: p.y, t: performance.now(), tx: Z.tx, ty: Z.ty, moved: true, multi: true };
+        return;
+      }
+      if (pts.size) return;
+      const g0 = gest; gest = null;
+      if (!g0 || g0.id !== e.pointerId || cancelled) return;
+      const dx = e.clientX - g0.x, dy = e.clientY - g0.y;
+      if (g0.multi) { if (Z.s < 1.05) resetZoom(true); return; }
+      const isTap = !g0.moved && Math.hypot(dx, dy) < 10 && performance.now() - g0.t < 350;
+      if (isTap) {
+        const now = performance.now();
+        if (now - lastTap.t < 320 && Math.hypot(e.clientX - lastTap.x, e.clientY - lastTap.y) < 40) { lastTap.t = 0; toggleZoom(e.clientX, e.clientY); }
+        else lastTap = { t: now, x: e.clientX, y: e.clientY };
+        return;
+      }
+      if (!zoomed() && Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy) * 1.2) go(dx < 0 ? 1 : -1);
+    };
+    stage.addEventListener("pointerup", (e) => endPtr(e, false));
+    stage.addEventListener("pointercancel", (e) => endPtr(e, true));
+    stage.addEventListener("dblclick", (e) => e.preventDefault());
+    // Wheel (mouse) and trackpad pinch (wheel with ctrlKey): zoom around the cursor.
+    stage.addEventListener("wheel", (e) => {
+      if (!img.offsetWidth || img.classList.contains("hidden")) return;
+      e.preventDefault();
+      let dy = e.deltaY; if (e.deltaMode === 1) dy *= 16; else if (e.deltaMode === 2) dy *= 400;
+      zoomTo(Z.s * Math.exp(-dy * (e.ctrlKey ? 0.01 : 0.002)), e.clientX, e.clientY);
+    }, { passive: false });
+    if (window.ResizeObserver) { zoomRO = new ResizeObserver(() => { if (zoomed()) { clampZoom(); applyZoom(); } }); zoomRO.observe(stage); }
     ov.addEventListener("click", async (e) => {
       if (e.target === ov || e.target.closest(".cf-lb-close")) return closeLightbox();
       if (e.target.closest(".cf-lb-next")) return go(1);
