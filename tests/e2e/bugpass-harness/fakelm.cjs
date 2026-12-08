@@ -39,6 +39,7 @@ http.createServer((req, res) => {
         const slow = /slow/.test(txt);
         n++;
         const think = Array.from({ length: slow ? 12 : 8 }, (_, i) => ({ reasoning_content: `SECRETREASON-${i} ` }));
+        if (/showcase/.test(txt)) { const md = "Here's a quick **overview** with a list, a table and some code.\n\n1. Load the model\n2. Pick a *sampler*\n3. Generate\n\n| Setting | Value |\n|---|---|\n| Steps | 28 |\n| CFG | 6.5 |\n\n```js\nconst greet = (name) => `Hello, ${name}!`;\nconsole.log(greet(\"rig\"));\n```\n\n> Tip: inline `code` stays readable too."; return sse(res, [...think, ...md.match(/[\s\S]{1,24}/g).map((c) => ({ content: c }))], { prompt_tokens: 120, completion_tokens: 90, total_tokens: 210 }, 30, first); }
         const out = slow ? Array.from({ length: /slower/.test(txt) ? 170 : 70 }, (_, i) => ({ content: `w${i} ` })) : [{ content: `Reply #${n} to: ${txt.slice(0, 40)}\n\n` }, ...Array.from({ length: 14 }, (_, i) => ({ content: `word${i} ` })), { content: "Done." }];
         return sse(res, [...think, ...out], { prompt_tokens: 100 + n, completion_tokens: 60 + n, total_tokens: 160 + 2 * n }, slow ? 130 : 110, wasCold ? 2500 : first);
       }
