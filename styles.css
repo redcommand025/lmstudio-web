@@ -224,6 +224,9 @@ body.agent-mode .mode-tab.active[data-mode="agent"] { background: linear-gradien
 body.agent-mode .conn-status { margin-left: 0; }
 .helper-status { display: flex; align-items: center; gap: 6px; background: none; border: 1px solid var(--border); border-radius: 999px; padding: 4px 10px; color: var(--muted); font-size: 12.5px; cursor: pointer; }
 .helper-status:hover { color: var(--text); background: var(--hover); }
+.ka-pill { flex: none; order: 3; display: inline-flex; align-items: center; gap: 5px; max-width: 100%; border: 1px solid var(--border); border-radius: 999px; padding: 3px 10px; font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ka-pill[data-state="awake"] { color: var(--text); border-color: #3b8f5a; }
+.ka-now { display: block; margin: -4px 0 10px; }
 .ctx-meter { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); min-width: 0; white-space: nowrap; }
 .ctx-meter.warn #ctx-text, .ctx-meter.warn .ctx-text-short { color: #ffd591; }
 .ctx-bar { width: 96px; height: 4px; background: #ffffff14; border-radius: 99px; overflow: hidden; display: inline-block; flex-shrink: 0; }

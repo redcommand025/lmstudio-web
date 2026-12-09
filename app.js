@@ -1309,7 +1309,7 @@ function startApp() {
     const base = helperBase();
     if (!base || !isHelperPassthrough()) { rig.ok = false; rig.base = base; return false; }
     if (!force && rig.base === base && Date.now() - rig.checkedAt < 60000) return rig.ok;
-    try { const { json } = await probeJson(base + "/health", "", 6000); window.LMWOutbox?.seen(true); rig.ok = !!(json && json.runs); rig.longchat = !!(json && json.longchat); rig.aiImage = !!(json && json.aiImage); rig.aiImageReady = !!(json && json.aiImageReady); rig.phases = !!(json && json.phases); rig.serverLoops = !!(json && json.runs && json.serverLoops); }
+    try { const { json } = await probeJson(base + "/health", "", 6000); window.LMWOutbox?.seen(true); rig.ok = !!(json && json.runs); rig.longchat = !!(json && json.longchat); rig.aiImage = !!(json && json.aiImage); rig.aiImageReady = !!(json && json.aiImageReady); rig.phases = !!(json && json.phases); rig.serverLoops = !!(json && json.runs && json.serverLoops); rig.keepAwake = !!(json && json.keepAwake); }
     catch { window.LMWOutbox?.seen(false); if (rig.base !== base) rig.ok = false; } // keep the last answer through a network blip
     rig.base = base; rig.checkedAt = Date.now();
     return rig.ok;
@@ -2468,6 +2468,7 @@ function startApp() {
 
   // ---------- Settings ----------
   function fillSettingsForm() {
+    { const k = $("#set-keepawake"); if (k) k.checked = kaPref(); kaRender(); kaPoll(); }
     { const ds = $("#set-datasaver"); if (ds) ds.value = net.pref(); const c = navigator.connection; const n = $("#net-now"); if (n) n.textContent = c ? `This browser reports ${c.effectiveType || "?"}${c.saveData ? ", Save-Data on" : ""} (Data saver is ${net.slow() ? "on" : "off"} now).` : ""; }
     $("#set-url").value = displayRigUrl();
     $("#set-token").value = state.settings.agent_token || state.settings.api_token || "";
@@ -2778,6 +2779,54 @@ function startApp() {
     slow() { const p = net.pref(); return p === "on" || (p === "auto" && net.browserSlow()); },
   };
   window.LMWNet = net;
+  // Keep the PC awake while working (helper 1.7.15, Windows). The choice is kept in the account (agent_prefs.keepAwake, on unless
+  // false) and pushed to the helper; the pill shows what is keeping the PC awake. Plain checks, a few hundred bytes each:
+  // every 20 s while something is running, 60 s otherwise (x3 with Data saver), never while the tab is hidden.
+  const ka = { st: null, at: 0, busy: false, gone: false, base: "" };
+  const kaPref = () => (state.settings.agent_prefs || {}).keepAwake !== false;
+  function kaRender() {
+    const s = ka.st, pill = $("#ka-pill"), now = $("#ka-now");
+    if (pill) {
+      const on = !!(s && s.supported && s.enabled && s.state === "awake");
+      pill.classList.toggle("hidden", !on);
+      pill.dataset.state = on ? "awake" : "";
+      if (on) {
+        const r = s.reasons || [];
+        const txt = r.length ? "Keeping PC awake: " + r.slice(0, 2).join(", ") + (r.length > 2 ? " +" + (r.length - 2) : "") : "Keeping PC awake (finishing up)";
+        pill.textContent = "⚡ " + txt; pill.title = "The helper is stopping Windows from sleeping while it works. Turn this off in Settings.";
+      } else pill.textContent = "";
+    }
+    if (now) now.dataset.state = s ? s.state : "";
+    const lbl = $("#ka-state");
+    if (lbl) lbl.textContent = !s ? "" : !s.supported ? "Only Windows needs this, so it does nothing on this rig." : !s.enabled ? "Off: the PC may sleep while the helper works." : s.state === "awake" ? "Right now: keeping the PC awake" + ((s.reasons || []).length ? " (" + s.reasons.join(", ") + ")." : " (finishing up).") : "Right now: nothing is running, so the PC can sleep." + (s.error ? " Problem: " + s.error : "");
+  }
+  async function kaPoll(force = false) {
+    if (ka.busy || !state.user) return;
+    const base = helperBase();
+    if (ka.base !== base) { ka.base = base; ka.gone = false; ka.st = null; }
+    if (ka.gone || !rigRunsUsable() || !rig.keepAwake) { if (ka.st) { ka.st = null; kaRender(); } return; }
+    ka.busy = true;
+    try {
+      let j = await rigApi("/api/keepawake", { timeout: 6000, retry: false });
+      if (j.enabled !== kaPref()) j = await rigApi("/api/keepawake", { method: "POST", body: JSON.stringify({ enabled: kaPref() }), timeout: 6000 });
+      ka.st = j;
+    } catch (e) { if (e.status === 404) ka.gone = true; ka.st = null; }
+    finally { ka.busy = false; ka.at = Date.now(); kaRender(); }
+  }
+  setInterval(() => {
+    if (document.hidden || !state.user) return;
+    const every = (ka.st && ka.st.state === "awake" ? 20000 : 60000) * (net.slow() ? 3 : 1);
+    if (Date.now() - ka.at >= every) kaPoll();
+  }, 5000);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden && state.user) kaPoll(); });
+  window.LMWKeepAwake = { poll: kaPoll, state: () => ka.st, pref: kaPref };
+  $("#set-keepawake")?.addEventListener("change", async (e) => {
+    const v = !!e.target.checked;
+    state.settings.agent_prefs = { ...(state.settings.agent_prefs || {}), keepAwake: v };
+    try { await saveSettings({ agent_prefs: state.settings.agent_prefs }); toast(v ? "Keep PC awake while working: on" : "Keep PC awake while working: off"); }
+    catch (err) { toast("Couldn't save: " + err.message, true); }
+    kaPoll(true);
+  });
   $("#set-datasaver")?.addEventListener("change", async (e) => {
     const v = e.target.value;
     state.settings.agent_prefs = { ...(state.settings.agent_prefs || {}), dataSaver: v };
