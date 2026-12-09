@@ -17,6 +17,11 @@ function track(p) {
   p.on("request", (r) => { const u = r.url(); if (u.startsWith(L.HELPER) && r.method() !== "OPTIONS") reqs.push({ path: u.slice(L.HELPER.length), method: r.method(), body: r.postData() || "", t: Date.now() }); });
   return reqs;
 }
+async function newChat(p) {
+  if (MOBILE) await p.evaluate(() => document.querySelector("#sidebar")?.classList.add("open"));
+  await p.evaluate(() => document.querySelector("#new-chat")?.click()); await sleep(800);
+  if (MOBILE) await p.evaluate(() => { document.querySelector("#sidebar")?.classList.remove("open"); document.querySelector("#scrim")?.classList.remove("open"); });
+}
 async function waitDb(fn, ms = 60000) { const t = Date.now(); for (;;) { const v = await fn(); if (v) return v; if (Date.now() - t > ms) return null; await sleep(1000); } }
 async function agentTask(p, u, reqs, text) {
   await L.pickMode(p, "agent"); await sleep(2000);
@@ -60,10 +65,11 @@ async function agentTask(p, u, reqs, text) {
 
   // 2. drop off mid-task
   const mark2 = reqs.length;
-  await L.pickMode(p, "agent"); await sleep(1500);
+  await L.pickMode(p, "agent"); await sleep(1500); await newChat(p);
   const cdp = await p.target().createCDPSession();
   await p.send("tools=4 offline task");
   const conv2 = await waitDb(async () => L.convByTitle(u.user.id, "tools=4 offl"));
+  if (!conv2) throw new Error("the offline task's conversation never appeared");
   await waitDb(async () => (await L.msgsOf(conv2.id)).some((m) => m.role === "tool") || null, 30000);
   await cdp.send("Network.emulateNetworkConditions", { offline: true, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
   await sleep(6000);
@@ -74,7 +80,7 @@ async function agentTask(p, u, reqs, text) {
   const evReqs = reqs.slice(mark2).filter((r) => /\/events/.test(r.path)).map((r) => Number((r.path.match(/after=(\d+)/) || [])[1]));
   check("the task kept going on the rig while the page was offline", whileAway >= 2 && fin && fin.filter((m) => m.role === "tool").length === 4, `tool results while away: ${whileAway}`);
   check("the page reattached from where it was (after=N>0)", evReqs.length >= 2 && evReqs.slice(1).some((n) => n > 0), JSON.stringify(evReqs));
-  const shown = await p.evaluate(() => ({ done: (document.querySelector("#messages").innerText.match(/All done/g) || []).length, cards: document.querySelectorAll("#messages .tc").length }));
+  const shown = await p.evaluate(() => ({ done: (document.querySelector("#messages").innerText.match(/All done/g) || []).length }));
   check("after reconnecting the page shows the finished task once", shown.done === 1, JSON.stringify(shown));
 
   // 3. Continue a stopped reply on the rig
@@ -103,14 +109,14 @@ async function agentTask(p, u, reqs, text) {
   if (MOBILE) await p.evaluate(() => { document.querySelector("#sidebar")?.classList.remove("open"); document.querySelector("#scrim")?.classList.remove("open"); });
   await p.send("first message"); await p.waitIdle(30000); await sleep(1500);
   await p.send("slow reload check"); await sleep(3000);
-  await p.reload({ waitUntil: "networkidle0" }); await sleep(2500);
+  await p.reload({ waitUntil: "domcontentloaded" }); await sleep(5000);
   const conv4 = await L.convByTitle(u.user.id, "first message");
   await p.evaluate((id) => document.querySelector(`#conv-list .conv[data-id="${id}"]`)?.click(), conv4?.id);
   await waitDb(async () => (await L.msgsOf(conv4.id)).some((m) => m.role === "assistant" && /w69/.test(m.content)) || null, 60000);
   await sleep(3000);
   const rows = await p.rows();
   const t4 = rows.map((r) => r.text).join(" | ");
-  check("after reload: earlier messages, the prompt and the finished reply each show once", (t4.match(/first message/g) || []).length === 1 && (t4.match(/slow reload check/g) || []).length === 1 && (t4.match(/w69/g) || []).length === 1 && rows.filter((r) => /assistant/.test(r.cls)).length === 2, t4.slice(0, 400));
+  check("after reload: earlier messages, the prompt and the finished reply each show once", (t4.match(/first message/g) || []).length === 1 && (t4.match(/slow reload check/g) || []).length === 1 && ((await p.text()).match(/w69/g) || []).length === 1 && rows.filter((r) => /assistant/.test(r.cls)).length === 2, t4.slice(0, 400));
 
   // 5. idle: no polling
   const mark5 = reqs.length; await sleep(25000);
