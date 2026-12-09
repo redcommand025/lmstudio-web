@@ -72,7 +72,7 @@ window.__startLoras = () => {
   const saveView = () => CF().savePrefs();
   // Browse source / base model / sort / NSFW are remembered per account (loraView.browse), so a reload keeps the chosen sort.
   const saveBrowsePrefs = () => { const b = S.browse; view().browse = { src: b.src, base: b.base, sort: b.sort, nsfw: !!b.nsfw, sortPicked: !!b.sortPicked }; saveView(); };
-  // 1.7.11: a search with new words uses Relevance (the site's own ranking for the words) unless the user picked a sort themselves.
+  // 1.7.12: a search with new words uses Relevance (the site's own ranking for the words) unless the user picked a sort themselves.
   // Clearing the words goes back to the order that was used before.
   function useRelevanceForNewWords() {
     const b = S.browse, q = String(b.q || "").trim();

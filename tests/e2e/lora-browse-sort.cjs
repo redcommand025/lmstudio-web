@@ -50,7 +50,7 @@ const browseQ = () => fetch(CIV + "/__browse").then((r) => r.json()).then((j) =>
       check(`Civitai "${k}": types=LORA and nsfw=false are passed`, /types=LORA/.test(q) && /nsfw=false/.test(q), q);
       check(`Civitai "${k}": period=AllTime is sent`, new URLSearchParams(q).get("period") === "AllTime", q);
     }
-    // ---------- Relevance (1.7.11) ----------
+    // ---------- Relevance (1.7.12) ----------
     const sortSel = () => p.$eval('.lora-page select[data-lb="sort"]', (e) => e.value).catch(() => "");
     const opts = () => p.$$eval('.lora-page select[data-lb="sort"] option', (e) => e.map((o) => o.value));
     const note = () => p.$eval(".lora-page .lp-relnote", (e) => e.textContent.trim()).catch(() => "");

@@ -655,7 +655,7 @@ export function makeLoras({ cfg, save, dir, vault = null, helperInfo = () => und
       const u = new URL(CIV + "/api/v1/models");
       u.searchParams.set("types", "LORA"); u.searchParams.set("limit", String(Math.min(40, Number(q.limit) || 24)));
       if (q.q) u.searchParams.set("query", String(q.q).slice(0, 100));
-      // 1.7.11 Relevance: Civitai's REST API has no "Relevancy" sort (400), but with `sort` left out a search comes back in Civitai's own
+      // 1.7.12 Relevance: Civitai's REST API has no "Relevancy" sort (400), but with `sort` left out a search comes back in Civitai's own
       // ranking (the same order as sort=Hot). So relevance sends no sort and no period; with no search words that is Civitai's default order.
       if (q.sort !== "relevance") {
         u.searchParams.set("sort", CIV_SORT[q.sort] || "Most Downloaded");
@@ -686,7 +686,7 @@ export function makeLoras({ cfg, save, dir, vault = null, helperInfo = () => und
     const u = new URL(HF + "/api/models");
     u.searchParams.set("filter", "lora"); u.searchParams.set("limit", String(Math.min(40, Number(q.limit) || 24))); u.searchParams.set("full", "true");
     if (q.q) u.searchParams.set("search", String(q.q).slice(0, 100));
-    // 1.7.11 Relevance: the Hub has no relevance sort either; without `sort` it uses its default ranking, so relevance sends none.
+    // 1.7.12 Relevance: the Hub has no relevance sort either; without `sort` it uses its default ranking, so relevance sends none.
     if (q.sort !== "relevance") { u.searchParams.set("sort", q.sort === "newest" ? "lastModified" : q.sort === "rated" || q.sort === "likes" ? "likes" : "downloads"); u.searchParams.set("direction", "-1"); }
     // Hugging Face pages with a cursor from the Link header (there is no page number). The page hands it back as `cursor`.
     if (q.cursor && /^[\w%=+\/.\-]{1,2000}$/.test(String(q.cursor))) u.searchParams.set("cursor", String(q.cursor));
