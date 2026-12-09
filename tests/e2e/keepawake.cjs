@@ -36,6 +36,9 @@ const waitFor = async (fn, ms = 20000) => { const t = Date.now(); while (Date.no
   const toggle = async () => { await p.evaluate(() => document.querySelector("#set-keepawake")?.scrollIntoView({ block: "center" })); await p.evaluate(() => document.querySelector("#set-keepawake").click()); await sleep(1500); };
   const prefOf = async () => { const [, rows] = await admin("GET", `/rest/v1/user_settings?user_id=eq.${u.user.id}&select=agent_prefs`); return rows?.[0]?.agent_prefs?.keepAwake; };
   try {
+    // A fresh start: the helper may still be holding for a previous run (grace) with the setting off.
+    await fetch(H + "/api/keepawake", { method: "POST", headers: { Authorization: "Bearer " + TOKEN, "Content-Type": "application/json" }, body: JSON.stringify({ enabled: true }) });
+    await waitFor(async () => (await status()).state === "idle", 40000);
     await L.login(p, u);
     await waitFor(async () => (await p.evaluate(() => !!window.LMWKeepAwake)), 8000);
     const s0 = await status();
