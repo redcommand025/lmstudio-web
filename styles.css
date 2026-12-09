@@ -1842,3 +1842,5 @@ span.gal-lb-full { align-self: center; padding: 0 4px; }
   .lc-tile textarea { font-size: 13px; }
   .lp-tabs .as-tab { padding-left: 9px; padding-right: 9px; }
 }
+.lc .lc-chk, .lc-banned .lc-chk { flex-direction: row; width: auto; }
+.lc .lc-chk input[type="checkbox"] { width: 18px; height: 18px; flex: 0 0 auto; margin: 0; }

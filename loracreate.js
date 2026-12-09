@@ -106,7 +106,7 @@ window.__startLoraCreate = (ctx) => {
     const title = j.locked ? "🔒 Locked dataset" : `${esc((r.tags || []).join(" "))} <span class="muted">→ “${esc(r.trigger || "")}”</span>`;
     const pr = j.progress;
     const pct = j.state === "gathering" ? Math.min(100, Math.round((j.total / Math.max(1, j.target)) * 100)) : pr && pr.total ? Math.round((pr.step / pr.total) * 100) : 0;
-    const eta = pr?.eta != null ? ` · about ${pr.eta >= 3600 ? Math.floor(pr.eta / 3600) + " h " : ""}${Math.round((pr.eta % 3600) / 60)} min left` : "";
+    const eta = pr?.eta == null ? "" : pr.eta < 60 ? " · under a minute left" : ` · about ${pr.eta >= 3600 ? Math.floor(pr.eta / 3600) + " h " : ""}${Math.round((pr.eta % 3600) / 60)} min left`;
     const c = j.counts || {};
     const skipped = [c.banned ? `${nfmt(c.banned)} banned` : "", c.excluded ? `${nfmt(c.excluded)} excluded` : "", c.dup ? `${nfmt(c.dup)} duplicates` : "", c.lowScore ? `${nfmt(c.lowScore)} score too low` : "", c.small ? `${nfmt(c.small)} too small` : "", c.animated ? `${nfmt(c.animated)} animated` : "", c.failed ? `${nfmt(c.failed)} failed` : ""].filter(Boolean).join(" · ");
     const siteErr = ["e621Error", "rule34Error"].filter((k) => c[k]).map((k) => `<p class="lp-warn small">${k === "e621Error" ? "e621" : "Rule34"}: ${esc(c[k])}</p>`).join("");
