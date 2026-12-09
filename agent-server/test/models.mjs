@@ -59,6 +59,17 @@ try {
   ok(sent.context_length === 16384 && sent.flash_attention === false && sent.eval_batch_size === 1024 && !("bogus" in sent) && sent.echo_load_config === true, "LM Studio got only valid options + echo_load_config: " + JSON.stringify(sent));
   ok(r.job?.result?.load_config?.context_length === 16384, "job returns the applied load_config");
 
+  // 1.7.0: long-poll — the page asks once per phase change instead of every second
+  {
+    const s0 = await api("/api/model-jobs", { method: "POST", body: JSON.stringify({ model: "qwen/qwen3-8b", config: { context_length: 8192 } }) });
+    let j = s0.json.job, asks = 0;
+    const t0 = Date.now();
+    while (j.phase !== "done" && j.phase !== "error" && asks < 30) { asks++; j = (await api(`/api/model-jobs/${j.id}?wait=20000&phase=${encodeURIComponent(j.phase)}`)).json.job; }
+    ok(j.phase === "done" && asks <= 6, `long-poll: load followed in ${asks} request(s) over ${Date.now() - t0} ms`);
+    const t1 = Date.now(); const same = (await api(`/api/model-jobs/${j.id}?wait=600&phase=done`)).json.job;
+    ok(same.phase === "done" && Date.now() - t1 >= 550, "long-poll on an unchanged phase waits, then answers with the job");
+  }
+
   // reload (unload, then load)
   const before = mock.state.unloads.length;
   r = await job({ model: "qwen/qwen3-8b", config: { context_length: 32768 }, previousConfig: { context_length: 16384 }, instanceIds: ["qwen/qwen3-8b"] });

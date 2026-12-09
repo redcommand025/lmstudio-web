@@ -625,7 +625,14 @@ const server = http.createServer(async (req, res) => {
     }
     const mj = p.match(/^\/api\/model-jobs\/([\w-]{8,64})$/);
     if (mj && req.method === "GET") {
-      const j = modelJobs.get(mj[1]);
+      let j = modelJobs.get(mj[1]);
+      // 1.7.0: ?wait=ms&phase=<current> answers when the phase changes (or after wait), instead of the page asking every second.
+      const wait = Math.min(25000, Math.max(0, Number(url.searchParams.get("wait")) || 0)), since = url.searchParams.get("phase");
+      if (j && wait && since && j.phase === since) {
+        const t0 = Date.now(); let gone = false;
+        req.on("close", () => { gone = true; });
+        while (!gone && Date.now() - t0 < wait) { await new Promise((r) => setTimeout(r, 250)); j = modelJobs.get(mj[1]); if (!j || j.phase !== since) break; }
+      }
       return j ? send(res, 200, { job: j }, cors) : send(res, 404, { error: "No such model job (it may have expired)." }, cors);
     }
     if (p === "/api/runs" && req.method === "GET") return send(res, 200, { runs: runEngine.list(url.searchParams.get("user") || null) }, cors);

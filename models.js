@@ -295,10 +295,11 @@ window.__startModels = function () {
   }
 
   let jobsSupported = null; // helper has /api/model-jobs?
+  let jobsWait = false;     // 1.7.0: the helper answers when the load's phase changes (no 1 s polling)
   async function helperHasJobs() {
     if (!state.settings.agent_url) return false;
     if (jobsSupported !== null) return jobsSupported;
-    try { const h = await (await fetch(L.rigBase + "/health", { cache: "no-store" })).json(); jobsSupported = !!h.modelJobs; }
+    try { const h = await (await fetch(L.rigBase + "/health", { cache: "no-store" })).json(); jobsSupported = !!h.modelJobs; jobsWait = !!h.serverLoops; }
     catch { jobsSupported = false; }
     return jobsSupported;
   }
@@ -317,9 +318,9 @@ window.__startModels = function () {
           onPhase(job.phase, job.elapsedMs);
           if (job.phase === "done") return { result: job.result };
           if (job.phase === "error") { const e = new Error(job.error || "Load failed"); e.restored = job.restored; e.guardrail = isGuardrailError(job.error); throw e; }
-          await sleep(900);
-          try { job = (await L.rigApi("/api/model-jobs/" + encodeURIComponent(job.id), { timeout: 8000 })).job; fails = 0; }
-          catch (e) { if (e.status === 404) throw new Error("The helper lost track of this load (it may have restarted). Refresh the model list to see whether the model loaded."); if (++fails > 120) throw e; }
+          if (!jobsWait) await sleep(900);
+          try { job = (await L.rigApi("/api/model-jobs/" + encodeURIComponent(job.id) + (jobsWait ? `?wait=20000&phase=${encodeURIComponent(job.phase || "")}` : ""), { timeout: jobsWait ? 30000 : 8000 })).job; fails = 0; }
+          catch (e) { if (e.status === 404) throw new Error("The helper lost track of this load (it may have restarted). Refresh the model list to see whether the model loaded."); if (++fails > 120) throw e; if (jobsWait) await sleep(900); }
         }
       }
     }
