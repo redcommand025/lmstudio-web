@@ -139,7 +139,7 @@ const browseQ = () => fetch(CIV + "/__browse").then((r) => r.json()).then((j) =>
     // ---------- a typed search uses Relevance unless the user picked a sort ----------
     const u2 = await L.newUser("lorasort2-" + MODE);
     const ctx2 = await br.createBrowserContext();
-    const p2 = await L.open(ctx2, br, { width: MOBILE ? 390 : 1280, height: MOBILE ? 844 : 800, mobile: MOBILE, nullLS: NOSTORE, errs });
+    const p2 = await L.open(ctx2, { width: MOBILE ? 390 : 1280, height: MOBILE ? 844 : 800, mobile: MOBILE, nullLS: NOSTORE, errs });
     const sel2 = () => p2.$eval('.lora-page select[data-lb="sort"]', (e) => e.value).catch(() => "");
     const names2 = () => p2.$$eval(".lora-page .lp-bcard .lp-name", (e) => e.map((x) => x.textContent.trim()));
     const bq2 = async (q) => { await p2.evaluate((q) => { const i = document.querySelector('.lora-page [data-lk="bq"]'); i.value = q; i.dispatchEvent(new Event("input", { bubbles: true })); }, q); await p2.evaluate(() => document.querySelector('.lora-page [data-l="search"]')?.click()); await sleep(1800); };
