@@ -101,6 +101,8 @@ const browseQ = () => fetch(CIV + "/__browse").then((r) => r.json()).then((j) =>
     // persisted sort across reload
     await setSort("downloads");
     await p.reload({ waitUntil: "networkidle2" }); await sleep(2500);
+    if (NOSTORE) await L.login(p, u).catch(() => {});   // a no-storage browser forgets the sign-in on reload
+    await L.pickMode(p, "comfy").catch(() => {}); await sleep(1000);
     await openLoras(); await tab("browse"); await sleep(1500);
     await bq("sorttest");
     const sel = await p.$eval('.lora-page select[data-lb="sort"]', (e) => e.value).catch(() => "");
@@ -161,6 +163,7 @@ const browseQ = () => fetch(CIV + "/__browse").then((r) => r.json()).then((j) =>
     await bq2("sorttest");
     check("after the user picked Newest, a search with words keeps Newest", (await sel2()) === "newest" && new URLSearchParams(await lastCiv()).get("sort") === "Newest", (await sel2()) + " " + (await lastCiv()));
     await p2.reload({ waitUntil: "networkidle2" }); await sleep(2500);
+    if (NOSTORE) { await L.login(p2, u2).catch(() => {}); await L.pickMode(p2, "comfy").catch(() => {}); await sleep(1000); }
     if (MOBILE) await p2.evaluate(() => { document.querySelector("#sidebar")?.classList.add("open"); document.querySelector("#scrim")?.classList.add("open"); });
     await p2.evaluate(() => document.querySelector("#side-tab-loras")?.click()); await p2.waitForSelector(".lora-page", { timeout: 15000 }); await sleep(1500);
     await p2.evaluate(() => document.querySelector('.lora-page [data-l="tab"][data-t="browse"]')?.click()); await sleep(2000);
@@ -171,6 +174,7 @@ const browseQ = () => fetch(CIV + "/__browse").then((r) => r.json()).then((j) =>
     // a user who picked Relevance keeps it across a reload
     await setSort("relevance"); await bq("sorttest");
     await p.reload({ waitUntil: "networkidle2" }); await sleep(2500);
+    if (NOSTORE) { await L.login(p, u).catch(() => {}); await L.pickMode(p, "comfy").catch(() => {}); await sleep(1000); }
     await openLoras(); await tab("browse"); await sleep(1500);
     check("Relevance is remembered across a reload", (await sortSel()) === "relevance", await sortSel());
     check("no page errors", errs.length === 0, errs.join(" | ").slice(0, 300));
