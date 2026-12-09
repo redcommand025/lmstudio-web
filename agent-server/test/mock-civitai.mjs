@@ -84,6 +84,8 @@ export function startMockCivitai(port = 0, opts = {}) {
         ];
         // Deliberately NOT sorted: the site must put the loaded items in the chosen order itself.
         let list = M.slice();
+        // Relevance: the helper sends no `sort`. The mock then answers in its own "relevance" order: Echo, Delta, Alpha | Foxtrot, Charlie, Bravo.
+        if (!u.searchParams.has("sort")) list = [M[4], M[3], M[0], M[5], M[2], M[1]];
         if (u.searchParams.get("baseModels")) list = list.filter((x) => x.base === u.searchParams.get("baseModels"));
         const cur = u.searchParams.get("cursor");
         const page = cur === "c1" ? list.slice(3) : list.slice(0, 3);
@@ -137,7 +139,8 @@ export function startMockCivitai(port = 0, opts = {}) {
       st.browseQ = (st.browseQ || []).concat([u.search]);
       const M = [{ id: "someone/h-alpha", downloads: 50, likes: 40, lastModified: "2026-03-01" }, { id: "someone/h-bravo", downloads: 900, likes: 3, lastModified: "2026-01-01" }, { id: "someone/h-charlie", downloads: 300, likes: 49, lastModified: "2026-05-01" }, { id: "someone/h-delta", downloads: 700, likes: 2, lastModified: "2026-06-01" }];
       const sort = u.searchParams.get("sort");
-      const list = M.slice(); // unsorted on purpose
+      let list = M.slice(); // unsorted on purpose
+      if (!u.searchParams.has("sort")) list = [M[2], M[3], M[1], M[0]];   // Relevance: no `sort` sent, the Hub's own order (h-charlie, h-delta | h-bravo, h-alpha)
       const cur = u.searchParams.get("cursor");
       const page = cur === "hc1" ? list.slice(2) : list.slice(0, 2);
       const hdr = { "Content-Type": "application/json" };

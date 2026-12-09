@@ -71,12 +71,22 @@ window.__startLoras = () => {
   const view = () => (P().loraView ||= { layout: "grid", sort: "name", cat: "", base: "", fav: false });
   const saveView = () => CF().savePrefs();
   // Browse source / base model / sort / NSFW are remembered per account (loraView.browse), so a reload keeps the chosen sort.
-  const saveBrowsePrefs = () => { const b = S.browse; view().browse = { src: b.src, base: b.base, sort: b.sort, nsfw: !!b.nsfw }; saveView(); };
+  const saveBrowsePrefs = () => { const b = S.browse; view().browse = { src: b.src, base: b.base, sort: b.sort, nsfw: !!b.nsfw, sortPicked: !!b.sortPicked }; saveView(); };
+  // 1.7.11: a search with new words uses Relevance (the site's own ranking for the words) unless the user picked a sort themselves.
+  // Clearing the words goes back to the order that was used before.
+  function useRelevanceForNewWords() {
+    const b = S.browse, q = String(b.q || "").trim();
+    if (b.sortPicked) return;
+    if (q && q !== b.lastQ && b.sort !== "relevance") { b.beforeRel = b.sort; b.sort = "relevance"; b.autoRel = true; }
+    else if (!q && b.autoRel) { b.sort = b.beforeRel || "downloads"; b.autoRel = false; }
+    b.lastQ = q;
+    saveBrowsePrefs();
+  }
   function restoreBrowsePrefs() {
     const p = view().browse; if (!p || S.browse.restored) return; S.browse.restored = true;
     if (p.src === "hf" || p.src === "civitai") S.browse.src = p.src;
     if (typeof p.base === "string") S.browse.base = p.base;
-    if (["rated", "likes", "downloads", "newest"].includes(p.sort) && !(p.sort === "rated" && S.browse.src === "hf")) S.browse.sort = p.sort;   // Hugging Face has no "Highest rated"
+    if (["relevance", "rated", "likes", "downloads", "newest"].includes(p.sort) && !(p.sort === "rated" && S.browse.src === "hf")) { S.browse.sort = p.sort; if (p.sortPicked) S.browse.sortPicked = true; }   // Hugging Face has no "Highest rated"
     S.browse.nsfw = !!p.nsfw;
   }
   const norm = (n) => String(n || "").replace(/\\/g, "/").toLowerCase();
@@ -331,7 +341,7 @@ window.__startLoras = () => {
     if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); if (S.ask) { S.ask = null; paint(); } else if (S.detail) closeDetail(); else close(); return; }
     if (e.key === "Enter" && e.target.dataset?.enter) {
       e.preventDefault();
-      if (e.target.dataset.lk === "bq") { S.browse.q = e.target.value; search(); return; }
+      if (e.target.dataset.lk === "bq") { S.browse.q = e.target.value; useRelevanceForNewWords(); search(); return; }
       e.target.closest(".lp-addrow")?.querySelector("button[data-l]")?.click();
     }
   }
@@ -554,11 +564,12 @@ window.__startLoras = () => {
       <div class="lp-seg" role="group" aria-label="Source"><button type="button" data-l="src" data-s="civitai" aria-pressed="${b.src === "civitai"}">Civitai</button><button type="button" data-l="src" data-s="hf" aria-pressed="${b.src === "hf"}">Hugging Face</button></div>
       <input type="search" class="search lp-q" data-lk="bq" data-enter="1" placeholder="Search ${b.src === "hf" ? "Hugging Face" : "Civitai"} LoRAs" value="${esc(b.q)}" aria-label="Search"/>
       <select data-lb="base" aria-label="Base model"><option value="">Any base model</option>${bases.map((x) => `<option ${b.base === x ? "selected" : ""}>${x}</option>`).join("")}</select>
-      <select data-lb="sort" aria-label="Sort"><option value="downloads" ${b.sort === "downloads" ? "selected" : ""}>Most downloaded</option><option value="likes" ${b.sort === "likes" ? "selected" : ""}>Most liked</option><option value="newest" ${b.sort === "newest" ? "selected" : ""}>Newest</option>${b.src === "hf" ? "" : `<option value="rated" ${b.sort === "rated" ? "selected" : ""}>Highest rated</option>`}</select>
+      <select data-lb="sort" aria-label="Sort"><option value="relevance" ${b.sort === "relevance" ? "selected" : ""}>Relevance</option><option value="downloads" ${b.sort === "downloads" ? "selected" : ""}>Most downloaded</option><option value="likes" ${b.sort === "likes" ? "selected" : ""}>Most liked</option><option value="newest" ${b.sort === "newest" ? "selected" : ""}>Newest</option>${b.src === "hf" ? "" : `<option value="rated" ${b.sort === "rated" ? "selected" : ""}>Highest rated</option>`}</select>
       <label class="row-check small"><input type="checkbox" data-lb="nsfw" ${b.nsfw ? "checked" : ""}/> Include NSFW</label>
       <button type="button" class="btn sm primary" data-l="search">Search</button>
     </div>
     ${cb && !b.base ? `<div class="lp-sub muted small">Your checkpoint is ${esc(cb)}. <a href="#" data-l="basematch">Only show ${esc(cb)} LoRAs</a></div>` : ""}
+    ${b.sort === "relevance" ? `<p class="lp-sub muted small lp-relnote">${String(b.q || "").trim() ? (b.src === "hf" ? "Relevance: Hugging Face's own order for these words." : "Relevance: Civitai's own order for these words.") : (b.src === "hf" ? "Relevance without search words: Hugging Face's default order (trending)." : "Relevance without search words: Civitai's default order (Hot).")}</p>` : ""}
     ${S.lib && !S.lib.dir ? `<p class="lp-warn bad">The helper couldn't find ComfyUI's loras folder. Set it in <a href="#" data-l="tab" data-t="settings">⚙ settings</a> before installing.</p>` : ""}`;
     if (b.err) return tools + `<div class="lp-empty"><p>${esc(b.err)}</p><button type="button" class="btn sm" data-l="search">Try again</button></div>`;
     if (b.loading && !b.items.length) return tools + `<div class="lp-empty"><div class="spinner"></div></div>`;
@@ -957,7 +968,7 @@ window.__startLoras = () => {
       case "lookup": if (it) { toast("Reading the file and checking Civitai…"); try { await api("/lookup", { id: it.id }, { timeout: 60000 }); await load(true); repaint(); toast(byId(it.id)?.civitai?.found ? "Found on Civitai" : "Not on Civitai; read what the file has"); } catch (er) { toast(er.message, true); } } return;
       case "delete": if (it) { S.ask = { kind: "loradel", id: it.id }; paintDetail(); } return;
       case "src": S.browse.src = b.dataset.s; S.browse.items = []; if (S.browse.src === "hf" && S.browse.sort === "rated") S.browse.sort = "downloads"; saveBrowsePrefs(); return search();
-      case "search": S.browse.q = val("bq"); return search();
+      case "search": S.browse.q = val("bq"); useRelevanceForNewWords(); return search();
       case "more": return search(true);
       case "basematch": S.browse.base = ckptBase(); return search();
       case "install": if (bx) { b.disabled = true; await install(bx); } return;
@@ -983,12 +994,13 @@ window.__startLoras = () => {
   function onInput(e) {
     const t = e.target;
     if (t.dataset.lk === "q") { S.q = t.value; clearTimeout(qT); qT = setTimeout(paint, 150); }
-    if (t.dataset.lk === "bq") S.browse.q = t.value;
+    if (t.dataset.lk === "bq") { const had = String(S.browse.q || "").trim(); S.browse.q = t.value; if (e.inputType === "insertReplacementText" && !had && t.value.trim()) { useRelevanceForNewWords(); search(); } }   // a phone's search-suggestion chip fills the box and searches
   }
   async function onChange(e) {
     const t = e.target, v = view();
     if (t.dataset.lv) { v[t.dataset.lv] = t.value; saveView(); return paint(); }
     if (t.dataset.lb === "ver") { const x = S.browse.items[Number(t.dataset.bi)]; if (x) x.vSel = Number(t.value); return paint(); }
+    if (t.dataset.lb === "sort") { S.browse.sort = t.value; S.browse.sortPicked = true; S.browse.autoRel = false; saveBrowsePrefs(); return search(); }
     if (t.dataset.lb) { S.browse[t.dataset.lb] = t.type === "checkbox" ? t.checked : t.value; saveBrowsePrefs(); return search(); }
     if (t.dataset.d && S.detail) {
       const it = byId(S.detail.id); if (!it) return;
