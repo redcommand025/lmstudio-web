@@ -1745,7 +1745,7 @@ function startApp() {
     rig.pollTimer = setTimeout(pollRigRuns, watch.live ? pollDelay(120000, false) : pollDelay(busy ? 4000 : 15000, busy));
   }
   // With the push stream up (1.7.2) the rig sends the list when it changes, so there's nothing to ask for.
-  function pollSoon() { if (watch.live) return; clearTimeout(rig.pollTimer); rig.pollTimer = setTimeout(pollRigRuns, 600); }
+  function pollSoon() { if (watch.live && rig.checkedAt) return; /* a forced re-check (settings saved) still runs */ clearTimeout(rig.pollTimer); rig.pollTimer = setTimeout(pollRigRuns, 600); }
   // Background checks slow down when nobody is looking: hidden tab, no input for 3 minutes, or Data saver.
   // Something running (busy) keeps a quicker pace even then, so finished results still show up promptly.
   let lastInput = Date.now(), wasIdle = false;
