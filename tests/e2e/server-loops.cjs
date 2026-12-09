@@ -109,7 +109,8 @@ async function agentTask(p, u, reqs, text) {
   if (MOBILE) await p.evaluate(() => { document.querySelector("#sidebar")?.classList.remove("open"); document.querySelector("#scrim")?.classList.remove("open"); });
   await p.send("first message"); await p.waitIdle(30000); await sleep(1500);
   await p.send("slow reload check"); await sleep(3000);
-  await p.reload({ waitUntil: "domcontentloaded" }); await sleep(5000);
+  // (no-storage device: a reload signs out, so sign in again; the run is picked up the same way)
+  if (NOSTORE) { await L.login(p, u); await sleep(3000); } else { await p.reload({ waitUntil: "domcontentloaded" }); await sleep(5000); }
   const conv4 = await L.convByTitle(u.user.id, "first message");
   await p.evaluate((id) => document.querySelector(`#conv-list .conv[data-id="${id}"]`)?.click(), conv4?.id);
   await waitDb(async () => (await L.msgsOf(conv4.id)).some((m) => m.role === "assistant" && /w69/.test(m.content)) || null, 60000);
