@@ -78,6 +78,7 @@ const waitFor = async (fn, ms = 20000) => { const t = Date.now(); while (Date.no
     check("setting off: no PowerShell started for the next prompt", starts() === s1 && (await status()).state === "off", `${starts() - s1}`);
     await p.evaluate(() => window.LMWKeepAwake.poll(true)); check("setting off: no pill", (await pill()) === "");
     await waitFor(async () => !(await fetch("http://127.0.0.1:10189/queue").then((x) => x.json()).then((q) => q.queue_running.length + q.queue_pending.length)), 15000);
+    await waitFor(async () => (await status()).jobs === 0, 10000); // the helper notices the finished prompt on its next queue check
 
     // ---- reload keeps it off (from the account), then on again ----
     if (!NOSTORE) { await p.reload({ waitUntil: "networkidle2" }); await sleep(1200); }
