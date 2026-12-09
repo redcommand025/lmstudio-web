@@ -31,7 +31,7 @@ import { execFileSync } from "node:child_process";
 import zlib from "node:zlib";
 import { makeTailscaleCheck, tailscaleOptionsFromArgs } from "./tailscale.js";
 
-const VERSION = "1.6.7";
+const VERSION = "1.6.8";
 // 1.6.3: which code is this? A stale npx cache can keep running an older helper. npx github:… unpacks the repo tarball,
 // whose package.json has no commit, so the commit is stamped here on each release (and read from git when run from a clone).
 const RELEASE_COMMIT = "";
