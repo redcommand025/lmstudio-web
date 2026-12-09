@@ -56,6 +56,9 @@ window.__startAiImage = () => {
   // ---------- light previews ----------
   const cache = new Map();   // key → blob URL
   const keyOf = (im) => (im.vault ? "v:" + im.vault : `${im.type || "output"}|${im.subfolder || ""}|${im.filename}`);
+  // Low data (Data saver): no preview bytes until the user taps Load on that image. Shared session set with comfy.js.
+  const LD = (window.LMWLowData ||= { ok: new Set() });
+  const ldHeld = (im) => saver() && !!im && !LD.ok.has(keyOf(im)) && !cache.has(keyOf(im));
   async function preview(im) {
     const k = keyOf(im);
     if (cache.has(k)) return cache.get(k);
@@ -76,7 +79,9 @@ window.__startAiImage = () => {
       catch (e) { btn.classList.remove("loading"); btn.classList.add(e.locked ? "locked" : "gone"); btn.title = e.locked ? "Locked: tap to unlock" : e.gone ? "The image is gone from the PC" : "Couldn't load the preview. Tap to retry"; btn.dataset.state = e.locked ? "🔒 Locked" : e.gone ? "Missing on PC" : "↻ Retry"; }
     };
     btn._load = load; btn._retry = () => { btn.classList.remove("locked", "gone"); delete btn.dataset.state; load(); };
-    btn._vault = !!im.vault;
+    btn._vault = !!im.vault; btn._key = keyOf(im);
+    if (im.vault && window.LMWComfy?.vaultLocked?.()) { btn.classList.add("locked"); btn.dataset.state = "🔒 Locked"; btn.title = "Locked: tap to unlock"; btn._vault = true; btn._key = keyOf(im); return; }
+    if (ldHeld(im)) { btn.classList.add("ld-held"); btn.insertAdjacentHTML("beforeend", `<span class="ld-ph chat"><span class="ld-btn" data-ld="load">Load</span></span>`); return; }
     if (io) io.observe(btn); else load();
   }
 
@@ -86,10 +91,20 @@ window.__startAiImage = () => {
     document.querySelectorAll(".ai-img .ai-fig").forEach((b) => {
       if (!b._vault) return;
       b.querySelector("img")?.removeAttribute("src");
-      b.classList.remove("gone", "loading"); b.classList.add("locked"); b.dataset.state = "🔒 Locked"; b.title = "Locked: tap to unlock";
+      b.querySelector(".ld-ph")?.remove();
+      b.classList.remove("gone", "loading", "ld-held"); b.classList.add("locked"); b.dataset.state = "🔒 Locked"; b.title = "Locked: tap to unlock";
     });
   }
-  function onUnlocked() { document.querySelectorAll(".ai-img .ai-fig.locked").forEach((b) => b._retry?.()); }
+  function onUnlocked() {
+    document.querySelectorAll(".ai-img .ai-fig.locked").forEach((b) => {
+      if (saver() && !cache.has(b._key) && !LD.ok.has(b._key)) {   // low data: back to a Load placeholder, no fetch
+        b.classList.remove("locked"); delete b.dataset.state; b.title = "";
+        b.classList.add("ld-held"); b.insertAdjacentHTML("beforeend", `<span class="ld-ph chat"><span class="ld-btn" data-ld="load">Load</span></span>`);
+        return;
+      }
+      b._retry?.();
+    });
+  }
 
   // ---------- the inline block ----------
   const short = (s, n) => { s = String(s || "").replace(/\s+/g, " ").trim(); return s.length > n ? s.slice(0, n - 1) + "…" : s; };
@@ -99,7 +114,7 @@ window.__startAiImage = () => {
     el.className = "ai-img"; el._rec = rec; el._conv = convId;
     el.dataset.key = rec.gen || keyOf(rec.images[0] || {});
     const bits = [rec.seed != null ? `seed ${rec.seed}` : "", rec.w && rec.h ? `${rec.w}×${rec.h}` : "", rec.ckpt ? String(rec.ckpt).replace(/\.(safetensors|ckpt)$/i, "") : "", rec.loras?.length ? "LoRA " + rec.loras.map((x) => String(x).replace(/\.(safetensors|pt)$/i, "")).join(", ") : ""].filter(Boolean);
-    el.innerHTML = `<div class="ai-figs n${n}">${rec.images.slice(0, 4).map((_, i) => `<button type="button" class="ai-fig" data-a="view" data-i="${i}" aria-label="Open image ${i + 1}"><img alt="" decoding="async" /></button>`).join("")}</div>
+    el.innerHTML = `<div class="ai-figs n${n}">${rec.images.slice(0, 4).map((im, i) => { const ar = ldHeld(im) && Number(im.w || rec.w) > 0 && Number(im.h || rec.h) > 0 ? ` style="aspect-ratio:${Number(im.w || rec.w)} / ${Number(im.h || rec.h)}"` : ""; return `<button type="button" class="ai-fig" data-a="view" data-i="${i}" aria-label="Open image ${i + 1}"${ar}><img alt="" decoding="async" /></button>`; }).join("")}</div>
       <div class="ai-cap"><span class="ai-prompt" title="${rec.priv ? "" : esc(rec.prompt || "")}">${rec.priv ? "🔒 Prompt hidden" : "🖼 " + esc(short(rec.prompt, 140))}</span><span class="ai-meta muted">${esc(bits.join(" · "))}${rec.unsaved ? " · not saved to the gallery" : ""}</span></div>
       <div class="ai-acts">${rec.priv ? "" : `<button type="button" class="ma-btn" data-a="regen" title="Make another one with the same prompt">↻ Regenerate</button>`}<button type="button" class="ma-btn" data-a="comfy" title="Load this into ComfyUI mode">🎨 Open in ComfyUI mode</button></div>
       <div class="ai-status muted small" role="status"></div>`;
@@ -109,9 +124,18 @@ window.__startAiImage = () => {
   }
   async function needComfy() { if (!window.LMWComfy?.openRecord) { toast("Loading the image viewer…"); await L.lazy.need("comfy"); } return window.LMWComfy; }
   async function onClick(e, el) {
-    const b = e.target.closest("[data-a]"); if (!b) return;
+    const ld = e.target.closest('[data-ld="load"]');
+    const b = ld || e.target.closest("[data-a]"); if (!b) return;
     const rec = el._rec, convId = el._conv, st = el.querySelector(".ai-status");
     try {
+      if (ld) {
+        const i = Number(b.closest(".ai-fig")?.dataset.i) || 0, im = rec.images[i], fig = b.closest(".ai-fig");
+        if (!im || window.LMWComfy?.vaultLocked?.()) return;   // a locked vault stays locked; Load never unlocks
+        LD.ok.add(keyOf(im));
+        fig.classList.remove("ld-held"); fig.querySelector(".ld-ph")?.remove();
+        fig._load?.();
+        return;
+      }
       if (b.dataset.a === "view") {
         if (b.classList.contains("gone") && !b.classList.contains("locked")) return;
         if (b.dataset.state === "↻ Retry") return b._retry();
@@ -148,5 +172,17 @@ window.__startAiImage = () => {
   }
   function mount(row, rec, convId) { return mountIn(row?.querySelector(".bubble"), rec, convId); }
 
-  window.LMWAiImage = { generate, mount, mountIn, onLocked, onUnlocked };
+  // Data saver toggled: held previews become Load placeholders; turning it off loads the ones still waiting.
+  function ldRefresh() {
+    document.querySelectorAll(".ai-img .ai-fig").forEach((b) => {
+      if (b.classList.contains("locked") || b.classList.contains("gone")) return;
+      const has = !!b.querySelector("img")?.getAttribute("src");
+      const allowed = !saver() || LD.ok.has(b._key) || cache.has(b._key);
+      if (!allowed && !has) { if (!b.querySelector(".ld-ph")) { b.classList.add("ld-held"); b.insertAdjacentHTML("beforeend", `<span class="ld-ph chat"><span class="ld-btn" data-ld="load">Load</span></span>`); } }
+      else if (allowed && b.classList.contains("ld-held")) { b.classList.remove("ld-held"); b.querySelector(".ld-ph")?.remove(); b._load?.(); }
+    });
+  }
+  document.querySelector("#set-datasaver")?.addEventListener("change", () => setTimeout(ldRefresh, 0));
+  try { navigator.connection?.addEventListener?.("change", () => setTimeout(ldRefresh, 0)); } catch {}
+  window.LMWAiImage = { generate, mount, mountIn, onLocked, onUnlocked, ldRefresh };
 };

@@ -350,7 +350,8 @@ window.__startComfy = () => {
     g.live = { at: Date.now() };
     let thumb = null;
     // With protection on, no image data goes to your account: only vault ids (thumbnails come from the PC).
-    if (g.images[0] && !protOn() && !g.images[0].vault) thumb = await makeThumb(g.images[0]).catch(() => null);
+    // Low data: don't download the finished image just to make a thumbnail (it waits for a tap on Load).
+    if (g.images[0] && !protOn() && !g.images[0].vault && !ldOn()) thumb = await makeThumb(g.images[0]).catch(() => null);
     g.thumb = protOn() ? null : thumb || g.thumb;
     if (g.id) { const { error } = await sb.from("comfy_generations").update({ status: g.status, images: g.images, error: g.error, thumb: g.thumb, updated_at: new Date().toISOString() }).eq("id", g.id); if (error) console.warn(error.message); }
     paintCard(g);
@@ -386,6 +387,29 @@ window.__startComfy = () => {
   // thumb: false = the full file, true = small gallery preview, "display" = the copy shown in a chat (a JPEG of the PNG,
   // a fraction of the size; the viewer, Download and img2img still use the full file). Data saver makes it lighter.
   const saver = () => !!window.LMWNet?.slow?.();
+
+  // ---------- Low data (Settings → Slow connection → Data saver) ----------
+  // While it's on, no image bytes are requested until the user taps Load on that image (gallery tile, viewer, chat card,
+  // the AI's images). Images tapped once stay loaded for this session (memory only, shared with aiimage.js).
+  // The saved thumbnail in the account (a data URL) is left out of the queries too, so it isn't downloaded either.
+  const LD = (window.LMWLowData ||= { ok: new Set() });
+  const ldOn = () => !!window.LMWNet?.slow?.();
+  const ldId = (im) => (!im ? "" : im.vault ? "v:" + im.vault : `${im.type || "output"}|${im.subfolder || ""}|${im.filename || ""}`);
+  const ldHeld = (im) => ldOn() && !!im && !LD.ok.has(ldId(im));
+  const ldAllow = (im) => { if (im) LD.ok.add(ldId(im)); };
+  const ldCached = (im) => { const k = imKey(im); return C.blobs.has(k) || C.blobs.has(k + "#thumb") || C.blobs.has(k + "#disp"); };
+  const GEN_COLS = "id,conversation_id,client_id,prompt_id,status,params,images,thumb,error,favorited,created_at,updated_at";
+  const genCols = (extra = "") => (ldOn() ? GEN_COLS.replace(",thumb", "") : GEN_COLS) + extra;
+  const ldFmt = (n) => (!n ? "" : n < 1024 * 1024 ? `${Math.max(1, Math.round(n / 1024))} KB` : `${(n / 1048576).toFixed(1)} MB`);
+  function ldSize(im, g) { const b = im?.bytes || im?.size || g?.bytes; return typeof b === "number" ? ldFmt(b) : ""; }
+  function ldDims(im, g) { const p = prm(g); const w = Number(im?.w || p.width) || 0, h = Number(im?.h || p.height) || 0; return w > 0 && h > 0 ? `${w} / ${h}` : ""; }
+  // Placeholder with a Load button. `btn` = real <button> (the box around it isn't one); otherwise a span (inside a button).
+  function ldPhHtml(im, g, btn, cls = "") {
+    const size = ldSize(im, g), dims = ldDims(im, g);
+    const label = `Load image${size ? " (" + size + ")" : ""}`;
+    const inner = btn ? `<button type="button" class="ld-btn" data-ld="load" aria-label="${label}">Load</button>` : `<span class="ld-btn" data-ld="load" aria-hidden="true">Load</span>`;
+    return `<span class="ld-ph ${cls}">${inner}${size ? `<span class="ld-size">${esc(size)}</span>` : dims && cls.includes("chat") ? `<span class="ld-size">${esc(dims.replace(" / ", "×"))}</span>` : ""}</span>`;
+  }
   async function imageUrl(im, thumb = false) {
     const mk0 = imKey(im);
     if (thumb === "display") {
@@ -578,7 +602,7 @@ window.__startComfy = () => {
   async function reconcile() {
     if (C.reconciled || !state.user) return;
     C.reconciled = true;
-    const { data, error } = await sb.from("comfy_generations").select("*").in("status", PENDING).order("created_at").limit(100);
+    const { data, error } = await sb.from("comfy_generations").select(ldOn() ? genCols(",workflow") : "*").in("status", PENDING).order("created_at").limit(100);
     if (error) { console.warn(error.message); C.reconciled = false; return; }
     if (!data?.length) return;
     let q = null;
@@ -641,7 +665,7 @@ window.__startComfy = () => {
     const r = C.runs.get(c.id); if (r) { r.pane = pane; r.unseen = false; }
     pane.innerHTML = `<div class="cf-loading"><div class="spinner"></div></div>`;
     probe();
-    const { data, error } = await sb.from("comfy_generations").select("*").eq("conversation_id", c.id).order("created_at");
+    const { data, error } = await sb.from("comfy_generations").select(ldOn() ? genCols(",workflow") : "*").eq("conversation_id", c.id).order("created_at");
     if (C.conv !== c || C.pane !== pane) return;
     if (error) { pane.innerHTML = `<div class="msg error">${esc(error.message)}</div>`; return; }
     pane.replaceChildren();
@@ -682,7 +706,7 @@ window.__startComfy = () => {
     const bar = live.querySelector(".cf-prog i");
     bar.style.width = (g.live.kind === "sampling" && g.live.pct != null ? g.live.pct : g.status === "running" ? 4 : 0) + "%";
     const pv = live.querySelector(".cf-preview");
-    if (g.live.preview) { pv.src = g.live.preview; pv.classList.remove("hidden"); }
+    if (g.live.preview && !ldOn()) { pv.src = g.live.preview; pv.classList.remove("hidden"); }
     galPaintTile(g);
   }
   function paintCard(g) {
@@ -692,7 +716,7 @@ window.__startComfy = () => {
     const pending = PENDING.includes(g.status);
     const imgs = g.images || [];
     const locked = vLocked() && imgs.length;
-    const initPv = vLocked() ? "" : p.init?.preview || g.initPreview || "";
+    const initPv = vLocked() || ldOn() ? "" : p.init?.preview || g.initPreview || "";
     el.dataset.status = g.status;
     el.innerHTML = `
       <div class="cf-head"><div class="cf-prompt${p.hidden ? " cf-hidden-prompt" : ""}">${p.hidden ? "🔒 Prompt hidden" + (vLocked() ? " · unlock to see it" : "") : esc(p.positive || "")}</div>${initPv ? `<img class="cf-init" alt="Start image" title="Image to image" src="${esc(initPv)}"/>` : ""}</div>
@@ -701,8 +725,8 @@ window.__startComfy = () => {
       ${g.status === "error" ? `<div class="msg error cf-err">${esc(g.error || "Something went wrong")}</div>` : ""}
       ${g.status === "interrupted" ? `<div class="cf-note muted">Stopped.</div>` : ""}
       ${locked ? `<div class="cf-locked">${LOCK_SVG}<span>${imgs.length} protected image${imgs.length === 1 ? "" : "s"}</span><button type="button" class="btn sm primary" data-a="unlock">Unlock</button></div>` : ""}
-      ${imgs.length && !locked ? `<div class="cf-images n${Math.min(imgs.length, 4)}">${imgs.map((im, i) => `<figure class="cf-fig" data-i="${i}"><button type="button" class="cf-imgbtn" data-a="view" aria-label="Open image ${i + 1}"><img alt="${esc((p.positive || "").slice(0, 80))}" ${thumbOf(g) && i === 0 ? `src="${esc(thumbOf(g))}"` : ""}/></button>
-        <div class="cf-img-acts"><button type="button" class="ma-btn" data-a="download" title="Download">⤓</button><button type="button" class="ma-btn" data-a="toimg2img" title="Use as start image (img2img)">↺</button></div></figure>`).join("")}</div>` : ""}
+      ${imgs.length && !locked ? `<div class="cf-images n${Math.min(imgs.length, 4)}">${imgs.map((im, i) => { const held = ldHeld(im) && !ldCached(im), ar = held ? ldDims(im, g) : ""; return `<figure class="cf-fig${held ? " ld-held" : ""}" data-i="${i}"><button type="button" class="cf-imgbtn" data-a="view" aria-label="Open image ${i + 1}"${ar ? ` style="aspect-ratio:${ar}"` : ""}><img alt="${esc((p.positive || "").slice(0, 80))}" ${!held && thumbOf(g) && i === 0 ? `src="${esc(thumbOf(g))}"` : ""}/></button>${held ? ldPhHtml(im, g, true, "chat") : ""}
+        <div class="cf-img-acts"><button type="button" class="ma-btn" data-a="download" title="Download">⤓</button><button type="button" class="ma-btn" data-a="toimg2img" title="Use as start image (img2img)">↺</button></div></figure>`; }).join("")}</div>` : ""}
       ${pending ? "" : `<div class="cf-acts">
         ${p.seed != null ? `<button type="button" class="ma-btn" data-a="seed" title="Copy seed">🌱 ${esc(String(p.seed))}</button>` : ""}
         <button type="button" class="ma-btn" data-a="reuse" title="Load these settings and prompt">⟲ Reuse settings</button>
@@ -712,7 +736,7 @@ window.__startComfy = () => {
     // Full images from ComfyUI (thumbnail from the database first, so it shows even when ComfyUI is off).
     if (!locked) imgs.forEach((im, i) => {
       const img = el.querySelector(`.cf-fig[data-i="${i}"] img`);
-      if (!img) return;
+      if (!img || (ldHeld(im) && !ldCached(im))) return;
       // Only images near the screen are fetched, as the light "display" copy.
       whenNear(img, () => imageUrl(im, "display").then((u) => { if (img.isConnected || !el.isConnected) img.src = u; }).catch((err) => {
         const fig = img.closest(".cf-fig");
@@ -743,6 +767,11 @@ window.__startComfy = () => {
       if (a === "saveurl") return saveUrl(pane.querySelector(".cf-url").value);
       if (a === "unlock") return openUnlock();
       if (!g) return;
+      if (b.dataset.ld === "load") {
+        const im0 = g.images?.[Number(b.closest(".cf-fig")?.dataset.i || 0)];
+        if (im0 && !vLocked()) { ldAllow(im0); paintCard(g); ldSyncTiles(im0); }
+        return;
+      }
       const im = g.images?.[Number(b.closest(".cf-fig")?.dataset.i || 0)];
       if (a === "interrupt") cancelGen(g);
       else if (a === "seed") L.copyText(String(g.params.seed)).then((ok) => toast(ok ? "Seed copied" : "Couldn't copy", !ok));
@@ -1661,7 +1690,7 @@ window.__startComfy = () => {
     const req = G.req;
     G.loading = true;
     let q = sb.from("comfy_generations")
-      .select("id,conversation_id,status,params,images,thumb,error,favorited,created_at,updated_at,prompt_id")
+      .select(genCols())
       .order("created_at", { ascending: G.sort === "oldest" })
       .range(G.offset, G.offset + PAGE - 1);
     if (G.favOnly) q = q.eq("favorited", true);
@@ -1738,6 +1767,10 @@ window.__startComfy = () => {
       return;
     }
     const parts = [];
+    if (ldOn() && !vLocked()) {
+      const held = items.filter((it) => it.im && ldHeld(it.im) && !ldCached(it.im)).length;
+      if (held) parts.push(`<div class="gal-ldbar"><span>Low data: tap Load on an image to see it</span><button type="button" class="btn sm" data-gl="ldall">Load all (${held})</button></div>`);
+    }
     let last = "", n = 0;
     for (const it of items) {
       const day = galDay(it.g.created_at);
@@ -1769,11 +1802,13 @@ window.__startComfy = () => {
     if (G.selected.has(k)) cls.push("sel");
     const live = pending ? (liveText(g) || "Queued") : "";
     const pct = pending && g.live?.kind === "sampling" && g.live.pct != null ? g.live.pct : (pending && g.status === "running" ? 4 : 0);
-    const src = pending && g.live?.preview ? g.live.preview : (i === 0 && thumbOf(g) ? thumbOf(g) : "");
+    const held = !pending && !locked && !!im && ldHeld(im) && !ldCached(im);
+    if (held) cls.push("ld-held");
+    const src = held ? "" : pending && g.live?.preview && !ldOn() ? g.live.preview : (i === 0 && thumbOf(g) ? thumbOf(g) : "");
     const n = (g.images || []).length;
     if (locked) return `<button type="button" class="${cls.join(" ")}" data-k="${esc(k)}" data-id="${esc(g.id)}" data-i="${i}" title="Locked" aria-label="Locked image"><div class="gal-lock">${LOCK_SVG}</div>${g.favorited ? `<span class="gal-star" title="Favorite">★</span>` : ""}<span class="gal-check" aria-hidden="true">✓</span></button>`;
-    return `<button type="button" class="${cls.join(" ")}" data-k="${esc(k)}" data-id="${esc(g.id)}" data-i="${i}" title="${alt}" aria-label="${alt}">
-      ${src ? `<img alt="${alt}" src="${esc(src)}" ${src.startsWith("data:") || src.startsWith("blob:") ? "" : `data-fill="1"`} loading="lazy"/>` : (im ? `<img alt="${alt}" data-fill="1" loading="lazy"/>` : "")}
+    return `<button type="button" class="${cls.join(" ")}" data-k="${esc(k)}" data-id="${esc(g.id)}" data-i="${i}" title="${alt}" aria-label="${held ? alt + " (not loaded, Load)" : alt}">
+      ${held ? ldPhHtml(im, g, false) : src ? `<img alt="${alt}" src="${esc(src)}" ${src.startsWith("data:") || src.startsWith("blob:") ? "" : `data-fill="1"`} loading="lazy"/>` : (im ? `<img alt="${alt}" data-fill="1" loading="lazy"/>` : "")}
       ${pending ? `<div class="gal-pending">${g.live?.preview ? "" : `<span class="spinner sm"></span>`}<span class="gal-pl">${esc(live)}</span></div><div class="gal-prog"><i style="width:${pct}%"></i></div>` : ""}
       ${!pending && im && G.missing.has(imKey(im)) ? `<div class="gal-miss">Missing on PC</div>` : ""}
       ${g.favorited ? `<span class="gal-star" title="Favorite">★</span>` : ""}
@@ -1794,6 +1829,7 @@ window.__startComfy = () => {
   }
   async function galFillImg(img) {
     const tile = img.closest(".gal-tile"); if (!tile) return;
+    if (tile.classList.contains("ld-held")) return;
     const g = C.gens.get(tile.dataset.id) || G.rows.find((x) => x.id === tile.dataset.id);
     const i = Number(tile.dataset.i) || 0;
     const im = g?.images?.[i];
@@ -1838,7 +1874,7 @@ window.__startComfy = () => {
     tiles.forEach((tile) => {
       const lab = tile.querySelector(".gal-pl"); if (lab) lab.textContent = liveText(g) || "Queued";
       const bar = tile.querySelector(".gal-prog i"); if (bar) bar.style.width = (g.live?.kind === "sampling" && g.live.pct != null ? g.live.pct : g.status === "running" ? 4 : 0) + "%";
-      if (g.live?.preview) {
+      if (g.live?.preview && !ldOn()) {
         let img = tile.querySelector("img");
         if (!img) { img = document.createElement("img"); img.alt = ""; tile.prepend(img); }
         img.src = g.live.preview;
@@ -1851,10 +1887,67 @@ window.__startComfy = () => {
     if (G.lb?.g?.id === g.id) closeLightbox();
     if (G.tab === "gallery") galRender();
   }
+  // Load one held gallery tile (in place, so the rest of the gallery isn't rebuilt).
+  function ldFillTile(tile, g, i) {
+    const im = g?.images?.[i]; if (!tile || !im) return;
+    tile.classList.remove("ld-held");
+    tile.querySelector(".ld-ph")?.remove();
+    let img = tile.querySelector("img");
+    if (!img) { img = document.createElement("img"); img.alt = ""; img.loading = "lazy"; tile.prepend(img); }
+    img.dataset.fill = "1";
+    galFillImg(img);
+    ldPaintBar();
+  }
+  // An image loaded somewhere (viewer, chat card) also fills its held gallery tile / chat card, if on screen.
+  function ldSyncTiles(im) {
+    const k = ldId(im);
+    document.querySelectorAll(".gal-tile.ld-held").forEach((t) => {
+      const g = C.gens.get(t.dataset.id) || G.rows.find((x) => x.id === t.dataset.id);
+      const m = g?.images?.[Number(t.dataset.i) || 0];
+      if (m && ldId(m) === k) ldFillTile(t, g, Number(t.dataset.i) || 0);
+    });
+    for (const g of C.gens.values()) if (g.el?.isConnected && (g.images || []).some((m) => ldId(m) === k) && g.el.querySelector(".ld-ph")) paintCard(g);
+  }
+  // Data saver changed (Settings) or the browser's connection changed: rebuild what's on screen.
+  let ldWas = null;
+  function ldRefresh() {
+    const on = ldOn(); if (on === ldWas) return; ldWas = on;
+    repaintAll();
+    try { window.LMWAiImage?.ldRefresh?.(); } catch {}
+  }
+  $("#set-datasaver")?.addEventListener("change", () => setTimeout(ldRefresh, 0));
+  try { navigator.connection?.addEventListener?.("change", () => ldRefresh()); } catch {}
+  function ldPaintBar() {
+    const list = $("#gallery-list"); const bar = list?.querySelector(".gal-ldbar"); if (!list) return;
+    const held = [...list.querySelectorAll(".gal-tile.ld-held")].length;
+    if (!held || !ldOn() || vLocked()) { bar?.remove(); return; }
+    const b = bar?.querySelector('[data-gl="ldall"]'); if (b) b.textContent = `Load all (${held})`;
+  }
+  // "Load all": every held tile that is on screen (plus a little around it) in the gallery list.
+  function ldLoadAll() {
+    const list = $("#gallery-list"); if (!list || vLocked()) return;
+    const lr = list.getBoundingClientRect();
+    for (const t of list.querySelectorAll(".gal-tile.ld-held")) {
+      const r = t.getBoundingClientRect();
+      if (r.bottom < lr.top - 200 || r.top > lr.bottom + 200) continue;
+      const g = C.gens.get(t.dataset.id) || G.rows.find((x) => x.id === t.dataset.id);
+      const i = Number(t.dataset.i) || 0;
+      if (g?.images?.[i]) { ldAllow(g.images[i]); ldFillTile(t, g, i); }
+    }
+  }
   function onGalClick(e) {
     const gl = e.target.closest("[data-gl]")?.dataset.gl;
     if (gl === "unlock") return openUnlock();
     if (gl === "lock") return lockNow();
+    if (gl === "ldall") return ldLoadAll();
+    const ld = e.target.closest('[data-ld="load"]');
+    if (ld) {
+      const t = ld.closest(".gal-tile");
+      const gg = t && (C.gens.get(t.dataset.id) || G.rows.find((x) => x.id === t.dataset.id));
+      const im = gg?.images?.[Number(t.dataset.i) || 0];
+      if (im && !vLocked()) { ldAllow(im); ldFillTile(t, gg, Number(t.dataset.i) || 0); }
+      return;
+    }
     const tile = e.target.closest(".gal-tile"); if (!tile) return;
     if (tile.classList.contains("locked") && !G.selectOn) { openUnlock(); return; }
     const g = C.gens.get(tile.dataset.id) || G.rows.find((x) => x.id === tile.dataset.id);
@@ -1961,8 +2054,8 @@ window.__startComfy = () => {
       paintMeta();
       miss.classList.add("hidden"); img.classList.remove("hidden"); img.removeAttribute("src");
       if (pending && !im) {
-        if (gg.live?.preview) img.src = gg.live.preview;
-        else if (thumbOf(gg)) img.src = thumbOf(gg);
+        if (gg.live?.preview && !ldOn()) img.src = gg.live.preview;
+        else if (thumbOf(gg) && !ldOn()) img.src = thumbOf(gg);
         else { img.classList.add("hidden"); miss.classList.remove("hidden"); miss.textContent = liveText(gg) || "Generating…"; }
         return;
       }
@@ -1970,6 +2063,13 @@ window.__startComfy = () => {
       if (vLocked()) {
         img.classList.add("hidden"); miss.classList.remove("hidden");
         miss.innerHTML = `${LOCK_SVG}<span>Locked</span><button type="button" class="btn sm primary" data-lb="unlock">Unlock</button>`;
+        return;
+      }
+      // Low data: an image the user hasn't tapped Load on isn't fetched, not even the saved thumbnail.
+      if (ldHeld(im) && !ldCached(im)) {
+        img.classList.add("hidden"); miss.classList.remove("hidden");
+        const size = ldSize(im, gg), dims = ldDims(im, gg);
+        miss.innerHTML = `<span class="ld-lb-ic" aria-hidden="true">🖼</span><button type="button" class="btn sm primary" data-lb="ldload">Load${size ? " · " + esc(size) : ""}</button>${dims ? `<span class="muted small">${esc(dims.replace(" / ", "×"))}</span>` : ""}<span class="muted small">Low data is on</span>`;
         return;
       }
       const key = imKey(im);
@@ -2115,6 +2215,7 @@ window.__startComfy = () => {
       const p = prm(gg);
       try {
         if (a === "unlock") { await openUnlock(); return; }
+        if (a === "ldload" && im) { if (vLocked()) return; ldAllow(im); await paintImg(); ldSyncTiles(im); return; }
         if (a === "download" && im) {
           const u = await imageUrl(im);
           const x = document.createElement("a"); x.href = u; x.download = fileNameOf(im); document.body.appendChild(x); x.click(); x.remove();
@@ -2237,10 +2338,10 @@ window.__startComfy = () => {
 
   // ---------- images made by the AI (aiimage.js) ----------
   // The chat keeps only a small record (ids, prompt, seed, size). The full gallery row is read when an image is opened.
-  const COLS = "id,conversation_id,status,params,images,thumb,error,favorited,created_at,updated_at,prompt_id";
+  const COLS = () => genCols();
   async function genFromRecord(rec, convId) {
     let row = null;
-    if (rec.gen) { try { const { data } = await sb.from("comfy_generations").select(COLS).eq("id", rec.gen).maybeSingle(); row = data || null; } catch {} }
+    if (rec.gen) { try { const { data } = await sb.from("comfy_generations").select(COLS()).eq("id", rec.gen).maybeSingle(); row = data || null; } catch {} }
     if (!row) row = { id: rec.gen || "ai-" + Math.random().toString(36).slice(2), conversation_id: convId || null, status: "done", images: rec.images || [], params: rec.priv ? { sealed: "x", positive: "", negative: "" } : { mode: "simple", positive: rec.prompt || "", negative: rec.negative || "", ckpt: rec.ckpt || "", seed: rec.seed, width: rec.w, height: rec.h, batch: rec.n || 1, loras: (rec.loras || []).map((n) => ({ name: n, strength: 1 })) } };
     const g = addGen(row);
     if (g.params?.sealed) ensureOpen([g]);
