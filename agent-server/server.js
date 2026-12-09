@@ -125,7 +125,7 @@ function oauthPage(res, ok, msg) {
 const running = new Map(); // call id -> AbortController
 
 // Keep the PC awake while the helper is working (1.7.15, Windows only; see keepawake.js). On unless turned off in Settings.
-const keepAwake = makeKeepAwake({ enabled: cfg.keepAwake?.enabled !== false, log: { info: (m) => console.log(m), warn: (m) => console.warn(m) } });
+const keepAwake = makeKeepAwake({ enabled: cfg.keepAwake?.enabled !== false, platform: process.env.LMW_KEEPAWAKE_PLATFORM || undefined, exe: process.env.LMW_KEEPAWAKE_EXE || undefined, graceMs: Number(process.env.LMW_KEEPAWAKE_GRACE_MS) || undefined, /* the three env vars are for tests only */ log: { info: (m) => console.log(m), warn: (m) => console.warn(m) } });
 // Rig-side runs (chat + agent) that keep going when the browser disconnects.
 const runEngine = new RunEngine({
   cfg, dir: path.join(path.dirname(CONFIG_FILE), "runs"), builtins, mcp, keepAwake,
