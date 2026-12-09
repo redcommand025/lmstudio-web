@@ -72,6 +72,7 @@ Options:
   --install-browser    Install Playwright + Chromium for the browser tools, then exit.
   --no-tailscale-check Skip the Tailscale/Funnel check at startup (env LMW_NO_TAILSCALE_CHECK=1).
   --no-tailscale-fix   Check Tailscale but don't try to fix problems (env LMW_NO_TAILSCALE_FIX=1).
+  --no-tailscale-recheck  Don't re-check Tailscale every few minutes (env LMW_TAILSCALE_RECHECK_MIN=<minutes>, default 5).
   --config <file>      Use a different config file (default ~/.lmstudio-agent/config.json).
 `);
   process.exit(0);

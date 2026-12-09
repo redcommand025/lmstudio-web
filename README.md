@@ -95,6 +95,8 @@ tailscale funnel status
 ```
 Copy the printed `https://<machine>.<tailnet>.ts.net` URL into the site's **Settings → Rig address**, paste the helper's access token, click **Test connection**, then **Save**. Because of `--bg`, the address stays the same across restarts.
 
+**Startup check.** When the helper starts (and every 5 minutes after that) it checks Tailscale: installed, running and signed in, and Funnel publishing 443 → `127.0.0.1:8765` and 8443 → `127.0.0.1:8766`. It prints a short "Tailscale check" block with ✓ lines and your public site URL, or the exact fix command for each problem. If something is off it tries to fix it itself: starts the Tailscale service (Windows: `sc start Tailscale`, then the Tailscale tray app), runs `tailscale up` with no other flags if it was stopped, and adds only the missing Funnel mapping (it never removes or replaces other serve/funnel entries). If Tailscale needs you to sign in, it prints the login link and doesn't wait. `--no-tailscale-check` turns the check off, `--no-tailscale-fix` keeps the check but no auto-fix, `--no-tailscale-recheck` (or `LMW_TAILSCALE_RECHECK_MIN=0`) turns off the periodic re-check. `/health` reports `tailscale: { ok, running, funnel443, funnel8443, dnsName }`.
+
 ### Option B — Cloudflare quick tunnel (fastest, URL changes every run)
 
 ```bash
