@@ -461,7 +461,7 @@ While the helper has real work (LoRA training or image gathering in Create LoRA,
 - **How:** one hidden PowerShell child (`-NoProfile -WindowStyle Hidden`) calls `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)` and exits by itself when the helper's process is gone, so a crash or closing the helper can never leave the PC stuck awake. No admin rights, no `powercfg` changes. `ES_DISPLAY_REQUIRED` is **not** set: the screen can still turn off.
 - **Setting:** Settings → *Keep PC awake while working* (on by default, saved in your account, sent to the helper). A small "⚡ Keeping PC awake: training a LoRA" pill shows while it is holding.
 - **Status:** `GET /api/keepawake` (token needed) → `{ state: "awake" | "idle" | "off", enabled, reasons: [...], grace, error? }`; `POST /api/keepawake {enabled}` sets it. `off` also means "not Windows".
-- **Check it on Windows:** while a job runs, in an **admin** terminal `powercfg /requests` lists `powershell.exe` under SYSTEM; when idle it doesn't.
+- **Check it on Windows:** while a job runs, in an **admin** terminal `powercfg /requests` should list `powershell.exe` under SYSTEM; when idle it does not.
 - **Limits:** only idle sleep is blocked. Start → Sleep, closing a laptop lid, a power button set to sleep, or a low-battery sleep can still sleep the PC. Tests: `node agent-server/test/keepawake.mjs`, `node tests/e2e/keepawake.cjs desktop|mobile|nostorage` (`tests/e2e/keepawake-harness/start.sh`).
 
 ### ⏳ Waiting for the helper: the message queue (site; helper v1.6.4 for de-duplication)
