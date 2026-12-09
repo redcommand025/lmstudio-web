@@ -3,6 +3,26 @@
 // are what keep banned posts, low scores and animations out. Every hit is recorded.
 import http from "node:http";
 import crypto from "node:crypto";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+const require = createRequire(import.meta.url);
+let jpegEnc = null;
+// MOCK_REAL_JPEG=1: real (decodable) JPEGs, a coloured picture per post, for browser tests and screenshots. Same marker appended.
+function realJpeg(w, h, marker, seed) {
+  jpegEnc ||= require("../vendor/jpeg-js/index.js");
+  const sw = Math.min(w, 480), sh = Math.round((h * sw) / w);
+  const px = Buffer.alloc(sw * sh * 4);
+  const hue = parseInt(seed.slice(0, 2), 16) / 255;
+  const col = (t) => [Math.round(127 + 120 * Math.sin(6.28 * (hue + t))), Math.round(127 + 120 * Math.sin(6.28 * (hue + t + 0.33))), Math.round(127 + 120 * Math.sin(6.28 * (hue + t + 0.66)))];
+  for (let y = 0; y < sh; y++) for (let x = 0; x < sw; x++) {
+    const o = (y * sw + x) * 4; const d = Math.hypot(x - sw / 2, y - sh * 0.42) / sw; const c = d < 0.22 ? col(0.5) : col(y / sh * 0.3);
+    px[o] = c[0]; px[o + 1] = c[1]; px[o + 2] = c[2]; px[o + 3] = 255;
+  }
+  const j = Buffer.from(jpegEnc.encode({ data: px, width: sw, height: sh }, 70).data);
+  // Patch the SOF size to the size the site reports, so the helper sees the right dimensions.
+  for (let i = 2; i < j.length - 9; i++) if (j[i] === 0xff && (j[i + 1] === 0xc0 || j[i + 1] === 0xc2)) { j[i + 5] = h >> 8; j[i + 6] = h & 255; j[i + 7] = w >> 8; j[i + 8] = w & 255; break; }
+  return Buffer.concat([j, Buffer.from("PLAINMARK:" + marker + ":")]);
+}
 
 // A tiny file that parses as a JPEG of w×h (SOF0 header) and carries a plain marker so tests can grep the disk for it.
 export function fakeJpeg(w, h, marker) {
@@ -40,7 +60,7 @@ export function makePosts() {
 
 export async function startMockBooru(port = 0) {
   const posts = makePosts();
-  const st = { hits: [], queries: [], imgHits: [], uas: [], requireR34Auth: true, delayImgMs: 0 };
+  const st = { hits: [], queries: [], imgHits: [], uas: [], requireR34Auth: true, delayImgMs: Number(process.env.MOCK_IMG_DELAY || 0) };
   let base = "";
   const dims = (p, kind) => p.tiny ? { w: kind === "preview" ? 100 : 300, h: kind === "preview" ? 100 : 300 } : kind === "preview" ? { w: 150, h: 200 } : kind === "sample" ? { w: 480, h: 640 } : { w: 1200, h: 1600 };
   const imgUrl = (p, kind) => `${base}/img/${p.site}/${p.md5}-${kind}.${kind === "original" ? p.ext : "jpg"}`;
@@ -56,6 +76,8 @@ export async function startMockBooru(port = 0) {
     const u = new URL(req.url, "http://x");
     st.hits.push(u.pathname + u.search); st.uas.push(req.headers["user-agent"] || "");
     const json = (o, code = 200) => { res.writeHead(code, { "Content-Type": "application/json" }); res.end(JSON.stringify(o)); };
+    if (u.pathname === "/__stats") return json({ imgHits: st.imgHits, queries: st.queries, bad: posts.filter((p) => p.banned || p.userBanned || p.fileBanned || p.animated || p.excluded).map((p) => ({ md5: p.md5, why: p.banned ? "banned" : p.userBanned ? "user" : p.fileBanned ? "file" : p.animated ? "animated" : "excluded" })) });
+    if (u.pathname === "/__reset") { st.imgHits.length = 0; st.queries.length = 0; return json({ ok: true }); }
     if (u.pathname === "/posts.json") {
       const q = u.searchParams.get("tags") || ""; st.queries.push({ site: "e621", q });
       if (!/lmstudio-web-lora\//.test(req.headers["user-agent"] || "")) return json({ success: false, reason: "no UA" }, 403);
@@ -84,7 +106,7 @@ export async function startMockBooru(port = 0) {
       if (st.delayImgMs) await new Promise((r) => setTimeout(r, st.delayImgMs));
       const p = posts.find((x) => x.md5 === im[2]) || {};
       const d = dims(p, im[3]);
-      const buf = fakeJpeg(d.w, d.h, im[2] + "-" + im[3]);
+      const buf = process.env.MOCK_REAL_JPEG ? realJpeg(d.w, d.h, im[2] + "-" + im[3], im[2]) : fakeJpeg(d.w, d.h, im[2] + "-" + im[3]);
       res.writeHead(200, { "Content-Type": "image/jpeg", "Content-Length": buf.length }); return res.end(buf);
     }
     res.writeHead(404); res.end("nope");
@@ -92,4 +114,10 @@ export async function startMockBooru(port = 0) {
   await new Promise((r) => srv.listen(port, "127.0.0.1", r));
   const p = srv.address().port; base = `http://127.0.0.1:${p}`;
   return { port: p, base, st, posts, close: () => new Promise((r) => { srv.closeAllConnections?.(); srv.close(r); }) };
+}
+
+// node agent-server/test/mock-booru.mjs <port>
+if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+  const m = await startMockBooru(Number(process.argv[2]) || 9890);
+  console.log("mock e621/Rule34 on " + m.base);
 }
