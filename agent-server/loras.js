@@ -1148,5 +1148,35 @@ export function makeLoras({ cfg, save, dir, vault = null, helperInfo = () => und
     }
   }
   function boot() { rescan().catch(() => {}); for (const j of jobs.values()) if (j.state === "paused" && !fs.existsSync(partOf(j))) jobs.delete(j.id); }
-  return { route, boot, rescan, list, patch, used, categories, stacks, browse, hfRepo, download, get, onDl, onChange, jobsView, jobAction, ckptBase, lookup, remove, setConfig, itemDetail, _data: () => data, _jobs: jobs, _pump: () => Promise.all([hashing, looking]) };
+  // ---------- Create LoRA (1.8.0): a LoRA trained on the rig joins the library ----------
+  async function loraDir() { const d = scan.dir || (await detectDir()).dir; if (!d) throw Object.assign(new Error("The helper couldn't find ComfyUI's loras folder. Set it in LoRA ⚙ settings."), { status: 409, fix: "dir" }); return d; }
+  async function importTrained(src, { fileName, triggers = [], base = "", categories = [] } = {}) {
+    const d = await loraDir();
+    let name = LC.safeLoraName(String(fileName || "trained").replace(/\.safetensors$/i, "") + ".safetensors");
+    for (let i = 2; fs.existsSync(path.join(d, name)); i++) name = LC.safeLoraName(String(fileName).replace(/\.safetensors$/i, "") + "-" + i + ".safetensors");
+    const dest = path.join(d, name), part = dest + ".part";
+    await fsp.copyFile(src, part); await fsp.rename(part, dest);
+    const hash = await sha256File(dest);
+    const st = fs.statSync(dest);
+    const f = { rel: name, size: st.size, mtimeMs: Math.round(st.mtimeMs) };
+    data.files[f.rel] = { size: f.size, mtimeMs: f.mtimeMs, hash };
+    const it = ensureItem(hash, f);
+    it.source = "trained"; it.addedAt = Date.now();
+    it.triggers = LC.mergeWords(it.triggers, triggers.filter(Boolean).map((w) => ({ w, on: true, src: "user" })));
+    if (categories.length) it.categories = [...new Set([...(it.categories || []), ...categories])];
+    await readMeta(it, dest);
+    if (base) { it.base = base; it.baseSrc = "trained"; }
+    if (scan.dir === d && !scan.files.some((x) => x.rel === f.rel)) scan.files.push(f);
+    persist(true); emitChange();
+    return { file: name, hash };
+  }
+  // Checkpoints next to the loras folder (models/checkpoints): the base model to train on.
+  async function ckptFiles() {
+    const d = await loraDir().catch(() => "");
+    if (!d) return [];
+    const root = path.join(path.dirname(d), "checkpoints");
+    return walk(root).filter((f) => /\.safetensors$/i.test(f.rel)).map((f) => ({ name: f.rel.split(path.sep).join("/"), size: f.size, full: path.join(root, f.rel) }));
+  }
+
+  return { route, boot, rescan, importTrained, ckptFiles, loraDir, list, patch, used, categories, stacks, browse, hfRepo, download, get, onDl, onChange, jobsView, jobAction, ckptBase, lookup, remove, setConfig, itemDetail, _data: () => data, _jobs: jobs, _pump: () => Promise.all([hashing, looking]) };
 }

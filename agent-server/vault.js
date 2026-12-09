@@ -40,6 +40,20 @@ function psRun(script, input) {
 }
 const DPAPI = (fn) => `$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Security; $i=[Console]::In.ReadToEnd().Trim(); $b=[Convert]::FromBase64String($i); $o=[System.Security.Cryptography.ProtectedData]::${fn}($b,[Text.Encoding]::UTF8.GetBytes('lmw-comfy-vault'),[System.Security.Cryptography.DataProtectionScope]::CurrentUser); [Console]::Out.Write([Convert]::ToBase64String($o))`;
 
+// Create LoRA (1.8.0): its own dataset key when image protection is off (DPAPI on Windows, a 0600 file elsewhere).
+export async function protectLocalKey(raw, file) {
+  if (process.platform === "win32" && !process.env.LMW_VAULT_NO_DPAPI) {
+    try { return { method: "dpapi", blob: await psRun(DPAPI("Protect"), raw.toString("base64")) }; } catch {}
+  }
+  fs.writeFileSync(file, raw.toString("base64"), { mode: 0o600 });
+  try { fs.chmodSync(file, 0o600); } catch {}
+  return { method: "file" };
+}
+export async function unprotectLocalKey(l, file) {
+  if (l?.method === "dpapi") return Buffer.from(await psRun(DPAPI("Unprotect"), l.blob), "base64");
+  return Buffer.from(fs.readFileSync(file, "utf8").trim(), "base64");
+}
+
 export async function wipeFile(file) {
   for (let attempt = 0; attempt < 6; attempt++) {
     try {
@@ -655,6 +669,10 @@ export function makeVault({ cfg, save, dir, comfyBase, log = console }) {
   }
   const migration = () => job || { state: "idle" };
 
+  // Create LoRA (1.8.0): training images are sealed to the same key as the gallery; opening needs the same session.
+  function sealBuffer(buf) { if (!conf().keys.pub) throw err(409, "Protection hasn't been set up yet."); return V.seal(Buffer.from(conf().keys.pub, "base64"), buf); }
+  async function openBuffer(buf, secret) { const key = await privKey(secret); return V.open(key, buf); }
+  const pubKey = () => conf().keys.pub || "";
   const stItems = () => Object.entries(index.items).filter(([, v]) => v.st).map(([id, v]) => ({ id, at: v.at }));
-  return { fileOf, storeBuffer, storePrivate, stItems, watchForeign, conf, status, setConfig, detect, testDir, unlock, lock, changePassword, readItem, deleteItems, seal, unseal, processPrompt, beforePrompt, afterPrompt, afterUpload, sweep, boot, active, needsSession, issueTicket, consumeTicket, migrate, migration, dir };
+  return { sealBuffer, openBuffer, pubKey, fileOf, storeBuffer, storePrivate, stItems, watchForeign, conf, status, setConfig, detect, testDir, unlock, lock, changePassword, readItem, deleteItems, seal, unseal, processPrompt, beforePrompt, afterPrompt, afterUpload, sweep, boot, active, needsSession, issueTicket, consumeTicket, migrate, migration, dir };
 }
