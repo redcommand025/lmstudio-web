@@ -1,4 +1,4 @@
-// e2e: LoRA Browse — Load more doesn't move anything, and pictures are never cropped. node tests/e2e/lora-loadmore.cjs mobile|desktop [tag]
+// e2e: LoRA Browse — Load more doesn't move anything, and pictures are never cropped. node tests/e2e/lora-loadmore.cjs mobile|desktop|nostorage [tag]
 // Servers: the lora-download harness (site :9696, helper :9691, mock Civitai/HF :9690). The mock serves the search "loadmore": 5 pages x 8 cards
 // (cursor p1..p4), page 3 has bigger download numbers than the end of page 1 (the old code re-sorted everything and pushed cards around),
 // card descriptions of different lengths. The Civitai CDN is answered here with tall / wide / square PNGs that arrive late (so a box without
@@ -8,10 +8,11 @@ process.env.HELPER = process.env.HELPER || "http://localhost:9691";
 const L = require("./lib.cjs");
 const zlib = require("zlib");
 const CIV = process.env.CIVITAI || "http://127.0.0.1:9690";
-const MOBILE = (process.argv[2] || "mobile") !== "desktop";
+const MODE = process.argv[2] || "mobile", NOSTORE = MODE === "nostorage";
+const MOBILE = MODE !== "desktop";
 const TAG = process.argv[3] || "after";
 const { check, sleep } = L;
-const SHOT = (k, n) => `/workspace/screens-lmweb/lora-${k}-${TAG}-${MOBILE ? "mobile" : "desktop"}-${n}.png`;
+const SHOT = (k, n) => `/workspace/screens-lmweb/lora-${k}-${TAG}-${MODE}-${n}.png`;
 const crcT = Array.from({ length: 256 }, (_, n) => { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; return c >>> 0; });
 const crc = (b) => { let c = 0xffffffff; for (const x of b) c = crcT[(c ^ x) & 255] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
 const chunk = (t, d) => { const l = Buffer.alloc(4); l.writeUInt32BE(d.length); const td = Buffer.concat([Buffer.from(t), d]); const c = Buffer.alloc(4); c.writeUInt32BE(crc(td)); return Buffer.concat([l, td, c]); };
@@ -28,7 +29,7 @@ const browseQ = () => fetch(CIV + "/__browse").then((r) => r.json()).then((j) =>
 (async () => {
   const br = await L.launch(); const errs = [];
   const u = await L.newUser("lorals-" + (MOBILE ? "m" : "d"));
-  const p = await L.open(br, { width: MOBILE ? 390 : 1280, height: MOBILE ? 844 : 800, mobile: MOBILE, errs });
+  const p = await L.open(br, { width: MOBILE ? 390 : 1280, height: MOBILE ? 844 : 800, mobile: MOBILE, nullLS: NOSTORE, errs });
   let failMore = false, fulls = 0;
   await p.setRequestInterception(true);
   p.on("request", (r) => {

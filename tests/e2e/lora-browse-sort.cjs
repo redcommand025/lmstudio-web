@@ -52,7 +52,7 @@ const browseQ = () => fetch(CIV + "/__browse").then((r) => r.json()).then((j) =>
     await setSort("downloads");
     await p.evaluate(() => document.querySelector('.lora-page [data-l="more"]')?.click()); await sleep(1800);
     let n = await names();
-    check("Load more: page 2 is appended in the same order", JSON.stringify(n) === JSON.stringify(["Bravo", "Delta", "Charlie", "Foxtrot", "Alpha", "Echo"]), n.join(" > "));
+    check("Load more: page 2 is appended below, shown cards keep their place", JSON.stringify(n) === JSON.stringify(["Bravo", "Charlie", "Alpha", "Delta", "Foxtrot", "Echo"]), n.join(" > "));
     check("Load more: the request carries the cursor", /cursor=c1/.test(await lastCiv()), await lastCiv());
 
     // base model filter
@@ -99,7 +99,7 @@ const browseQ = () => fetch(CIV + "/__browse").then((r) => r.json()).then((j) =>
     await setSort("downloads");
     await p.evaluate(() => document.querySelector('.lora-page [data-l="more"]')?.click()); await sleep(1800);
     n = await names();
-    check("HF Load more: uses the Link cursor, page 2 appended without repeats", JSON.stringify(n) === JSON.stringify(["h-bravo", "h-delta", "h-charlie", "h-alpha"]) && /cursor=hc1/.test(await lastHf()), n.join(" > ") + " | " + (await lastHf()));
+    check("HF Load more: uses the Link cursor, page 2 appended without repeats", JSON.stringify(n) === JSON.stringify(["h-bravo", "h-alpha", "h-delta", "h-charlie"]) && /cursor=hc1/.test(await lastHf()), n.join(" > ") + " | " + (await lastHf()));
     check("no page errors", errs.length === 0, errs.join(" | ").slice(0, 300));
   } catch (e) { check("test ran to the end", false, e.stack || String(e)); }
   await br.close();

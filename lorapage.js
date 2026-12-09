@@ -76,7 +76,7 @@ window.__startLoras = () => {
     const p = view().browse; if (!p || S.browse.restored) return; S.browse.restored = true;
     if (p.src === "hf" || p.src === "civitai") S.browse.src = p.src;
     if (typeof p.base === "string") S.browse.base = p.base;
-    if (["rated", "likes", "downloads", "newest"].includes(p.sort)) S.browse.sort = p.sort;
+    if (["rated", "likes", "downloads", "newest"].includes(p.sort) && !(p.sort === "rated" && S.browse.src === "hf")) S.browse.sort = p.sort;   // Hugging Face has no "Highest rated"
     S.browse.nsfw = !!p.nsfw;
   }
   const norm = (n) => String(n || "").replace(/\\/g, "/").toLowerCase();
@@ -214,6 +214,8 @@ window.__startLoras = () => {
     if (/\/(width|original)=[^/]*\//.test(u)) return u.replace(/\/(width|original)=[^/]*\//, `/width=${w}/`);
     return u.replace(/\/([^/]+)$/, `/width=${w}/$1`);
   }
+  // The original of a Civitai picture (the helper's lists carry the /width=450/ version of every picture, so the ⓘ view's "Full image" has to ask for it).
+  const civOriginal = (u) => (/^https:\/\/image\.civitai\.com\//.test(u) ? (/\/(width|original)=[^/]*\//.test(u) ? u.replace(/\/(width|original)=[^/]*\//, "/original=true/") : u.replace(/\/([^/]+)$/, "/original=true/$1")) : u);
   // Library preview at a given size. full = the stored original. Returns a blob URL, "locked" or null.
   async function libPreviewW(it, n, w) {
     if (!it?.hash) return null;
@@ -322,8 +324,8 @@ window.__startLoras = () => {
     }
     paint();
     CF().loadObj?.();
-    load(true).then(() => { paint(); if (S.tab === "browse" && !S.browse.items.length) { restoreBrowsePrefs(); search(); } if (S.tab === "downloads") pollJobs(); });
-    if (S.tab === "browse" && !S.browse.items.length && S.lib) { restoreBrowsePrefs(); search(); }
+    load(true).then(() => { paint(); if (S.tab === "browse" && !S.browse.items.length && !S.browse.loading) { restoreBrowsePrefs(); search(); } if (S.tab === "downloads") pollJobs(); });
+    if (S.tab === "browse" && !S.browse.items.length && !S.browse.loading && S.lib) { restoreBrowsePrefs(); search(); }
   }
   function onKey(e) {
     if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); if (S.ask) { S.ask = null; paint(); } else if (S.detail) closeDetail(); else close(); return; }
@@ -616,7 +618,7 @@ window.__startLoras = () => {
     // Every search gets a number; an answer from an older search (slow link, quick sort change) is dropped.
     const seq = b.seq = (b.seq || 0) + 1;
     b.loading = true; b.err = "";
-    if (more) setMoreBusy(true); else { b.items = []; b.next = ""; paint(); }
+    if (more) setMoreBusy(true); else { if (S.info?.src.kind === "browse") closeInfo(); b.items = []; b.next = ""; paint(); }   // the ⓘ view points at a card of the old list
     try {
       const qs = new URLSearchParams({ src: b.src, q: b.q, base: b.base, sort: b.sort, nsfw: b.nsfw ? "1" : "0", ...(more && b.next ? { cursor: b.next } : {}) });
       const r = await api("/browse?" + qs, null, { timeout: 30000 });
@@ -1104,7 +1106,7 @@ window.__startLoras = () => {
     }
     const x = S.browse.items[src.bi] || {};
     const vi = Number(x.vSel || 0), v = x.versions?.[vi] || null;
-    const imgs = (x.images && x.images.length ? x.images : [v?.image || x.image]).map(httpsUrl).filter(Boolean);
+    const imgs = (x.images && x.images.length ? x.images : [v?.image || x.image]).map(httpsUrl).filter((u) => u && !isVideoUrl(u));   // a video is not a picture: it would leave an empty box
     return {
       kind: "browse", x, title: x.name || "", fileName: "", version: v?.name || "",
       author: x.creator || (x.src === "hf" ? String(x.id || "").split("/")[0] : ""), authorUrl: httpsUrl(x.authorUrl), authorSrc: x.src,
@@ -1177,7 +1179,7 @@ window.__startLoras = () => {
     };
     if (pv.url) {
       if (isVideoUrl(pv.url)) return;
-      return put(full ? pv.url : civWidth(pv.url, INFO_W));
+      return put(full ? civOriginal(pv.url) : civWidth(pv.url, INFO_W));
     }
     const u = await libPreviewW(pv.lib, pv.n, full ? 0 : INFO_W);
     if (u === "locked") { const s = document.createElement("span"); s.className = "lp-lockmsg"; s.textContent = "🔒 Unlock the gallery to see previews"; box.insertBefore(s, box.firstChild); }
