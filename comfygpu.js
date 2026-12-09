@@ -141,13 +141,20 @@ window.__startGpu = () => {
     G.sig = ""; changed();
   }
   async function proc(action, body = {}) {
+    if (G.pend) return;   // a Start/Stop/Restart is already on its way (double tap, slow connection)
     G.pend = "p" + action; changed();
     try { const r = await post("/api/comfyui/proc/" + action, body, 30000); G.proc = r; if (action === "detect") G.detectNote = r.launch ? "" : "Nothing found. Point it at your ComfyUI folder or enter a command."; else G.detectNote = ""; }
     catch (e) { toast(e.message || String(e), true); G.detectNote = e.message || ""; }
     G.pend = ""; await refresh(true); if (action === "start" || action === "restart" || action === "stop") setTimeout(() => window.LMWComfy?.probe?.(), 1500);
   }
   // Used by ComfyUI mode when you press generate with ComfyUI off: start it (if the helper may) and wait for it.
+  let ensuring = null;
   async function ensureStarted() {
+    if (ensuring) return ensuring;   // two generates while ComfyUI boots: one start, both wait for it
+    ensuring = ensureStartedNow().finally(() => { ensuring = null; });
+    return ensuring;
+  }
+  async function ensureStartedNow() {
     await refresh(true);
     if (!ready() || G.gpu.reachable) return !!G.gpu?.reachable;
     if (!G.proc?.canStart || G.gpu.config.startOnGenerate === false) return false;
@@ -156,7 +163,14 @@ window.__startGpu = () => {
       await post("/api/comfyui/proc/start", {}, 30000);
       const t0 = Date.now(), limit = (G.proc?.startTimeoutSec || 180) * 1000 + 5000;
       while (Date.now() - t0 < limit) { await new Promise((r) => setTimeout(r, 1000)); await refresh(true); if (G.gpu?.reachable) break; if (G.proc && !G.proc.owned && !["starting"].includes(G.proc.state)) break; }
-    } catch (e) { toast(e.message || String(e), true); }
+    } catch (e) {
+      // 409 "already running / still starting": not a failure to report; the wait below sees whether it comes up.
+      if (e.status !== 409) toast(e.message || String(e), true);
+      else if (/still starting/i.test(e.message || "")) {
+        const t0 = Date.now(), limit = (G.proc?.startTimeoutSec || 180) * 1000 + 5000;
+        while (Date.now() - t0 < limit) { await new Promise((r) => setTimeout(r, 1000)); await refresh(true); if (G.gpu?.reachable) break; }
+      }
+    }
     G.pend = ""; changed();
     return !!G.gpu?.reachable;
   }
@@ -233,6 +247,8 @@ window.__startGpu = () => {
       <label class="row-check gx-sub"><input type="checkbox" data-gxk="mr.st" ${m.st !== false ? "checked" : ""} ${off}/> Also for SillyTavern (images and chat)</label>
       <label class="cf-l gx-sub">Reload LM Studio after ComfyUI is idle for<select data-gxk="mr.reloadAfterMin" ${off}>${selOpts([[0, "Never (only when I chat)"], [1, "1 minute"], [2, "2 minutes"], [5, "5 minutes"], [10, "10 minutes"], [30, "30 minutes"]], m.reloadAfterMin ?? 2)}</select></label></div>`;
   }
+  // ComfyUI is on its way up: the helper's process is starting, or the helper reports one that is running but not answering yet.
+  const booting = (p) => !!p && !G.gpu?.reachable && (p.state === "starting" || !!p.booting);
   const PSTATE = { stopped: ["grey", "Stopped"], starting: ["amber pulse", "Starting…"], running: ["green", "Running"], stopping: ["amber", "Stopping…"], crashed: ["red", "Crashed"], error: ["red", "Error"], external: ["green", "Running (not started by the helper)"] };
   function procHtml() {
     const p = G.proc; if (!p) return "";
@@ -242,7 +258,7 @@ window.__startGpu = () => {
       <p class="small gx-status"><span class="run-dot sm ${esc(ps[0])}"></span><b>${esc(ps[1])}</b>${p.launch ? ` <span class="muted">· ${esc(p.launch.label)}</span>` : ""}</p>
       ${p.lastError ? `<p class="msg error small">${esc(p.lastError)}</p>` : ""}
       <div class="row-btns">
-        <button type="button" class="btn sm" data-gx="pstart" ${!p.canStart || p.owned || G.gpu?.reachable || G.pend ? "disabled" : ""}>▶ Start</button>
+        <button type="button" class="btn sm" data-gx="pstart" ${!p.canStart || p.owned || G.gpu?.reachable || G.pend || booting(p) ? "disabled" : ""}>${G.pend === "pstart" || G.pend === "start" || booting(p) ? "Starting…" : "▶ Start"}</button>
         <button type="button" class="btn sm" data-gx="pstop" ${!p.canStop || G.pend ? "disabled" : ""}>■ Stop</button>
         <button type="button" class="btn sm" data-gx="prestart" ${!p.canStop || G.pend ? "disabled" : ""}>↻ Restart</button></div>
       ${!p.canStop ? `<p class="muted small">${G.gpu?.reachable ? "Stop is off because you started this ComfyUI yourself: the helper only stops what it started, so nothing gets killed by mistake." : p.canStart ? "Not running." : esc(p.reason || "")}</p>` : ""}

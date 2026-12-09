@@ -35,7 +35,7 @@ import zlib from "node:zlib";
 import { makeTailscaleCheck, tailscaleOptionsFromArgs } from "./tailscale.js";
 import { makePanic, panicArgs } from "./panic.js";
 
-const VERSION = "1.7.9";
+const VERSION = "1.7.10";
 // 1.6.3: which code is this? A stale npx cache can keep running an older helper. npx github:… unpacks the repo tarball,
 // whose package.json has no commit, so the commit is stamped here on each release (and read from git when run from a clone).
 const RELEASE_COMMIT = "";
@@ -258,7 +258,7 @@ sillyTavern.setVault(stVault);
 // ---------- GPU sharing (1.5.0): ComfyUI load/unload, auto-free, make room with LM Studio, helper-managed ComfyUI ----------
 const gpuLog = { info: (m) => console.log(m), warn: (m) => console.warn(m) };
 let lmInflight = 0;
-const comfyProc = makeComfyProc({ cfg, save, comfyUrl: () => comfy.base(), log: gpuLog });
+const comfyProc = makeComfyProc({ cfg, save, comfyUrl: () => comfy.base(), log: gpuLog, dir: path.dirname(CONFIG_FILE) });
 const gpu = makeComfyGpu({
   cfg, save, comfyBase: () => comfy.base(), proc: comfyProc, dir: path.dirname(CONFIG_FILE), log: gpuLog,
   lm: { get: (p) => modelJobs._get(p), post: (p, b) => modelJobs._post(p, b) },
@@ -524,7 +524,7 @@ const panic = makePanic({
   port: cfg.port, dir: path.dirname(CONFIG_FILE), log: { info: (m) => console.log(m), warn: (m) => console.warn(m) },
   abortRuns: () => { let n = 0; for (const r of [...runEngine.runs.values()]) if (runEngine.stop(r.id)) n++; for (const c of running.values()) { try { c.abort(); n++; } catch {} } return n; },
   comfyBase: () => comfy.base(), lmUrl: () => cfg.lmstudioUrl, lmToken: () => cfg.lmstudioToken, stPort: () => sillyTavern.conf().port,
-  lockVault: () => vault.lock(null, true), stopSillyTavern: () => sillyTavern.shutdown(), stopComfyProc: () => comfyProc.stop(),
+  lockVault: () => vault.lock(null, true), stopSillyTavern: () => sillyTavern.shutdown(), stopComfyProc: () => comfyProc.stopAll(),
   stopTailscaleWatch: () => { try { typeof tailscaleCheck !== "undefined" && tailscaleCheck.stop(); } catch {} },
   bearerOk: (t) => tokenOk(t, { headers: {}, socket: { remoteAddress: "127.0.0.1" } }) === true, exit: () => shutdown(),
 });

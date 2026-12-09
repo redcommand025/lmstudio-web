@@ -8,7 +8,8 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawn } from "node:child_process";
+import net from "node:net";
+import { spawn, execFile } from "node:child_process";
 
 const isWin = process.platform === "win32";
 const stripAnsi = (s) => String(s).replace(/\x1b\[[0-9;]*[A-Za-z]/g, "");
@@ -78,7 +79,47 @@ export function detectLayouts(extraRoots = []) {
   return out;
 }
 
-export function makeComfyProc({ cfg, save, comfyUrl, log = console, onStateChange = () => {} }) {
+const run = (cmd, args, timeout = 8000) => new Promise((resolve) => {
+  try { execFile(cmd, args, { timeout, windowsHide: true, maxBuffer: 8 << 20 }, (err, stdout) => resolve({ ok: !err, stdout: String(stdout || "") })); }
+  catch { resolve({ ok: false, stdout: "" }); }
+});
+const alive = (pid) => { if (!pid || pid <= 0) return false; try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; } };
+// Start time of a pid (Linux: clock ticks since boot from /proc; Windows: CreationDate). Used so a reused pid is never
+// mistaken for the ComfyUI the helper started earlier.
+async function procStart(pid) {
+  if (!isWin) { try { const st = fs.readFileSync(`/proc/${pid}/stat`, "utf8"); const f = st.slice(st.lastIndexOf(")") + 2).split(" "); return f[19] || ""; } catch { return ""; } }
+  const r = await run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `(Get-CimInstance Win32_Process -Filter "ProcessId=${Number(pid)}").CreationDate.ToFileTimeUtc()`]);
+  return r.stdout.trim();
+}
+// Every running process that looks like a ComfyUI server: [{ pid, ppid, cmd }].
+async function listComfyProcesses() {
+  const rows = [];
+  if (isWin) {
+    const r = await run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId)|$($_.ParentProcessId)|$($_.CommandLine)" }`], 15000);
+    for (const line of r.stdout.split(/\r?\n/)) { const m = /^(\d+)\|(\d+)\|(.*)$/.exec(line.trim()); if (m) rows.push({ pid: +m[1], ppid: +m[2], cmd: m[3] }); }
+  } else {
+    const r = await run("ps", ["-eo", "pid=,ppid=,args="]);
+    for (const line of r.stdout.split("\n")) { const m = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line); if (m) rows.push({ pid: +m[1], ppid: +m[2], cmd: m[3] }); }
+  }
+  return rows.filter((r) => isComfyCmd(r.cmd) && r.pid !== process.pid);
+}
+export function isComfyCmd(cmd) {
+  const c = String(cmd || "");
+  if (/comfyui[^\s"']*\.exe/i.test(c) && !/uninstall/i.test(c)) return true;
+  // python … main.py, where the path mentions ComfyUI (portable: …\ComfyUI\main.py, checkout: …/ComfyUI/main.py)
+  return /(^|[\\/"'\s])main\.py(["'\s]|$)/i.test(c) && /comfy/i.test(c) && /python|py\.exe|(^|\s)py(\s|$)/i.test(c);
+}
+function portBusy(host, port, ms = 1200) {
+  return new Promise((resolve) => {
+    const s = net.connect({ host: host === "localhost" ? "127.0.0.1" : host, port: Number(port) });
+    const done = (v) => { try { s.destroy(); } catch {} resolve(v); };
+    s.setTimeout(ms, () => done(false));
+    s.once("connect", () => done(true));
+    s.once("error", () => done(false));
+  });
+}
+
+export function makeComfyProc({ cfg, save, comfyUrl, log = console, onStateChange = () => {}, dir = null }) {
   const conf = () => {
     cfg.comfyProc ||= {};
     const d = procDefaults(); let ch = false;
@@ -87,7 +128,14 @@ export function makeComfyProc({ cfg, save, comfyUrl, log = console, onStateChang
     return cfg.comfyProc;
   };
   conf();
-  const S = { state: "stopped", proc: null, logs: [], seq: 0, lastError: "", stopping: false, startedAt: 0, readyAt: 0, starting: null, candidates: null };
+  const S = { state: "stopped", proc: null, logs: [], seq: 0, lastError: "", stopping: false, startedAt: 0, readyAt: 0, starting: null, candidates: null,
+    adopted: null,   // { pid, start }: a ComfyUI an earlier helper started (from the pid file), still alive after the helper restarted
+    externalPid: null, watch: null };
+  // Pid file (1.7.10): survives a helper restart / crash, so the next helper reuses (and can stop) the ComfyUI it started.
+  const pidFile = dir ? path.join(dir, "comfyui-proc.json") : null;
+  const writePidFile = (pid, start) => { if (!pidFile) return; try { fs.writeFileSync(pidFile, JSON.stringify({ pid, start, at: Date.now() })); } catch {} };
+  const clearPidFile = (pid) => { if (!pidFile) return; try { const j = JSON.parse(fs.readFileSync(pidFile, "utf8")); if (pid && j.pid !== pid) return; fs.unlinkSync(pidFile); } catch {} };
+  const ownedPid = () => S.proc?.pid || S.adopted?.pid || null;
   const logLine = (src, line) => {
     line = stripAnsi(line).replace(/\s+$/, ""); if (!line) return;
     S.logs.push({ n: ++S.seq, t: Date.now(), src, line: line.slice(0, 2000) });
@@ -141,25 +189,72 @@ export function makeComfyProc({ cfg, save, comfyUrl, log = console, onStateChang
   }
   const canStart = () => !!launchSpec();
 
+  // Is a ComfyUI we started earlier (pid file) still alive? Returns { pid } or null.
+  async function fromPidFile() {
+    if (!pidFile) return null;
+    let j = null; try { j = JSON.parse(fs.readFileSync(pidFile, "utf8")); } catch { return null; }
+    if (!j?.pid || !alive(j.pid)) { clearPidFile(); return null; }
+    if (j.start) { const st = await procStart(j.pid); if (st && st !== String(j.start)) { clearPidFile(); return null; } }   // pid reused by something else
+    return { pid: j.pid, start: j.start || "" };
+  }
+  // Something listening on ComfyUI's port that doesn't answer /system_stats yet (still loading), or a ComfyUI process
+  // that is running but hasn't opened its port yet (started by hand, or by an earlier helper without a pid file).
+  async function bootingElsewhere() {
+    const { host, port } = urlParts();
+    if (await portBusy(host, port)) return { why: `Something is already listening on port ${port} but ComfyUI isn't answering yet (still starting?)` };
+    if (process.env.LMW_COMFY_NO_SCAN === "1") return null;
+    const list = await listComfyProcesses().catch(() => []);
+    const mine = new Set([process.pid, process.ppid]);
+    const hit = list.find((r) => !mine.has(r.pid));
+    return hit ? { why: `A ComfyUI process (pid ${hit.pid}) is already running but isn't answering yet (still starting?)`, pid: hit.pid } : null;
+  }
+  // Adopted (pid-file) ComfyUI has no child handle: watch it by polling.
+  function watchAdopted() {
+    clearInterval(S.watch);
+    if (!S.adopted) return;
+    const a = S.adopted;
+    S.watch = setInterval(async () => {
+      if (S.adopted !== a) return clearInterval(S.watch);
+      if (!alive(a.pid)) { S.adopted = null; clearPidFile(a.pid); clearInterval(S.watch); if (S.stopping) { S.stopping = false; setState("stopped"); } else { S.lastError = "ComfyUI exited."; setState("crashed"); } return; }
+      if (S.state === "starting" && await reachable(2000)) { if (S.adopted === a) { S.readyAt = Date.now(); setState("running"); } }
+    }, 1500);
+    S.watch.unref?.();
+  }
+  async function adopt(rec, why) {
+    S.adopted = rec; S.startedAt = Date.now();
+    const up = await reachable(2000);
+    S.readyAt = up ? Date.now() : 0;
+    setState(up ? "running" : "starting");
+    logLine("helper", `${why} (pid ${rec.pid}); reusing it instead of starting another.`);
+    watchAdopted();
+  }
+
   async function startNow() {
     const spec = launchSpec();
+    if (ownedPid()) return status();
     if (!spec) throw Object.assign(new Error(conf().mode === "manual" ? "ComfyUI is set to manual start. Choose a launch method in ⚙ → Connection first." : "No launch command yet. Press Detect or enter a command in ⚙ → Connection."), { status: 409 });
-    if (S.proc) return status();
     if (await reachable()) throw Object.assign(new Error(`ComfyUI is already running at ${comfyUrl()} (not started by the helper, so the helper won't touch it).`), { status: 409 });
+    const rec = await fromPidFile();
+    if (rec) { await adopt(rec, "The ComfyUI an earlier helper started is still running"); return status(); }
+    const ext = await bootingElsewhere();
+    if (ext) throw Object.assign(new Error(`${ext.why}. Not starting another one; wait for it, or close it where you started it.`), { status: 409, booting: true });
+    if (ownedPid()) return status();   // adopted while we were checking
     const b = buildCommand(spec);
-    S.stopping = false; S.lastError = ""; S.startedAt = Date.now(); S.readyAt = 0;
+    S.stopping = false; S.lastError = ""; S.startedAt = Date.now(); S.readyAt = 0; S.externalPid = null;
     setState("starting");
     logLine("helper", `$ ${b.cmd} ${b.args.join(" ")}  (in ${b.cwd})`);
     let p;
     try { p = spawn(b.cmd, b.args, { cwd: b.cwd, shell: b.shell, detached: !isWin, windowsHide: true, env: { ...process.env, PYTHONUNBUFFERED: "1", PYTHONIOENCODING: "utf-8", NO_COLOR: "1" } }); }
     catch (e) { S.lastError = e.message; setState("error"); throw Object.assign(new Error(`Couldn't start ComfyUI: ${e.message}`), { status: 500 }); }
     S.proc = p;
+    writePidFile(p.pid, await procStart(p.pid));
     const on = (d) => { for (const l of d.toString().split(/\r?\n/)) logLine("comfyui", l); };
     p.stdout?.on("data", on); p.stderr?.on("data", on);
-    p.on("error", (e) => { S.lastError = `ComfyUI couldn't start: ${e.message}`; logLine("helper", S.lastError); if (S.proc === p) { S.proc = null; setState("error"); } });
+    p.on("error", (e) => { S.lastError = `ComfyUI couldn't start: ${e.message}`; logLine("helper", S.lastError); if (S.proc === p) { S.proc = null; clearPidFile(p.pid); setState("error"); } });
     p.on("close", (code, sig) => {
       if (S.proc !== p) return;
       S.proc = null;
+      clearPidFile(p.pid);
       const tail = S.logs.filter((l) => l.src === "comfyui").slice(-3).map((l) => l.line).join(" | ");
       if (S.stopping) { setState("stopped"); S.stopping = false; logLine("helper", "ComfyUI stopped."); return; }
       if (spec.kind === "desktop" && code === 0 && Date.now() - S.startedAt < 15000) { setState("external"); logLine("helper", "The desktop app handed over to a running instance, so the helper doesn't own it."); return; }
@@ -173,50 +268,106 @@ export function makeComfyProc({ cfg, save, comfyUrl, log = console, onStateChang
     })();
     return status();
   }
-  function start() { if (S.starting) return status(); return startNow(); }
+  // One start at a time (1.7.10): concurrent or repeated start requests share the in-flight start instead of spawning again.
+  function start() {
+    if (!S.starting) S.starting = startNow().finally(() => { S.starting = null; });
+    return S.starting;
+  }
   // Start (if needed) and wait until ComfyUI answers. Used by autostart-on-generate. Resolves true/false; sets lastError.
   async function ensureRunning(timeoutSec) {
     if (await reachable()) return { ok: true, started: false };
-    if (!canStart()) return { ok: false, error: "ComfyUI isn't running and the helper has no launch command for it." };
-    if (!S.proc) { try { await startNow(); } catch (e) { return { ok: false, error: e.message }; } }
+    let waitingExternal = false;
+    try { await start(); } catch (e) {
+      if (await reachable()) return { ok: true, started: false };   // it came up meanwhile (e.g. "already running")
+      if (!e.booting) return { ok: false, error: e.message };
+      waitingExternal = true;
+    }
+    // waitingExternal: a ComfyUI we don't own is still starting. Don't spawn; just wait for it to answer.
+    if (!ownedPid() && !canStart() && !(await reachable())) {
+      const ext = await bootingElsewhere();
+      if (!ext) return { ok: false, error: "ComfyUI isn't running and the helper has no launch command for it." };
+    }
     const limit = Date.now() + (timeoutSec ?? conf().startTimeoutSec) * 1000;
+    let lastScan = 0;
     while (Date.now() < limit) {
       if (await reachable(2000)) return { ok: true, started: true };
-      if (!S.proc) return { ok: false, error: S.lastError || "ComfyUI stopped while starting." };
+      if (!ownedPid()) {
+        if (S.state === "crashed" || S.state === "error") return { ok: false, error: S.lastError || "ComfyUI stopped while starting." };
+        if (!waitingExternal) return { ok: false, error: S.lastError || "ComfyUI stopped while starting." };
+        if (Date.now() - lastScan < 3000) { await sleep(500); continue; }
+        lastScan = Date.now();
+        const ext = await bootingElsewhere();
+        if (!ext) return { ok: false, error: S.lastError || "ComfyUI stopped while starting." };
+      }
       await sleep(500);
     }
     return { ok: false, timeout: true, error: `ComfyUI didn't become ready within ${timeoutSec ?? conf().startTimeoutSec} seconds. Check its logs in ⚙ → Connection.` };
   }
+  function killTree(pid, sig) {
+    if (isWin) { try { spawn("taskkill", ["/pid", String(pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" }); } catch {} return; }
+    try { process.kill(-pid, sig); return; } catch {}   // its own process group (spawned detached)
+    // Not a group leader (adopted after a helper restart, or found by the scan): the process and its children.
+    run("pkill", [sig === "SIGKILL" ? "-KILL" : "-TERM", "-P", String(pid)], 4000).then(() => { try { process.kill(pid, sig); } catch {} });
+  }
   function stopNow() {
-    const p = S.proc;
-    if (!p) { if (["crashed", "error", "external"].includes(S.state)) setState("stopped"); return Promise.resolve(status()); }
+    const p = S.proc, a = S.adopted;
+    if (!p && !a) { if (["crashed", "error", "external"].includes(S.state)) setState("stopped"); return Promise.resolve(status()); }
     S.stopping = true; setState("stopping");
+    if (!p) {
+      // Adopted from the pid file: kill its whole tree, then wait for it to disappear.
+      return new Promise((resolve) => {
+        const t0 = Date.now();
+        killTree(a.pid, "SIGTERM");
+        const iv = setInterval(() => {
+          if (!alive(a.pid)) { clearInterval(iv); if (S.adopted === a) { S.adopted = null; clearInterval(S.watch); } clearPidFile(a.pid); S.stopping = false; setState("stopped"); return resolve(status()); }
+          if (Date.now() - t0 > 6000) killTree(a.pid, "SIGKILL");
+          if (Date.now() - t0 > 12000) { clearInterval(iv); resolve(status()); }
+        }, 250);
+      });
+    }
     return new Promise((resolve) => {
       const done = () => resolve(status());
       p.once("close", done);
-      const kill = (sig) => { try { if (isWin) spawn("taskkill", ["/pid", String(p.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" }); else process.kill(-p.pid, sig); } catch { try { p.kill(sig); } catch {} } };
-      kill("SIGTERM");
-      setTimeout(() => { if (S.proc === p) kill("SIGKILL"); }, 6000).unref?.();
-      setTimeout(() => { if (S.proc === p) { S.proc = null; setState("stopped"); done(); } }, 12000).unref?.();
+      killTree(p.pid, "SIGTERM");
+      setTimeout(() => { if (S.proc === p) killTree(p.pid, "SIGKILL"); }, 6000).unref?.();
+      setTimeout(() => { if (S.proc === p) { S.proc = null; clearPidFile(p.pid); setState("stopped"); done(); } }, 12000).unref?.();
     });
   }
   function stop() {
-    if (!S.proc) throw Object.assign(new Error("The helper didn't start this ComfyUI, so it won't stop it. Close it where you started it."), { status: 409 });
+    if (!ownedPid()) throw Object.assign(new Error("The helper didn't start this ComfyUI, so it won't stop it. Close it where you started it."), { status: 409 });
     return stopNow();
   }
-  async function restart() { if (!S.proc) throw Object.assign(new Error("The helper didn't start this ComfyUI, so it won't restart it."), { status: 409 }); await stopNow(); return startNow(); }
+  async function restart() { if (!ownedPid()) throw Object.assign(new Error("The helper didn't start this ComfyUI, so it won't restart it."), { status: 409 }); await stopNow(); return start(); }
   function status() {
-    const c = conf(), spec = launchSpec();
+    const c = conf(), spec = launchSpec(), pid = ownedPid();
     return {
-      mode: c.mode, state: S.state, owned: !!S.proc, pid: S.proc?.pid || null, canStart: !!spec, canStop: !!S.proc,
+      mode: c.mode, state: S.state, owned: !!pid, pid, canStart: !!spec, canStop: !!pid, adopted: !!S.adopted,
       launch: spec ? { kind: spec.kind, label: spec.label, command: spec.kind === "custom" ? spec.command : [spec.exe, ...(buildCommand(spec).args)].join(" ") } : null,
       command: c.command, cwd: c.cwd, extraArgs: c.extraArgs, startWithHelper: !!c.startWithHelper, startTimeoutSec: c.startTimeoutSec,
       candidates: S.candidates, lastError: S.lastError, uptime: S.readyAt ? Date.now() - S.readyAt : 0, logSeq: S.seq, platform: process.platform,
-      reason: S.proc ? "" : spec ? "" : c.mode === "manual" ? "Set to manual: you start ComfyUI yourself." : "No launch command set yet.",
+      reason: pid ? "" : spec ? "" : c.mode === "manual" ? "Set to manual: you start ComfyUI yourself." : "No launch command set yet.",
     };
   }
   const logs = (since = 0) => ({ lines: S.logs.filter((l) => l.n > since), seq: S.seq });
-  async function boot() { if (conf().mode === "auto" && !conf().launch) { try { detect(); } catch {} } if (conf().startWithHelper && canStart()) { try { await startNow(); } catch (e) { logLine("helper", e.message); } } }
-  const shutdown = async () => { if (S.proc) await stopNow(); };
-  return { status, detect, setConfig, start, stop, restart, ensureRunning, canStart, owned: () => !!S.proc, logs, boot, shutdown, reachable };
+  async function boot() {
+    if (conf().mode === "auto" && !conf().launch) { try { detect(); } catch {} }
+    const rec = await fromPidFile();
+    if (rec && !ownedPid()) await adopt(rec, "Found the ComfyUI an earlier helper started");
+    if (conf().startWithHelper && canStart() && !ownedPid()) { try { await start(); } catch (e) { logLine("helper", e.message); } }
+  }
+  // Stop-everything (panic): stop what the helper started (also one adopted from the pid file), then close any other
+  // ComfyUI server process still around: one still booting (not listening on its port yet, so the by-port search misses it),
+  // or a duplicate. Returns how many extra processes it closed.
+  async function stopAll() {
+    try { if (ownedPid()) await stopNow(); } catch {}
+    if (process.env.LMW_COMFY_NO_SCAN === "1") return 0;
+    const list = await listComfyProcesses().catch(() => []);
+    let n = 0;
+    for (const r of list) { if (!alive(r.pid)) continue; killTree(r.pid, "SIGKILL"); n++; }
+    if (n) await sleep(500);
+    clearPidFile();
+    return n;
+  }
+  const shutdown = async () => { if (ownedPid()) await stopNow(); clearInterval(S.watch); };
+  return { status, detect, setConfig, start, stop, restart, ensureRunning, canStart, owned: () => !!ownedPid(), logs, boot, shutdown, reachable, stopAll };
 }
