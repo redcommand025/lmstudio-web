@@ -1676,6 +1676,35 @@ function startApp() {
   // Helper 1.7.4 (serverLoops): the rig pushes the run list (and refreshed tokens) over one light stream, so this page
   // doesn't poll every few seconds. Polling stays as a slow safety net, and is the only path with older helpers.
   const watch = { ctl: null, live: false };
+  // Helper 1.7.5 (loraDownloads): LoRA download progress is pushed on the same stream (small, throttled events; a short
+  // snapshot after every (re)connect). Kept here so a small indicator shows after a reload before the LoRA page is open.
+  const dl = { jobs: [], chip: null };
+  const dlActive = () => dl.jobs.filter((j) => ["queued", "downloading", "verifying"].includes(j.state));
+  function applyDl(ev) {
+    if (ev.full) dl.jobs = (ev.jobs || []).slice();
+    else for (const j of ev.jobs || []) {
+      const i = dl.jobs.findIndex((x) => x.id === j.id);
+      if (j.state === "cancelled") { if (i >= 0) dl.jobs.splice(i, 1); continue; }
+      const { item, ...jj } = j; void item; // the finished row goes to the LoRA page, not into this list
+      if (i >= 0) dl.jobs[i] = { ...dl.jobs[i], ...jj }; else if (j.fileName) dl.jobs.unshift(jj);
+    }
+    paintDlChip();
+    try { window.dispatchEvent(new CustomEvent("lmw:dl", { detail: ev })); } catch {}
+  }
+  function paintDlChip() {
+    const act = dlActive();
+    if (!dl.chip) {
+      const comp = $("#composer"); if (!comp || !act.length) return;
+      dl.chip = document.createElement("button"); dl.chip.type = "button"; dl.chip.id = "dl-chip"; dl.chip.className = "ob-pill dl-chip hidden";
+      dl.chip.title = "LoRA downloads on your rig. Tap to see them.";
+      comp.parentNode.insertBefore(dl.chip, comp);
+      dl.chip.addEventListener("click", async () => { try { await window.LMWLazy?.need("comfy"); } catch {} window.LMWLoras?.open?.("downloads"); });
+    }
+    const got = act.reduce((a, j) => a + (j.got || 0), 0), tot = act.reduce((a, j) => a + (j.total || 0), 0);
+    const pct = tot ? Math.min(99, Math.round((got / tot) * 100)) : 0;
+    dl.chip.classList.toggle("hidden", !act.length);
+    dl.chip.textContent = act.length ? `⬇ ${act.length === 1 ? "LoRA " + (act[0].state === "queued" ? "waiting" : act[0].state === "verifying" ? "checking" : "downloading") + ": " + String(act[0].name || act[0].fileName || "").slice(0, 28) : act.length + " LoRA downloads"}${pct && act.some((j) => j.state === "downloading") ? " · " + pct + "%" : ""}` : "";
+  }
   function startWatch() {
     if (watch.ctl || !rig.serverLoops || !state.user || !rigRunsUsable()) return;
     const ctl = { closed: false, ctrl: null, at: 0 };
@@ -1707,6 +1736,7 @@ function startApp() {
               try {
                 if (ev.type === "runs") handleRunList(ev.runs || []);
                 else if (ev.type === "session" && ev.session) await applyHelperSession(ev.session);
+                else if (ev.type === "dl") applyDl(ev);
               } catch (e) { console.warn("run list push:", e); }
             }
           }
@@ -2718,7 +2748,7 @@ function startApp() {
     updateConversation, bumpConversation, renderSidebar, updateSend, openSettings, openModelMenu, closeSidebar,
     runs, isActive, setRunStatus, registerRun, updateRunIndicators, mountPane, newPane, isShown,
     noteRunEvent, setProgress, paintStage, hideStage, initProg, toolProgressLabel, notePrompt, renderBar, pushPhase,
-    get serverLoops() { return !!(rig.serverLoops && rigRunsUsable()); }, get watchLive() { return watch.live; },
+    get serverLoops() { return !!(rig.serverLoops && rigRunsUsable()); }, get watchLive() { return watch.live; }, get dlJobs() { return dl.jobs; }, dlPush: applyDl,
     renderModelList, setModel, loadModelPlain: loadModel, rigRunsUsable, detectRigRuns, rigApi, rigRunSettled, addRetryButton, sessionPayload, attachRunStream, markSeen, pollSoon,
     send, submitPrompt, renderMessages, get rigLongchat() { return !!rig.longchat; }, get rigImage() { return { cap: !!rig.aiImage, ready: !!rig.aiImageReady }; }, get lazy() { return lazy; }, get currentRun() { return currentRun(); }, openConversation, loadMessages, copyText, downloadText, decorateCode, messageRow, replyMeta, estTok, CONTINUE_PROMPT,
     get rigBase() { return helperBase(); }, get rigPhases() { return !!rig.phases; }, helperToken, MODES, setMode, setModeStatus, convMode, closeModeMenu, isPhoneUi, leaveCurrent, autosize, newChat,

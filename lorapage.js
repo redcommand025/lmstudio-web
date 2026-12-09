@@ -13,7 +13,7 @@ window.__startLoras = () => {
     previews: new Map(), prevMiss: new Set(),
     browse: { src: "civitai", q: "", base: "", sort: "rated", nsfw: false, items: [], next: "", loading: false, err: "" },
     jobs: [], jobsT: null, info: null, xpv: new Map(), ckpt: { name: "", base: "", src: "" }, ckptReq: "",
-    ask: null, hfPick: null, loadSeq: 0,
+    ask: null, hfPick: null, loadSeq: 0, starting: new Set(),
   };
   const base = () => L.rigBase;
   const vsess = () => CF()?.state?.vsess || "";
@@ -35,8 +35,8 @@ window.__startLoras = () => {
       try {
         r = await fetch(base() + "/api/loras" + path, { method: body ? "POST" : "GET", signal: ctrl.signal, headers: { Authorization: "Bearer " + L.helperToken(), ...(vsess() ? { "X-LMW-Vault": vsess() } : {}), ...(body ? { "Content-Type": "application/json" } : {}) }, body: body ? JSON.stringify(body) : undefined });
       } catch (e) {
-        if (timedOut) throw new Error(`The helper didn't answer within ${Math.round(idle / 1000)}s for ${shown}.`);
-        throw new Error("Couldn't reach the helper: the connection dropped before it answered.");
+        if (timedOut) throw Object.assign(new Error(`The helper didn't answer within ${Math.round(idle / 1000)}s for ${shown}.`), { net: true });
+        throw Object.assign(new Error("Couldn't reach the helper: the connection dropped before it answered."), { net: true });
       }
       status = r.status;
       try {
@@ -46,12 +46,12 @@ window.__startLoras = () => {
         } else { const ab = await r.arrayBuffer(); chunks.push(new Uint8Array(ab)); got += ab.byteLength; }
       } catch (e) {
         console.warn(`[loras] ${shown} → HTTP ${status}, body read failed after ${got} bytes: ${e.name}: ${e.message}`);
-        if (timedOut) throw new Error(slowMsg());
-        throw new Error(`The connection dropped while the helper's answer was downloading (${fmtKB(got)} received for ${shown}). Try again.`);
+        if (timedOut) throw Object.assign(new Error(slowMsg()), { net: true });
+        throw Object.assign(new Error(`The connection dropped while the helper's answer was downloading (${fmtKB(got)} received for ${shown}). Try again.`), { net: true });
       }
       const txt = new TextDecoder().decode(chunks.length === 1 ? chunks[0] : concatBytes(chunks, got));
       let j = null, parsed = false; try { j = JSON.parse(txt); parsed = true; } catch {}
-      if (!r.ok) { const e = new Error((j && typeof j === "object" && typeof j.error === "string" && j.error) || (r.status === 404 ? "old" : `Helper error ${r.status}`)); e.status = r.status; throw e; }
+      if (!r.ok) { const e = new Error((j && typeof j === "object" && typeof j.error === "string" && j.error) || (r.status === 404 ? "old" : `Helper error ${r.status}`)); e.status = r.status; if (j && typeof j === "object" && j.fix) e.fix = String(j.fix); throw e; }
       if (!parsed || !j || typeof j !== "object" || Array.isArray(j)) {
         const what = !txt.trim() ? "an empty answer" : !parsed ? `an answer that isn't valid JSON (${txt.trim().slice(0, 60).replace(/\s+/g, " ")})` : j === null ? "“null”" : Array.isArray(j) ? "a list" : `a ${typeof j}`;
         console.warn(`[loras] ${shown} → HTTP ${r.status}, ${what}, ${got} bytes`, txt.slice(0, 300));
@@ -89,6 +89,7 @@ window.__startLoras = () => {
         if (seq !== S.loadSeq) return S.lib;
         for (const k of ["items", "jobs", "categories", "stacks"]) if (!Array.isArray(lib[k])) lib[k] = k === "jobs" ? (Array.isArray(S.jobs) ? S.jobs : []) : [];
         S.lib = lib; S.err = ""; S.old = false; S.at = Date.now(); S.jobs = lib.jobs;
+        if (lib.loraDl) { if (!L.watchLive) L.dlPush?.({ type: "dl", full: true, jobs: lib.jobs }); S.jobs = (L.dlJobs || lib.jobs).slice(); } // 1.7.5: progress is pushed, the list's copy only fills the gap before the stream is up
       }
       catch (e) { if (e.status === 404 || e.message === "old") { S.old = true; S.err = ""; } else S.err = e.message; }
       if (S.loading === mine) S.loading = null;
@@ -552,13 +553,14 @@ window.__startLoras = () => {
     if (!b.items.length) return tools + `<div class="lp-empty"><p class="muted">${b.searched ? "No LoRAs found." : "Search to find LoRAs."}</p></div>`;
     const active = new Set((S.jobs || []).filter((j) => ["queued", "downloading", "verifying"].includes(j.state)).map((j) => j.fileName.toLowerCase()));
     const card = (x, i) => {
+      const ref = refOf(x), dlh = dlCardHtml(ref);
       const vi = Number(x.vSel || 0), v = x.versions?.[vi] || null;
       const files = v ? v.files : x.files || [];
       const f = files.find((y) => y.primary) || files[0];
       const xb = v?.base || x.base, m = LC().baseMatch(xb, cb);
       const words = (v ? v.triggers : x.triggers) || [];
-      const busy = f && active.has(f.name.toLowerCase());
-      const inst = x.installed || (f?.sha256 && items().some((it) => it.hash && it.hash === f.sha256));
+      const busy = !!dlh || (f && active.has(f.name.toLowerCase()));
+      const inst = x.installed || (f?.sha256 && items().some((it) => it.hash && it.hash === f.sha256)) || (S.jobs || []).some((j) => j.state === "done" && j.ref === ref && !j.note);
       return `<div class="lp-card lp-bcard" data-bi="${i}">
         <div class="lp-thumb">${browseImgHtml(x, i)}${x.nsfw ? `<span class="lp-nsfw">NSFW</span>` : ""}<button type="button" class="lp-info grid" data-l="info" aria-label="Info: author, preview and description" title="Info: author, preview and description">ⓘ</button></div>
         <div class="lp-card-b"><span class="lp-name" title="${esc(x.name)}">${esc(x.name)}</span>
@@ -566,7 +568,8 @@ window.__startLoras = () => {
         <div class="lp-meta">${xb ? `<span class="lp-base ${m === "bad" ? "bad" : m === "soft" ? "soft" : ""}" title="${m === "bad" ? esc(`Your checkpoint is ${cb}`) : ""}">${m === "bad" ? "⚠ " : ""}${esc(xb)}</span>` : ""}${(x.versions?.length || 0) > 1 ? `<select data-lb="ver" data-bi="${i}" aria-label="Version">${x.versions.map((y, k) => `<option value="${k}" ${k === vi ? "selected" : ""}>${esc(y.name)}</option>`).join("")}</select>` : ""}</div>
         <div class="lp-trig">${words.slice(0, 4).map((w) => `<span class="lp-tw">${esc(w)}</span>`).join("")}</div>
         ${x.description ? `<p class="lp-desc small clamp">${esc(x.description)}</p>` : ""}
-        <div class="lp-d-row">${inst ? `<span class="lp-inst">✓ Installed</span>` : busy ? `<span class="muted small">Downloading…</span>` : x.src === "hf" ? `<button type="button" class="btn sm primary" data-l="install" data-bi="${i}">⬇ Install</button>` : f ? `<button type="button" class="btn sm primary" data-l="install" data-bi="${i}">⬇ Install${f.size ? " · " + fmtBytes(f.size) : ""}</button>` : `<span class="muted small">No .safetensors file</span>`}${httpsUrl(x.url) ? `<a class="small" href="${esc(httpsUrl(x.url))}" target="_blank" rel="noopener noreferrer">Page ↗</a>` : ""}</div>
+        <div class="lp-d-row">${inst ? `<span class="lp-inst">✓ Installed</span>` : dlh ? "" : busy ? `<span class="muted small">Downloading…</span>` : x.src === "hf" ? `<button type="button" class="btn sm primary" data-l="install" data-bi="${i}">⬇ Install</button>` : f ? `<button type="button" class="btn sm primary" data-l="install" data-bi="${i}">⬇ Install${f.size ? " · " + fmtBytes(f.size) : ""}</button>` : `<span class="muted small">No .safetensors file</span>`}${httpsUrl(x.url) ? `<a class="small" href="${esc(httpsUrl(x.url))}" target="_blank" rel="noopener noreferrer">Page ↗</a>` : ""}</div>
+        ${inst ? "" : dlh}
         ${S.hfPick && S.hfPick.id === x.id ? `<div class="lp-ask lp-hfpick" role="group" aria-label="Pick a file"><span>This repo has ${S.hfPick.files.length} files. Pick one:</span>${S.hfPick.files.map((y, k) => `<button type="button" class="btn sm" data-l="hffile" data-bi="${i}" data-k="${k}">${esc(y.path)}${y.size ? " · " + fmtBytes(y.size) : ""}</button>`).join("")}<button type="button" class="btn sm" data-l="hfcancel">Cancel</button></div>` : ""}</div></div>`;
     };
     return tools + `<div class="lp-ldslot" data-ldslot="browse"></div><div class="lp-grid browse">${b.items.map(card).join("")}</div>${b.next ? `<div class="lp-more"><button type="button" class="btn sm" data-l="more" ${b.loading ? "disabled" : ""}>${b.loading ? "Loading…" : "Load more"}</button></div>` : ""}`;
@@ -583,7 +586,93 @@ window.__startLoras = () => {
     } catch (e) { b.err = "Couldn't search: " + e.message; }
     b.loading = false; paint();
   }
+  // ---- 1.7.5 (helper loraDownloads): the Download press is ONE request; the rig does the rest and pushes progress ----
+  const uuid = () => (crypto.randomUUID ? crypto.randomUUID() : "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => { const r = (Math.random() * 16) | 0; return (c === "x" ? r : (r & 3) | 8).toString(16); }));
+  const refOf = (x) => `${x.src === "hf" ? "hf" : "civitai"}:${x.id}`;
+  const ACT = ["queued", "downloading", "verifying"];
+  const jobFor = (ref) => (S.jobs || []).find((j) => j.ref === ref && ACT.includes(j.state)) || null;
+  const pendFor = (ref) => (window.LMWOutbox?.loraPending?.() || []).find((p) => p.ref === ref) || null;
+  const pctOf = (j) => (j.state === "done" ? 100 : j.total ? Math.min(100, Math.round((j.got / j.total) * 100)) : 0);
+  function jobText(j) {
+    const label = { queued: "Waiting for a free download slot", downloading: "Downloading", verifying: "Checking the file…", done: "Installed", error: "Failed", paused: "Paused" };
+    return `${label[j.state] || j.state}${j.state === "downloading" ? ` · ${pctOf(j)}%${j.speed ? ` · ${fmtBytes(j.speed)}/s` : ""}` : ""}${j.total && j.state !== "queued" ? ` · ${fmtBytes(j.got)} / ${fmtBytes(j.total)}` : ""}`;
+  }
+  const FIXLINK = { civkey: "Open LoRA settings (Civitai API key)", hftoken: "Open LoRA settings (Hugging Face token)", folder: "Open LoRA settings (folder)" };
+  function dlCardHtml(ref) {
+    const j = jobFor(ref), pend = pendFor(ref);
+    if (j) return `<div class="lp-dl ${esc(j.state)}" data-job="${esc(j.id)}" data-jid="${esc(j.id)}"><div class="lp-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pctOf(j)}"><i style="width:${pctOf(j)}%"></i></div><div class="lp-d-row"><span class="muted small lp-job-s">${esc(jobText(j))}</span><button type="button" class="btn sm danger" data-l="jdiscard">Cancel</button></div>${j.note ? `<p class="muted small lp-dl-n">${esc(j.note)}</p>` : ""}</div>`;
+    if (pend) return `<div class="lp-dl wait" data-pend="${esc(pend.id)}"><span class="muted small">⏳ Waiting for the helper. It starts by itself when it's back.</span><button type="button" class="btn sm" data-l="pendcancel" data-pid="${esc(pend.id)}">Cancel</button></div>`;
+    if (S.starting.has(ref)) return `<div class="lp-dl"><span class="muted small">Starting on the rig…</span></div>`;
+    const er = (S.jobs || []).find((x) => x.ref === ref && x.state === "error");
+    if (er) return `<div class="lp-dl error" data-job="${esc(er.id)}"><p class="lp-warn bad small">${esc(er.error || "The download failed.")}</p><div class="lp-d-row">${FIXLINK[er.fix] ? `<button type="button" class="btn sm" data-l="tab" data-t="settings">${esc(FIXLINK[er.fix])}</button>` : ""}<button type="button" class="btn sm primary" data-l="jresume">Retry</button><button type="button" class="btn sm" data-l="jdiscard">Dismiss</button></div></div>`;
+    return "";
+  }
+  // Progress ticks (about 1 a second) only touch the bar and the text; a state change repaints the page.
+  function patchProgress(j) {
+    if (!S.el) return;
+    for (const el of S.el.querySelectorAll(`[data-jid="${j.id.replace(/[^\w-]/g, "")}"]`)) {
+      const p = pctOf(j), bar = el.querySelector(".lp-bar"), i = el.querySelector(".lp-bar i"), t = el.querySelector(".lp-job-s");
+      if (i) i.style.width = p + "%"; if (bar) bar.setAttribute("aria-valuenow", String(p)); if (t) t.textContent = jobText(j);
+    }
+  }
+  function upsertItem(it) {
+    if (!it || !S.lib) return;
+    const k = S.lib.items.findIndex((x) => x.id === it.id || x.file === it.file);
+    if (k >= 0) S.lib.items[k] = it; else S.lib.items.push(it);
+    S.loadSeq++; // a list request still on its way started before this LoRA existed: drop it
+    const o = C().obj; if (o && Array.isArray(o.loras) && !o.loras.includes(it.file)) o.loras.push(it.file); // ComfyUI already sees the file: no object_info re-download
+  }
+  function onDl(ev) {
+    const sig = (j) => `${j.state}|${j.note || ""}|${j.error || ""}`;
+    const before = new Map((S.jobs || []).map((j) => [j.id, sig(j)]));
+    S.jobs = (L.dlJobs || []).slice();
+    let changed = !!ev.full;
+    for (const e of ev.jobs || []) {
+      if (e.state === "done" && e.item) {
+        upsertItem(e.item); changed = true;
+        for (const x of S.browse.items) if (e.ref && refOf(x) === e.ref) x.installed = true;
+        const cur = S.jobs.find((j) => j.id === e.id);
+        toast(cur?.note === "Already in your library" ? `“${cur.name}” was already in your library` : `Installed “${cur?.name || e.name || "LoRA"}”`);
+        continue;
+      }
+      const cur = S.jobs.find((j) => j.id === e.id);
+      if (!cur) { changed = true; continue; }
+      if (before.get(cur.id) !== sig(cur)) changed = true; else patchProgress(cur);
+    }
+    if (changed && S.el) { if (["downloads", "browse", "library"].includes(S.tab)) paint(); else { const tb = S.el.querySelector(".lp-tabs"); if (tb) tb.innerHTML = tabsHtml(); } }
+  }
+  window.addEventListener("lmw:dl", (e) => { try { onDl(e.detail || {}); } catch (er) { console.warn("[loras] dl event", er); } });
+  function handleStart(x, r) {
+    if (r.pick) { S.hfPick = { id: x.id, files: r.pick }; return; }
+    if (r.already) { upsertItem(r.item); x.installed = true; toast(`“${x.name || "That LoRA"}” is already in your library`); return; }
+    if (r.job) { L.dlPush?.({ type: "dl", jobs: [r.job] }); toast(r.note || (r.deduped ? "Already downloading." : `Downloading ${x.name || r.job.name} on the rig…`)); }
+  }
   async function install(x) {
+    if (!S.lib?.loraDl) return installClassic(x);
+    const ref = refOf(x);
+    if (S.starting.has(ref) || jobFor(ref)) return;
+    const cats = view().cat && view().cat !== "__none" ? [view().cat] : [];
+    const body = { src: x.src === "hf" ? "hf" : "civitai", id: String(x.id), ref, ckpt: ckptName() || "", base: ckptBase() || S.browse.base || "", categories: cats,
+      ...(x.src !== "hf" && x.vSel != null && x.versions?.[Number(x.vSel)] ? { versionId: String(x.versions[Number(x.vSel)].id) } : {}), ...(x.hfFile ? { hfFile: x.hfFile } : {}) };
+    delete x.hfFile;
+    const clientId = uuid();
+    S.starting.add(ref); paint();
+    try { handleStart(x, await api("/get", { ...body, clientId }, { timeout: 20000 })); }
+    catch (e) {
+      const OB = window.LMWOutbox;
+      if (e.net && OB) { OB.holdLora(x.name || x.id, body, clientId); toast("The helper isn't reachable. This download will start by itself when it is back."); }
+      else toast(e.message, true);
+    }
+    S.starting.delete(ref); paint();
+  }
+  // Called by the outbox when a press that was waiting for the helper is sent. A network error stays queued.
+  async function sendQueued(body) {
+    const r = await api("/get", body, { timeout: 20000 });
+    const x = S.browse.items.find((y) => refOf(y) === body.ref) || { id: body.id, src: body.src, name: "" };
+    handleStart(x, r); paint();
+    return r;
+  }
+  async function installClassic(x) {
     try {
       let f, meta;
       const cats = view().cat && view().cat !== "__none" ? [view().cat] : [];
@@ -614,15 +703,16 @@ window.__startLoras = () => {
   function downloadsHtml() {
     const js = S.jobs || [];
     if (!js.length) return `<div class="lp-empty"><p class="muted">No downloads yet. Install LoRAs from the <a href="#" data-l="tab" data-t="browse">Browse</a> tab; they download straight to the rig, even with this page closed.</p></div>`;
-    const label = { queued: "Waiting", downloading: "Downloading", verifying: "Checking the file", done: "Installed", error: "Failed", paused: "Paused" };
-    return `<div class="lp-jobs">${js.map((j) => { const pct = j.total ? Math.min(100, Math.round((j.got / j.total) * 100)) : 0; return `<div class="lp-job ${esc(j.state)}" data-job="${esc(j.id)}">
-      <div class="lp-job-h"><b>${esc(j.name || j.fileName)}</b><span class="muted small">${esc(label[j.state] || j.state)}${j.state === "downloading" ? ` · ${pct}%${j.speed ? ` · ${fmtBytes(j.speed)}/s` : ""}` : ""}${j.total ? ` · ${fmtBytes(j.got)} / ${fmtBytes(j.total)}` : ""}</span></div>
-      <div class="lp-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"><i style="width:${j.state === "done" ? 100 : pct}%"></i></div>
+    return `<div class="lp-jobs">${js.map((j) => { const pct = pctOf(j); return `<div class="lp-job ${esc(j.state)}" data-job="${esc(j.id)}" data-jid="${esc(j.id)}">
+      <div class="lp-job-h"><b>${esc(j.name || j.fileName)}</b><span class="muted small lp-job-s">${esc(jobText(j))}</span></div>
+      <div class="lp-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"><i style="width:${pct}%"></i></div>
+      ${j.note && ACT.includes(j.state) ? `<p class="muted small">${esc(j.note)}</p>` : ""}
       ${j.error ? `<p class="lp-warn bad small">${esc(j.error)}</p>` : ""}
-      <div class="lp-d-row">${["downloading", "queued", "verifying"].includes(j.state) ? `<button type="button" class="btn sm" data-l="jcancel">Pause</button>` : ""}${["paused", "error"].includes(j.state) ? `<button type="button" class="btn sm" data-l="jresume">${j.state === "error" ? "Retry" : "Resume"}</button><button type="button" class="btn sm danger" data-l="jdiscard">Discard</button>` : ""}${j.state === "done" ? `<button type="button" class="btn sm" data-l="jshow" data-f="${esc(j.fileName)}">Show in library</button>` : ""}</div></div>`; }).join("")}</div>`;
+      <div class="lp-d-row">${j.error && FIXLINK[j.fix] ? `<button type="button" class="btn sm" data-l="tab" data-t="settings">${esc(FIXLINK[j.fix])}</button>` : ""}${["downloading", "queued", "verifying"].includes(j.state) ? `<button type="button" class="btn sm" data-l="jcancel">Pause</button><button type="button" class="btn sm danger" data-l="jdiscard">Cancel</button>` : ""}${["paused", "error"].includes(j.state) ? `<button type="button" class="btn sm" data-l="jresume">${j.state === "error" ? "Retry" : "Resume"}</button><button type="button" class="btn sm danger" data-l="jdiscard">Discard</button>` : ""}${j.state === "done" ? `<button type="button" class="btn sm" data-l="jshow" data-f="${esc(j.fileName)}">Show in library</button>` : ""}</div></div>`; }).join("")}</div>`;
   }
   async function pollJobs(now = false) {
     clearTimeout(S.jobsT);
+    if (S.lib?.loraDl && L.watchLive) return; // 1.7.5: the rig pushes progress on the watch stream; polling is only the fallback
     const gen = S.jobsGen = (S.jobsGen || 0) + 1; // a newer pollJobs() replaces this chain (no doubled 1 s polls)
     const every = () => (document.hidden ? 10000 : window.LMWNet?.slow?.() ? 3000 : 1000);
     const tick = async () => {
@@ -633,6 +723,7 @@ window.__startLoras = () => {
         if (!Array.isArray(r.jobs)) r.jobs = [];
         S.jobs = r.jobs;
         if (r.jobs.some((j) => j.state === "done" && !wasDone.has(j.id))) { await load(true); CF().loadObj?.(true); }
+        if (S.lib?.loraDl) L.dlPush?.({ type: "dl", full: true, jobs: r.jobs });
         if (S.el) { if (S.tab === "downloads") paint(); else { const tb = S.el.querySelector(".lp-tabs"); if (tb) tb.innerHTML = tabsHtml(); } }
       }
       if (gen === S.jobsGen && S.el && (S.jobs || []).some((j) => ["queued", "downloading", "verifying"].includes(j.state))) S.jobsT = setTimeout(tick, every());
@@ -774,7 +865,8 @@ window.__startLoras = () => {
       case "install": if (bx) { b.disabled = true; await install(bx); } return;
       case "hffile": { const x = S.browse.items[Number(b.dataset.bi)]; const f = S.hfPick?.files[Number(b.dataset.k)]; S.hfPick = null; if (x && f) { x.hfFile = f.path; await install(x); } else paint(); return; }
       case "hfcancel": S.hfPick = null; paint(); return;
-      case "jcancel": case "jresume": case "jdiscard": try { const r = await api(`/jobs/${job}/${a.slice(1)}`, {}); if (Array.isArray(r.jobs)) S.jobs = r.jobs; paint(); pollJobs(true); } catch (er) { toast(er.message, true); } return;
+      case "jcancel": case "jresume": case "jdiscard": try { const r = await api(`/jobs/${job}/${a.slice(1)}`, {}); if (Array.isArray(r.jobs)) { if (S.lib?.loraDl) L.dlPush?.({ type: "dl", full: true, jobs: r.jobs }); else S.jobs = r.jobs; } S.jobs = (S.lib?.loraDl ? L.dlJobs : S.jobs).slice(); paint(); pollJobs(true); } catch (er) { toast(er.message, true); } return;
+      case "pendcancel": window.LMWOutbox?.dropLora?.(b.dataset.pid); paint(); return;
       case "jshow": S.tab = "library"; S.q = (b.dataset.f || "").replace(/\.safetensors$/i, ""); paint(); return;
       case "stacksave": { const n = val("stackname").trim(); if (!n) { toast("Give the stack a name", true); S.el.querySelector('[data-lk="stackname"]')?.focus(); return; } try { await saveStack(n, params().loras.filter((l) => l.name)); } catch (er) { toast(er.message, true); } return; }
       case "stackon": if (stk) applyStack(stk, "replace"); return;
@@ -1041,5 +1133,5 @@ window.__startLoras = () => {
   document.querySelector("#set-datasaver")?.addEventListener("change", () => setTimeout(ldRefresh, 0));
   try { navigator.connection?.addEventListener?.("change", () => setTimeout(ldRefresh, 0)); } catch {}
 
-  window.LMWLoras = { open, close, load, get browseItems() { return S.browse.items; }, repaint: () => paint(), openInfo: (name, anchor) => { const it = byName(name); if (it && !it.readonly) openInfo({ kind: "lib", id: it.id }, anchor); else toast("No info for this LoRA yet", true); }, openInfoId: (id, anchor) => openInfo({ kind: "lib", id }, anchor), ensure: () => (S.lib || S.old ? Promise.resolve(S.lib) : load().catch(() => null)), byName, triggers, removeTrigger, used, ckptBase, matchNote, applyStack, saveStack, get stacks() { return S.lib?.stacks || []; }, get lib() { return S.lib; }, get old() { return S.old; }, onLocked: () => { dropPreviews(); if (S.el) paint(); }, get isOpen() { return !!S.el; } };
+  window.LMWLoras = { open, close, load, sendQueued, get browseItems() { return S.browse.items; }, repaint: () => paint(), openInfo: (name, anchor) => { const it = byName(name); if (it && !it.readonly) openInfo({ kind: "lib", id: it.id }, anchor); else toast("No info for this LoRA yet", true); }, openInfoId: (id, anchor) => openInfo({ kind: "lib", id }, anchor), ensure: () => (S.lib || S.old ? Promise.resolve(S.lib) : load().catch(() => null)), byName, triggers, removeTrigger, used, ckptBase, matchNote, applyStack, saveStack, get stacks() { return S.lib?.stacks || []; }, get lib() { return S.lib; }, get old() { return S.old; }, onLocked: () => { dropPreviews(); if (S.el) paint(); }, get isOpen() { return !!S.el; } };
 };

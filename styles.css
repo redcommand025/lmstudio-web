@@ -1771,3 +1771,11 @@ span.gal-lb-full { align-self: center; padding: 0 4px; }
 .lp-thumb.sm .ld-btn { min-width: 0; min-height: 0; padding: 2px 7px; font-size: 11px; }
 .lp-pop-img .lp-full { position: absolute; right: 8px; bottom: 8px; z-index: 2; background: #14151bcc; }
 .lp-ldslot:empty { display: none; }
+
+/* 1.7.5: LoRA download progress on a Browse card, and the small downloads chip above the composer */
+.lp-dl { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
+.lp-dl .lp-d-row { align-items: center; justify-content: space-between; gap: 8px; }
+.lp-dl.error .lp-warn { margin: 0; }
+.lp-dl.wait { flex-direction: row; align-items: center; justify-content: space-between; gap: 8px; }
+.lp-dl-n { margin: 0; }
+.dl-chip { max-width: min(92vw, 420px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

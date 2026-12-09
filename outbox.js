@@ -2,7 +2,7 @@
  * When the rig can't be reached while you send (or the send fails before the rig accepted it), the message is kept here,
  * shown in the chat as waiting (you can edit or cancel it), and sent automatically, in order and one at a time per chat,
  * once the rig answers again. Every message has a client id (the helper 1.6.4+ dedupes runs on it), so it is never sent twice.
- * Kept in browser storage when there is some (per account), else in memory only. Covers chat, agent mode and ComfyUI prompts.
+ * Kept in browser storage when there is some (per account), else in memory only. Covers chat, agent mode and ComfyUI prompts, and (helper 1.7.5) LoRA Download presses, which show on their card as waiting.
  */
 window.__startOutbox = () => {
   "use strict";
@@ -20,7 +20,7 @@ window.__startOutbox = () => {
   const key = () => "lmw-outbox:" + (state.user?.id || "");
   function save() {
     try {
-      const rows = items.map(({ id, kind, conv, text, model, level, at, del }) => ({ id, kind, conv, text, model, level, at, del }));
+      const rows = items.map(({ id, kind, conv, text, model, level, at, del, body }) => ({ id, kind, conv, text, model, level, at, del, body }));
       if (rows.length) window.safeStorage?.setItem(key(), JSON.stringify(rows)); else window.safeStorage?.removeItem(key());
     } catch {}
   }
@@ -65,7 +65,7 @@ window.__startOutbox = () => {
   const pending = (conv, kind) => (!!conv || kind === "comfy") && items.some((i) => i.kind === kind && i.conv === (conv || null));
   function add(it, pane) {
     load();
-    Object.assign(it, { id: uuid(), at: Date.now(), tries: 0, conv: it.conv || null });
+    Object.assign(it, { id: it.id || uuid(), at: Date.now(), tries: 0, conv: it.conv || null });
     items.push(it); save(); if (pane) place(it, pane);
     pill(); schedule(1500);
     return it;
@@ -138,8 +138,9 @@ window.__startOutbox = () => {
       pillEl.addEventListener("click", () => { const it = items.find((i) => i.conv && i.conv !== state.currentId); if (it) L.openConversation(it.conv); else nudge(true); });
     }
     const n = items.length, sending = items.some((i) => i.sending);
+    const nl = items.filter((i) => i.kind === "lora").length, nm = n - nl;
     pillEl.classList.toggle("hidden", !n);
-    pillEl.textContent = n ? (sending ? `Sending ${n} waiting message${n > 1 ? "s" : ""}…` : `⏳ ${n} message${n > 1 ? "s" : ""} waiting for helper`) : "";
+    pillEl.textContent = n ? (sending ? `Sending ${n} waiting item${n > 1 ? "s" : ""}…` : `⏳ ${[nm ? `${nm} message${nm > 1 ? "s" : ""}` : "", nl ? `${nl} LoRA download${nl > 1 ? "s" : ""}` : ""].filter(Boolean).join(" + ")} waiting for helper`) : "";
     pillEl.title = "Messages are kept here and sent automatically when your rig helper is reachable again.";
   }
 
@@ -183,7 +184,7 @@ window.__startOutbox = () => {
         it.sending = false;
         if (r === "retry") { it.tries++; if (!it._row?.isConnected && it._pane?.isConnected) place(it, it._pane); paintRow(it); break; }
         drop(it); reflow(it.conv);
-        if (r === "sent" && it.kind !== "comfy") await settle(it.conv);
+        if (r === "sent" && it.kind !== "comfy" && it.kind !== "lora") await settle(it.conv);
       }
     } finally { busy.delete(k); pill(); schedule(); }
   }
@@ -195,6 +196,14 @@ window.__startOutbox = () => {
     }
   }
   const HANDLERS = {
+    // 1.7.5: a LoRA Download press made while the helper was unreachable. The helper dedupes on the client id, so a press that
+    // did arrive before the connection died is never started twice. An answer from the helper (even an error) ends it.
+    async lora(it) {
+      try { await window.LMWLazy?.need("comfy"); } catch {}
+      const LP = window.LMWLoras; if (!LP?.sendQueued) return "retry";
+      try { await LP.sendQueued({ ...it.body, clientId: it.id }); return "sent"; }
+      catch (e) { if (e && e.net) return "retry"; toast(e.message || String(e), true); return "sent"; }
+    },
     async chat(it) {
       const c = state.conversations.find((x) => x.id === it.conv);
       if (!c) return "gone";
@@ -257,6 +266,10 @@ window.__startOutbox = () => {
   }
   const holdAgent = (ctx, text) => add({ kind: "agent", conv: ctx.id, text, model: ctx.model || null }, ctx.pane);
   const holdComfy = (text, conv, pane) => add({ kind: "comfy", conv, text }, pane);
+  // LoRA Download press (no chat row; the LoRA card shows it as waiting). Returns the queued item's id.
+  const holdLora = (label, body, id) => add({ kind: "lora", conv: null, text: String(label || "LoRA").slice(0, 120), body, ...(id ? { id } : {}) }, null).id;
+  const loraPending = () => items.filter((i) => i.kind === "lora").map((i) => ({ id: i.id, ref: i.body?.ref || "", label: i.text, sending: !!i.sending }));
+  const dropLora = (id) => { const it = items.find((i) => i.id === id && i.kind === "lora"); if (it && !it.sending) { drop(it); return true; } return false; };
   // The send failed before the rig took it: take the message back out of the thread (and the saved copy) and queue it.
   async function requeueFailed(f) {
     // A timeout can just be a model that is slow to start: only queue it if the rig really doesn't answer. A dropped connection always queues.
@@ -283,7 +296,7 @@ window.__startOutbox = () => {
   function stop() { clearTimeout(timer); timer = 0; items = []; owner = null; busy.clear(); pill(); }
   window.addEventListener("online", () => nudge());
   document.addEventListener("visibilitychange", () => { if (!document.hidden) nudge(); });
-  window.LMWOutbox = { seen, probe, reachable, pending, holdChat, holdAgent, holdComfy, requeueFailed, decorate, start, stop, nudge, get count() { return items.length; } };
+  window.LMWOutbox = { seen, probe, reachable, pending, holdChat, holdAgent, holdComfy, holdLora, loraPending, dropLora, requeueFailed, decorate, start, stop, nudge, get count() { return items.length; } };
 };
 // If the app was already up when this file arrived (it is the last boot script), start now; otherwise app.js calls it.
 if (window.LMW) window.__startOutbox();
