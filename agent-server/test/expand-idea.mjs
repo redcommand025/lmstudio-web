@@ -81,7 +81,7 @@ for (const stream of [true, false]) {
   body.stream = false;
   await chat(body);
   const last = mock.state.chats.at(-1);
-  ok(last.reasoning_effort === "off" && last.max_tokens >= 4096 && last.chat_template_kwargs?.enable_thinking === false && /\/no_think\s*$/.test(last.messages[1].content), "request sends off-effort, /no_think, enable_thinking false, 4096+ tokens");
+  ok(last.reasoning_effort === "none" && last.max_tokens >= 4096 && last.chat_template_kwargs?.enable_thinking === false && /\/no_think\s*$/.test(last.messages[1].content), "request sends reasoning_effort none (thinking off), /no_think, enable_thinking false, 4096+ tokens");
 }
 
 await new Promise((r) => mock.server.close(r));

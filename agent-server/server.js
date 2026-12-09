@@ -14,6 +14,7 @@ import { McpManager } from "./mcp.js";
 import { RunEngine } from "./runs.js";
 import { ModelJobs } from "./modeljobs.js";
 import { longFetch, applyServerTimeouts, describeUpstreamError } from "./http-agent.js";
+import { normalizeBodyReasoning } from "./effort.js";
 import { makeComfy } from "./comfy.js";
 import { makeComfyGpu } from "./comfygpu.js";
 import { makeComfyProc } from "./comfyproc.js";
@@ -34,7 +35,7 @@ import zlib from "node:zlib";
 import { makeTailscaleCheck, tailscaleOptionsFromArgs } from "./tailscale.js";
 import { makePanic, panicArgs } from "./panic.js";
 
-const VERSION = "1.7.7";
+const VERSION = "1.7.8";
 // 1.6.3: which code is this? A stale npx cache can keep running an older helper. npx github:… unpacks the repo tarball,
 // whose package.json has no commit, so the commit is stamped here on each release (and read from git when run from a clone).
 const RELEASE_COMMIT = "";
@@ -434,6 +435,19 @@ async function proxyLmStudio(req, res, cors, rest) {
     for await (const c of req) { chunks.push(c); if (chunks.reduce((n, x) => n + x.length, 0) > 20_000_000) throw new Error("Body too large"); }
     bodyBuf = Buffer.concat(chunks);
   }
+  // reasoning_effort (1.7.8): newer LM Studio builds reject the old "off" value. Rewrite it through the shared mapper
+  // (off → "none", unknown values dropped) for every chat request the site sends through the proxy, even from an old
+  // cached site. If LM Studio still refuses the field, the request is sent once more without it.
+  const isChat = req.method === "POST" && /(^|\/)(v1\/chat\/completions|api\/v0\/chat\/completions)$/i.test(rest.split("?")[0]);
+  let effortFixed = false;
+  if (isChat && bodyBuf && bodyBuf.includes("reasoning_effort")) {
+    try {
+      const j = JSON.parse(bodyBuf.toString("utf8"));
+      const before = JSON.stringify(j.reasoning_effort);
+      normalizeBodyReasoning(j);
+      if (JSON.stringify(j.reasoning_effort) !== before) { bodyBuf = Buffer.from(JSON.stringify(j)); effortFixed = true; }
+    } catch {}
+  }
   const streamHint = /chat\/completions/i.test(rest) && bodyBuf && /"stream"\s*:\s*true/.test(bodyBuf.toString("utf8"));
   let hb = null;
   const stopHb = () => { if (hb) { clearInterval(hb); hb = null; } };
@@ -456,7 +470,19 @@ async function proxyLmStudio(req, res, cors, rest) {
     try { await gpu.beforeLm({ model, kind: gk, src: "site" }); } catch (e) { console.warn("[gpu] " + e.message); }
   }
   try {
-    const up = await longFetch(target, { method: req.method, headers, body: bodyBuf || undefined, signal: ctrl.signal });
+    let up = await longFetch(target, { method: req.method, headers, body: bodyBuf || undefined, signal: ctrl.signal });
+    if (isChat && !up.ok && up.status >= 400 && up.status < 500 && bodyBuf && bodyBuf.includes("reasoning_effort")) {
+      const t = await up.clone().text().catch(() => "");
+      if (/reasoning_effort/i.test(t)) {
+        try {
+          const j = JSON.parse(bodyBuf.toString("utf8"));
+          delete j.reasoning_effort;
+          const retry = await longFetch(target, { method: req.method, headers, body: JSON.stringify(j), signal: ctrl.signal });
+          console.warn(`[lmstudio] LM Studio rejected reasoning_effort (HTTP ${up.status}${effortFixed ? ", after rewriting it" : ""}); retried once without it → HTTP ${retry.status}`);
+          up = retry;
+        } catch (e) { if (e.name === "AbortError") throw e; }
+      }
+    }
     if (streamHint) {
       if (!up.ok) {
         const t = await up.text().catch(() => "");

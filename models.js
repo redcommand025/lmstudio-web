@@ -86,14 +86,14 @@ window.__startModels = function () {
     const lv = nearest(caps.levels, level || effective(modelKey).level);
     const out = { level: lv, label: LABEL[lv] };
     if (caps.kind === "graded") {
-      if (lv === "off") out.reasoning_effort = "off";
+      if (lv === "off") out.reasoning_effort = "none"; // UI label stays "Off"; LM Studio's wire value for it is "none"
       else if (lv === "low") out.reasoning_effort = "low";
       else if (lv === "normal") { if (caps.has("medium")) out.reasoning_effort = "medium"; }
       else { out.reasoning_effort = "high"; if (lv === "max") out.max_tokens = BUDGET.max; }
       return out;
     }
     if (lv === "off") {
-      if (caps.allowed?.includes("off")) out.reasoning_effort = "off";
+      if (caps.allowed?.includes("off") || caps.allowed?.includes("none")) out.reasoning_effort = "none";
       if (caps.softOff) out.soft_off = true;
       return out;
     }
@@ -232,9 +232,25 @@ window.__startModels = function () {
   }
 
   // ---- apply to a /v1/chat/completions body (in-tab runs; the helper does the same for rig-side runs) ----
+  // Shared mapper (agent-server/effort.js, loaded at boot as window.LMWEffort): off/false/disabled → "none",
+  // valid values kept, anything else dropped. The inline copy is only for a failed module download.
+  const normRE = (v) => {
+    if (window.LMWEffort?.normalizeReasoningEffort) return window.LMWEffort.normalizeReasoningEffort(v);
+    if (v === false) return "none";
+    if (typeof v !== "string") return undefined;
+    const s = v.trim().toLowerCase();
+    if (["off", "false", "disabled", "disable", "no", "0"].includes(s)) return "none";
+    return ["none", "minimal", "low", "medium", "high", "xhigh"].includes(s) ? s : undefined;
+  };
+  // reasoning_effort already on the body (✨ Expand idea builds its own) goes through the mapper too.
+  const fixBodyRE = (body) => {
+    if (body && "reasoning_effort" in body) { const n = normRE(body.reasoning_effort); if (n === undefined) delete body.reasoning_effort; else body.reasoning_effort = n; }
+  };
   function applyToBody(body, eff) {
-    if (!eff) return body;
-    if (eff.reasoning_effort) body.reasoning_effort = eff.reasoning_effort;
+    if (!eff) { fixBodyRE(body); return body; }
+    // A level's own value wins; if the level sends nothing (e.g. the old "on"), a value already on the body is kept if valid.
+    const re = normRE(eff.reasoning_effort);
+    if (re !== undefined) body.reasoning_effort = re; else fixBodyRE(body);
     if (eff.max_tokens !== undefined) body.max_tokens = eff.max_tokens;
     if (eff.soft_off && Array.isArray(body.messages)) {
       const i = body.messages.map((m) => m.role).lastIndexOf("user");
@@ -249,7 +265,7 @@ window.__startModels = function () {
   async function chatFetch(body, signal, eff) {
     applyToBody(body, eff);
     let res = await L.rigFetch("/v1/chat/completions", { method: "POST", body: JSON.stringify(body), signal });
-    if (!res.ok && eff && (res.status >= 400 && res.status < 500)) {
+    if (!res.ok && (eff || "reasoning_effort" in body) && (res.status >= 400 && res.status < 500)) {
       const msg = await L.readError(res.clone());
       const next = { ...body };
       let changed = false;

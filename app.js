@@ -442,19 +442,26 @@ function startApp() {
     const body = { model, messages, stream: true, stream_options: { include_usage: true }, temperature: opts.temperature ?? Number(state.settings.temperature ?? 0.7) };
     if (opts.tools?.length) { body.tools = opts.tools; body.tool_choice = "auto"; }
     const calls = opts.calls || [];
-    const res = window.LMWModels ? await window.LMWModels.chatFetch(body, signal, effort) : await rigFetch("/v1/chat/completions", { method: "POST", body: JSON.stringify(body), signal });
+    // An older helper proxy turns an LM Studio 400 into a 200 stream whose first event is the error. If that error says
+    // reasoning_effort was refused, send the same request once more without the field.
+    let effortDropped = false;
+    const effortRefused = (m) => !effortDropped && "reasoning_effort" in body && /reasoning_effort/i.test(String(m || ""));
+    const dropEffort = () => { effortDropped = true; const b = { ...body }; delete b.reasoning_effort; return b; };
+    for (;;) {
+    const res = window.LMWModels ? await window.LMWModels.chatFetch(body, signal, effortDropped ? null : effort) : await rigFetch("/v1/chat/completions", { method: "POST", body: JSON.stringify(body), signal });
     if (!res.ok) {
       const em = await readError(res);
       if (window.LMWRecover?.isPeg(em)) throw window.LMWRecover.pegError(em);
+      if (effortRefused(em) && res.status >= 400 && res.status < 500) { body = dropEffort(); continue; }
       throw new RigError(`The model returned an error: ${em}`, "http");
     }
     const reader = res.body.getReader();
     const dec = new TextDecoder();
-    let buf = "", usage = null, finish = null;
+    let buf = "", usage = null, finish = null, sawOutput = false, retryNoEffort = false;
     const out = () => (finish ? { ...(usage || {}), finish_reason: finish } : usage);
     for (;;) {
       const { value, done } = await reader.read();
-      if (done) return out();
+      if (done) { if (retryNoEffort) break; return out(); }
       buf += dec.decode(value, { stream: true });
       let idx;
       while ((idx = buf.indexOf("\n")) >= 0) {
@@ -470,6 +477,7 @@ function startApp() {
           if (inBand) {
             const raw = JSON.stringify(inBand);
             if (window.LMWRecover?.isPeg(raw)) throw window.LMWRecover.pegError(raw);
+            if (!sawOutput && effortRefused(inBand.message || raw)) { retryNoEffort = true; break; }
             throw new RigError(inBand.message || String(inBand), "http");
           }
           if (j.usage) usage = j.usage;
@@ -482,9 +490,13 @@ function startApp() {
             if (tc.function?.name) calls[k].function.name += tc.function.name;
             if (tc.function?.arguments) calls[k].function.arguments += tc.function.arguments;
           }
+          if (d.content || d.reasoning_content || d.reasoning || d.tool_calls?.length) sawOutput = true;
           onDelta({ content: d.content || "", reasoning: d.reasoning_content || d.reasoning || "" });
         } catch (e) { if (e instanceof RigError || e.peg) throw e; }
       }
+      if (retryNoEffort) break;
+    }
+    if (retryNoEffort) { try { await reader.cancel(); } catch {} body = dropEffort(); continue; }
     }
   }
 

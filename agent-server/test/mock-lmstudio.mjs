@@ -104,6 +104,8 @@ export function createMock({ loadDelayMs = 150, dir = "/tmp", unloadDelayMs = 0 
         state.chats.push(j);
         try { fs.writeFileSync(dir + "/lms-mock-last.json", JSON.stringify(j, null, 2)); } catch {}
         if (j.model === "test/rejects-effort" && "reasoning_effort" in j) return json(400, { error: { message: "Unknown parameter: reasoning_effort" } });
+        // Newer LM Studio builds (the user's error): only these reasoning_effort values are accepted; "off" is refused.
+        if ("reasoning_effort" in j && !["none", "minimal", "low", "medium", "high", "xhigh"].includes(j.reasoning_effort)) return json(400, { error: { message: `Invalid 'reasoning_effort' value: '${j.reasoning_effort}'. Supported values: none, minimal, low, medium, high, xhigh.` } });
         if (j.chat_template_kwargs && state.rejectKwargs) return json(400, { error: { message: "Unknown parameter: chat_template_kwargs" } });
         const last = [...j.messages].reverse().find((m) => m.role === "user")?.content || "";
         if (state.jitMs && !loaded.has(j.model)) await new Promise((r) => setTimeout(r, state.jitMs));

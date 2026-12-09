@@ -111,7 +111,7 @@ try {
   c = await chatWith("openai/gpt-oss-20b", { level: "max", label: "Max", reasoning_effort: "high", max_tokens: -1 });
   ok(c.body?.reasoning_effort === "high" && c.body.max_tokens === -1, "gpt-oss Max → high + max_tokens -1");
   c = await chatWith("qwen/qwen3-8b", { level: "off", label: "Off", reasoning_effort: "off", soft_off: true }, "what is 2+2");
-  ok(c.body?.reasoning_effort === "off" && /\/no_think$/.test(c.body.messages.at(-1).content), "Qwen3 Off → reasoning off + /no_think");
+  ok(c.body?.reasoning_effort === "none" && /\/no_think$/.test(c.body.messages.at(-1).content), "Qwen3 Off → reasoning_effort none (label Off) + /no_think");
   c = await chatWith("qwen/qwen3-8b", { level: "low", label: "Low", max_tokens: 2048 });
   ok(c.body?.max_tokens === 2048 && !("reasoning_effort" in c.body), "hybrid Low → thinking budget only");
   c = await chatWith("google/gemma-3-12b", null);

@@ -53,7 +53,7 @@ ok(fin({ content: "Prompt: a cat, studio lighting" }) === "a cat, studio lightin
 const split = K.splitExpandResult("a cat, studio lighting\nNegative prompt: blurry, extra fingers");
 ok(split.positive === "a cat, studio lighting" && split.negative === "blurry, extra fingers", "splits a trailing Negative prompt line");
 const bodyOff = K.expandChatBody({ model: "qwen/qwen3-8b", idea: "a fox", effort: { soft_off: true, reasoning_effort: "off" } });
-ok(bodyOff.max_tokens >= 4096 && bodyOff.stream === true && bodyOff.messages[1].content.endsWith("/no_think") && bodyOff.reasoning_effort === "off" && bodyOff.chat_template_kwargs?.enable_thinking === false, "off effort: /no_think, enable_thinking false, generous max_tokens");
+ok(bodyOff.max_tokens >= 4096 && bodyOff.stream === true && bodyOff.messages[1].content.endsWith("/no_think") && bodyOff.reasoning_effort === "none" && bodyOff.chat_template_kwargs?.enable_thinking === false, "off effort: /no_think, enable_thinking false, generous max_tokens");
 const bodyLow = K.expandChatBody({ model: "openai/gpt-oss-20b", idea: "a fox", effort: { reasoning_effort: "low" } });
 ok(bodyLow.reasoning_effort === "low" && bodyLow.max_tokens >= 4096 && !bodyLow.chat_template_kwargs, "gpt-oss low effort, generous max_tokens, no force-off kwargs");
 const bodyMax = K.expandChatBody({ model: "m", idea: "x", effort: { max_tokens: -1 } });

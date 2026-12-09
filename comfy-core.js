@@ -2,6 +2,10 @@
 // Builds the bundled txt2img / img2img workflow (API format), reads /object_info, finds the editable inputs of an
 // imported API-format workflow, maps executing nodes to progress phases, and parses /history and preview frames.
 
+// The one shared reasoning_effort mapper (agent-server/effort.js), used by the helper and the site alike.
+import { normalizeReasoningEffort as normRE } from "./agent-server/effort.js";
+export { normalizeReasoningEffort } from "./agent-server/effort.js";
+
 export const SIZE_PRESETS = [
   { label: "Square 512", w: 512, h: 512 }, { label: "Portrait 512×768", w: 512, h: 768 }, { label: "Landscape 768×512", w: 768, h: 512 },
   { label: "Square 1024", w: 1024, h: 1024 }, { label: "Portrait 832×1216", w: 832, h: 1216 }, { label: "Landscape 1216×832", w: 1216, h: 832 },
@@ -183,9 +187,11 @@ export function expandChatBody({ model, idea, sys, suggestNegative, effort } = {
   let user = String(idea || "");
   if (effort?.soft_off && !/\/no_think\s*$/.test(user)) user += "\n/no_think";
   const body = { model, messages: [{ role: "system", content: instruction }, { role: "user", content: user }], temperature: 0.7, max_tokens: EXPAND_MIN_TOKENS, stream: true };
-  if (effort?.reasoning_effort) body.reasoning_effort = effort.reasoning_effort;
+  const re = normRE(effort?.reasoning_effort);
+  if (re !== undefined) body.reasoning_effort = re;
   if (effort?.max_tokens === -1 || (Number(effort?.max_tokens) >= EXPAND_MIN_TOKENS)) body.max_tokens = effort.max_tokens;
-  if (effort?.soft_off || effort?.reasoning_effort === "off") body.chat_template_kwargs = { enable_thinking: false };
+  // Thinking off: the level is "off" (label) or the wire value is "none" (older sites sent "off").
+  if (effort?.soft_off || effort?.level === "off" || re === "none") body.chat_template_kwargs = { enable_thinking: false };
   return body;
 }
 

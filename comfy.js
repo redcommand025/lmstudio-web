@@ -952,16 +952,36 @@ window.__startComfy = () => {
     emit();
     return { text: K().finalizeExpand({ content, reasoning_content: reasoning }), finish };
   }
+  // LM Studio refused reasoning_effort (older builds / models that don't take it): remember it for this page and
+  // send the prompt helper without the field from now on.
+  let expandNoEffort = false;
+  const effortRejected = (m) => /reasoning_effort/i.test(String(m || ""));
+  function dropExpandEffort(body) {
+    const next = { ...body };
+    delete next.reasoning_effort;
+    return next;
+  }
   async function postExpand(body, signal) {
     const M = window.LMWModels;
-    let res = M?.chatFetch ? await M.chatFetch(body, signal, null) : await L.rigFetch("/v1/chat/completions", { method: "POST", body: JSON.stringify(body), signal });
-    if (res.ok) return res;
+    if (expandNoEffort && "reasoning_effort" in body) body = dropExpandEffort(body);
+    const post = (b) => (M?.chatFetch ? M.chatFetch(b, signal, null) : L.rigFetch("/v1/chat/completions", { method: "POST", body: JSON.stringify(b), signal }));
+    let res = await post(body);
+    if (res.ok) return { res, body };
     const em = await L.readError(res.clone ? res.clone() : res);
     if (window.LMWRecover?.isPeg(em)) throw window.LMWRecover.pegError(em);
+    if ("reasoning_effort" in body && res.status >= 400 && res.status < 500 && effortRejected(em)) {
+      expandNoEffort = true;
+      body = dropExpandEffort(body);
+      res = await post(body);
+      if (res.ok) return { res, body };
+      const em1 = await L.readError(res.clone ? res.clone() : res);
+      if (window.LMWRecover?.isPeg(em1)) throw window.LMWRecover.pegError(em1);
+      if (!(body.chat_template_kwargs && /chat_template|enable_thinking/i.test(em1))) throw new Error(em1);
+    }
     if (body.chat_template_kwargs && /chat_template|enable_thinking|unrecognized|unknown parameter/i.test(em)) {
       const next = { ...body }; delete next.chat_template_kwargs;
       res = await L.rigFetch("/v1/chat/completions", { method: "POST", body: JSON.stringify(next), signal });
-      if (res.ok) return res;
+      if (res.ok) return { res, body: next };
       const em2 = await L.readError(res);
       if (window.LMWRecover?.isPeg(em2)) throw window.LMWRecover.pegError(em2);
       throw new Error(em2);
@@ -986,8 +1006,18 @@ window.__startComfy = () => {
         try {
           const body = K().expandChatBody({ model, idea, sys: P.expandSys, suggestNegative: P.expandNeg, effort: expandEffort(model) });
           if (attempt) body.temperature = window.LMWRecover?.retryTemp(0.7, attempt) ?? 0.4;
-          const res = await postExpand(body, ctrl.signal);
-          result = await readExpandStream(res, (text) => { inp.value = text; L.autosize(); }, () => { last = Date.now(); });
+          const posted = await postExpand(body, ctrl.signal);
+          body = posted.body;
+          try {
+            result = await readExpandStream(posted.res, (text) => { inp.value = text; L.autosize(); }, () => { last = Date.now(); });
+          } catch (se) {
+            // The helper's proxy turns an LM Studio 400 into a 200 stream carrying the error, so the rejection can show up here.
+            if (!(se?.name === "AbortError") && "reasoning_effort" in body && !expandNoEffort && effortRejected(se?.message)) {
+              expandNoEffort = true;
+              const posted2 = await postExpand(dropExpandEffort(body), ctrl.signal);
+              result = await readExpandStream(posted2.res, (text) => { inp.value = text; L.autosize(); }, () => { last = Date.now(); });
+            } else throw se;
+          }
           break;
         } catch (e) {
           if (e?.name === "AbortError") throw e;
