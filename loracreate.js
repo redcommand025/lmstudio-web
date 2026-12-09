@@ -155,6 +155,7 @@ window.__startLoraCreate = (ctx) => {
       ${(f.order === "favs") ? `<p class="muted small">Rule34 has no favourites count, so its posts come highest score first.</p>` : ""}
       <label class="lc-f"><span>Leave out tags</span><input type="text" data-lk="lc-exclude" placeholder="space-separated, e.g. comic text" value="${esc(f.exclude || "")}" autocomplete="off" autocapitalize="off" spellcheck="false"/></label>
       <label class="lc-f"><span>Train for checkpoint</span><select data-lk="lc-ckpt">${ck || `<option value="">${S.ckpts === null || (S.ckpts && !S.ckpts.length) ? "No checkpoints found in models/checkpoints" : ""}</option>`}</select></label>
+      ${f.ckpt && !base ? `<p class="lp-warn small">Couldn't tell which base model this checkpoint is (SD 1.5 or SDXL). Training needs one of those.</p>` : ""}
       ${base ? `<p class="muted small">${trainOk ? `Base model: <b>${esc(base)}</b>.` : `<span class="lp-warn bad">${esc(base)} checkpoints can't be trained here yet; pick an SD 1.5 or SDXL / Pony / Illustrious one.</span>`}</p>` : ""}
       <label class="lc-f"><span>Training size</span><select data-lk="lc-size">${sizes}</select></label>
       <p class="muted small">The PC downloads the smallest copy of each picture that's still big enough for this size (for 512, a 480×640 copy is used instead of the original), so it saves data. Pictures too small are skipped; videos and GIFs always are.</p>

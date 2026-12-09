@@ -13,7 +13,7 @@ node -e '
 const fs=require("fs");
 const mk=(k)=>{const h=Buffer.from(JSON.stringify({[k]:{dtype:"F16",shape:[1],data_offsets:[0,2]},__metadata__:{}}));const l=Buffer.alloc(8);l.writeBigUInt64LE(BigInt(h.length));return Buffer.concat([l,h,Buffer.alloc(2)]);};
 fs.writeFileSync("home/models/checkpoints/ponyDiffusionV6XL.safetensors",mk("conditioner.embedders.1.model.x"));
-fs.writeFileSync("home/models/checkpoints/dreamshaper_8.safetensors",mk("model.diffusion_model.x"));'
+fs.writeFileSync("home/models/checkpoints/dreamshaper_8.safetensors",mk("cond_stage_model.transformer.text_model.x"));'
 python3 -c "import json; c=json.load(open('$M/helper-home/config.json')); c.pop('comfyVault',None); c.pop('loraCreate',None); c['workspaceRoots']=['$H/home/ws']; c['loras']={'dir':'$H/home/models/loras'}; c['sillytavern']={'autostart':False}; c['comfyuiUrl']='http://127.0.0.1:9889'; c['allowedOrigins']=list(set(c.get('allowedOrigins',[])+['http://localhost:9896'])); json.dump(c,open('home/config.json','w'))"
 (cd $R && setsid nohup python3 -m http.server 9896 --bind 127.0.0.1 > $H/site.log 2>&1 &)
 PORT=9892 setsid nohup node $R/tests/e2e/bugpass-harness/fakelm.cjs > fakelm.log 2>&1 & echo $! > fakelm.pid
