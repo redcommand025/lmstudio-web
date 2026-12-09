@@ -19,6 +19,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import net from "node:net";
 import * as LC from "./lora-core.js";
+import { previewWidth } from "./previews.js";
 
 export const STARTER_CATEGORIES = ["Pokemon_anthro", "Pokemon_feral"];
 const EXT = /\.(safetensors|pt|ckpt)$/i;
@@ -119,7 +120,7 @@ export function checkDownloadUrl(u, { extraHosts = [], redirect = false } = {}) 
   return url;
 }
 
-export function makeLoras({ cfg, save, dir, vault = null, helperInfo = () => undefined, comfyBase = () => "http://127.0.0.1:8188", log = console, fetchImpl = (...a) => fetch(...a), env = process.env }) {
+export function makeLoras({ cfg, save, dir, vault = null, helperInfo = () => undefined, comfyBase = () => "http://127.0.0.1:8188", log = console, fetchImpl = (...a) => fetch(...a), env = process.env, previews = null }) {
   const FILE = path.join(dir, "loras.json");
   const PDIR = path.join(dir, "lora-previews");
   const CIV = (env.LMW_CIVITAI_BASE || "https://civitai.com").replace(/\/+$/, "");
@@ -848,7 +849,18 @@ export function makeLoras({ cfg, save, dir, vault = null, helperInfo = () => und
       if (im && req.method === "GET") return ok(itemDetail(im[1]));
       const pm = p.match(/^\/api\/loras\/preview\/([0-9a-f]{64})(?:\/([1-5]))?$/);
       if (pm && req.method === "GET") {
-        const r = await readPreviewN(pm[1], Number(pm[2] || 0), sid);
+        const r = await readPreviewN(pm[1], Number(pm[2] || 0), sid);   // 423 when the vault is locked (readItem checks the session)
+        const wq = url.searchParams.get("w");
+        if (wq && previews) {
+          // 1.7.3: downscaled JPEG preview (long edge = w, clamped 256–1024). Memory-only: LoRA previews are protected like
+          // the vault when protection is on, so nothing new is written to disk in plain form.
+          const w = previewWidth(wq);
+          const pv = await previews.get(`lora:${pm[1]}:${pm[2] || 0}:${crypto.createHash("sha1").update(r.body).digest("hex").slice(0, 16)}`, w, async () => r.body, { memoryOnly: true });
+          if (!pv.original) {
+            res.writeHead(200, { ...nc, "Content-Type": "image/jpeg", "Content-Length": pv.buf.length, "X-Content-Type-Options": "nosniff", "X-LMW-Preview": "1" });
+            return res.end(pv.buf);
+          }
+        }
         res.writeHead(200, { ...nc, "Content-Type": r.mime, "Content-Length": r.body.length, "X-Content-Type-Options": "nosniff" });
         return res.end(r.body);
       }

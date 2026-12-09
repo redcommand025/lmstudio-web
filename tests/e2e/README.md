@@ -37,3 +37,8 @@ Needs the test servers from the modes harness (site on :8096, mock LM Studio :12
 - `node agent-server/test/previews.mjs` — helper 1.7.1 previews: `/api/comfyui/preview?w=` JPEG downscale (768 px, clamped
   256–1024), disk cache while protection is off and cleared when the vault is on, vault `?w=` → 423 when locked, never
   written to disk; `/health` has `previews: true`.
+- `node tests/e2e/lora-lowdata.cjs mobile|desktop` — LoRA page: downscaled previews by default (library `?w=450` from the helper,
+  Civitai CDN `/width=450/`), Low data Load placeholders + "Load all (n)" in Library and Browse, zero LoRA image requests before a
+  tap, one preview request after one tap, typed search kept and no refetch across redraws, info view "Full image" → one request
+  for the stored original, locked vault shows the lock and no Load. Servers: site :9396, helper :9491 with a loras dir and mock
+  Civitai :9490 (`LMW_CIVITAI_BASE`, `LMW_LORA_TEST_HOSTS`). Screenshots: `/workspace/screens-lmweb/lora-lowdata-*.png`.

@@ -72,7 +72,7 @@ window.__startLoras = () => {
   const norm = (n) => String(n || "").replace(/\\/g, "/").toLowerCase();
   const fmtBytes = (n) => (n > 1e9 ? (n / 1e9).toFixed(1) + " GB" : n > 1e6 ? (n / 1e6).toFixed(0) + " MB" : Math.round((n || 0) / 1e3) + " KB");
   const fmtNum = (n) => (n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e3 ? (n / 1e3).toFixed(1) + "k" : String(n || 0));
-  const httpsUrl = (u) => (typeof u === "string" && /^https:\/\/[^\s"'<>]+$/.test(u) ? u : "");
+  const httpsUrl = (u) => (typeof u === "string" && (/^https:\/\/[^\s"'<>]+$/.test(u) || (/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//.test(u) && /^(localhost|127\.0\.0\.1)$/.test(location.hostname))) ? u : "");
 
   // ---------- library data ----------
   async function load(force = false) {
@@ -184,29 +184,119 @@ window.__startLoras = () => {
   function used(names) { if (!S.old && base() && names.length) api("/used", { files: names }).then(() => { for (const n of names) { const it = byName(n); if (it) { it.uses = (it.uses || 0) + 1; it.lastUsed = Date.now(); } } }).catch(() => {}); }
 
   // ---------- previews (fetched with the helper token + vault session; blob URLs in memory only) ----------
-  async function previewUrl(it) {
-    if (!(it?.preview || it?.previews || it?.info?.previews) || !it.hash) return null;
-    if (S.previews.has(it.hash)) return S.previews.get(it.hash);
-    if (S.prevMiss.has(it.hash)) return null;
+  // Low data (Data saver) and downscaled previews on the LoRA page (1.7.3), same rules as the gallery:
+  //   • every LoRA picture is a downscaled preview: library previews through the helper's ?w= (450 px on cards, 768 px in
+  //     the info view), Civitai images through the CDN's /width=NNN/ segment. The info view has a "Full image" button.
+  //   • Data saver on: a Load placeholder until the user taps it (Load all for the visible list). Loaded = in memory only.
+  const LD = (window.LMWLowData ||= { ok: new Set() });
+  const ldOn = () => !!window.LMWNet?.slow?.();
+  const PV = (window.LMWPreviews ||= { ok: null });
+  const CARD_W = 450, INFO_W = 768;
+  const libLocked = () => !!CF()?.vaultLocked?.();
+  const libKey = (it, n = 0) => "lora:" + (it?.hash || it?.id || "") + ":" + n;
+  const civKey = (u) => "loraciv:" + u;
+  const ldAllowed = (k) => LD.ok.has(k);
+  // Civitai CDN width transform: …/<uuid>/width=NNN/<file> (or original=true). Other hosts are left alone.
+  const isVideoUrl = (u) => /\.(mp4|webm|mov|m4v)(\?|#|$)/i.test(String(u || ""));
+  function civWidth(u, w) {
+    if (!/^https:\/\/image\.civitai\.com\//.test(u)) return u;
+    if (/\/(width|original)=[^/]*\//.test(u)) return u.replace(/\/(width|original)=[^/]*\//, `/width=${w}/`);
+    return u.replace(/\/([^/]+)$/, `/width=${w}/$1`);
+  }
+  // Library preview at a given size. full = the stored original. Returns a blob URL, "locked" or null.
+  async function libPreviewW(it, n, w) {
+    if (!it?.hash) return null;
+    if (!n && !(it.preview || it.previews || it.info?.previews)) return null;
+    const key = it.hash + "#" + n + "#" + (w || "full");
+    if (S.xpv.has(key)) return S.xpv.get(key);
+    if (!w && !n && S.previews.has(it.hash) && typeof S.previews.get(it.hash) !== "object") return S.previews.get(it.hash);
     const p = (async () => {
-      const r = await fetch(base() + "/api/loras/preview/" + it.hash, { headers: { Authorization: "Bearer " + L.helperToken(), ...(vsess() ? { "X-LMW-Vault": vsess() } : {}) } });
-      if (r.status === 423) { S.previews.delete(it.hash); return "locked"; }
-      if (!r.ok) { S.prevMiss.add(it.hash); S.previews.delete(it.hash); return null; }
-      const u = URL.createObjectURL(await r.blob()); S.previews.set(it.hash, u); return u;
-    })().catch(() => { S.previews.delete(it.hash); return null; });
-    S.previews.set(it.hash, p);
+      const slot = n ? "/" + n : "";
+      const hdr = { Authorization: "Bearer " + L.helperToken(), ...(vsess() ? { "X-LMW-Vault": vsess() } : {}) };
+      let r = null;
+      if (w && PV.ok !== false) {
+        r = await fetch(base() + "/api/loras/preview/" + it.hash + slot + "?w=" + w, { headers: hdr }).catch(() => null);
+        if (r && r.status === 404) r = null;   // no such preview, or an older helper: the plain route below answers the same
+        else if (r && r.ok) PV.ok = true;
+      }
+      if (!r) r = await fetch(base() + "/api/loras/preview/" + it.hash + slot, { headers: hdr });
+      if (r.status === 423) { S.xpv.delete(key); if (!n) S.previews.delete(it.hash); return "locked"; }
+      if (!r.ok) { S.xpv.delete(key); if (!n) S.prevMiss.add(it.hash); return null; }
+      return URL.createObjectURL(await r.blob());
+    })().catch(() => { S.xpv.delete(key); return null; });
+    S.xpv.set(key, p);
     return p;
   }
+  async function previewUrl(it) { return libPreviewW(it, 0, CARD_W); }
+  function setBoxImg(box, u, attrs = "") {
+    const img = document.createElement("img"); img.alt = ""; img.src = u; if (attrs) img.setAttribute("referrerpolicy", "no-referrer");
+    img.loading = "lazy"; img.decoding = "async";
+    box.querySelectorAll("img, .ld-ph, .lp-ph").forEach((e) => e.remove());
+    box.insertBefore(img, box.firstChild);
+  }
+  const ldPh = (btn) => `<span class="ld-ph">${btn ? `<button type="button" class="ld-btn" data-ld="load">Load</button>` : `<span class="ld-btn" data-ld="load" aria-hidden="true">Load</span>`}</span>`;
   function fillPreviews(root) {
     root.querySelectorAll("[data-pv]").forEach(async (box) => {
       const it = byId(box.dataset.pv); if (!it) return;
+      if (!(it.preview || it.previews || it.info?.previews) || !it.hash) return;
+      if (libLocked()) { box.innerHTML = `<span class="lp-ph" title="Unlock the gallery to see previews">🔒</span>`; return; }
+      const k = libKey(it, 0);
+      if (ldOn() && !ldAllowed(k)) { box.querySelectorAll("img").forEach((e) => e.remove()); if (!box.querySelector(".ld-ph")) box.insertAdjacentHTML("beforeend", ldPh(box.tagName !== "BUTTON" && !box.closest("button"))); box.classList.add("ld-held"); return; }
+      box.classList.remove("ld-held");
       const u = await previewUrl(it);
       if (!box.isConnected) return;
       if (u === "locked") box.innerHTML = `<span class="lp-ph" title="Unlock the gallery to see previews">🔒</span>`;
-      else if (typeof u === "string") { box.innerHTML = ""; const img = document.createElement("img"); img.alt = ""; img.src = u; img.loading = "lazy"; box.appendChild(img); }
+      else if (typeof u === "string") setBoxImg(box, u);
     });
   }
-  function dropPreviews() { for (const u of S.previews.values()) if (typeof u === "string" && u.startsWith("blob:")) URL.revokeObjectURL(u); S.previews.clear(); S.prevMiss.clear(); }
+  // Browse cards: Civitai / HF image URLs straight from the CDN, downscaled with Civitai's width transform.
+  function browseImgUrl(x) {
+    const vi = Number(x?.vSel || 0), v = x?.versions?.[vi] || null;
+    let img = httpsUrl(v?.image || x?.image) || (x?.images || []).map(httpsUrl).find((u) => u && !isVideoUrl(u)) || "";
+    if (img && isVideoUrl(img)) img = (x.images || []).map(httpsUrl).find((u) => u && !isVideoUrl(u)) || "";
+    return img;
+  }
+  function browseImgHtml(x, i) {
+    const vi = Number(x.vSel || 0), v = x.versions?.[vi] || null;
+    const img = browseImgUrl(x);
+    if (!img) return `<span class="lp-ph">${esc((x.name || "?").slice(0, 2).toUpperCase())}</span>`;
+    const k = civKey(img);
+    if (ldOn() && !ldAllowed(k)) return ldPh(true);
+    return `<img src="${esc(civWidth(img, CARD_W))}" data-full="${esc(img)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer"/>`;
+  }
+  function dropPreviews() { for (const m of [S.previews, S.xpv]) { for (const u of m.values()) if (typeof u === "string" && u.startsWith("blob:")) URL.revokeObjectURL(u); m.clear(); } S.prevMiss.clear(); }
+  // Load-all bar (Low data), like the gallery.
+  function ldBarHtml(root) {
+    if (!ldOn() || libLocked()) return "";
+    const held = root ? root.querySelectorAll(".ld-ph").length : 0;
+    return held ? `<div class="gal-ldbar lp-ldbar"><span>Low data: tap Load on a preview to see it</span><button type="button" class="btn sm" data-l="ldall">Load all (${held})</button></div>` : "";
+  }
+  function ldAllowEl(ph) {
+    const box = ph.closest("[data-pv], .lp-bcard .lp-thumb, [data-img]"); if (!box) return;
+    const lib = box.closest("[data-pv]");
+    if (lib) { const it = byId(lib.dataset.pv); if (it) LD.ok.add(libKey(it, 0)); }
+    else if (box.matches("[data-img]")) { const d = infoData(); const pv = d.previews[S.info?.idx || 0]; if (pv) LD.ok.add(pvKey(pv)); }
+    else { const c = box.closest("[data-bi]"); const x = S.browse.items[Number(c?.dataset.bi)]; const img = browseImgUrl(x); if (img) LD.ok.add(civKey(img)); }
+  }
+  const pvKey = (pv) => (pv?.url ? civKey(pv.url) : libKey(pv.lib, pv.n || 0));
+  function ldLoadAll() {
+    const body = S.el?.querySelector(".lp-body"); if (!body || libLocked()) return;
+    const br = body.getBoundingClientRect();
+    for (const ph of [...body.querySelectorAll(".ld-ph")]) {
+      const r = ph.getBoundingClientRect();
+      if (r.bottom < br.top - 200 || r.top > br.bottom + 200) continue;
+      ldAllowEl(ph);
+    }
+    paint();
+  }
+  function ldRefresh() { if (S.el || S.info) paint(); }
+  // The bar is filled after the placeholders exist (library thumbnails are filled synchronously above).
+  function ldSyncBars() {
+    for (const slot of S.el?.querySelectorAll("[data-ldslot]") || []) {
+      const list = slot.nextElementSibling;
+      slot.innerHTML = list ? ldBarHtml(list) : "";
+    }
+  }
 
   // ---------- page ----------
   function open(tab) {
@@ -291,6 +381,7 @@ window.__startLoras = () => {
     el.innerHTML = `<div class="lp-head"><button type="button" class="icon-btn lp-back" data-l="close" aria-label="Close LoRA library">←</button><h2>LoRAs</h2><div class="as-tabs lp-tabs" role="tablist">${tabsHtml()}</div></div>${note}<div class="lp-body">${body}</div>`;
     const b = el.querySelector(".lp-body"); if (b) b.scrollTop = y;
     fillPreviews(el);
+    ldSyncBars();
     if (S.detail) paintDetail();
     if (S.info) paintInfo();
     restoreFields(snap);
@@ -356,7 +447,7 @@ window.__startLoras = () => {
         <div class="lp-trig">${trig.map((t) => `<span class="lp-tw">${esc(t.w)}</span>`).join("")}</div>
         <button type="button" class="btn sm lp-use ${on ? "on" : ""}" data-l="use" aria-pressed="${on}">${on ? "✓ On" : "＋ Use"}</button></div></div>`;
     };
-    return toolbar + `<div class="${v.layout === "list" ? "lp-list" : "lp-grid"}">${list.map(card).join("")}</div>`;
+    return toolbar + `<div class="lp-ldslot" data-ldslot="lib"></div><div class="${v.layout === "list" ? "lp-list" : "lp-grid"}">${list.map(card).join("")}</div>`;
   }
   const phHtml = (it) => `<span class="lp-ph">${esc((it.name || "?").replace(/[^\p{L}\p{N}]/gu, "").slice(0, 2).toUpperCase() || "◇")}</span>`;
 
@@ -464,13 +555,12 @@ window.__startLoras = () => {
       const vi = Number(x.vSel || 0), v = x.versions?.[vi] || null;
       const files = v ? v.files : x.files || [];
       const f = files.find((y) => y.primary) || files[0];
-      const img = httpsUrl(v?.image || x.image);
       const xb = v?.base || x.base, m = LC().baseMatch(xb, cb);
       const words = (v ? v.triggers : x.triggers) || [];
       const busy = f && active.has(f.name.toLowerCase());
       const inst = x.installed || (f?.sha256 && items().some((it) => it.hash && it.hash === f.sha256));
       return `<div class="lp-card lp-bcard" data-bi="${i}">
-        <div class="lp-thumb">${img ? `<img src="${esc(img)}" alt="" loading="lazy" referrerpolicy="no-referrer"/>` : `<span class="lp-ph">${esc((x.name || "?").slice(0, 2).toUpperCase())}</span>`}${x.nsfw ? `<span class="lp-nsfw">NSFW</span>` : ""}<button type="button" class="lp-info grid" data-l="info" aria-label="Info: author, preview and description" title="Info: author, preview and description">ⓘ</button></div>
+        <div class="lp-thumb">${browseImgHtml(x, i)}${x.nsfw ? `<span class="lp-nsfw">NSFW</span>` : ""}<button type="button" class="lp-info grid" data-l="info" aria-label="Info: author, preview and description" title="Info: author, preview and description">ⓘ</button></div>
         <div class="lp-card-b"><span class="lp-name" title="${esc(x.name)}">${esc(x.name)}</span>
         <span class="muted small">${x.creator ? "by " + esc(x.creator) + " · " : ""}⬇ ${fmtNum(x.downloads)}${x.rating ? ` · ★ ${x.rating.toFixed(1)}` : x.likes ? ` · ♥ ${fmtNum(x.likes)}` : ""}</span>
         <div class="lp-meta">${xb ? `<span class="lp-base ${m === "bad" ? "bad" : m === "soft" ? "soft" : ""}" title="${m === "bad" ? esc(`Your checkpoint is ${cb}`) : ""}">${m === "bad" ? "⚠ " : ""}${esc(xb)}</span>` : ""}${(x.versions?.length || 0) > 1 ? `<select data-lb="ver" data-bi="${i}" aria-label="Version">${x.versions.map((y, k) => `<option value="${k}" ${k === vi ? "selected" : ""}>${esc(y.name)}</option>`).join("")}</select>` : ""}</div>
@@ -479,7 +569,7 @@ window.__startLoras = () => {
         <div class="lp-d-row">${inst ? `<span class="lp-inst">✓ Installed</span>` : busy ? `<span class="muted small">Downloading…</span>` : x.src === "hf" ? `<button type="button" class="btn sm primary" data-l="install" data-bi="${i}">⬇ Install</button>` : f ? `<button type="button" class="btn sm primary" data-l="install" data-bi="${i}">⬇ Install${f.size ? " · " + fmtBytes(f.size) : ""}</button>` : `<span class="muted small">No .safetensors file</span>`}${httpsUrl(x.url) ? `<a class="small" href="${esc(httpsUrl(x.url))}" target="_blank" rel="noopener noreferrer">Page ↗</a>` : ""}</div>
         ${S.hfPick && S.hfPick.id === x.id ? `<div class="lp-ask lp-hfpick" role="group" aria-label="Pick a file"><span>This repo has ${S.hfPick.files.length} files. Pick one:</span>${S.hfPick.files.map((y, k) => `<button type="button" class="btn sm" data-l="hffile" data-bi="${i}" data-k="${k}">${esc(y.path)}${y.size ? " · " + fmtBytes(y.size) : ""}</button>`).join("")}<button type="button" class="btn sm" data-l="hfcancel">Cancel</button></div>` : ""}</div></div>`;
     };
-    return tools + `<div class="lp-grid browse">${b.items.map(card).join("")}</div>${b.next ? `<div class="lp-more"><button type="button" class="btn sm" data-l="more" ${b.loading ? "disabled" : ""}>${b.loading ? "Loading…" : "Load more"}</button></div>` : ""}`;
+    return tools + `<div class="lp-ldslot" data-ldslot="browse"></div><div class="lp-grid browse">${b.items.map(card).join("")}</div>${b.next ? `<div class="lp-more"><button type="button" class="btn sm" data-l="more" ${b.loading ? "disabled" : ""}>${b.loading ? "Loading…" : "Load more"}</button></div>` : ""}`;
   }
   async function search(more = false) {
     const b = S.browse;
@@ -617,6 +707,10 @@ window.__startLoras = () => {
 
   // ---------- events ----------
   async function onClick(e) {
+    const ldl = e.target.closest('[data-ld="load"]');
+    if (ldl) { e.preventDefault(); e.stopPropagation(); if (libLocked()) return; ldAllowEl(ldl); paint(); if (S.info) showInfoImage(); return; }
+    const lda = e.target.closest('[data-l="ldall"]');
+    if (lda) { e.preventDefault(); ldLoadAll(); return; }
     const b = e.target.closest("[data-l]"); if (!b || b.disabled) return;
     if (b.tagName === "A") e.preventDefault?.();
     const a = b.dataset.l, v = view();
@@ -878,27 +972,25 @@ window.__startLoras = () => {
   async function showInfoImage() {
     const I = S.info; const box = I?.pop.querySelector("[data-img]"); if (!box) return;
     const d = infoData(); const pv = d.previews[I.idx];
-    box.querySelectorAll("img, .lp-lockmsg").forEach((e) => e.remove());
+    box.querySelectorAll("img, .lp-lockmsg, .ld-ph, .lp-full").forEach((e) => e.remove());
     if (!pv) return;
-    const put = (u) => { if (!I || S.info !== I || !box.isConnected) return; const img = document.createElement("img"); img.alt = ""; img.src = u; box.insertBefore(img, box.firstChild); };
-    if (pv.url) return put(pv.url);
-    const u = await libPreview(pv.lib, pv.n);
+    const k = pvKey(pv);
+    const full = I.full === k;   // "Full image" tapped for this picture
+    if ((pv.lib && libLocked())) { const s = document.createElement("span"); s.className = "lp-lockmsg"; s.textContent = "🔒 Unlock the gallery to see previews"; box.insertBefore(s, box.firstChild); return; }
+    if (ldOn() && !ldAllowed(k)) { box.insertAdjacentHTML("afterbegin", ldPh(true)); return; }
+    const put = (u) => { if (!I || S.info !== I || !box.isConnected || d.previews[I.idx] !== pv) return; const img = document.createElement("img"); img.alt = ""; img.src = u; if (pv.url) img.referrerPolicy = "no-referrer"; box.insertBefore(img, box.firstChild); fullBtn(u); };
+    const fullBtn = () => {
+      if (box.querySelector(".lp-full")) return;
+      box.insertAdjacentHTML("beforeend", full ? `<span class="gal-lb-full lp-full muted small" title="The original image is shown">Full image ✓</span>`
+        : `<button type="button" class="btn sm gal-lb-full lp-full" data-i="full" title="Load the original image (this view shows a downscaled preview)">Full image</button>`);
+    };
+    if (pv.url) {
+      if (isVideoUrl(pv.url)) return;
+      return put(full ? pv.url : civWidth(pv.url, INFO_W));
+    }
+    const u = await libPreviewW(pv.lib, pv.n, full ? 0 : INFO_W);
     if (u === "locked") { const s = document.createElement("span"); s.className = "lp-lockmsg"; s.textContent = "🔒 Unlock the gallery to see previews"; box.insertBefore(s, box.firstChild); }
     else if (typeof u === "string") put(u);
-  }
-  async function libPreview(it, n) {
-    if (!it?.hash) return null;
-    const key = it.hash + "#" + n;
-    if (S.xpv.has(key)) return S.xpv.get(key);
-    if (n === 0) { const u = await previewUrl(it); S.xpv.delete(key); return u; }
-    const p = (async () => {
-      const r = await fetch(base() + "/api/loras/preview/" + it.hash + "/" + n, { headers: { Authorization: "Bearer " + L.helperToken(), ...(vsess() ? { "X-LMW-Vault": vsess() } : {}) } });
-      if (r.status === 423) { S.xpv.delete(key); return "locked"; }
-      if (!r.ok) { S.xpv.delete(key); return null; }
-      return URL.createObjectURL(await r.blob());
-    })().catch(() => { S.xpv.delete(key); return null; });
-    S.xpv.set(key, p);
-    return p;
   }
   function infoStep(d) { const I = S.info; if (!I) return; const n = infoData().previews.length; if (n < 2) return; I.idx = (I.idx + d + n) % n; paintInfo(); }
   function addToPrompt(w) {
@@ -908,10 +1000,18 @@ window.__startLoras = () => {
     toast(`Added “${w}” to the prompt`);
   }
   async function onInfoClick(e) {
+    const ldl = e.target.closest('[data-ld="load"]');
+    if (ldl && S.info) { if (libLocked()) return; const pv = infoData().previews[S.info.idx]; if (pv) LD.ok.add(pvKey(pv)); return showInfoImage(); }
     const b = e.target.closest("[data-i]"); if (!b || b.disabled) return;
     const I = S.info, a = b.dataset.i, d = infoData();
     if (a === "close") return closeInfo();
     if (a === "dreload") { if (I.src.kind === "lib") { S.details.delete(I.src.id); loadDetail(I.src.id, true); } return; }
+    if (a === "full") {
+      const pv = d.previews[I.idx]; if (!pv || libLocked()) return;
+      I.full = pvKey(pv); LD.ok.add(I.full);
+      const b0 = b; b0.disabled = true; b0.textContent = "Loading full image…";
+      return showInfoImage();
+    }
     if (a === "prev") return infoStep(-1);
     if (a === "next") return infoStep(1);
     if (a === "more") { I.more = !I.more; return paintInfo(); }
@@ -938,5 +1038,8 @@ window.__startLoras = () => {
     if (a === "tprompt") return addToPrompt(b.dataset.t);
   }
 
-  window.LMWLoras = { open, close, load, openInfo: (name, anchor) => { const it = byName(name); if (it && !it.readonly) openInfo({ kind: "lib", id: it.id }, anchor); else toast("No info for this LoRA yet", true); }, openInfoId: (id, anchor) => openInfo({ kind: "lib", id }, anchor), ensure: () => (S.lib || S.old ? Promise.resolve(S.lib) : load().catch(() => null)), byName, triggers, removeTrigger, used, ckptBase, matchNote, applyStack, saveStack, get stacks() { return S.lib?.stacks || []; }, get lib() { return S.lib; }, get old() { return S.old; }, onLocked: () => { dropPreviews(); if (S.el) paint(); }, get isOpen() { return !!S.el; } };
+  document.querySelector("#set-datasaver")?.addEventListener("change", () => setTimeout(ldRefresh, 0));
+  try { navigator.connection?.addEventListener?.("change", () => setTimeout(ldRefresh, 0)); } catch {}
+
+  window.LMWLoras = { open, close, load, get browseItems() { return S.browse.items; }, repaint: () => paint(), openInfo: (name, anchor) => { const it = byName(name); if (it && !it.readonly) openInfo({ kind: "lib", id: it.id }, anchor); else toast("No info for this LoRA yet", true); }, openInfoId: (id, anchor) => openInfo({ kind: "lib", id }, anchor), ensure: () => (S.lib || S.old ? Promise.resolve(S.lib) : load().catch(() => null)), byName, triggers, removeTrigger, used, ckptBase, matchNote, applyStack, saveStack, get stacks() { return S.lib?.stacks || []; }, get lib() { return S.lib; }, get old() { return S.old; }, onLocked: () => { dropPreviews(); if (S.el) paint(); }, get isOpen() { return !!S.el; } };
 };
