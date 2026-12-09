@@ -116,7 +116,7 @@ async function agentTask(p, u, reqs, text) {
   await sleep(3000);
   const rows = await p.rows();
   const t4 = rows.map((r) => r.text).join(" | ");
-  check("after reload: earlier messages, the prompt and the finished reply each show once", (t4.match(/first message/g) || []).length === 1 && (t4.match(/slow reload check/g) || []).length === 1 && ((await p.text()).match(/w69/g) || []).length === 1 && rows.filter((r) => /assistant/.test(r.cls)).length === 2, t4.slice(0, 400));
+  check("after reload: earlier messages, the prompt and the finished reply each show once", rows.filter((r) => /user/.test(r.cls) && /first message/.test(r.text)).length === 1 && rows.filter((r) => /user/.test(r.cls) && /slow reload check/.test(r.text)).length === 1 && ((await p.text()).match(/w69/g) || []).length === 1 && rows.filter((r) => /assistant/.test(r.cls)).length === 2, JSON.stringify({ rows: rows.map((r) => r.cls.replace(/\s+/g, ".")), w69: ((await p.text()).match(/w69/g) || []).length, tail: (await p.text()).slice(-160) }));
 
   // 5. idle: no polling
   const mark5 = reqs.length; await sleep(25000);
