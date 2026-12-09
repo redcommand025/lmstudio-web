@@ -268,7 +268,7 @@ window.__startOutbox = () => {
   const holdComfy = (text, conv, pane) => add({ kind: "comfy", conv, text }, pane);
   // LoRA Download press (no chat row; the LoRA card shows it as waiting). Returns the queued item's id.
   const holdLora = (label, body, id) => add({ kind: "lora", conv: null, text: String(label || "LoRA").slice(0, 120), body, ...(id ? { id } : {}) }, null).id;
-  const loraPending = () => items.filter((i) => i.kind === "lora").map((i) => ({ id: i.id, ref: i.body?.ref || "", label: i.text, sending: !!i.sending }));
+  const loraPending = () => items.filter((i) => i.kind === "lora").map((i) => ({ id: i.id, ref: i.body?.ref || "", versionId: String(i.body?.versionId || ""), hfFile: String(i.body?.hfFile || ""), vkey: String(i.body?.vkey || ""), label: i.text, sending: !!i.sending }));
   const dropLora = (id) => { const it = items.find((i) => i.id === id && i.kind === "lora"); if (it && !it.sending) { drop(it); return true; } return false; };
   // The send failed before the rig took it: take the message back out of the thread (and the saved copy) and queue it.
   async function requeueFailed(f) {

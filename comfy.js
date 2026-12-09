@@ -134,7 +134,7 @@ window.__startComfy = () => {
   let saveT = null;
   function savePrefs() {
     clearTimeout(saveT);
-    saveT = setTimeout(() => { const p = prefs(); L.saveSettings({ comfy_prefs: { params: { ...p.params, positive: "", init: protOn() ? null : p.params.init }, useAdvanced: p.useAdvanced, advanced: p.advanced, helper: p.helper, galleryTab: p.galleryTab || "chats", expandModel: p.expandModel || "", expandSys: p.expandSys || "", expandNeg: !!p.expandNeg, ...(p.loraView ? { loraView: { layout: p.loraView.layout, sort: p.loraView.sort, cat: p.loraView.cat, base: p.loraView.base, fav: !!p.loraView.fav } } : {}) } }).catch((e) => console.warn("ComfyUI prefs:", e)); }, 700);
+    saveT = setTimeout(() => { const p = prefs(); L.saveSettings({ comfy_prefs: { params: { ...p.params, positive: "", init: protOn() ? null : p.params.init }, useAdvanced: p.useAdvanced, advanced: p.advanced, helper: p.helper, galleryTab: p.galleryTab || "chats", expandModel: p.expandModel || "", expandSys: p.expandSys || "", expandNeg: !!p.expandNeg, ...(p.loraView ? { loraView: { layout: p.loraView.layout, sort: p.loraView.sort, cat: p.loraView.cat, base: p.loraView.base, fav: !!p.loraView.fav, ...(p.loraView.browse ? { browse: p.loraView.browse } : {}) } } : {}) } }).catch((e) => console.warn("ComfyUI prefs:", e)); }, 700);
     paintStrip();
   }
 

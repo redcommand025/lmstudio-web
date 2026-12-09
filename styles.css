@@ -1779,3 +1779,9 @@ span.gal-lb-full { align-self: center; padding: 0 4px; }
 .lp-dl.wait { flex-direction: row; align-items: center; justify-content: space-between; gap: 8px; }
 .lp-dl-n { margin: 0; }
 .dl-chip { max-width: min(92vw, 420px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* multiple versions of one LoRA in Browse / info view */
+.lp-vers { display: flex; flex-direction: column; gap: 4px; margin: 6px 0 2px; }
+.lp-ver { border: 1px solid var(--line, #2a2f3a); border-radius: 8px; padding: 4px 8px; }
+.lp-ver-r { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.lp-ver-n { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; font-size: .9em; }
+.lp-ver .lp-bar { margin-top: 4px; }

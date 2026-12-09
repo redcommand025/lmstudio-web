@@ -1,4 +1,4 @@
-# What runs where (helper 1.7.5, `/health` → `serverLoops: true`, `loraDownloads: true`)
+# What runs where (helper 1.7.7, `/health` → `serverLoops: true`, `loraDownloads: true`)
 
 The site is a thin client on a slow link: on the rig path a task is **one request to start it and one stream to
 watch it**. Everything multi-step runs on the helper and keeps going when the phone drops off. Older helpers (no

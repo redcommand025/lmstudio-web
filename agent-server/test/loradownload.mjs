@@ -293,6 +293,31 @@ const waitState = (L, id, st, ms = 15000) => until(() => { const j = L._jobs.get
   ok(await waitState(L, r.job.id, ["done", "error"]) && fs.existsSync(path.join(ldir, "old_flow.safetensors")), "POST /download (old pages) still works");
 }
 
+// ---- B9: several versions of the same model
+{
+  const { L, ldir } = mk(); await L.list();
+  await ctl({ delayMs: 0 });
+  const a = await L.get({ src: "civitai", id: "103", versionId: "1004", clientId: "twin-press-1004" });
+  const b = await L.get({ src: "civitai", id: "103", versionId: "1003", clientId: "twin-press-1003" });
+  ok(a.job && b.job && a.job.id !== b.job.id, "two versions of one model: two separate downloads start");
+  ok(await waitState(L, a.job.id, ["done", "error"]) && await waitState(L, b.job.id, ["done", "error"]), "both finish");
+  const lib = (await L.list()).items.filter((i) => /twin_style/.test(i.file));
+  ok(lib.length === 2 && new Set(lib.map((i) => i.file)).size === 2, "both versions are in the library, each with its own file name: " + lib.map((i) => i.file).join(", "));
+  ok(lib.every((i) => String(i.civitai?.modelId) === "103"), "both library entries know the Civitai model (so the image tool groups them)");
+  const files = fs.readdirSync(ldir).filter((f) => /twin_style/.test(f)).sort();
+  ok(files.length === 2 && files.some((f) => /_v1003/.test(f)), "same file name in both versions → the second gets a _v<version> suffix: " + files.join(", "));
+  const dup = await L.get({ src: "civitai", id: "103", versionId: "1003", clientId: "twin-press-again" });
+  ok(dup.already === true && !dup.job, "pressing Download again on a version already downloaded is deduped (already)");
+  const dup2 = await L.get({ src: "civitai", id: "103", versionId: "1003", clientId: "twin-press-1003" });
+  ok(dup2.deduped === true || dup2.already === true, "the same press (clientId) again is deduped");
+  ok((await L.list()).items.filter((i) => /twin_style/.test(i.file)).length === 2, "still two entries after the duplicate presses");
+  const { groupCharacters } = await import("../ailora.js");
+  const groups = groupCharacters(lib);
+  ok(groups.length === 1 && groups[0].items.length === 2, "image tool: the two versions are one character group, so it uses only one");
+  const jv = L.jobsView().find((j) => j.id === b.job.id);
+  ok(jv && jv.key === "civitai:v1003", "job view carries the version key: " + jv?.key);
+}
+
 await civ.close(); await comfy.close?.();
 console.log(fails ? `\n${fails} FAILED` : "\nALL PASS");
 process.exit(fails ? 1 : 0);

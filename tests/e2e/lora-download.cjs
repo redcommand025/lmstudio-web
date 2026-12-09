@@ -54,7 +54,7 @@ const ctl = (o) => fetch(`${CIV}/__ctl?set=${encodeURIComponent(JSON.stringify(o
     await L.login(p, u);
     await L.pickMode(p, "comfy"); await sleep(1500);
     const hz = await fetch(H + "/health").then((r) => r.json());
-    check("helper 1.7.5 advertises loraDownloads", hz.loraDownloads === true && /^1\.7\.([5-9]|\d\d)$/.test(hz.version), hz.version);
+    check("helper 1.7.7 advertises loraDownloads", hz.loraDownloads === true && /^1\.7\.([5-9]|\d\d)$/.test(hz.version), hz.version);
     await openLoras();
     await tab("browse"); await p.waitForSelector(".lora-page .lp-bcard", { timeout: 15000 }); await sleep(1200);
     check("Browse shows Pixel Hero with an Install button", (await card("Pixel Hero"))?.btn === true, JSON.stringify(await card("Pixel Hero")));
@@ -162,6 +162,45 @@ const ctl = (o) => fetch(`${CIV}/__ctl?set=${encodeURIComponent(JSON.stringify(o
     await p.evaluate(() => [...document.querySelectorAll(".lora-page .lp-bcard")].find((e) => e.querySelector(".lp-name")?.textContent.includes("Glow FX"))?.querySelector('[data-l="jresume"], [data-l="install"]')?.click());
     await p.waitForFunction(() => { const c = [...document.querySelectorAll(".lora-page .lp-bcard")].find((e) => e.querySelector(".lp-name")?.textContent.includes("Glow FX")); return c && c.querySelector(".lp-inst"); }, { timeout: 25000 }).catch(() => {});
     check("after saving the key, Retry downloads it", (await card("Glow FX"))?.installed === true, (await card("Glow FX"))?.text.slice(0, 140));
+
+    // ---------- 5b. several versions of one model ----------
+    await ctl({ delayMs: 0, chunk: 65536 });
+    await tab("browse"); await p.evaluate(() => document.querySelector('.lora-page [data-l="search"]')?.click()); await sleep(1800);
+    const twinRows = () => p.$$eval(".lora-page .lp-bcard", (els) => { const c = els.find((e) => e.querySelector(".lp-name")?.textContent.includes("Twin Style")); return c ? [...c.querySelectorAll(".lp-ver")].map((r) => r.innerText.replace(/\s+/g, " ")) : null; });
+    let rows = await twinRows();
+    check("Browse lists both versions of Twin Style, each with its own Download button", rows && rows.length === 2 && rows.every((r) => /Download/.test(r)), JSON.stringify(rows));
+    check("…and no single Install button / version dropdown for a multi-version model", await p.$$eval(".lora-page .lp-bcard", (els) => { const c = els.find((e) => e.querySelector(".lp-name")?.textContent.includes("Twin Style")); return !!c && !c.querySelector('[data-l="install"]') && !c.querySelector('select[data-lb="ver"]'); }));
+    const clickVer = (k) => p.evaluate((k) => { const c = [...document.querySelectorAll(".lora-page .lp-bcard")].find((e) => e.querySelector(".lp-name")?.textContent.includes("Twin Style")); c?.querySelector(`.lp-ver[data-vk="${k}"] [data-l="vdl"]`)?.click(); }, k);
+    t0 = Date.now();
+    await clickVer("civitai:v1004"); await sleep(700);
+    await clickVer("civitai:v1003");
+    await p.waitForFunction(() => { const c = [...document.querySelectorAll(".lora-page .lp-bcard")].find((e) => e.querySelector(".lp-name")?.textContent.includes("Twin Style")); const r = c ? [...c.querySelectorAll(".lp-ver")] : []; return r.length === 2 && r.every((x) => /Downloaded ✓/.test(x.innerText)); }, { timeout: 30000 }).catch(() => {});
+    rows = await twinRows();
+    check("pressing Download on each version: both rows say Downloaded ✓", rows && rows.length === 2 && rows.every((r) => /Downloaded ✓/.test(r)), JSON.stringify(rows));
+    const vstarts = since(t0).filter((r) => /\/api\/loras\/get$/.test(r.path));
+    check("two versions = two start requests, one each", vstarts.length === 2, vstarts.map((r) => r.m + " " + r.path).join(" "));
+    let tlib = (await hapi("/api/loras")).items.filter((x) => /twin_style/.test(x.file));
+    check("both versions are in the library on the rig, with different file names", tlib.length === 2 && new Set(tlib.map((x) => x.file)).size === 2, tlib.map((x) => x.file).join(", "));
+    await p.screenshot({ path: SHOT("versions") });
+    await p.evaluate(() => { const c = [...document.querySelectorAll(".lora-page .lp-bcard")].find((e) => e.querySelector(".lp-name")?.textContent.includes("Twin Style")); c?.querySelector('[data-l="info"]')?.click(); }); await sleep(1500);
+    const infoRows = await p.$$eval(".lp-pop .lp-ver", (els) => els.map((r) => r.innerText.replace(/\s+/g, " "))).catch(() => []);
+    check("info view lists the versions, both Downloaded ✓", infoRows.length === 2 && infoRows.every((r) => /Downloaded ✓/.test(r)), JSON.stringify(infoRows));
+    await p.screenshot({ path: SHOT("versions-info") });
+    await p.evaluate(() => document.querySelector('.lp-pop [data-i="close"]')?.click()); await sleep(600);
+    const again = await hapi("/api/loras/get", { src: "civitai", id: "103", versionId: "1003", clientId: "e2e-twin-again-1" });
+    tlib = (await hapi("/api/loras")).items.filter((x) => /twin_style/.test(x.file));
+    check("a duplicate press on one version is deduped (already) and nothing new is filed", again.already === true && tlib.length === 2, JSON.stringify({ already: again.already, n: tlib.length }));
+
+    await p.evaluate(() => [...document.querySelectorAll('[data-l="src"][data-s="hf"]')].find((e) => e.offsetParent)?.click()); await sleep(2000);
+    await p.evaluate(() => { const c = [...document.querySelectorAll(".lora-page .lp-bcard")].find((e) => e.querySelector(".lp-name")?.textContent.includes("multi")); c?.querySelector('[data-l="hfvers"]')?.click(); }); await sleep(1800);
+    const hfRows = () => p.$$eval(".lora-page .lp-bcard", (els) => { const c = els.find((e) => e.querySelector(".lp-name")?.textContent.includes("multi")); return c ? [...c.querySelectorAll(".lp-ver")].map((r) => r.innerText.replace(/\s+/g, " ")) : null; });
+    let hr = await hfRows();
+    check("Hugging Face: 'Show all files' lists both files with Download buttons", hr && hr.length === 2 && hr.every((r) => /Download/.test(r)), JSON.stringify(hr));
+    for (const f of ["a.safetensors", "b.safetensors"]) { await p.evaluate((f) => { const c = [...document.querySelectorAll(".lora-page .lp-bcard")].find((e) => e.querySelector(".lp-name")?.textContent.includes("multi")); c?.querySelector(`.lp-ver[data-vk$="/${f}"] [data-l="vdl"]`)?.click(); }, f); await sleep(600); }
+    await p.waitForFunction(() => { const c = [...document.querySelectorAll(".lora-page .lp-bcard")].find((e) => e.querySelector(".lp-name")?.textContent.includes("multi")); const r = c ? [...c.querySelectorAll(".lp-ver")] : []; return r.length === 2 && r.every((x) => /Downloaded ✓/.test(x.innerText)); }, { timeout: 30000 }).catch(() => {});
+    hr = await hfRows();
+    check("Hugging Face: both files downloaded, each row Downloaded ✓", hr && hr.length === 2 && hr.every((r) => /Downloaded ✓/.test(r)), JSON.stringify(hr));
+    check("Hugging Face: both files are in the library", (await hapi("/api/loras")).items.filter((x) => /^[ab]\.safetensors$/.test(x.file)).length === 2);
 
     // ---------- 6. quiet ----------
     check("no native dialogs", dialogs.length === 0, dialogs.join(" | "));

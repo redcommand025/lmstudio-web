@@ -60,10 +60,26 @@ export function startMockCivitai(port = 0, opts = {}) {
       return send(res, 404, { error: "Model not found" });
     }
     if ((m = u.pathname.match(/^\/api\/v1\/model-versions\/(\d+)$/))) { const v = versionFor(m[1]); return v ? send(res, 200, v) : send(res, 404, { error: "not found" }); }
+    if (u.pathname === "/__browse") return send(res, 200, { q: st.browseQ || [] });
     if (u.pathname === "/__ctl") { try { const c = JSON.parse(u.searchParams.get("set") || "{}"); Object.assign(st.ctl, c); } catch {} return send(res, 200, { ctl: st.ctl }); }
     if ((m = u.pathname.match(/^\/api\/v1\/models\/(\d+)$/))) return send(res, 200, { id: Number(m[1]), name: m[1] === "101" ? "Pixel Hero" : m[1] === "103" ? "Twin Style" : m[1] === "105" ? "Big FX" : "Model " + m[1], tags: ["pixel art", "style", "game"], nsfw: false, description: "<p>Model page: <a href=\"https://civitai.com/user/artist\">artist</a> <a href=\"javascript:alert(1)\">bad</a></p><script>window.x=1</script><p>Second paragraph.</p>", creator: { username: "artist" }, type: "LORA", modelVersions: ({ 101: ["1001"], 102: ["1002"], 103: ["1004", "1003"], 105: ["1005"] }[m[1]] || []).map(versionFor) });
     if (u.pathname === "/api/v1/models") {
-      const items = [101, 102].map((id) => { const v = versionFor(String(id + 900)); return { id, name: v.model.name, type: "LORA", nsfw: false, creator: { username: "tester" }, tags: ["style"], description: v.description, stats: { downloadCount: id * 10, rating: 4.8, ratingCount: 12, thumbsUpCount: 50 }, modelVersions: [v] }; })
+      st.browseQ = (st.browseQ || []).concat([u.search]);
+      // Sort-audit models: 6 extra LoRAs with distinct downloads / rating / date, served 3 per page (cursor "c1").
+      if (u.searchParams.get("query") === "sorttest") {
+        const M = [
+          { id: 201, name: "Alpha", dl: 50, likes: 5, rating: 4.1, date: "2026-03-01", base: "SDXL 1.0" }, { id: 202, name: "Bravo", dl: 900, likes: 80, rating: 3.2, date: "2026-01-01", base: "Pony" },
+          { id: 203, name: "Charlie", dl: 300, likes: 40, rating: 4.9, date: "2026-05-01", base: "SDXL 1.0" }, { id: 204, name: "Delta", dl: 700, likes: 95, rating: 2.0, date: "2025-06-01", base: "SD 1.5" },
+          { id: 205, name: "Echo", dl: 10, likes: 60, rating: 4.5, date: "2026-06-01", base: "Pony" }, { id: 206, name: "Foxtrot", dl: 120, likes: 1, rating: 1.5, date: "2026-02-01", base: "SDXL 1.0" },
+        ];
+        // Deliberately NOT sorted: the site must put the loaded items in the chosen order itself.
+        let list = M.slice();
+        if (u.searchParams.get("baseModels")) list = list.filter((x) => x.base === u.searchParams.get("baseModels"));
+        const cur = u.searchParams.get("cursor");
+        const page = cur === "c1" ? list.slice(3) : list.slice(0, 3);
+        return send(res, 200, { items: page.map((x) => ({ id: x.id, name: x.name, type: "LORA", nsfw: false, creator: { username: "tester" }, tags: [], description: "", stats: { downloadCount: x.dl, thumbsUpCount: x.likes, rating: x.rating }, modelVersions: [{ id: x.id + 1000, name: "v1", baseModel: x.base, publishedAt: x.date, files: [] }] })), metadata: { nextCursor: cur === "c1" || list.length <= 3 ? null : "c1" } });
+      }
+      const items = [101, 102, 103].map((id) => { const v = versionFor(String(id === 103 ? 1004 : id + 900)); return { id, name: v.model.name, type: "LORA", nsfw: false, creator: { username: "tester" }, tags: ["style"], description: v.description, stats: { downloadCount: id * 10, rating: 4.8, ratingCount: 12, thumbsUpCount: 50 }, modelVersions: (id === 103 ? ["1004", "1003"] : [String(id + 900)]).map(versionFor) }; })
         .filter((x) => !u.searchParams.get("query") || x.name.toLowerCase().includes(u.searchParams.get("query").toLowerCase()))
         .filter((x) => !u.searchParams.get("baseModels") || x.modelVersions[0].baseModel === u.searchParams.get("baseModels"));
       return send(res, 200, { items, metadata: { nextCursor: null } });
@@ -107,7 +123,18 @@ export function startMockCivitai(port = 0, opts = {}) {
     }
     if (u.pathname === "/someone/hfrepo/raw/main/README.md") return send(res, 200, "---\nlicense: mit\n---\n# HF style\n\nA **nice** style. See [docs](https://example.com/d).\n\n![x](a.png)", "text/plain");
     if ((m = u.pathname.match(/^\/img\/(\d+)\.png$/))) return send(res, 200, solidPng(48, 32, [m[1] === "101" ? 200 : 20, 120, 60]), "image/png");
-    if (u.pathname === "/api/models") return send(res, 200, [{ id: "someone/hfrepo", author: "someone", downloads: 77, likes: 5, tags: ["lora", "base_model:stabilityai/stable-diffusion-xl-base-1.0", "base_model:adapter:stabilityai/stable-diffusion-xl-base-1.0"] }]);
+    if (u.pathname === "/api/models" && u.searchParams.get("search") === "sorttest") {
+      st.browseQ = (st.browseQ || []).concat([u.search]);
+      const M = [{ id: "someone/h-alpha", downloads: 50, likes: 40, lastModified: "2026-03-01" }, { id: "someone/h-bravo", downloads: 900, likes: 3, lastModified: "2026-01-01" }, { id: "someone/h-charlie", downloads: 300, likes: 49, lastModified: "2026-05-01" }, { id: "someone/h-delta", downloads: 700, likes: 2, lastModified: "2026-06-01" }];
+      const sort = u.searchParams.get("sort");
+      const list = M.slice(); // unsorted on purpose
+      const cur = u.searchParams.get("cursor");
+      const page = cur === "hc1" ? list.slice(2) : list.slice(0, 2);
+      const hdr = { "Content-Type": "application/json" };
+      if (cur !== "hc1") hdr.Link = `<${base()}/api/models?cursor=hc1>; rel="next"`;
+      res.writeHead(200, hdr); return res.end(JSON.stringify(page.map((x) => ({ id: x.id, author: "someone", downloads: x.downloads, likes: x.likes, lastModified: x.lastModified, tags: ["lora"] }))));
+    }
+    if (u.pathname === "/api/models") return send(res, 200, [{ id: "someone/hfrepo", author: "someone", downloads: 77, likes: 5, tags: ["lora", "base_model:stabilityai/stable-diffusion-xl-base-1.0", "base_model:adapter:stabilityai/stable-diffusion-xl-base-1.0"] }, { id: "someone/multi", author: "someone", downloads: 12, likes: 1, tags: ["lora", "base_model:stabilityai/stable-diffusion-xl-base-1.0"] }]);
     if (u.pathname === "/api/models/someone/multi") return send(res, 200, { id: "someone/multi", cardData: { instance_prompt: "multistyle", base_model: "stabilityai/stable-diffusion-xl-base-1.0" }, tags: ["lora", "style"], siblings: [{ rfilename: "a.safetensors", lfs: { size: files.hf2a.length, sha256: sha(files.hf2a) } }, { rfilename: "b.safetensors", lfs: { size: files.hf2b.length, sha256: sha(files.hf2b) } }] });
     if (u.pathname === "/api/models/someone/hfrepo") return send(res, 200, { id: "someone/hfrepo", cardData: { instance_prompt: "hfstyle", base_model: "stabilityai/stable-diffusion-xl-base-1.0" }, tags: ["lora"], siblings: [{ rfilename: "style.safetensors", lfs: { size: files.hf.length, sha256: sha(files.hf) } }, { rfilename: "README.md" }] });
     send(res, 404, { error: "nope" });

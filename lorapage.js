@@ -11,7 +11,8 @@ window.__startLoras = () => {
     lib: null, err: "", loading: null, old: false, at: 0, helper: null, details: new Map(),
     tab: "library", el: null, detail: null, q: "",
     previews: new Map(), prevMiss: new Set(),
-    browse: { src: "civitai", q: "", base: "", sort: "rated", nsfw: false, items: [], next: "", loading: false, err: "" },
+    browse: { src: "civitai", q: "", base: "", sort: "downloads", nsfw: false, items: [], next: "", loading: false, err: "" },
+
     jobs: [], jobsT: null, info: null, xpv: new Map(), ckpt: { name: "", base: "", src: "" }, ckptReq: "",
     ask: null, hfPick: null, loadSeq: 0, starting: new Set(),
   };
@@ -69,6 +70,15 @@ window.__startLoras = () => {
   const params = () => P().params;
   const view = () => (P().loraView ||= { layout: "grid", sort: "name", cat: "", base: "", fav: false });
   const saveView = () => CF().savePrefs();
+  // Browse source / base model / sort / NSFW are remembered per account (loraView.browse), so a reload keeps the chosen sort.
+  const saveBrowsePrefs = () => { const b = S.browse; view().browse = { src: b.src, base: b.base, sort: b.sort, nsfw: !!b.nsfw }; saveView(); };
+  function restoreBrowsePrefs() {
+    const p = view().browse; if (!p || S.browse.restored) return; S.browse.restored = true;
+    if (p.src === "hf" || p.src === "civitai") S.browse.src = p.src;
+    if (typeof p.base === "string") S.browse.base = p.base;
+    if (["rated", "likes", "downloads", "newest"].includes(p.sort)) S.browse.sort = p.sort;
+    S.browse.nsfw = !!p.nsfw;
+  }
   const norm = (n) => String(n || "").replace(/\\/g, "/").toLowerCase();
   const fmtBytes = (n) => (n > 1e9 ? (n / 1e9).toFixed(1) + " GB" : n > 1e6 ? (n / 1e6).toFixed(0) + " MB" : Math.round((n || 0) / 1e3) + " KB");
   const fmtNum = (n) => (n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e3 ? (n / 1e3).toFixed(1) + "k" : String(n || 0));
@@ -312,8 +322,8 @@ window.__startLoras = () => {
     }
     paint();
     CF().loadObj?.();
-    load(true).then(() => { paint(); if (S.tab === "browse" && !S.browse.items.length) search(); if (S.tab === "downloads") pollJobs(); });
-    if (S.tab === "browse" && !S.browse.items.length && S.lib) search();
+    load(true).then(() => { paint(); if (S.tab === "browse" && !S.browse.items.length) { restoreBrowsePrefs(); search(); } if (S.tab === "downloads") pollJobs(); });
+    if (S.tab === "browse" && !S.browse.items.length && S.lib) { restoreBrowsePrefs(); search(); }
   }
   function onKey(e) {
     if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); if (S.ask) { S.ask = null; paint(); } else if (S.detail) closeDetail(); else close(); return; }
@@ -542,7 +552,7 @@ window.__startLoras = () => {
       <div class="lp-seg" role="group" aria-label="Source"><button type="button" data-l="src" data-s="civitai" aria-pressed="${b.src === "civitai"}">Civitai</button><button type="button" data-l="src" data-s="hf" aria-pressed="${b.src === "hf"}">Hugging Face</button></div>
       <input type="search" class="search lp-q" data-lk="bq" data-enter="1" placeholder="Search ${b.src === "hf" ? "Hugging Face" : "Civitai"} LoRAs" value="${esc(b.q)}" aria-label="Search"/>
       <select data-lb="base" aria-label="Base model"><option value="">Any base model</option>${bases.map((x) => `<option ${b.base === x ? "selected" : ""}>${x}</option>`).join("")}</select>
-      <select data-lb="sort" aria-label="Sort"><option value="rated" ${b.sort === "rated" ? "selected" : ""}>${b.src === "hf" ? "Most liked" : "Highest rated"}</option><option value="downloads" ${b.sort === "downloads" ? "selected" : ""}>Most downloaded</option><option value="newest" ${b.sort === "newest" ? "selected" : ""}>Newest</option></select>
+      <select data-lb="sort" aria-label="Sort"><option value="downloads" ${b.sort === "downloads" ? "selected" : ""}>Most downloaded</option><option value="likes" ${b.sort === "likes" ? "selected" : ""}>Most liked</option><option value="newest" ${b.sort === "newest" ? "selected" : ""}>Newest</option>${b.src === "hf" ? "" : `<option value="rated" ${b.sort === "rated" ? "selected" : ""}>Highest rated</option>`}</select>
       <label class="row-check small"><input type="checkbox" data-lb="nsfw" ${b.nsfw ? "checked" : ""}/> Include NSFW</label>
       <button type="button" class="btn sm primary" data-l="search">Search</button>
     </div>
@@ -564,12 +574,13 @@ window.__startLoras = () => {
       return `<div class="lp-card lp-bcard" data-bi="${i}">
         <div class="lp-thumb">${browseImgHtml(x, i)}${x.nsfw ? `<span class="lp-nsfw">NSFW</span>` : ""}<button type="button" class="lp-info grid" data-l="info" aria-label="Info: author, preview and description" title="Info: author, preview and description">ⓘ</button></div>
         <div class="lp-card-b"><span class="lp-name" title="${esc(x.name)}">${esc(x.name)}</span>
-        <span class="muted small">${x.creator ? "by " + esc(x.creator) + " · " : ""}⬇ ${fmtNum(x.downloads)}${x.rating ? ` · ★ ${x.rating.toFixed(1)}` : x.likes ? ` · ♥ ${fmtNum(x.likes)}` : ""}</span>
-        <div class="lp-meta">${xb ? `<span class="lp-base ${m === "bad" ? "bad" : m === "soft" ? "soft" : ""}" title="${m === "bad" ? esc(`Your checkpoint is ${cb}`) : ""}">${m === "bad" ? "⚠ " : ""}${esc(xb)}</span>` : ""}${(x.versions?.length || 0) > 1 ? `<select data-lb="ver" data-bi="${i}" aria-label="Version">${x.versions.map((y, k) => `<option value="${k}" ${k === vi ? "selected" : ""}>${esc(y.name)}</option>`).join("")}</select>` : ""}</div>
+        <span class="muted small">${x.creator ? "by " + esc(x.creator) + " · " : ""}⬇ ${fmtNum(x.downloads)}${x.likes ? ` · ♥ ${fmtNum(x.likes)}` : ""}${x.rating ? ` · ★ ${x.rating.toFixed(1)}` : ""}</span>
+        <div class="lp-meta">${xb ? `<span class="lp-base ${m === "bad" ? "bad" : m === "soft" ? "soft" : ""}" title="${m === "bad" ? esc(`Your checkpoint is ${cb}`) : ""}">${m === "bad" ? "⚠ " : ""}${esc(xb)}</span>` : ""}${!multiVer(x) && (x.versions?.length || 0) > 1 ? `<select data-lb="ver" data-bi="${i}" aria-label="Version">${x.versions.map((y, k) => `<option value="${k}" ${k === vi ? "selected" : ""}>${esc(y.name)}</option>`).join("")}</select>` : ""}</div>
         <div class="lp-trig">${words.slice(0, 4).map((w) => `<span class="lp-tw">${esc(w)}</span>`).join("")}</div>
         ${x.description ? `<p class="lp-desc small clamp">${esc(x.description)}</p>` : ""}
-        <div class="lp-d-row">${inst ? `<span class="lp-inst">✓ Installed</span>` : dlh ? "" : busy ? `<span class="muted small">Downloading…</span>` : x.src === "hf" ? `<button type="button" class="btn sm primary" data-l="install" data-bi="${i}">⬇ Install</button>` : f ? `<button type="button" class="btn sm primary" data-l="install" data-bi="${i}">⬇ Install${f.size ? " · " + fmtBytes(f.size) : ""}</button>` : `<span class="muted small">No .safetensors file</span>`}${httpsUrl(x.url) ? `<a class="small" href="${esc(httpsUrl(x.url))}" target="_blank" rel="noopener noreferrer">Page ↗</a>` : ""}</div>
-        ${inst ? "" : dlh}
+        ${versHtml(x, i)}
+        <div class="lp-d-row">${multiVer(x) ? "" : inst ? `<span class="lp-inst">✓ Installed</span>` : dlh ? "" : busy ? `<span class="muted small">Downloading…</span>` : x.src === "hf" ? `<button type="button" class="btn sm primary" data-l="install" data-bi="${i}">⬇ Install</button>` : f ? `<button type="button" class="btn sm primary" data-l="install" data-bi="${i}">⬇ Install${f.size ? " · " + fmtBytes(f.size) : ""}</button>` : `<span class="muted small">No .safetensors file</span>`}${httpsUrl(x.url) ? `<a class="small" href="${esc(httpsUrl(x.url))}" target="_blank" rel="noopener noreferrer">Page ↗</a>` : ""}</div>
+        ${inst || multiVer(x) ? "" : dlh}
         ${S.hfPick && S.hfPick.id === x.id ? `<div class="lp-ask lp-hfpick" role="group" aria-label="Pick a file"><span>This repo has ${S.hfPick.files.length} files. Pick one:</span>${S.hfPick.files.map((y, k) => `<button type="button" class="btn sm" data-l="hffile" data-bi="${i}" data-k="${k}">${esc(y.path)}${y.size ? " · " + fmtBytes(y.size) : ""}</button>`).join("")}<button type="button" class="btn sm" data-l="hfcancel">Cancel</button></div>` : ""}</div></div>`;
     };
     return tools + `<div class="lp-ldslot" data-ldslot="browse"></div><div class="lp-grid browse">${b.items.map(card).join("")}</div>${b.next ? `<div class="lp-more"><button type="button" class="btn sm" data-l="more" ${b.loading ? "disabled" : ""}>${b.loading ? "Loading…" : "Load more"}</button></div>` : ""}`;
@@ -577,27 +588,77 @@ window.__startLoras = () => {
   async function search(more = false) {
     const b = S.browse;
     if (!base() || S.old) return;
+    // Every search gets a number; an answer from an older search (slow link, quick sort change) is dropped.
+    const seq = b.seq = (b.seq || 0) + 1;
     b.loading = true; b.err = ""; if (!more) { b.items = []; b.next = ""; } paint();
     try {
       const qs = new URLSearchParams({ src: b.src, q: b.q, base: b.base, sort: b.sort, nsfw: b.nsfw ? "1" : "0", ...(more && b.next ? { cursor: b.next } : {}) });
       const r = await api("/browse?" + qs, null, { timeout: 30000 });
+      if (seq !== b.seq) return;
       const got = Array.isArray(r.items) ? r.items : [];
-      b.items = more ? b.items.concat(got) : got; b.next = r.next || ""; b.searched = true;
-    } catch (e) { b.err = "Couldn't search: " + e.message; }
+      // Append the new page, dropping repeats (same source + id), then put everything loaded in the chosen order by the number the
+      // card shows (downloads / likes / date). Stable: ties keep the order the site sent.
+      const all = more ? b.items.concat(got) : got, seen = new Set();
+      b.items = sortBrowse(all.filter((x) => { const k = `${x.src}:${x.id}`; if (seen.has(k)) return false; seen.add(k); return true; }), b.sort);
+      b.next = r.next || ""; b.searched = true;
+    } catch (e) { if (seq !== b.seq) return; b.err = "Couldn't search: " + e.message; }
     b.loading = false; paint();
+  }
+  function sortBrowse(list, sort) {
+    const val = (x) => sort === "downloads" ? Number(x.downloads) || 0 : sort === "likes" ? Number(x.likes) || 0 : sort === "rated" ? Number(x.rating) || Number(x.likes) || 0 : sort === "newest" ? Date.parse(x.published || x.lastModified || "") || 0 : 0;
+    if (!["downloads", "likes", "rated", "newest"].includes(sort)) return list;
+    return list.map((x, i) => [x, i]).sort((p, q) => (val(q[0]) - val(p[0])) || (p[1] - q[1])).map((p) => p[0]);
   }
   // ---- 1.7.5 (helper loraDownloads): the Download press is ONE request; the rig does the rest and pushes progress ----
   const uuid = () => (crypto.randomUUID ? crypto.randomUUID() : "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => { const r = (Math.random() * 16) | 0; return (c === "x" ? r : (r & 3) | 8).toString(16); }));
   const refOf = (x) => `${x.src === "hf" ? "hf" : "civitai"}:${x.id}`;
   const ACT = ["queued", "downloading", "verifying"];
-  const jobFor = (ref) => (S.jobs || []).find((j) => j.ref === ref && ACT.includes(j.state)) || null;
-  const pendFor = (ref) => (window.LMWOutbox?.loraPending?.() || []).find((p) => p.ref === ref) || null;
+  const jobFor = (ref) => (S.jobs || []).find((j) => (j.ref === ref || jobKeyOf(j) === ref) && ACT.includes(j.state)) || null;
+  const pendFor = (ref) => (window.LMWOutbox?.loraPending?.() || []).find((p) => p.ref === ref || pendKeyOf(p) === ref) || null;
   const pctOf = (j) => (j.state === "done" ? 100 : j.total ? Math.min(100, Math.round((j.got / j.total) * 100)) : 0);
   function jobText(j) {
     const label = { queued: "Waiting for a free download slot", downloading: "Downloading", verifying: "Checking the file…", done: "Installed", error: "Failed", paused: "Paused" };
     return `${label[j.state] || j.state}${j.state === "downloading" ? ` · ${pctOf(j)}%${j.speed ? ` · ${fmtBytes(j.speed)}/s` : ""}` : ""}${j.total && j.state !== "queued" ? ` · ${fmtBytes(j.got)} / ${fmtBytes(j.total)}` : ""}`;
   }
   const FIXLINK = { civkey: "Open LoRA settings (Civitai API key)", hftoken: "Open LoRA settings (Hugging Face token)", folder: "Open LoRA settings (folder)" };
+  // ---- multiple versions of one model (each version/file downloads on its own) ----
+  const jobKeyOf = (j) => j.key || (j.vid ? `civitai:v${j.vid}` : "");
+  const pendKeyOf = (p) => (p.vkey ? p.vkey : p.versionId ? `civitai:v${p.versionId}` : p.ref);
+  const versOf = (x) => {
+    if (x.src === "hf") return (x.hfFiles || []).map((f) => ({ k: `hf:${x.id}/${f.path}`, label: f.path, size: f.size || 0, sha: f.sha256 || "", hfFile: f.path }));
+    return (x.versions || []).map((v) => { const f = (v.files || []).find((y) => y.primary) || (v.files || [])[0]; return { k: `civitai:v${v.id}`, label: v.name || `v${v.id}`, base: v.base || "", size: f?.size || 0, sha: f?.sha256 || "", versionId: String(v.id), noFile: !f }; });
+  };
+  const multiVer = (x) => versOf(x).length > 1;
+  function verDownloaded(x, v) {
+    const lib = items();
+    if (v.sha && lib.some((it) => it.hash && it.hash === v.sha)) return true;
+    return (S.jobs || []).some((j) => j.state === "done" && jobKeyOf(j) === v.k);
+  }
+  function verRowHtml(x, i, v) {
+    const jobs = S.jobs || [];
+    const j = jobs.find((y) => jobKeyOf(y) === v.k && ACT.includes(y.state));
+    const pend = (window.LMWOutbox?.loraPending?.() || []).find((p) => pendKeyOf(p) === v.k);
+    const er = !j && jobs.find((y) => jobKeyOf(y) === v.k && y.state === "error");
+    const done = verDownloaded(x, v);
+    const btn = `data-bi="${i}" data-vk="${esc(v.k)}"`;
+    let right;
+    if (done) right = `<span class="lp-inst">Downloaded ✓</span>`;
+    else if (j) right = `<span class="muted small lp-job-s">${esc(jobText(j))}</span><button type="button" class="btn sm danger" data-l="jdiscard" data-job="${esc(j.id)}">Cancel</button>`;
+    else if (pend) right = `<span class="muted small">⏳ Waiting for the helper</span><button type="button" class="btn sm" data-l="pendcancel" data-pid="${esc(pend.id)}">Cancel</button>`;
+    else if (S.starting.has(v.k)) right = `<span class="muted small">Starting…</span>`;
+    else if (v.noFile) right = `<span class="muted small">No .safetensors file</span>`;
+    else right = `<button type="button" class="btn sm primary" data-l="vdl" ${btn}>⬇ Download${v.size ? " · " + fmtBytes(v.size) : ""}</button>`;
+    const prog = j ? `<div class="lp-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pctOf(j)}"><i style="width:${pctOf(j)}%"></i></div>` : "";
+    const err = er ? `<div class="lp-dl error" data-job="${esc(er.id)}"><p class="lp-warn bad small">${esc(er.error || "The download failed.")}</p><div class="lp-d-row">${FIXLINK[er.fix] ? `<button type="button" class="btn sm" data-l="tab" data-t="settings">${esc(FIXLINK[er.fix])}</button>` : ""}<button type="button" class="btn sm primary" data-l="jresume">Retry</button><button type="button" class="btn sm" data-l="jdiscard">Dismiss</button></div></div>` : "";
+    return `<div class="lp-ver" data-vk="${esc(v.k)}"${j ? ` data-jid="${esc(j.id)}" data-job="${esc(j.id)}"` : ""}><div class="lp-ver-r"><span class="lp-ver-n" title="${esc(v.label)}">${esc(v.label)}</span>${v.base ? `<span class="lp-base small">${esc(v.base)}</span>` : ""}<span class="spacer"></span>${right}</div>${prog}${err}</div>`;
+  }
+  function versHtml(x, i) {
+    if (x.src === "hf" && !x.hfFiles && S.lib?.loraDl) return `<div class="lp-vers"><button type="button" class="lp-linkbtn" data-l="hfvers" data-bi="${i}">Show all files ▾</button></div>`;
+    if (x.src === "hf" && !x.hfFiles) return "";
+    const vs = versOf(x);
+    if (vs.length < 2) return "";
+    return `<div class="lp-vers" role="group" aria-label="Versions">${vs.map((v) => verRowHtml(x, i, v)).join("")}</div>`;
+  }
   function dlCardHtml(ref) {
     const j = jobFor(ref), pend = pendFor(ref);
     if (j) return `<div class="lp-dl ${esc(j.state)}" data-job="${esc(j.id)}" data-jid="${esc(j.id)}"><div class="lp-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pctOf(j)}"><i style="width:${pctOf(j)}%"></i></div><div class="lp-d-row"><span class="muted small lp-job-s">${esc(jobText(j))}</span><button type="button" class="btn sm danger" data-l="jdiscard">Cancel</button></div>${j.note ? `<p class="muted small lp-dl-n">${esc(j.note)}</p>` : ""}</div>`;
@@ -609,8 +670,7 @@ window.__startLoras = () => {
   }
   // Progress ticks (about 1 a second) only touch the bar and the text; a state change repaints the page.
   function patchProgress(j) {
-    if (!S.el) return;
-    for (const el of S.el.querySelectorAll(`[data-jid="${j.id.replace(/[^\w-]/g, "")}"]`)) {
+    for (const root of [S.el, S.info?.pop]) if (root) for (const el of root.querySelectorAll(`[data-jid="${j.id.replace(/[^\w-]/g, "")}"]`)) {
       const p = pctOf(j), bar = el.querySelector(".lp-bar"), i = el.querySelector(".lp-bar i"), t = el.querySelector(".lp-job-s");
       if (i) i.style.width = p + "%"; if (bar) bar.setAttribute("aria-valuenow", String(p)); if (t) t.textContent = jobText(j);
     }
@@ -630,7 +690,7 @@ window.__startLoras = () => {
     for (const e of ev.jobs || []) {
       if (e.state === "done" && e.item) {
         upsertItem(e.item); changed = true;
-        for (const x of S.browse.items) if (e.ref && refOf(x) === e.ref) x.installed = true;
+        for (const x of S.browse.items) if (e.ref && refOf(x) === e.ref && !multiVer(x)) x.installed = true;
         const cur = S.jobs.find((j) => j.id === e.id);
         toast(cur?.note === "Already in your library" ? `“${cur.name}” was already in your library` : `Installed “${cur?.name || e.name || "LoRA"}”`);
         continue;
@@ -640,20 +700,22 @@ window.__startLoras = () => {
       if (before.get(cur.id) !== sig(cur)) changed = true; else patchProgress(cur);
     }
     if (changed && S.el) { if (["downloads", "browse", "library"].includes(S.tab)) paint(); else { const tb = S.el.querySelector(".lp-tabs"); if (tb) tb.innerHTML = tabsHtml(); } }
+    if (changed && S.info && S.info.src?.kind === "browse") paintInfo();
   }
   window.addEventListener("lmw:dl", (e) => { try { onDl(e.detail || {}); } catch (er) { console.warn("[loras] dl event", er); } });
   function handleStart(x, r) {
-    if (r.pick) { S.hfPick = { id: x.id, files: r.pick }; return; }
-    if (r.already) { upsertItem(r.item); x.installed = true; toast(`“${x.name || "That LoRA"}” is already in your library`); return; }
+    if (r.pick) { if (S.lib?.loraDl && x.src === "hf") x.hfFiles = r.pick; else S.hfPick = { id: x.id, files: r.pick }; return; }
+    if (r.already) { upsertItem(r.item); if (!multiVer(x)) x.installed = true; toast(`“${x.name || "That LoRA"}” is already in your library`); return; }
     if (r.job) { if (!(L.dlJobs || []).some((j) => j.id === r.job.id)) L.dlPush?.({ type: "dl", jobs: [r.job] }); /* the pushed events may already be ahead of this answer */ toast(r.note || (r.deduped ? "Already downloading." : `Downloading ${x.name || r.job.name} on the rig…`)); }
   }
-  async function install(x) {
+  async function install(x, ver = null) {
     if (!S.lib?.loraDl) return installClassic(x);
-    const ref = refOf(x);
+    if (!ver && multiVer(x)) return; // several versions: each row has its own Download button
+    const ref = ver ? ver.k : refOf(x);
     if (S.starting.has(ref) || jobFor(ref)) return;
     const cats = view().cat && view().cat !== "__none" ? [view().cat] : [];
-    const body = { src: x.src === "hf" ? "hf" : "civitai", id: String(x.id), ref, ckpt: ckptName() || "", base: ckptBase() || S.browse.base || "", categories: cats,
-      ...(x.src !== "hf" && x.vSel != null && x.versions?.[Number(x.vSel)] ? { versionId: String(x.versions[Number(x.vSel)].id) } : {}), ...(x.hfFile ? { hfFile: x.hfFile } : {}) };
+    const body = { src: x.src === "hf" ? "hf" : "civitai", id: String(x.id), ref, ...(ver ? { vkey: ver.k } : {}), ckpt: ckptName() || "", base: ckptBase() || S.browse.base || "", categories: cats,
+      ...(ver?.versionId ? { versionId: ver.versionId } : !ver && x.src !== "hf" && x.vSel != null && x.versions?.[Number(x.vSel)] ? { versionId: String(x.versions[Number(x.vSel)].id) } : {}), ...(ver?.hfFile ? { hfFile: ver.hfFile } : !ver && x.hfFile ? { hfFile: x.hfFile } : {}) };
     delete x.hfFile;
     const clientId = uuid();
     S.starting.add(ref); paint();
@@ -814,7 +876,7 @@ window.__startLoras = () => {
       case "close": return close();
       case "dclose": return closeDetail();
       case "reload": return load(true).then(paint);
-      case "tab": S.tab = b.dataset.t; closeDetail(); paint(); if (S.tab === "browse" && !S.browse.items.length) search(); if (S.tab === "downloads") pollJobs(true); return;
+      case "tab": S.tab = b.dataset.t; closeDetail(); paint(); if (S.tab === "browse" && !S.browse.items.length) { restoreBrowsePrefs(); search(); } if (S.tab === "downloads") pollJobs(true); return;
       case "fav": v.fav = !v.fav; saveView(); return paint();
       case "inuse": v.inuse = !v.inuse; return paint();
       case "layout": v.layout = v.layout === "list" ? "grid" : "list"; saveView(); return paint();
@@ -858,11 +920,13 @@ window.__startLoras = () => {
       }
       case "lookup": if (it) { toast("Reading the file and checking Civitai…"); try { await api("/lookup", { id: it.id }, { timeout: 60000 }); await load(true); repaint(); toast(byId(it.id)?.civitai?.found ? "Found on Civitai" : "Not on Civitai; read what the file has"); } catch (er) { toast(er.message, true); } } return;
       case "delete": if (it) { S.ask = { kind: "loradel", id: it.id }; paintDetail(); } return;
-      case "src": S.browse.src = b.dataset.s; S.browse.items = []; return search();
+      case "src": S.browse.src = b.dataset.s; S.browse.items = []; saveBrowsePrefs(); return search();
       case "search": S.browse.q = val("bq"); return search();
       case "more": return search(true);
       case "basematch": S.browse.base = ckptBase(); return search();
       case "install": if (bx) { b.disabled = true; await install(bx); } return;
+      case "vdl": if (bx) { const v = versOf(bx).find((y) => y.k === b.dataset.vk); if (v) { b.disabled = true; await install(bx, v); } } return;
+      case "hfvers": if (bx) { try { const r = await api("/hf?repo=" + encodeURIComponent(bx.id), null, { timeout: 30000 }); bx.hfFiles = (r.files || []).map((f) => ({ path: f.path, size: f.size, sha256: f.sha256, installed: f.installed })); } catch (e) { toast(e.message, true); } paint(); if (S.info) paintInfo(); } return;
       case "hffile": { const x = S.browse.items[Number(b.dataset.bi)]; const f = S.hfPick?.files[Number(b.dataset.k)]; S.hfPick = null; if (x && f) { x.hfFile = f.path; await install(x); } else paint(); return; }
       case "hfcancel": S.hfPick = null; paint(); return;
       case "jcancel": case "jresume": case "jdiscard": try { const r = await api(`/jobs/${job}/${a.slice(1)}`, {}); if (Array.isArray(r.jobs)) { if (S.lib?.loraDl) { if (!L.watchLive) L.dlPush?.({ type: "dl", full: true, jobs: r.jobs }); } else S.jobs = r.jobs; } if (S.lib?.loraDl) S.jobs = (L.dlJobs || []).slice(); paint(); pollJobs(true); } catch (er) { toast(er.message, true); } return;
@@ -889,7 +953,7 @@ window.__startLoras = () => {
     const t = e.target, v = view();
     if (t.dataset.lv) { v[t.dataset.lv] = t.value; saveView(); return paint(); }
     if (t.dataset.lb === "ver") { const x = S.browse.items[Number(t.dataset.bi)]; if (x) x.vSel = Number(t.value); return paint(); }
-    if (t.dataset.lb) { S.browse[t.dataset.lb] = t.type === "checkbox" ? t.checked : t.value; return search(); }
+    if (t.dataset.lb) { S.browse[t.dataset.lb] = t.type === "checkbox" ? t.checked : t.value; saveBrowsePrefs(); return search(); }
     if (t.dataset.d && S.detail) {
       const it = byId(S.detail.id); if (!it) return;
       const k = t.dataset.d;
@@ -1044,6 +1108,7 @@ window.__startLoras = () => {
         ${d.tags.length ? `<div class="lp-pop-sec"><div class="lp-pop-sh">Tags <span class="muted small">${d.tags.length}${d.tagsSrc ? " · " + esc(srcLabel[d.tagsSrc] || d.tagsSrc) : ""}</span></div><div class="lp-words">${d.tags.map((t) => `<span class="lp-tag">${esc(t)}</span>`).join("")}</div></div>` : ""}
         ${d.trainTags.length ? `<div class="lp-pop-sec"><button type="button" class="lp-pop-sh lp-collapse" data-i="train" aria-expanded="${I.trainOpen}">${I.trainOpen ? "▾" : "▸"} Training tags <span class="muted small">${d.trainTags.length} · from the file</span></button>
           ${I.trainOpen ? `<input type="search" class="search lp-tq" data-ip="tq" placeholder="Filter tags" value="${esc(I.tq)}" aria-label="Filter training tags"/><div class="lp-words lp-train" data-train></div><p class="muted small">Tap a tag to add it to this LoRA's trigger words; ＋P adds it straight to your prompt.</p>` : ""}</div>` : ""}
+        ${d.kind === "browse" ? versHtml(d.x, S.browse.items.indexOf(d.x)) : ""}
         <div class="lp-d-row lp-pop-foot">
           ${d.kind === "lib" ? `<button type="button" class="btn sm lp-use ${inUse(d.it) ? "on" : ""}" data-i="use">${inUse(d.it) ? "✓ On for the next image" : "＋ Use in the next image"}</button>` : ""}
           ${d.kind === "lib" && d.it?.hash && !d.readonly ? `<button type="button" class="btn sm" data-i="lookup">↻ Look up again</button>` : ""}
@@ -1094,6 +1159,8 @@ window.__startLoras = () => {
   async function onInfoClick(e) {
     const ldl = e.target.closest('[data-ld="load"]');
     if (ldl && S.info) { if (libLocked()) return; const pv = infoData().previews[S.info.idx]; if (pv) LD.ok.add(pvKey(pv)); return showInfoImage(); }
+    const vb = e.target.closest('[data-l="vdl"], [data-l="hfvers"], [data-l="jdiscard"], [data-l="jresume"], [data-l="pendcancel"]');
+    if (vb && S.info) { vb.dataset.l && onClick({ target: vb, preventDefault() {} }); return; }
     const b = e.target.closest("[data-i]"); if (!b || b.disabled) return;
     const I = S.info, a = b.dataset.i, d = infoData();
     if (a === "close") return closeInfo();

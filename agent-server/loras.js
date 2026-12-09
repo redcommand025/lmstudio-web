@@ -300,7 +300,7 @@ export function makeLoras({ cfg, save, dir, vault = null, helperInfo = () => und
       const r = await fetchImpl(url, { headers: { Accept: "application/json", "User-Agent": "lmstudio-web-helper", ...headers }, signal: ctrl.signal });
       const txt = await r.text();
       let j = null; try { j = JSON.parse(txt); } catch {}
-      return { status: r.status, ok: r.ok, j };
+      return { status: r.status, ok: r.ok, j, link: r.headers.get("link") || "" };
     } finally { clearTimeout(t); }
   }
   // All tags of a Civitai model, in its order, as plain text.
@@ -642,7 +642,7 @@ export function makeLoras({ cfg, save, dir, vault = null, helperInfo = () => und
   }
 
   // ---------- Browse ----------
-  const CIV_SORT = { rated: "Highest Rated", downloads: "Most Downloaded", newest: "Newest" };
+  const CIV_SORT = { rated: "Highest Rated", likes: "Most Liked", downloads: "Most Downloaded", newest: "Newest" };
   const CIV_BASES = { "SD 1.5": "SD 1.5", SDXL: "SDXL 1.0", Pony: "Pony", Illustrious: "Illustrious", NoobAI: "NoobAI", Flux: "Flux.1 D", "SD 3.5": "SD 3.5", "SD 3": "SD 3", "SD 2.x": "SD 2.1" };
   const installedHashes = () => new Set(scan.files.map((f) => String(data.files[f.rel]?.hash || "").toLowerCase()).filter(Boolean));
   function civFile(f) {
@@ -655,8 +655,8 @@ export function makeLoras({ cfg, save, dir, vault = null, helperInfo = () => und
       const u = new URL(CIV + "/api/v1/models");
       u.searchParams.set("types", "LORA"); u.searchParams.set("limit", String(Math.min(40, Number(q.limit) || 24)));
       if (q.q) u.searchParams.set("query", String(q.q).slice(0, 100));
-      u.searchParams.set("sort", CIV_SORT[q.sort] || "Highest Rated");
-      if (q.period && /^(AllTime|Year|Month|Week|Day)$/.test(q.period)) u.searchParams.set("period", q.period);
+      u.searchParams.set("sort", CIV_SORT[q.sort] || "Most Downloaded");
+      u.searchParams.set("period", q.period && /^(AllTime|Year|Month|Week|Day)$/.test(q.period) ? q.period : "AllTime");
       if (q.base && CIV_BASES[q.base]) u.searchParams.set("baseModels", CIV_BASES[q.base]);
       u.searchParams.set("nsfw", q.nsfw === "1" ? "true" : "false");
       if (q.cursor) u.searchParams.set("cursor", String(q.cursor).slice(0, 200));
@@ -668,6 +668,7 @@ export function makeLoras({ cfg, save, dir, vault = null, helperInfo = () => und
         return {
           src: "civitai", id: String(m.id), name: String(m.name || "").slice(0, 200), creator: String(m.creator?.username || "").slice(0, 80), nsfw: !!m.nsfw,
           tags: (m.tags || []).map((t) => (typeof t === "string" ? t : t?.name)).filter(Boolean).slice(0, 12).map((t) => String(t).slice(0, 40)),
+          published: String((m.modelVersions || []).map((v) => v?.publishedAt || "").filter(Boolean).sort().pop() || ""),
           downloads: Number(m.stats?.downloadCount) || 0, rating: Number(m.stats?.rating) || 0, ratingCount: Number(m.stats?.ratingCount) || 0, likes: Number(m.stats?.thumbsUpCount) || 0,
           description: htmlToText(m.description, 600), url: `https://civitai.com/models/${m.id}`,
           base: v0.base || "", triggers: v0.triggers || [], image: /^https:\/\//.test(v0.image || "") ? v0.image : "", versions,
@@ -681,18 +682,21 @@ export function makeLoras({ cfg, save, dir, vault = null, helperInfo = () => und
     const u = new URL(HF + "/api/models");
     u.searchParams.set("filter", "lora"); u.searchParams.set("limit", String(Math.min(40, Number(q.limit) || 24))); u.searchParams.set("full", "true");
     if (q.q) u.searchParams.set("search", String(q.q).slice(0, 100));
-    u.searchParams.set("sort", q.sort === "newest" ? "lastModified" : q.sort === "rated" ? "likes" : "downloads"); u.searchParams.set("direction", "-1");
-    if (q.cursor) u.searchParams.set("p", String(Number(q.cursor) || 0));
+    u.searchParams.set("sort", q.sort === "newest" ? "lastModified" : q.sort === "rated" || q.sort === "likes" ? "likes" : "downloads"); u.searchParams.set("direction", "-1");
+    // Hugging Face pages with a cursor from the Link header (there is no page number). The page hands it back as `cursor`.
+    if (q.cursor && /^[\w%=+\/.\-]{1,2000}$/.test(String(q.cursor))) u.searchParams.set("cursor", String(q.cursor));
     const r = await getJson(u.toString(), conf().hfToken ? { Authorization: "Bearer " + conf().hfToken } : {}, 20000);
     if (!r.ok) throw Object.assign(new Error(`Hugging Face answered ${r.status}`), { status: 502 });
     let items = (Array.isArray(r.j) ? r.j : []).map((m) => {
       const tags = (m.tags || []).map(String);
       const bm = tags.find((t) => t.startsWith("base_model:") && !t.startsWith("base_model:adapter:")) || tags.find((t) => t.startsWith("base_model:")) || "";
-      return { src: "hf", id: String(m.id || m.modelId || ""), name: String(m.id || "").split("/").pop().slice(0, 200), creator: String(m.author || String(m.id || "").split("/")[0]).slice(0, 80), nsfw: tags.includes("not-for-all-audiences"), tags: tags.filter((t) => !/[:/]/.test(t)).slice(0, 10), downloads: Number(m.downloads) || 0, likes: Number(m.likes) || 0, rating: 0, url: `https://huggingface.co/${m.id}`, authorUrl: `https://huggingface.co/${encodeURIComponent(String(m.author || String(m.id || "").split("/")[0]))}`, info: "", base: LC.normBase(bm.replace(/^base_model:(adapter:)?/, "")) || "", triggers: [], image: "", description: "", installed: false };
+      return { src: "hf", id: String(m.id || m.modelId || ""), name: String(m.id || "").split("/").pop().slice(0, 200), creator: String(m.author || String(m.id || "").split("/")[0]).slice(0, 80), nsfw: tags.includes("not-for-all-audiences"), tags: tags.filter((t) => !/[:/]/.test(t)).slice(0, 10), downloads: Number(m.downloads) || 0, likes: Number(m.likes) || 0, rating: 0, lastModified: String(m.lastModified || ""), url: `https://huggingface.co/${m.id}`, authorUrl: `https://huggingface.co/${encodeURIComponent(String(m.author || String(m.id || "").split("/")[0]))}`, info: "", base: LC.normBase(bm.replace(/^base_model:(adapter:)?/, "")) || "", triggers: [], image: "", description: "", installed: false };
     });
     if (q.base) items = items.filter((x) => !x.base || x.base === q.base);
     if (q.nsfw !== "1") items = items.filter((x) => !x.nsfw);
-    return { ok: true, src, items, next: (Array.isArray(r.j) && r.j.length >= (Number(q.limit) || 24)) ? String((Number(q.cursor) || 0) + 1) : "" };
+    const nx = /<([^>]+)>;\s*rel="next"/.exec(r.link || "");
+    let next = ""; try { next = nx ? new URL(nx[1]).searchParams.get("cursor") || "" : ""; } catch {}
+    return { ok: true, src, items, next };
   }
   async function hfRepo(repo) {
     if (!/^[\w.-]{1,96}\/[\w.-]{1,96}$/.test(String(repo || ""))) throw Object.assign(new Error("That isn't a Hugging Face repo id."), { status: 400 });
@@ -722,7 +726,7 @@ export function makeLoras({ cfg, save, dir, vault = null, helperInfo = () => und
   const ACTIVE = ["queued", "downloading", "verifying"];
   const jobs = new Map();
   for (const d of data.downloads) if (d && d.id && d.fileName) jobs.set(d.id, { ...d, state: d.state === "done" ? "done" : d.state === "error" ? "error" : "paused", speed: 0 });
-  const toView = (j) => ({ id: j.id, fileName: j.fileName, name: j.meta?.name || j.fileName, src: j.src, ref: j.ref || "", vid: j.vid || "", state: j.state, got: j.got || 0, total: j.total || 0, speed: Math.round(j.speed || 0), error: j.error || "", fix: j.fix || "", note: j.note || "", at: j.at, hash: j.hash || "" });
+  const toView = (j) => ({ id: j.id, fileName: j.fileName, name: j.meta?.name || j.fileName, src: j.src, ref: j.ref || "", vid: j.vid || "", key: j.key || "", state: j.state, got: j.got || 0, total: j.total || 0, speed: Math.round(j.speed || 0), error: j.error || "", fix: j.fix || "", note: j.note || "", at: j.at, hash: j.hash || "" });
   function jobsView(limit = 30) { return [...jobs.values()].sort((a, b) => b.at - a.at).slice(0, limit).map(toView); }
   const persistable = ({ ctrl, speed, running, ...j }) => Object.fromEntries(Object.entries(j).filter(([k]) => !k.startsWith("_")));
   function persistJobs() { data.downloads = [...jobs.values()].filter((j) => j.state !== "done" || Date.now() - j.at < 86400_000).slice(-30).map(persistable); persist(); }
