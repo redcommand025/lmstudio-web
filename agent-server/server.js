@@ -29,6 +29,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 import zlib from "node:zlib";
+import { makeTailscaleCheck, tailscaleOptionsFromArgs } from "./tailscale.js";
 
 const VERSION = "1.6.7";
 // 1.6.3: which code is this? A stale npx cache can keep running an older helper. npx github:… unpacks the repo tarball,
@@ -69,6 +70,8 @@ Options:
   --rotate-token       Generate a new access token.
   --print-token        Print the token and exit.
   --install-browser    Install Playwright + Chromium for the browser tools, then exit.
+  --no-tailscale-check Skip the Tailscale/Funnel check at startup (env LMW_NO_TAILSCALE_CHECK=1).
+  --no-tailscale-fix   Check Tailscale but don't try to fix problems (env LMW_NO_TAILSCALE_FIX=1).
   --config <file>      Use a different config file (default ~/.lmstudio-agent/config.json).
 `);
   process.exit(0);
@@ -219,6 +222,7 @@ const comfy = makeComfy({ cfg, save, corsHeaders, tokenOk, vault, log: { info: (
 // LoRA library (1.6.0): ~/.lmstudio-agent/loras.json, previews in the vault, downloads from Civitai / Hugging Face.
 const loras = makeLoras({ cfg, save, dir: path.dirname(CONFIG_FILE), vault, helperInfo, comfyBase: () => comfy.base(), log: { info: (m) => console.log(m), warn: (m) => console.warn(m) } });
 
+const tailscaleCheck = makeTailscaleCheck({ ...tailscaleOptionsFromArgs(), helperPort: cfg.port, stGatewayPort: cfg.sillytavern?.gatewayPort || 8766, stPublicPort: cfg.sillytavern?.publicPort || 8443 });
 const sillyTavern = makeSillyTavern({ cfg, save, configDir: path.dirname(CONFIG_FILE), corsHeaders, log: { info: (m) => console.log(m), warn: (m) => console.warn(m) } });
 const stVault = makeStVault({ vault, stDir: () => sillyTavern.dir(), log: { info: (m) => console.log(m), warn: (m) => console.warn(m) } });
 sillyTavern.setVault(stVault);
@@ -435,7 +439,7 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://x");
   const p = url.pathname.replace(/\/+$/, "") || "/";
   try {
-    if (p === "/health" || p === "/") return send(res, 200, { ok: true, name: "lmstudio-web-agent", version: VERSION, commit: COMMIT, runs: true, stages: true, phases: true, modelJobs: true, effort: true, recover: true, longchat: true, comfyui: true, comfyVault: true, comfyGpu: true, sillytavern: true, loras: true, dedupe: true, aiImage: true, aiImageReady: (imagegen.ready().catch(() => {}), imagegen.lastReady()) }, cors);
+    if (p === "/health" || p === "/") return send(res, 200, { ok: true, name: "lmstudio-web-agent", version: VERSION, commit: COMMIT, runs: true, stages: true, phases: true, modelJobs: true, effort: true, recover: true, longchat: true, comfyui: true, comfyVault: true, comfyGpu: true, sillytavern: true, loras: true, dedupe: true, aiImage: true, aiImageReady: (imagegen.ready().catch(() => {}), imagegen.lastReady()), tailscale: tailscaleCheck.health() }, cors);
     if (p === "/oauth/callback" && req.method === "GET") {
       // Browser redirect from an OAuth provider. Validated by the one-time "state" value, not the helper token.
       const code = url.searchParams.get("code"), state = url.searchParams.get("state"), err = url.searchParams.get("error");
@@ -720,6 +724,7 @@ server.listen(cfg.port, cfg.host, async () => {
   imagegen.ready(true).catch(() => {});
   vault.boot();
   loras.boot();
+  tailscaleCheck.boot(); // non-blocking Tailscale check + self-heal (see tailscale.js)
   stVault.refresh();
   await mcp.syncAll(cfg.mcpServers);
 });

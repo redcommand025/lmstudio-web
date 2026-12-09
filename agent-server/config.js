@@ -56,6 +56,7 @@ export function parseArgs(argv) {
       case "--sillytavern": out.sillytavern = true; break;
       case "--no-sillytavern": out.sillytavern = false; break;
       case "--config": out.config = next(); break;
+      case "--no-tailscale-check": case "--no-tailscale-fix": case "--no-tailscale-recheck": break; // handled in tailscale.js
       case "--rotate-token": out.rotateToken = true; break;
       case "--print-token": out.printToken = true; break;
       case "--install-browser": out.installBrowser = true; break;
