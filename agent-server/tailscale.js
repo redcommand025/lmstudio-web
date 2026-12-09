@@ -127,7 +127,7 @@ export function makeTailscaleCheck(opts = {}) {
   const cmdTimeout = opts.cmdTimeout ?? 5000;
   const serviceWaitMs = opts.serviceWaitMs ?? 15000;
   const upTimeoutS = opts.upTimeoutS ?? 10;
-  const maxFixRounds = opts.maxFixRounds ?? 2;                // per check: check → fix → re-check, at most this many fix rounds
+  const maxFixRounds = opts.maxFixRounds ?? 3;                // service → up → funnels                // per check: check → fix → re-check, at most this many fix rounds
   const maxFixCycles = opts.maxFixCycles ?? 3;                 // across periodic checks: after this many checks that fixed nothing, pause auto-fix
   const recheckMin = opts.recheckMin ?? 5;
   const truthy = (v) => v != null && v !== "" && v !== "0" && !/^(false|no|off)$/i.test(String(v));
@@ -138,6 +138,7 @@ export function makeTailscaleCheck(opts = {}) {
   let state = { checked: false };
   let timer = null, running = null;
   let failedCycles = 0, fixPaused = false;
+  let lastSig = null;
   const triedThisCycle = new Set();
 
   function findCli() {
@@ -249,7 +250,7 @@ export function makeTailscaleCheck(opts = {}) {
     for (const [file, args] of attempts) {
       const r = await exec(file, args, { timeout: cmdTimeout });
       const txt = r.stdout + r.stderr;
-      if (denied(txt)) needAdmin = true;
+      if (denied(txt)) { needAdmin = true; continue; }
       const s = await waitFor((x) => x.daemon, isWin ? Math.ceil(serviceWaitMs / attempts.length) : serviceWaitMs);
       if (s.daemon) return { ok: true, s };
     }
@@ -264,14 +265,15 @@ export function makeTailscaleCheck(opts = {}) {
     say(s.backend === "NeedsLogin" ? " Tailscale is signed out, asking it to connect…" : " Tailscale is stopped, starting it…");
     // No flags besides --timeout: bare `tailscale up` reuses the saved settings (it never resets them), and --timeout
     // makes sure an interactive login can't hang the check.
-    const r = await ts(["up", `--timeout=${upTimeoutS}s`], { timeout: (upTimeoutS + 5) * 1000 });
+    let r = await ts(["up", `--timeout=${upTimeoutS}s`], { timeout: (upTimeoutS + 5) * 1000 });
+    if (r.code !== 0 && /flag provided but not defined|unknown flag/i.test(r.stdout + r.stderr)) r = await ts(["up"], { timeout: (upTimeoutS + 5) * 1000 });
     const url = loginUrlIn(r.stdout + "\n" + r.stderr);
     const after = await inspect();
     return { ok: after.running, s: after, url: url || after.authUrl, denied: denied(r.stdout + r.stderr) };
   }
 
   async function addFunnel(m, say) {
-    say(` Funnel ${m.pub} → 127.0.0.1:${m.local} is missing, adding it…`);
+    say(m.kind === "funnel-off" ? ` Port ${m.pub} → 127.0.0.1:${m.local} is tailnet-only, turning Funnel on…` : ` Funnel ${m.pub} → 127.0.0.1:${m.local} is missing, adding it…`);
     let r = await ts(["funnel", "--bg", `--https=${m.pub}`, `http://127.0.0.1:${m.local}`], { timeout: 15000 });
     let txt = r.stdout + r.stderr;
     if (r.code !== 0 && /flag provided but not defined|unknown flag/i.test(txt) && m.pub === 443) {
@@ -284,7 +286,7 @@ export function makeTailscaleCheck(opts = {}) {
   function problems(s) {
     const p = [];
     if (!s.installed) { p.push({ text: "Tailscale isn't installed.", fix: [`Install it from ${DOWNLOAD_URL}, sign in, then restart the helper.`] }); return p; }
-    if (!s.daemon) { p.push({ text: "Tailscale isn't running (its background service didn't answer).", fix: isWin ? ["In an admin terminal:  net start Tailscale", "or open the Tailscale app from the Start menu."] : ["sudo systemctl start tailscaled"] }); return p; }
+    if (!s.daemon) { p.push({ text: "Tailscale isn't running (its background service didn't answer).", fix: isWin ? ["Run this in an admin terminal:  net start Tailscale   (or open the Tailscale app from the Start menu)"] : ["sudo systemctl start tailscaled"] }); return p; }
     if (!s.running) {
       if (s.backend === "NeedsLogin" || s.authUrl) p.push({ text: "Tailscale is signed out.", fix: [s.authUrl ? `Open this link to sign in:  ${s.authUrl}` : "Run:  tailscale login   (then open the link it prints)"] });
       else if (s.backend === "NeedsMachineAuth") p.push({ text: "Tailscale is waiting for this PC to be approved in the Tailscale admin console.", fix: ["Approve it at https://login.tailscale.com/admin/machines"] });
@@ -308,7 +310,10 @@ export function makeTailscaleCheck(opts = {}) {
 
   function report(s, actions, { periodic = false } = {}) {
     const ok = isOk(s);
-    if (periodic && ok && !actions.length) return; // quiet periodic re-check when nothing changed
+    const sig = JSON.stringify([ok, problems(s).map((p) => p.text), s.dnsName]);
+    const same = sig === lastSig;
+    lastSig = sig;
+    if (periodic && same && !actions.length) return; // quiet periodic re-check when nothing changed
     const line = "─".repeat(64);
     const out = [line, " Tailscale check"];
     for (const a of actions) out.push(a);
@@ -318,7 +323,8 @@ export function makeTailscaleCheck(opts = {}) {
       if (c?.ok) out.push(`   ✓ Funnel ${m.pub} → 127.0.0.1:${m.local}${m.label !== "helper" ? ` (${m.label})` : ""}`);
     }
     if (s.running) for (const lp of s.local || []) out.push(lp.ok ? `   ✓ Local port ${lp.port} answers (${lp.label})` : `   · Local port ${lp.port} isn't answering (${lp.label}${lp.port === stPort ? "; fine if you don't use SillyTavern" : ""})`);
-    for (const p of problems(s)) { out.push(`   ✗ ${p.text}`); for (const f of p.fix) out.push(`     ${f}`); }
+    const seen = out.join("\n");
+    for (const p of problems(s)) { out.push(`   ✗ ${p.text}`); for (const f of p.fix) { const cmd = (f.match(/(?:net start Tailscale|tailscale [\w\s=-]+?http:\/\/127\.0\.0\.1:\d+|tailscale up|tailscale login|tailscale funnel status)/) || [])[0]; if (!(cmd && seen.includes(cmd))) out.push(`     ${f}`); } }
     if (ok && s.dnsName) {
       out.push(`   Public site:  https://${s.dnsName}`);
       if (s.maps[stPublic]?.ok) out.push(`   SillyTavern:  https://${s.dnsName}${stPublic === 443 ? "" : ":" + stPublic}`);
@@ -331,7 +337,7 @@ export function makeTailscaleCheck(opts = {}) {
   // ---------- one full check (with auto-fix) ----------
   async function checkOnce({ periodic = false } = {}) {
     const actions = [];
-    const say = (t) => actions.push(t);
+    const say = (t) => actions.push("  " + t);
     let s = await inspect();
     let fixes = 0;
     const canFix = fixEnabled && !fixPaused;
@@ -345,7 +351,7 @@ export function makeTailscaleCheck(opts = {}) {
           const r = await startService(say);
           actions[actions.length - 1] += r.ok ? " ✓" : r.needAdmin ? " ✗ needs admin rights" : " ✗ didn't start";
           s = r.s || await inspect();
-          if (!r.ok && r.needAdmin && isWin) actions.push("     Run this in an admin terminal:  net start Tailscale");
+          if (!r.ok && r.needAdmin && isWin) actions.push("       Run this in an admin terminal:  net start Tailscale");
         }
       } else if (!s.running) {
         if (s.backend === "NeedsMachineAuth") break;
@@ -355,7 +361,7 @@ export function makeTailscaleCheck(opts = {}) {
           actions[actions.length - 1] += r.ok ? " ✓" : " ✗";
           s = r.s;
           if (!r.ok && r.url) { s.authUrl = r.url; }
-          if (!r.ok && r.denied) actions.push(isWin ? "     Run this in an admin terminal:  tailscale up" : "     Run:  sudo tailscale up");
+          if (!r.ok && r.denied) actions.push(isWin ? "       Run this in an admin terminal:  tailscale up" : "       Run:  sudo tailscale up");
         }
       } else if (s.serve != null) {
         for (const m of mappings()) {
@@ -364,13 +370,13 @@ export function makeTailscaleCheck(opts = {}) {
           const key = "funnel" + m.pub;
           if (triedThisCycle.has(key)) continue;
           triedThisCycle.add(key); acted = true;
-          const r = await addFunnel(m, say);
+          const r = await addFunnel({ ...m, kind: c.kind }, say);
           s = await inspect();
           const now = s.maps[m.pub];
           actions[actions.length - 1] += now?.ok ? " ✓" : " ✗";
           if (!now?.ok) {
-            if (denied(r.txt)) actions.push(`     Run this in an admin terminal:  ${funnelCmd(m)}`);
-            else if (/funnel.*(not enabled|attribute)|nodeAttrs|https.*(not enabled|disabled)|cert/i.test(r.txt)) actions.push("     Funnel/HTTPS may need turning on for your tailnet: https://login.tailscale.com/admin/dns");
+            if (denied(r.txt)) actions.push(`       Run this in an admin terminal:  ${funnelCmd(m)}`);
+            else if (/funnel.*(not enabled|attribute)|nodeAttrs|https.*(not enabled|disabled)/i.test(r.txt)) actions.push("       Funnel/HTTPS may need turning on for your tailnet (Tailscale admin console → DNS).");
           }
         }
       }
@@ -392,7 +398,7 @@ export function makeTailscaleCheck(opts = {}) {
       autoFix: fixEnabled ? (fixPaused ? "paused" : "on") : "off",
     };
     report(s, actions, { periodic });
-    return state;
+    return health();
   }
 
   function run(o) {
@@ -400,7 +406,7 @@ export function makeTailscaleCheck(opts = {}) {
     running = checkOnce(o).catch((e) => {
       try { log(` Tailscale check couldn't finish: ${String(e?.message || e).slice(0, 160)}`); } catch {}
       state = { ...state, checked: true, ok: false };
-      return state;
+      return health();
     }).finally(() => { running = null; });
     return running;
   }

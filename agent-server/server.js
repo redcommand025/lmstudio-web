@@ -729,6 +729,6 @@ server.listen(cfg.port, cfg.host, async () => {
   await mcp.syncAll(cfg.mcpServers);
 });
 
-const shutdown = async () => { try { runEngine.closeAll(); } catch {} try { await sillyTavern.shutdown(); } catch {} try { await comfyProc.shutdown(); } catch {} await mcp.closeAll(); process.exit(0); };
+const shutdown = async () => { try { tailscaleCheck.stop(); } catch {} try { runEngine.closeAll(); } catch {} try { await sillyTavern.shutdown(); } catch {} try { await comfyProc.shutdown(); } catch {} await mcp.closeAll(); process.exit(0); };
 process.on("SIGINT", shutdown);
 process.on("SIGTERM", shutdown);
