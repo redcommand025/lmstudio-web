@@ -606,7 +606,7 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
     const tmp = path.join(DS, ".train-" + j.id + "-" + crypto.randomBytes(4).toString("hex"));
     j.tmp = tmp;
     const ac = new AbortController(); j.ac = ac;
-    let proc = null;
+    let proc = null, outcome = null;
     try {
       await freeGpu().catch((e) => log.warn?.("[create-lora] couldn't free the GPU fully: " + e.message));
       if (ac.signal.aborted) throw err(499, "cancelled");
@@ -659,20 +659,21 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
       j.phase = "saving"; bump();
       await pickSample(j, out).catch(() => {});
       const r = await loras.importTrained(outFile, { fileName: name, triggers: [j.req.trigger], base: j.base, categories: ["Trained"] });
-      j.state = "done"; j.phase = ""; j.result = { file: r.file, hash: r.hash, trigger: j.req.trigger, at: Date.now() };
-      if (j.progress) j.progress.step = j.progress.total;
+      outcome = () => { j.state = "done"; j.phase = ""; j.result = { file: r.file, hash: r.hash, trigger: j.req.trigger, at: Date.now() }; if (j.progress) j.progress.step = j.progress.total; };
       log.info?.(`[create-lora] training finished: ${r.file}`);
     } catch (e) {
       killTree(proc); j.proc = null;
-      if (e.status === 499 || ac.signal.aborted) { j.state = "ready"; j.error = j.stopWhy || "Training stopped."; }
-      else if (e.status === 423 || e.locked) { j.state = j.review ? "review" : "ready"; j.needsUnlock = true; j.error = "The image vault is locked, so the training images couldn't be opened. Unlock it and press Train."; }
-      else { j.state = j.review ? "review" : "ready"; j.error = e.message; j.fix = e.fix || ""; }
+      const back = j.review ? "review" : "ready";
+      if (e.status === 499 || ac.signal.aborted) outcome = () => { j.state = "ready"; j.error = j.stopWhy || "Training stopped."; };
+      else if (e.status === 423 || e.locked) outcome = () => { j.state = back; j.needsUnlock = true; j.error = "The image vault is locked, so the training images couldn't be opened. Unlock it and press Train."; };
+      else outcome = () => { j.state = back; j.error = e.message; j.fix = e.fix || ""; };
       log.warn?.("[create-lora] training didn't finish: " + (e.status === 499 ? "stopped" : e.message));
     } finally {
-      j.ac = null;
-      // Always: overwrite and delete every decrypted file (images, captions, latents cache, samples, the model copy).
+      j.phase = "wiping"; bump();
+      // Always: overwrite and delete every decrypted file (images, captions, latents cache, samples, the model copy)
+      // BEFORE the job says it's finished.
       await wipeDir(tmp).catch((e) => log.warn?.("[create-lora] couldn't wipe the training folder: " + e.message));
-      j.tmp = null; persistJob(j); bump();
+      j.ac = null; j.tmp = null; outcome?.(); if (j.state !== "training") j.phase = ""; persistJob(j); bump();
     }
     return view(j);
   }
@@ -708,7 +709,7 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
     let n = 0;
     for (const j of jobs.values()) if (j.ac || j.proc) { n++; j.stopWhy = "Stopped by the stop-everything button."; j.ac?.abort(); if (j.proc) killTree(j.proc); }
     if (install?.proc) { killTree(install.proc); n++; }
-    for (let i = 0; i < 80 && [...jobs.values()].some((j) => j.ac || j.tmp); i++) await sleep(100);
+    for (let i = 0; i < 60 && [...jobs.values()].some((j) => j.ac || j.tmp); i++) await sleep(100);
     let ents = []; try { ents = await fsp.readdir(DS); } catch {}
     for (const e of ents) if (e.startsWith(".train-")) await wipeDir(path.join(DS, e)).catch(() => {});
     localPriv = null; previews?.clearMemory?.();

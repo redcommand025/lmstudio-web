@@ -11,7 +11,8 @@
     "agent-server/*.js",
     "agent-server/vendor/jpeg-js/**",
     "comfy-core.js",
-    "agent-server/package.json"
+    "agent-server/package.json",
+    "banned-tags.txt"
   ],
   "engines": {
     "node": ">=20"

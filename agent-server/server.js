@@ -34,6 +34,7 @@ import { execFileSync } from "node:child_process";
 import zlib from "node:zlib";
 import { makeTailscaleCheck, tailscaleOptionsFromArgs } from "./tailscale.js";
 import { makePanic, panicArgs } from "./panic.js";
+import { makeLoraCreate } from "./loracreate.js";
 
 const VERSION = "1.7.13";
 // 1.6.3: which code is this? A stale npx cache can keep running an older helper. npx github:… unpacks the repo tarball,
@@ -273,6 +274,16 @@ comfy.setGpu(gpu);
 sillyTavern.setGpu(gpu, { lmBegin: () => { lmInflight++; let done = false; return () => { if (!done) { done = true; lmInflight--; } }; } });
 // "Let AI make images" (1.6.5): the generate_image tool, for rig runs and for POST /api/images/generate.
 const imagegen = makeImageGen({ comfyBase: () => comfy.base(), vault, gpu, loras, canStart: () => !!(gpu.conf().startOnGenerate && comfyProc.canStart()), log: { info: (m) => console.log(m), warn: (m) => console.warn(m) } });
+// Create LoRA (1.7.14): gather a dataset from e621 / Rule34, keep it encrypted, train with kohya sd-scripts on the PC.
+// Before training, the GPU is freed: ComfyUI's models are unloaded and every LM Studio model is unloaded.
+async function freeGpuForTraining() {
+  await gpu.free({ why: "lora-train" }).catch(() => {});
+  try {
+    const j = await modelJobs._get("/api/v1/models");
+    for (const m of j.models || []) for (const i of m.loaded_instances || []) { try { await modelJobs._post("/api/v1/models/unload", { instance_id: i.id }); } catch {} }
+  } catch {}
+}
+const loraCreate = makeLoraCreate({ cfg, save, dir: path.dirname(CONFIG_FILE), vault, loras, previews, freeGpu: freeGpuForTraining, version: VERSION, log: { info: (m) => console.log(m), warn: (m) => console.warn(m) } });
 loras.onChange(() => imagegen.invalidate()); // 1.7.5: a finished LoRA download (or its Civitai info) refreshes the image tool's LoRA list at once
 const imageIO = {
   generate: (a, s, o) => imagegen.generate(a, s, o),
@@ -522,7 +533,7 @@ async function proxyLmStudio(req, res, cors, rest) {
 // "Press this to stop everything" window on the rig (panic.js): local-only routes, handled before CORS/auth below.
 const panic = makePanic({
   port: cfg.port, dir: path.dirname(CONFIG_FILE), log: { info: (m) => console.log(m), warn: (m) => console.warn(m) },
-  abortRuns: () => { let n = 0; for (const r of [...runEngine.runs.values()]) if (runEngine.stop(r.id)) n++; for (const c of running.values()) { try { c.abort(); n++; } catch {} } return n; },
+  abortRuns: async () => { let n = await loraCreate.panic().catch(() => 0); for (const r of [...runEngine.runs.values()]) if (runEngine.stop(r.id)) n++; for (const c of running.values()) { try { c.abort(); n++; } catch {} } return n; },
   comfyBase: () => comfy.base(), lmUrl: () => cfg.lmstudioUrl, lmToken: () => cfg.lmstudioToken, stPort: () => sillyTavern.conf().port,
   lockVault: () => vault.lock(null, true), stopSillyTavern: () => sillyTavern.shutdown(), stopComfyProc: () => comfyProc.stopAll(),
   stopTailscaleWatch: () => { try { typeof tailscaleCheck !== "undefined" && tailscaleCheck.stop(); } catch {} },
@@ -538,7 +549,7 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://x");
   const p = url.pathname.replace(/\/+$/, "") || "/";
   try {
-    if (p === "/health" || p === "/") return send(res, 200, { ok: true, name: "lmstudio-web-agent", version: VERSION, commit: COMMIT, runs: true, stages: true, phases: true, modelJobs: true, effort: true, recover: true, longchat: true, comfyui: true, comfyVault: true, comfyGpu: true, previews: true, sillytavern: true, loras: true, dedupe: true, serverLoops: true, aiImage: true, loraDownloads: true, aiImageReady: (imagegen.ready().catch(() => {}), imagegen.lastReady()), tailscale: tailscaleCheck.health() }, cors);
+    if (p === "/health" || p === "/") return send(res, 200, { ok: true, name: "lmstudio-web-agent", version: VERSION, commit: COMMIT, runs: true, stages: true, phases: true, modelJobs: true, effort: true, recover: true, longchat: true, comfyui: true, comfyVault: true, comfyGpu: true, previews: true, sillytavern: true, loras: true, dedupe: true, serverLoops: true, aiImage: true, loraDownloads: true, createLora: true, aiImageReady: (imagegen.ready().catch(() => {}), imagegen.lastReady()), tailscale: tailscaleCheck.health() }, cors);
     if (p === "/oauth/callback" && req.method === "GET") {
       // Browser redirect from an OAuth provider. Validated by the one-time "state" value, not the helper token.
       const code = url.searchParams.get("code"), state = url.searchParams.get("state"), err = url.searchParams.get("error");
@@ -586,6 +597,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (p === "/api/comfyui/ws-ticket" && req.method === "POST") return send(res, 200, vault.issueTicket(), { ...cors, "Cache-Control": "no-store" });
     if (p.startsWith("/api/comfyui/vault")) return await vaultRoute(req, res, cors, p, url);
+    if (p === "/api/loras/create" || p.startsWith("/api/loras/create/")) return await loraCreate.route(req, res, url, { send, readJson, cors });
     if (p === "/api/loras" || p.startsWith("/api/loras/")) return await loras.route(req, res, url, { send, readJson, cors });
     if (p === "/api/sillytavern" && req.method === "GET") return send(res, 200, { ...sillyTavern.status(), vault: stVault.status() }, cors);
     if (p.startsWith("/api/sillytavern/vault")) {
@@ -841,6 +853,7 @@ server.listen(cfg.port, cfg.host, async () => {
   imagegen.ready(true).catch(() => {});
   vault.boot();
   loras.boot();
+  loraCreate.boot();
   tailscaleCheck.boot(); // non-blocking Tailscale check + self-heal (see tailscale.js)
   stVault.refresh();
   await mcp.syncAll(cfg.mcpServers);

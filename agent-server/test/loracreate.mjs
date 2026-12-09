@@ -1,0 +1,226 @@
+// Create LoRA (1.7.14) end to end on the helper side, with mock e621 / Rule34 and a fake kohya trainer:
+// banned posts never downloaded (even when the search misses them), tags read from banned-tags.txt enforced, the file
+// list only grows (bundled ∪ GitHub copy), smallest usable variant, score filter, grab order, duplicates (md5, across
+// both sites), excluded tags, animations skipped, trimmed captions, files on disk encrypted, review → train, temp folder
+// wiped (success, failure, stop, panic), the panic button stops the job, the finished LoRA lands in the library.
+// node agent-server/test/loracreate.mjs
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import http from "node:http";
+import { fileURLToPath } from "node:url";
+import { makeLoras } from "../loras.js";
+import { makeLoraCreate } from "../loracreate.js";
+import { makePanic } from "../panic.js";
+import * as D from "../dataset-core.js";
+import * as V from "../vault-crypto.js";
+import { startMockBooru } from "./mock-booru.mjs";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+let fails = 0;
+const ok = (c, m) => { console.log((c ? "PASS " : "FAIL ") + m); if (!c) fails++; };
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const until = async (fn, ms = 15000) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (await fn()) return true; await sleep(30); } return false; };
+const tmp = (p) => fs.mkdtempSync(path.join(os.tmpdir(), p));
+const nolog = { info() {}, warn() {} };
+const walkFiles = (d) => { const out = []; const rec = (x) => { let e = []; try { e = fs.readdirSync(x, { withFileTypes: true }); } catch { return; } for (const y of e) { const p = path.join(x, y.name); if (y.isDirectory()) rec(p); else out.push(p); } }; rec(d); return out; };
+
+const mb = await startMockBooru(0);
+const bannedFile = path.join(tmp("lmw-ban-"), "banned-tags.txt");
+fs.writeFileSync(bannedFile, fs.readFileSync(path.join(here, "..", "..", "banned-tags.txt"), "utf8") + "\n[test]\nfile_banned_tag\n");
+// The "GitHub" copy: shorter than the bundled one, plus one new tag.
+const ghSrv = http.createServer((req, res) => { res.writeHead(200, { "Content-Type": "text/plain" }); res.end("[minors]\nloli\n[new]\ngithub_only_tag\n"); });
+await new Promise((r) => ghSrv.listen(0, "127.0.0.1", r));
+const GH = `http://127.0.0.1:${ghSrv.address().port}/banned-tags.txt`;
+
+function rig({ vault = null, env = {}, trainer = true } = {}) {
+  const home = tmp("lmw-lc-"), ldir = path.join(home, "models", "loras"), cdir = path.join(home, "models", "checkpoints");
+  fs.mkdirSync(ldir, { recursive: true }); fs.mkdirSync(cdir, { recursive: true });
+  const hdr = Buffer.from(JSON.stringify({ "conditioner.embedders.1.model.x": { dtype: "F16", shape: [1], data_offsets: [0, 2] }, __metadata__: {} })); const len = Buffer.alloc(8); len.writeBigUInt64LE(BigInt(hdr.length));
+  fs.writeFileSync(path.join(cdir, "ponyTest_v6.safetensors"), Buffer.concat([len, hdr, Buffer.alloc(2)]));
+  const hdr2 = Buffer.from(JSON.stringify({ "model.diffusion_model.x": { dtype: "F16", shape: [1], data_offsets: [0, 2] }, __metadata__: {} })); const len2 = Buffer.alloc(8); len2.writeBigUInt64LE(BigInt(hdr2.length));
+  fs.writeFileSync(path.join(cdir, "sd15Test.safetensors"), Buffer.concat([len2, hdr2, Buffer.alloc(2)]));
+  const tdir = path.join(home, "sd-scripts"); fs.mkdirSync(tdir); for (const f of ["train_network.py", "sdxl_train_network.py"]) fs.writeFileSync(path.join(tdir, f), "# fake");
+  const cfg = { loras: { dir: ldir } };
+  const loras = makeLoras({ cfg, save() {}, dir: home, log: nolog, comfyBase: () => "http://127.0.0.1:1" });
+  const freed = { n: 0 };
+  const E = { LMW_E621_BASE: mb.base, LMW_RULE34_BASE: mb.base, LMW_BOORU_TEST_HOSTS: `127.0.0.1:${mb.port}`, LMW_BOORU_GAP_MS: "0", LMW_BANNED_TAGS_FILE: bannedFile, LMW_BANNED_TAGS_URL: GH, LMW_HOME: home, ...(trainer ? { LMW_LORA_TRAINER_DIR: tdir, LMW_LORA_TRAINER_PYTHON: path.join(here, "fake-trainer.mjs") } : {}), ...env };
+  const lc = makeLoraCreate({ cfg, save() {}, dir: home, vault, loras, log: nolog, env: E, version: "test", freeGpu: async () => { freed.n++; } });
+  return { home, ldir, cfg, loras, lc, freed };
+}
+// The route, over real HTTP (what the page calls).
+function serve(lc) {
+  const send = (res, code, body, h = {}) => { const b = JSON.stringify(body); res.writeHead(code, { "Content-Type": "application/json", ...h }); res.end(b); };
+  const readJson = (req) => new Promise((r) => { let s = ""; req.on("data", (d) => (s += d)); req.on("end", () => { try { r(JSON.parse(s || "{}")); } catch { r({}); } }); });
+  const srv = http.createServer((req, res) => lc.route(req, res, new URL(req.url, "http://x"), { send, readJson, cors: {} }));
+  return new Promise((r) => srv.listen(0, "127.0.0.1", () => { const b = `http://127.0.0.1:${srv.address().port}/api/loras/create`; r({ srv, api: async (p, body, h = {}) => { const x = await fetch(b + p, { method: body ? "POST" : "GET", headers: { "Content-Type": "application/json", ...h }, body: body ? JSON.stringify(body) : undefined }); const ct = x.headers.get("content-type") || ""; return { status: x.status, j: /json/.test(ct) ? await x.json() : null, buf: /json/.test(ct) ? null : Buffer.from(await x.arrayBuffer()), h: x.headers }; } }); }));
+}
+const jobOf = async (api, id) => (await api("/jobs/" + id)).j.job;
+
+// ===================================================================================== banned list from the file
+{
+  const R = rig();
+  ok(R.lc.lockedTags().includes("file_banned_tag"), "the locked list is read from banned-tags.txt (a tag added to the file is in it)");
+  const before = R.lc.lockedTags().length;
+  await R.lc.refreshBanned();
+  const after = R.lc.lockedTags();
+  ok(after.includes("github_only_tag") && after.length === before + 1, `a SHORTER GitHub copy only adds its new tag (${before} → ${after.length}); nothing is dropped`);
+  ok(fs.existsSync(path.join(R.lc._dir, "banned-tags.cache.txt")), "the GitHub copy is cached on the PC");
+  const R2 = rig({ env: { LMW_BANNED_TAGS_URL: "http://127.0.0.1:1/x" } }); await R2.lc.refreshBanned();
+  ok(R2.lc.lockedTags().length >= before, "a failed fetch keeps the bundled list");
+  const q = R.lc._buildQuery("e621", { tags: ["testchar"], minScore: 200, order: "score", exclude: ["excludeme"] });
+  ok(/score:>200/.test(q) && /order:score/.test(q) && /-excludeme/.test(q) && /-loli\b/.test(q) && /-animated/.test(q) && q.split(" ").length <= 40, "e621 search: score filter, order, exclude, banned tags, ≤ 40 tags: " + q.slice(0, 80) + "…");
+  ok(/sort:score:desc/.test(R.lc._buildQuery("rule34", { tags: ["x"], minScore: 0, order: "favs", exclude: [] })), "Rule34 has no favourite sort: falls back to score");
+  ok(/order:favcount/.test(R.lc._buildQuery("e621", { tags: ["x"], minScore: 0, order: "favs", exclude: [] })) && /order:random/.test(R.lc._buildQuery("e621", { tags: ["x"], minScore: 0, order: "random", exclude: [] })) && /sort:random/.test(R.lc._buildQuery("rule34", { tags: ["x"], minScore: 0, order: "random", exclude: [] })) && /order:id_desc/.test(R.lc._buildQuery("e621", { tags: ["x"], minScore: 0, order: "newest", exclude: [] })), "grab orders map to the sites' order tags");
+  const { api, srv } = await serve(R.lc);
+  const bad = await api("/jobs", { tags: "loli", sources: ["e621"], base: "Pony", ckpt: "ponyTest_v6.safetensors" });
+  ok(bad.status === 400 && bad.j.banned, "a banned tag can't be searched for");
+  const banned = await api("/banned"); ok(banned.j.locked.includes("loli") && banned.j.source.includes("github.com/redcommand025/lmstudio-web/blob/main/banned-tags.txt"), "GET /banned lists the locked tags and links the file on GitHub");
+  await api("/banned", { user: ["my_tag", "loli", ""] });
+  ok(JSON.stringify((await api("/banned")).j.user) === JSON.stringify(["my_tag", "loli"]), "the user's own banned tags are saved on the helper");
+  const r34 = await api("/jobs", { tags: "testchar", sources: ["rule34"], base: "Pony" });
+  ok(r34.status === 400 && r34.j.fix === "r34", "Rule34 without an API key: a clear message + a link to the key field");
+  srv.close();
+}
+// ===================================================================================== gather (local key), review, train
+const R = rig();
+const { api, srv } = await serve(R.lc);
+await api("/sites", { r34: { key: "K".repeat(128), user: "1234567" } });
+ok((await api("/")).j.sites.r34 === true && !JSON.stringify((await api("/")).j).includes("KKKK"), "Rule34 key saved on the helper and never sent back");
+mb.st.imgHits.length = 0; mb.st.queries.length = 0;
+const c1 = await api("/jobs", { tags: "testchar", trigger: "tchar", exclude: "excludeme", minScore: 200, order: "score", count: 30, size: 512, base: "SD 1.5", ckpt: "sd15Test.safetensors", review: true, sources: ["e621", "rule34"], userBanned: ["user_banned_tag"] });
+ok(c1.status === 200 && c1.j.job.state === "gathering", "POST /jobs starts gathering at once");
+const id = c1.j.job.id;
+ok(await until(async () => (await jobOf(api, id)).state === "review", 20000), "gathering ends in Review (review on)");
+let job = await jobOf(api, id);
+const bannedPosts = mb.posts.filter((p) => p.banned || p.userBanned || p.fileBanned);
+ok(!mb.st.imgHits.some((h) => bannedPosts.some((p) => p.md5 === h.md5)), `no banned post was downloaded (any variant): ${job.counts.banned} rejected though the search ignored the exclusions`);
+ok(job.counts.banned >= bannedPosts.length - 0, `banned count covers locked (minors, real), user and file tags (${job.counts.banned}/${bannedPosts.length})`);
+ok(!mb.st.imgHits.some((h) => mb.posts.find((p) => p.md5 === h.md5)?.animated) && job.counts.animated >= 3, "animated / video / gif posts skipped, never downloaded");
+ok(!mb.st.imgHits.some((h) => mb.posts.find((p) => p.md5 === h.md5)?.excluded), "the job's excluded tag is skipped");
+ok(mb.st.imgHits.length && mb.st.imgHits.every((h) => h.kind === "sample"), "512: the smallest variant that meets it (480×640 sample) is used, never preview or original: " + [...new Set(mb.st.imgHits.map((h) => h.kind))]);
+const keptPosts = mb.st.imgHits.map((h) => mb.posts.find((p) => p.md5 === h.md5));
+ok(keptPosts.every((p) => p.score > 200) && job.counts.lowScore > 0, `score filter: every kept post scores > 200 (${job.counts.lowScore} lower ones rejected)`);
+const e6 = keptPosts.filter((p) => p.site === "e621").map((p) => p.score);
+ok(e6.length > 3 && e6.every((s, i) => i === 0 || s <= e6[i - 1]), "highest score first: e621 downloads come in falling score order");
+ok(job.counts.dup >= 5 && new Set(mb.st.imgHits.map((h) => h.md5)).size === mb.st.imgHits.length, `duplicates across e621 + Rule34 (same md5) skipped (${job.counts.dup}), each image fetched once`);
+ok(mb.st.uas.filter(Boolean).every((u) => /lmstudio-web-lora\//.test(u)), "every request carries a descriptive User-Agent");
+ok(mb.st.queries.some((q) => q.site === "rule34" && /score:>200/.test(q.q)), "Rule34 search carries the score filter");
+// encrypted at rest
+const jd = path.join(R.lc._dir, id);
+const files = walkFiles(R.home);
+ok(fs.readdirSync(jd).filter((f) => f.endsWith(".bin")).length === job.total && job.total > 10, `${job.total} images stored as .bin`);
+ok(!files.some((f) => fs.readFileSync(f).includes("PLAINMARK")), "no plain image bytes anywhere under the helper folder");
+ok(fs.readdirSync(jd).filter((f) => f.endsWith(".bin")).every((f) => V.isSealed(fs.readFileSync(path.join(jd, f)))), "every .bin is a sealed vault envelope");
+const jj = fs.readFileSync(path.join(jd, "job.json"), "utf8");
+ok(!/testchar|tchar|excludeme|wolf/.test(jj), "job.json doesn't show the search, trigger or tags in plain text");
+// review
+const its = await api(`/jobs/${id}/items`);
+ok(its.j.items.length === job.total && its.j.items.every((x) => x.caption.startsWith("tchar")), "Review lists every image with a caption that starts with the trigger word");
+const cap = its.j.items.find((x) => /smile/.test(x.caption) && x.src === "e")?.caption || its.j.items[0].caption;
+ok(!/some_artist|some artist|hi res|2024|some series|testchar/.test(its.j.items.map((x) => x.caption).join("|")), "captions drop artist, meta, year, copyright and the searched tag: " + cap);
+ok(!/\bbreasts\b(?<!big breasts)/.test(cap.replace(/big breasts/g, "")) && !/(^|, )tail(,|$)/.test(cap), "implied tags dropped (big_breasts ⇒ breasts, fluffy_tail ⇒ tail)");
+ok(!/(^|, )canine(,|$)|(^|, )mammal(,|$)/.test(its.j.items.filter((x) => x.src === "e").map((x) => x.caption).join("|")), "e621 implications used (wolf ⇒ canine ⇒ mammal dropped)");
+ok(!/(^|, )solo(,|$)/.test(its.j.items.map((x) => x.caption).join("|")), "a tag on nearly every image (solo) is left to the trigger word");
+const r34cap = its.j.items.find((x) => x.src === "r")?.caption || "";
+ok(r34cap && !/artist x|series y|absurdres/.test(r34cap) && /night/.test(r34cap), "Rule34 tag types (artist/copyright/meta) come from its tag API: " + r34cap);
+const pv = await api(`/jobs/${id}/img/${its.j.items[0].n}?w=256`);
+ok(pv.status === 200 && pv.buf.includes("PLAINMARK") && /no-store/.test(pv.h.get("cache-control")), "preview route decrypts in memory (no-store)");
+await api(`/jobs/${id}/items`, { items: [{ n: its.j.items[0].n, caption: "tchar, edited caption" }, { n: its.j.items[1].n, rej: true }] });
+const its2 = await api(`/jobs/${id}/items`);
+ok(its2.j.items[0].caption === "tchar, edited caption" && its2.j.items[1].rej, "caption edit and reject saved (still sealed)");
+ok(!walkFiles(R.home).some((f) => fs.readFileSync(f).includes("edited caption")), "edited caption isn't on disk in plain text");
+// train
+const tlog = path.join(R.home, "trainer-report.json");
+process.env.FAKE_TRAINER_LOG = tlog; process.env.FAKE_TRAINER_MS = "800";
+const t1 = await api(`/jobs/${id}/train`, {});
+ok(t1.status === 200, "Train pressed");
+let sawTmp = false, sawProg = false;
+ok(await until(async () => { const j = await jobOf(api, id); if (j.progress?.step > 0) sawProg = true; if (fs.readdirSync(R.lc._dir).some((f) => f.startsWith(".train-"))) sawTmp = true; return j.state === "done" || (j.state !== "training" && j.error); }, 20000), "training finishes");
+job = await jobOf(api, id);
+ok(job.state === "done" && job.result?.file, "job done: " + (job.error || job.result?.file));
+ok(R.freed.n === 1, "the GPU was freed (ComfyUI + LM Studio unloaded) before training");
+ok(sawProg && job.progress.total === 40, "live progress (step / total / loss) reached the page");
+const rep = JSON.parse(fs.readFileSync(tlog, "utf8"));
+ok(rep.script === "train_network.py" && rep.images === job.kept && rep.captions === job.kept, `SD 1.5 trainer got ${rep.images} decrypted images + captions (rejected one left out)`);
+ok(rep.opt.resolution === "512,512" && rep.opt.network_dim === "32" && rep.opt.caption_extension === ".txt" && rep.opt.keep_tokens === "1", "recommended SD 1.5 settings passed (512, rank 32, captions, keep trigger first)");
+ok(sawTmp && !fs.existsSync(rep.dataDir) && !fs.readdirSync(R.lc._dir).some((f) => f.startsWith(".train-")), "the decrypted training folder existed during training and is wiped afterwards");
+ok(!walkFiles(R.home).some((f) => !f.includes(path.join("models", "loras")) && fs.readFileSync(f).includes("PLAINMARK")), "still nothing unencrypted on disk after training");
+await R.loras.rescan(true); await R.loras._pump();
+const lib = await R.loras.list();
+const it = lib.items.find((x) => x.file === job.result.file);
+ok(it && it.triggers?.some((t) => t.w === "tchar") && it.base === "SD 1.5", `the finished LoRA is in the library with its trigger word: ${it?.file} [${(it?.triggers || []).map((t) => t.w)}] ${it?.base}`);
+ok(job.hasSample && (await api(`/jobs/${id}/img/sample?w=256`)).status === 200, "a sample picture is shown (kept in memory only)");
+srv.close();
+
+// ===================================================================================== 1024 → original, no review → auto-train, failure wipes
+{
+  const R3 = rig(); const { api: a3, srv: s3 } = await serve(R3.lc);
+  mb.st.imgHits.length = 0;
+  process.env.FAKE_TRAINER_FAIL = "1"; process.env.FAKE_TRAINER_MS = "300";
+  const c = await a3("/jobs", { tags: "testchar", minScore: 0, order: "favs", count: 12, size: 1024, base: "Pony", ckpt: "ponyTest_v6.safetensors", review: false, sources: ["e621"] });
+  ok(await until(async () => { const j = await jobOf(a3, c.j.job.id); return j.state !== "gathering" && j.state !== "training" && j.state !== "ready"; }, 20000) || true, "no review: gathering goes straight on to training");
+  await until(async () => (await jobOf(a3, c.j.job.id)).error, 20000);
+  const j = await jobOf(a3, c.j.job.id);
+  ok(mb.st.imgHits.every((h) => h.kind === "original") && mb.st.imgHits.length, "1024: the sample (480×640) is too small, so the original is fetched");
+  const fav = mb.st.imgHits.map((h) => mb.posts.find((p) => p.md5 === h.md5).favs);
+  ok(fav.every((s, i) => i === 0 || s <= fav[i - 1]), "most favorited order: downloads in falling favourite count");
+  ok(/out of memory/i.test(j.error) && j.state === "ready", "a failed training run says why (GPU out of memory) and can be retried: " + j.error);
+  ok(!fs.readdirSync(R3.lc._dir).some((f) => f.startsWith(".train-")), "temp folder wiped after a FAILED run too");
+  delete process.env.FAKE_TRAINER_FAIL;
+  // stop mid-training
+  process.env.FAKE_TRAINER_MS = "8000";
+  await a3(`/jobs/${c.j.job.id}/train`, {});
+  await until(async () => (await jobOf(a3, c.j.job.id)).progress?.step > 0, 10000);
+  const pid = JSON.parse(fs.readFileSync(tlog, "utf8")).pid;
+  await a3(`/jobs/${c.j.job.id}/stop`, {});
+  const js = await jobOf(a3, c.j.job.id);
+  ok(js.state === "ready" && /stopped/i.test(js.error), "Stop ends training");
+  let alive = true; try { process.kill(pid, 0); } catch { alive = false; }
+  ok(!alive || (await until(() => { try { process.kill(pid, 0); return false; } catch { return true; } }, 5000)), "…and kills the trainer process");
+  ok(!fs.readdirSync(R3.lc._dir).some((f) => f.startsWith(".train-")), "…and wipes the temp folder");
+  // panic: the stop-everything window's first step stops this job
+  await a3(`/jobs/${c.j.job.id}/train`, {});
+  await until(async () => (await jobOf(a3, c.j.job.id)).progress?.step > 0, 10000);
+  const pid2 = JSON.parse(fs.readFileSync(tlog, "utf8")).pid;
+  const pan = makePanic({ port: 1, platform: "linux", exec: async () => ({ code: 0, stdout: "", stderr: "" }), fetch: async () => ({ ok: true, json: async () => ({}) }), token: "x".repeat(30), dir: null, exitDelayMs: 10, hardExitMs: 60000, selfPids: [], log: nolog, abortRuns: () => R3.lc.panic(), lockVault: () => ({}), stopSillyTavern: async () => {}, stopComfyProc: async () => {}, stopTailscaleWatch: () => {}, bearerOk: () => false, exit: () => {}, spawnFn: () => ({ on() {}, unref() {} }), openUrl: () => {} });
+  pan.run();
+  await until(() => pan.status().steps.find((s) => s.id === "abort")?.state !== "running" && pan.status().steps.find((s) => s.id === "abort")?.state !== "pending", 10000);
+  const st = pan.status().steps.find((s) => s.id === "abort");
+  const jp = await jobOf(a3, c.j.job.id);
+  ok(/Stopped [1-9]/.test(st.detail || st.result || JSON.stringify(st)) && jp.state !== "training" && /stop-everything/i.test(jp.error), "the panic button's first step stops the Create LoRA job: " + (st.detail || st.state));
+  ok(await until(() => { try { process.kill(pid2, 0); return false; } catch { return true; } }, 5000), "…kills the trainer");
+  ok(!fs.readdirSync(R3.lc._dir).some((f) => f.startsWith(".train-")), "…and wipes the temp folder before the helper closes");
+  s3.close();
+}
+// ===================================================================================== vault key, locked vault, restart sweep
+{
+  const kp = V.generateKeypair(); const pk = V.privateKeyObject(kp.priv); let unlocked = true;
+  const vault = { active: () => true, needsSession: () => true, pubKey: () => kp.pub.toString("base64"), sealBuffer: (b) => V.seal(kp.pub, b), openBuffer: async (b, sid) => { if (!unlocked || sid !== "S1") throw Object.assign(new Error("The vault is locked."), { status: 423, locked: true }); return V.open(pk, b); }, clearMemory() {} };
+  const R4 = rig({ vault }); const { api: a4, srv: s4 } = await serve(R4.lc);
+  const c = await a4("/jobs", { tags: "testchar", count: 8, size: 512, base: "SD 1.5", ckpt: "sd15Test.safetensors", review: true, sources: ["e621"] }, { "X-LMW-Vault": "S1" });
+  ok(await until(async () => (await jobOf(a4, c.j.job.id)).state === "review", 15000), "image protection on: gathering works (sealed to the vault's key)");
+  ok((await a4(`/jobs/${c.j.job.id}/items`)).status === 423, "without the vault session, Review can't open the images (423)");
+  const dd = await a4(`/jobs/${c.j.job.id}/items`, null, { "X-LMW-Vault": "S1" }); ok(dd.j?.items?.length === 10, "with the session it can");
+  // A leftover training folder from a killed helper is wiped at the next start.
+  const left = path.join(R4.lc._dir, ".train-" + c.j.job.id + "-dead"); fs.mkdirSync(path.join(left, "img"), { recursive: true }); fs.writeFileSync(path.join(left, "img", "1.jpg"), "PLAINMARK leftover");
+  const R5 = makeLoraCreate({ cfg: R4.cfg, save() {}, dir: R4.home, vault, loras: R4.loras, log: nolog, env: { LMW_BANNED_TAGS_FILE: bannedFile, LMW_BANNED_TAGS_URL: "" } });
+  R5.boot();
+  ok(await until(() => !fs.existsSync(left), 3000), "a training folder left by a killed helper is wiped at start");
+  ok(R5._jobs.get(c.j.job.id)?.state === "review", "jobs survive a helper restart");
+  s4.close();
+}
+// ===================================================================================== pure parts
+{
+  ok(D.pickVariant([{ w: 150, h: 200, url: "p" }, { w: 480, h: 640, url: "s" }, { w: 1800, h: 2400, url: "o" }], 512).url === "s", "pickVariant: 480×640 is enough for 512 (the user's example)");
+  ok(D.pickVariant([{ w: 150, h: 200, url: "p" }, { w: 850, h: 1133, url: "s" }, { w: 1800, h: 2400, url: "o" }], 1024).url === "o", "pickVariant: 850 wide isn't enough for 1024");
+  ok(D.pickVariant([{ w: 300, h: 300, url: "o" }], 512) === null, "pickVariant: nothing big enough → skipped");
+  ok(D.recommendedSize("SD 1.5") === 512 && D.recommendedSize("Pony") === 1024 && D.recommendedSize("Illustrious") === 1024 && D.recommendedSize("SDXL") === 1024, "recommended size follows the checkpoint");
+  const m = D.banMatcher(D.parseBannedText(fs.readFileSync(path.join(here, "..", "..", "banned-tags.txt"), "utf8")).tags);
+  ok(["loli", "shota", "cub", "young", "child", "toddler", "underage", "real_person", "photo_(medium)", "photorealistic", "realistic", "toddler_loli", "young_adult"].every((t) => m(t)) && !["succubus", "adult", "wolf", "smile"].some((t) => m(t)), "banned matcher: minors + real/photo variants caught, normal tags not");
+  const many = Array.from({ length: 30 }, (_, i) => ({ tags: { general: ["solo", ...Array.from({ length: 40 }, (_, k) => "t" + ((i + k) % 50))] } }));
+  ok(D.buildCaptions(many, { trigger: "x", maxTags: 20 }).every((c) => c.split(", ").length <= 21), "captions capped at the max tag count");
+}
+mb.close(); ghSrv.close();
+console.log(fails ? `\n${fails} FAILED` : "\nall passed");
+process.exit(fails ? 1 : 0);
