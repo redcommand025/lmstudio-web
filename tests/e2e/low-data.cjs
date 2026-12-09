@@ -120,7 +120,7 @@ const closeSidebar = async (p) => { if (MOBILE) await p.evaluate(() => { documen
 
     // Reload: loaded state is per session, so everything waits again.
     m = mark();
-    await p.reload({ waitUntil: "networkidle0" }); await sleep(2500);
+    await p.reload({ waitUntil: "networkidle2" }); await sleep(2500);
     if (NOSTORE) { await p.waitForSelector("#auth-email", { visible: true, timeout: 20000 }); await L.login(p, u); }   // no storage: sign in again
     await L.pickMode(p, "comfy").catch(() => {});
     await openGallery(p);
@@ -131,7 +131,7 @@ const closeSidebar = async (p) => { if (MOBILE) await p.evaluate(() => { documen
     const det = await hapi("/api/comfyui/vault/detect", {});
     const en = await hapi("/api/comfyui/vault/config", { mode: "password", password: PW, acknowledge: true, idleMinutes: 15, outputDir: det.outputDir, tempDir: det.tempDir, inputDir: det.inputDir });
     check("vault in password mode", en.mode === "password", JSON.stringify({ mode: en.mode, err: en.error }));
-    await p.reload({ waitUntil: "networkidle0" }); await sleep(2500);
+    await p.reload({ waitUntil: "networkidle2" }); await sleep(2500);
     if (NOSTORE) { await p.waitForSelector("#auth-email", { visible: true, timeout: 20000 }); await L.login(p, u); }
     await L.pickMode(p, "comfy").catch(() => {});
     m = mark();
@@ -154,7 +154,7 @@ const closeSidebar = async (p) => { if (MOBILE) await p.evaluate(() => { documen
     // Data saver off → images load as before.
     await admin("PATCH", `/rest/v1/user_settings?user_id=eq.${u.user.id}`, { agent_prefs: { dataSaver: "off" } });
     m = mark();
-    await p.reload({ waitUntil: "networkidle0" }); await sleep(2500);
+    await p.reload({ waitUntil: "networkidle2" }); await sleep(2500);
     if (NOSTORE) { await p.waitForSelector("#auth-email", { visible: true, timeout: 20000 }); await L.login(p, u); }
     await L.pickMode(p, "comfy").catch(() => {});
     await openGallery(p);

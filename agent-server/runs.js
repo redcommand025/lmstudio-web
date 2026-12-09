@@ -23,7 +23,7 @@ const SUPA_URL_RE = process.env.LMW_TEST_SUPABASE === "1"
   ? /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i
   : /^https:\/\/[a-z0-9-]+\.supabase\.(co|in)$/i;
 const ACTIVE = new Set(["running", "waiting"]);
-// 1.7.2 (serverLoops): Continue runs on the rig too; same text the site uses for its in-tab Continue.
+// 1.7.4 (serverLoops): Continue runs on the rig too; same text the site uses for its in-tab Continue.
 const CONTINUE_PROMPT = "Continue exactly where your previous reply stopped. Don't repeat anything you already wrote and don't add any introduction; just keep going.";
 const joinGap = (base, next) => (/[.!?:;)\]"'`*]$/.test(base) && /^[A-Za-z0-9#*\-]/.test(next) ? " " : "");
 const MAX_BLOB_BYTES = 24_000_000;    // screenshots kept in memory per run, served by id instead of inlined in the stream
@@ -352,7 +352,7 @@ export class RunEngine {
       .map((r) => this.summary(r));
   }
   get(id) { return this.runs.get(id) || null; }
-  // ---------- 1.7.2: push instead of poll ----------
+  // ---------- 1.7.4: push instead of poll ----------
   // One light stream per signed-in page: the run list is pushed when something that matters changes (status,
   // stage, phase, approvals, unsynced rows), plus refreshed Supabase tokens. Replaces the site's 4-15 s polling.
   watch(userId, fn) {
@@ -718,7 +718,7 @@ export class RunEngine {
       const sys = C.composeSystem(String(o.system || ""), mode === "text" ? C.textToolPrompt(names, cat) : "", b.memText, C.summaryBlock(b.cpInfo));
       messages = [...(sys ? [{ role: "system", content: sys }] : []), ...C.withLeadingUser(b.list.filter((m) => m.role === "user" || m.role === "assistant")).map((m) => ({ role: m.role, content: m.role === "assistant" ? C.stripThink(m.content) : m.content }))];
       if (!names.length) mode = "off";
-      // Continue (1.7.2): the reply being continued is the thread's last message; send what's there so far, then ask to go on.
+      // Continue (1.7.4): the reply being continued is the thread's last message; send what's there so far, then ask to go on.
       if (r.cont) {
         const last = messages[messages.length - 1], prev = C.stripThink(r.cont.base);
         if (last && last.role === "assistant") messages[messages.length - 1] = { role: "assistant", content: prev };
@@ -1189,7 +1189,7 @@ export class RunEngine {
           r.history.push(tmsg);
           await this._save(r, tmsg);
           let evMsg = tmsg, evDisp = display ? { ...slimDisplay(display) } : null;
-          // 1.7.2: the stream carries a small reference; the page fetches the screenshot only when it shows it.
+          // 1.7.4: the stream carries a small reference; the page fetches the screenshot only when it shows it.
           if (o.imgRefs && evDisp?.image?.data) {
             evDisp = { ...evDisp, image: this._putBlob(r, evDisp.image) };
             evMsg = { ...tmsg, meta: { ...tmsg.meta, display: evDisp } };

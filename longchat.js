@@ -46,7 +46,7 @@ window.__startLong = () => {
   // For synchronous callers (agent mode builds its tool list synchronously): the last list fetched; starts a fetch if stale.
   function loraCatalogSync() {
     if (!imageOn()) return "";
-    if (L.serverLoops) return loraCatText; // helper 1.7.2 adds the list to rig tasks itself: no extra round trip
+    if (L.serverLoops) return loraCatText; // helper 1.7.4 adds the list to rig tasks itself: no extra round trip
     const ckpt = String(imageSettings().params.ckpt || ""), c = loraCat.get(ckpt);
     if (!c || Date.now() - c.at >= 120000) loraCatalog();
     return loraCatText;

@@ -136,7 +136,7 @@ function runEvents(req, res, cors, id, after, lite = false) {
   let ended = false;
   const write = (ev) => {
     if (ended) return;
-    // lite (1.7.2): the page that started the run already has the history it sent, so don't echo it back.
+    // lite (1.7.4): the page that started the run already has the history it sent, so don't echo it back.
     const out = lite && ev.type === "init" && ev.data?.history ? { ...ev, data: { ...ev.data, history: undefined, lite: true } } : ev;
     try { res.write(`id: ${ev.seq}\ndata: ${JSON.stringify(out)}\n\n`); } catch {}
     if (ev.type === "end") { ended = true; cleanup(); res.end(); }
@@ -149,7 +149,7 @@ function runEvents(req, res, cors, id, after, lite = false) {
   if (!ended && !["running", "waiting"].includes(r.status)) { ended = true; cleanup(); res.end(); }
 }
 
-// 1.7.2: one push stream per page for the run list (and refreshed Supabase tokens) instead of polling.
+// 1.7.4: one push stream per page for the run list (and refreshed Supabase tokens) instead of polling.
 function runWatch(req, res, cors, userId) {
   res.writeHead(200, { ...cors, "Content-Type": "text/event-stream", "Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no", Connection: "keep-alive" });
   res.write(": watching\n\n");
@@ -174,7 +174,7 @@ function corsHeaders(req) {
     "Access-Control-Allow-Headers": "Authorization, Content-Type, Accept, Last-Event-ID, X-LMW-Vault",
     "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
     "Access-Control-Allow-Private-Network": "true",
-    "Access-Control-Max-Age": "7200", // 1.7.2: fewer preflight round trips on a slow link (Chrome caps at 2 h)
+    "Access-Control-Max-Age": "7200", // 1.7.4: fewer preflight round trips on a slow link (Chrome caps at 2 h)
   };
 }
 function send(res, status, body, headers = {}) {
@@ -626,7 +626,7 @@ const server = http.createServer(async (req, res) => {
     const mj = p.match(/^\/api\/model-jobs\/([\w-]{8,64})$/);
     if (mj && req.method === "GET") {
       let j = modelJobs.get(mj[1]);
-      // 1.7.2: ?wait=ms&phase=<current> answers when the phase changes (or after wait), instead of the page asking every second.
+      // 1.7.4: ?wait=ms&phase=<current> answers when the phase changes (or after wait), instead of the page asking every second.
       const wait = Math.min(25000, Math.max(0, Number(url.searchParams.get("wait")) || 0)), since = url.searchParams.get("phase");
       if (j && wait && since && j.phase === since) {
         const t0 = Date.now(); let gone = false;

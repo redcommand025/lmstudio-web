@@ -295,7 +295,7 @@ window.__startModels = function () {
   }
 
   let jobsSupported = null; // helper has /api/model-jobs?
-  let jobsWait = false;     // 1.7.2: the helper answers when the load's phase changes (no 1 s polling)
+  let jobsWait = false;     // 1.7.4: the helper answers when the load's phase changes (no 1 s polling)
   async function helperHasJobs() {
     if (!state.settings.agent_url) return false;
     if (jobsSupported !== null) return jobsSupported;
