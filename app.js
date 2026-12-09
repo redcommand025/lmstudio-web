@@ -1744,7 +1744,8 @@ function startApp() {
     // With the push stream up, only a slow safety-net check (it also re-sends a refreshed login token).
     rig.pollTimer = setTimeout(pollRigRuns, watch.live ? pollDelay(120000, false) : pollDelay(busy ? 4000 : 15000, busy));
   }
-  function pollSoon() { clearTimeout(rig.pollTimer); rig.pollTimer = setTimeout(pollRigRuns, 600); }
+  // With the push stream up (1.7.0) the rig sends the list when it changes, so there's nothing to ask for.
+  function pollSoon() { if (watch.live) return; clearTimeout(rig.pollTimer); rig.pollTimer = setTimeout(pollRigRuns, 600); }
   // Background checks slow down when nobody is looking: hidden tab, no input for 3 minutes, or Data saver.
   // Something running (busy) keeps a quicker pace even then, so finished results still show up promptly.
   let lastInput = Date.now(), wasIdle = false;

@@ -47,6 +47,10 @@ http.createServer((req, res) => {
       an++;
       const usage = { prompt_tokens: 900, completion_tokens: 30 + an, total_tokens: 930 + an };
       const think = Array.from({ length: 5 }, (_, i) => ({ reasoning_content: `SECRETREASON-${i} ` }));
+      // "tools=N" in the task: N tool calls, one per step (server-loops e2e counts the round trips).
+      const wantN = Number((txt.match(/tools=(\d+)/) || [])[1] || 0);
+      const nTools = j.messages.slice(j.messages.lastIndexOf(lastU)).filter((m) => m.role === "tool" || String(m.content).startsWith("<tool_result")).length;
+      if (wantN && nTools < wantN) return sse(res, [...think, { content: `Step ${nTools + 1}: running a command.` }, ...toolChunks("call_" + an + "_" + nTools, "run_command", { command: "echo step-" + (nTools + 1) })], usage, 120, first);
       if (!toolSeen) return sse(res, [...think, { content: `Run ${an}: I'll run a command, then write a file.` }, ...toolChunks("call_" + an, /second/.test(txt) ? "write_file" : "run_command", /second/.test(txt) ? { path: `note-${an}.txt`, content: "x\n" } : { command: "echo bar-test-" + an })], usage, 120, first);
       return sse(res, [...think, { content: `All done (run ${an}). The command printed bar-test.` }], usage, 100, 600);
     }

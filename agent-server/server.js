@@ -174,7 +174,7 @@ function corsHeaders(req) {
     "Access-Control-Allow-Headers": "Authorization, Content-Type, Accept, Last-Event-ID, X-LMW-Vault",
     "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
     "Access-Control-Allow-Private-Network": "true",
-    "Access-Control-Max-Age": "600",
+    "Access-Control-Max-Age": "7200", // 1.7.0: fewer preflight round trips on a slow link (Chrome caps at 2 h)
   };
 }
 function send(res, status, body, headers = {}) {
