@@ -1,4 +1,4 @@
-# What runs where (helper 1.7.4, `/health` → `serverLoops: true`)
+# What runs where (helper 1.7.5, `/health` → `serverLoops: true`, `loraDownloads: true`)
 
 The site is a thin client on a slow link: on the rig path a task is **one request to start it and one stream to
 watch it**. Everything multi-step runs on the helper and keeps going when the phone drops off. Older helpers (no
@@ -19,6 +19,9 @@ watch it**. Everything multi-step runs on the helper and keeps going when the ph
 | **LoRA list for `generate_image` in agent tasks** | **1.7.4** | the page no longer fetches it before starting a rig task |
 | **Model load progress** | **1.7.4** | `GET /api/model-jobs/:id?wait=20000&phase=P` answers on a phase change instead of every 0.9 s |
 | CORS preflight cached 2 h (was 10 min) | 1.7.4 | fewer OPTIONS round trips |
+| **LoRA download = one press** | **1.7.5** | `POST /api/loras/get {src,id,versionId?,hfFile?,ckpt?,base?,categories?,clientId?}` — the rig picks the version, downloads (Range resume, retries, 2 at a time), checks size + SHA256, files it with metadata, trigger words and preview, adds it to the category, refreshes the image tool's LoRA list. No file bytes or metadata through the page; keeps going when the phone is gone |
+| **LoRA download progress pushed** | **1.7.5** | `{type:"dl"}` events on `/api/runs/watch` (full job on a state change, `{id,state,got,total,speed}` at most 1/s, a snapshot on connect); polling `/api/loras/jobs` only on helpers without `loraDownloads` or when the stream is down |
+| Held press while the helper is away | 1.7.5 | outbox kind `lora` (same `clientId`, sent once on reconnect; the helper dedupes by `clientId`, version and hash) |
 
 Reattach: the stream resumes from the last event the page saw (`?after=N` / `Last-Event-ID`); the run never depends on
 the page. The outbox re-sends a message that never got an answer with the same `clientId`; the helper returns the run it
@@ -32,7 +35,7 @@ already started (`deduped: true`).
 - **ComfyUI-mode prompts** (your own image prompts in ComfyUI mode): the page queues the workflow (`/comfyui/prompt`),
   progress comes over ComfyUI's websocket (already pushed), the vault holds results. Not a model loop; 2–3 requests per
   image. Candidate for a later move.
-- **LoRA download progress** polls `/api/loras/jobs` every 1 s (3 s on a slow link) while the Downloads tab is open.
+- **LoRA download progress** (older helpers only, or while the push stream is down) polls `/api/loras/jobs` every 1 s (3 s on a slow link) while the Downloads tab is open. With 1.7.5 it is pushed.
 - **Agent task start** still uploads the agent history (the helper doesn't read agent history from the account yet).
 - ✨ Expand idea: one model call (retries only on an error).
 

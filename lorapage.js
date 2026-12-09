@@ -560,7 +560,7 @@ window.__startLoras = () => {
       const xb = v?.base || x.base, m = LC().baseMatch(xb, cb);
       const words = (v ? v.triggers : x.triggers) || [];
       const busy = !!dlh || (f && active.has(f.name.toLowerCase()));
-      const inst = x.installed || (f?.sha256 && items().some((it) => it.hash && it.hash === f.sha256)) || (S.jobs || []).some((j) => j.state === "done" && j.ref === ref && !j.note);
+      const inst = x.installed || (f?.sha256 && items().some((it) => it.hash && it.hash === f.sha256));
       return `<div class="lp-card lp-bcard" data-bi="${i}">
         <div class="lp-thumb">${browseImgHtml(x, i)}${x.nsfw ? `<span class="lp-nsfw">NSFW</span>` : ""}<button type="button" class="lp-info grid" data-l="info" aria-label="Info: author, preview and description" title="Info: author, preview and description">ⓘ</button></div>
         <div class="lp-card-b"><span class="lp-name" title="${esc(x.name)}">${esc(x.name)}</span>
@@ -645,7 +645,7 @@ window.__startLoras = () => {
   function handleStart(x, r) {
     if (r.pick) { S.hfPick = { id: x.id, files: r.pick }; return; }
     if (r.already) { upsertItem(r.item); x.installed = true; toast(`“${x.name || "That LoRA"}” is already in your library`); return; }
-    if (r.job) { L.dlPush?.({ type: "dl", jobs: [r.job] }); toast(r.note || (r.deduped ? "Already downloading." : `Downloading ${x.name || r.job.name} on the rig…`)); }
+    if (r.job) { if (!(L.dlJobs || []).some((j) => j.id === r.job.id)) L.dlPush?.({ type: "dl", jobs: [r.job] }); /* the pushed events may already be ahead of this answer */ toast(r.note || (r.deduped ? "Already downloading." : `Downloading ${x.name || r.job.name} on the rig…`)); }
   }
   async function install(x) {
     if (!S.lib?.loraDl) return installClassic(x);
@@ -865,7 +865,7 @@ window.__startLoras = () => {
       case "install": if (bx) { b.disabled = true; await install(bx); } return;
       case "hffile": { const x = S.browse.items[Number(b.dataset.bi)]; const f = S.hfPick?.files[Number(b.dataset.k)]; S.hfPick = null; if (x && f) { x.hfFile = f.path; await install(x); } else paint(); return; }
       case "hfcancel": S.hfPick = null; paint(); return;
-      case "jcancel": case "jresume": case "jdiscard": try { const r = await api(`/jobs/${job}/${a.slice(1)}`, {}); if (Array.isArray(r.jobs)) { if (S.lib?.loraDl) L.dlPush?.({ type: "dl", full: true, jobs: r.jobs }); else S.jobs = r.jobs; } S.jobs = (S.lib?.loraDl ? L.dlJobs : S.jobs).slice(); paint(); pollJobs(true); } catch (er) { toast(er.message, true); } return;
+      case "jcancel": case "jresume": case "jdiscard": try { const r = await api(`/jobs/${job}/${a.slice(1)}`, {}); if (Array.isArray(r.jobs)) { if (S.lib?.loraDl) { if (!L.watchLive) L.dlPush?.({ type: "dl", full: true, jobs: r.jobs }); } else S.jobs = r.jobs; } if (S.lib?.loraDl) S.jobs = (L.dlJobs || []).slice(); paint(); pollJobs(true); } catch (er) { toast(er.message, true); } return;
       case "pendcancel": window.LMWOutbox?.dropLora?.(b.dataset.pid); paint(); return;
       case "jshow": S.tab = "library"; S.q = (b.dataset.f || "").replace(/\.safetensors$/i, ""); paint(); return;
       case "stacksave": { const n = val("stackname").trim(); if (!n) { toast("Give the stack a name", true); S.el.querySelector('[data-lk="stackname"]')?.focus(); return; } try { await saveStack(n, params().loras.filter((l) => l.name)); } catch (er) { toast(er.message, true); } return; }

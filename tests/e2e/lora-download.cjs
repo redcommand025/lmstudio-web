@@ -4,8 +4,9 @@
 // zero file bytes through the page (no request to Civitai's download URLs, no Range), progress on the card from the pushed
 // stream, a chip after a reload, a press made while the helper is unreachable is held and sent once when it is back,
 // Cancel (no native dialog), the API-key-needed message with a link to the settings, "Installed" at the end.
-const L = require("./lib.cjs");
 process.env.SITE = process.env.SITE || "http://localhost:9696/";
+process.env.HELPER = process.env.HELPER || "http://localhost:9691";
+const L = require("./lib.cjs");
 const H = process.env.HELPER || "http://localhost:9691";
 const CIV = process.env.CIVITAI || "http://127.0.0.1:9690";
 const MODE = process.argv[2] || "mobile";
@@ -37,7 +38,9 @@ const ctl = (o) => fetch(`${CIV}/__ctl?set=${encodeURIComponent(JSON.stringify(o
   const urlOf = new Map(); let loraBytes = 0;
   cdp.on("Network.requestWillBeSent", (e) => urlOf.set(e.requestId, e.request.url));
   cdp.on("Network.loadingFinished", (e) => { const url = urlOf.get(e.requestId) || ""; if (url.startsWith(H + "/api/loras") && !/preview/.test(url)) loraBytes += e.encodedDataLength || 0; });
-  const since = (t0) => reqs.filter((r) => r.t >= t0 && r.host === "h" && !/\/api\/runs\/watch|\/health|\/api\/loras\/preview/.test(r.path));
+  // Page → helper requests since t0, minus: CORS preflights (part of the one request), the watch stream, /health, preview thumbnails and
+  // the GPU-memory status poll that comfy.js runs on its own timer.
+  const since = (t0) => reqs.filter((r) => r.t >= t0 && r.host === "h" && r.m !== "OPTIONS" && !/\/api\/runs\/watch|\/health|\/api\/loras\/preview|\/api\/comfyui\/gpu/.test(r.path));
   const cardOf = () => p.$$eval(".lora-page .lp-bcard", (els) => els.map((e) => ({ name: e.querySelector(".lp-name")?.textContent || "", text: e.innerText.replace(/\s+/g, " "), bar: !!e.querySelector(".lp-dl .lp-bar"), pct: Number(e.querySelector(".lp-dl .lp-bar")?.getAttribute("aria-valuenow") || -1), installed: !!e.querySelector(".lp-inst"), btn: !!e.querySelector('[data-l="install"]') })));
   const card = async (name) => (await cardOf()).find((c) => c.name.includes(name));
   const openLoras = async () => {
@@ -76,7 +79,7 @@ const ctl = (o) => fetch(`${CIV}/__ctl?set=${encodeURIComponent(JSON.stringify(o
     check("exactly ONE start request (POST /api/loras/get)", starts.length === 1, mine.map((r) => r.m + " " + r.path).join(" | "));
     check("nothing else from the page to the helper while it downloaded (no polling, no list, no object_info)", mine.length === 1, mine.map((r) => r.m + " " + r.path).join(" | "));
     const civReqs = reqs.filter((r) => r.host === "c" && r.t >= t0);
-    check("zero file bytes through the page: no request to Civitai's download URLs, no Range header", !reqs.some((r) => /\/api\/download\/|\/cdn\/|\.safetensors/.test(r.path) || r.range), civReqs.map((r) => r.path).join(" "));
+    check("zero file bytes through the page: no request to Civitai's download URLs, no Range header", !reqs.some((r) => /\/api\/download\/|\/cdn\/|\/resolve\//.test(r.path) || r.range), reqs.filter((r) => /\/api\/download\/|\/cdn\/|\/resolve\//.test(r.path) || r.range).map((r) => r.m + " " + r.path).join(" ") + " // civitai: " + civReqs.map((r) => r.path).join(" "));
     check("the helper itself fetched the file once", (await fetch(CIV + "/__state").then((r) => r.json())).downloads - civ0 === 1);
     check(`the helper's answers to the page were small (${loraBytes} bytes)`, loraBytes < 30000);
     const lib = await hapi("/api/loras");
@@ -88,17 +91,19 @@ const ctl = (o) => fetch(`${CIV}/__ctl?set=${encodeURIComponent(JSON.stringify(o
     await p.screenshot({ path: SHOT("done") });
 
     // ---------- 2. reload mid-download: chip + card/Downloads tab, still running ----------
-    await hapi("/api/loras/delete", { id: it.id });
+    await hapi("/api/loras/delete", { id: it.id }); await p.evaluate(() => window.LMWLoras.load(true));
     await ctl({ delayMs: 420, chunk: 16384 });
     await tab("browse"); await sleep(800);
     await p.evaluate(() => document.querySelector('.lora-page [data-l="search"]')?.click()); await sleep(1500);
     t0 = Date.now();
-    await press("Pixel Hero"); await sleep(2200);
-    await p.reload({ waitUntil: "networkidle2" }); await sleep(2500);
+    check("second press (slow download) accepted", await press("Pixel Hero")); await sleep(2200);
+    await p.screenshot({ path: "/tmp/dl-second.png" });
+    // No storage = no saved sign-in, so a reload there logs out; the chip is then checked on the live page instead.
+    if (!NOSTORE) { await p.reload({ waitUntil: "networkidle2" }); await sleep(2500); }
     const chip = await p.$eval("#dl-chip", (e) => ({ hidden: e.classList.contains("hidden"), text: e.textContent })).catch(() => null);
     check("after a reload a small downloads chip shows the running download", chip && !chip.hidden && /LoRA/.test(chip.text), JSON.stringify(chip));
     await p.screenshot({ path: SHOT("chip") });
-    const st = (await hapi("/api/loras/jobs")).jobs.find((j) => j.ref === "civitai:101");
+    const st = (await hapi("/api/loras/jobs")).jobs.filter((j) => j.ref === "civitai:101").sort((a, b) => b.at - a.at)[0];
     check("the rig kept downloading while the page was gone", st && ["downloading", "verifying", "done"].includes(st.state), JSON.stringify(st && { state: st.state, got: st.got }));
     await p.evaluate(() => document.querySelector("#dl-chip")?.click());
     await p.waitForSelector(".lora-page", { timeout: 15000 }); await sleep(1500);
@@ -111,8 +116,10 @@ const ctl = (o) => fetch(`${CIV}/__ctl?set=${encodeURIComponent(JSON.stringify(o
     check("after the reload the page only read the list and the settings, no job polling", !reqs.filter((r) => r.t > t0 - 5000 && /\/api\/loras\/jobs$/.test(r.path)).length, reqs.filter((r) => /\/jobs/.test(r.path)).map((r) => r.path).join(" "));
     void sinceReload;
 
+    for (let i = 0; i < 50; i++) { const j = (await hapi("/api/loras/jobs")).jobs.filter((x) => x.ref === "civitai:101").sort((x, y) => y.at - x.at)[0]; if (!j || j.state === "done") break; await sleep(500); }
+    await sleep(500);
     // ---------- 3. cancel (inline, no native dialog) ----------
-    await hapi("/api/loras/delete", { id: (await hapi("/api/loras")).items.find((x) => /pixel_hero/.test(x.file))?.id }).catch(() => {});
+    await hapi("/api/loras/delete", { id: (await hapi("/api/loras")).items.find((x) => /pixel_hero/.test(x.file))?.id }).catch(() => {}); await p.evaluate(() => window.LMWLoras.load(true));
     await tab("browse"); await p.evaluate(() => document.querySelector('.lora-page [data-l="search"]')?.click()); await sleep(1500);
     await ctl({ delayMs: 500, chunk: 8192 });
     await press("Pixel Hero"); await sleep(1800);

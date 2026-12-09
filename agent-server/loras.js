@@ -1065,7 +1065,12 @@ export function makeLoras({ cfg, save, dir, vault = null, helperInfo = () => und
     const job = jobs.get(id); if (!job) throw Object.assign(new Error("No such download"), { status: 404 });
     if (act === "cancel") { job.ctrl?.abort(); if (!job.ctrl) { job.state = "paused"; persistJobs(); pushJob(job, true); } }
     else if (act === "resume") { if (["paused", "error"].includes(job.state)) resumeJob(job); }
-    else if (act === "discard") { job.discard = true; if (job.ctrl) job.ctrl.abort(); else { try { fs.unlinkSync(partOf(job)); } catch {} job.state = "discarded"; jobs.delete(id); persistJobs(); pushJob(job, true); } }
+    else if (act === "discard") {
+      // Gone at once (the answer below and the pushed "cancelled" event agree); a running download unwinds in the background.
+      job.discard = true; job.ctrl?.abort();
+      if (!job.ctrl) { try { fs.unlinkSync(partOf(job)); } catch {} }
+      job.state = "discarded"; jobs.delete(id); persistJobs(); pushJob(job, true);
+    }
     else throw Object.assign(new Error("Unknown action"), { status: 400 });
     return { ok: true, jobs: jobsView() };
   }
