@@ -150,7 +150,7 @@ const SHOT = `/workspace/screens-lmweb/lora-categories${MOBILE ? "" : "-" + MODE
   check("stack deleted inline", !st.stacks.some((s) => s.name === "StackR" + tag), JSON.stringify(st.stacks.map((s) => s.name)));
 
   // ---- 8. survives a page reload ----
-  await p.reload({ waitUntil: "networkidle0" }); await sleep(2500);
+  await p.reload({ waitUntil: "networkidle2" }); await sleep(2500);
   if (NOSTORE) { await L.login(p, u); } // no-storage browser: the saved login is gone after a reload
   await L.pickMode(p, "comfy").catch(() => {}); await sleep(1000);
   await openLib();

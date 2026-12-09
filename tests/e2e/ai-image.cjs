@@ -17,7 +17,7 @@ const lm = (p) => fetch(LM + p).then((r) => r.text()).then((t) => { try { return
 const waitFor = (p, fn, arg, ms = 45000) => p.waitForFunction(fn, { timeout: ms }, arg);
 const blocks = (p) => p.$$eval("#messages .ai-img", (els) => els.map((e) => ({ figs: e.querySelectorAll(".ai-fig").length, loaded: [...e.querySelectorAll(".ai-fig img")].filter((i) => i.complete && i.naturalWidth > 0).length, cap: e.querySelector(".ai-prompt")?.textContent || "", meta: e.querySelector(".ai-meta")?.textContent || "", acts: [...e.querySelectorAll(".ai-acts button")].map((b) => b.textContent.trim()) })));
 const gens = async (uid) => (await admin("GET", `/rest/v1/comfy_generations?user_id=eq.${uid}&select=id,conversation_id,status,params,images,prompt_id&order=created_at`))[1];
-const enter = async (pg, u) => { if (NOSTORE) { await pg.goto(L.SITE, { waitUntil: "networkidle0" }); await pg.waitForSelector("#auth-email", { visible: true, timeout: 20000 }); await sleep(500); await L.login(pg, u); } else { await pg.goto(L.SITE, { waitUntil: "networkidle0" }); await pg.waitForSelector("#app-view:not(.hidden)"); await sleep(1200); } if ((await pg.$eval("#send", (e) => e.title)) !== "Send") await pickMode(pg, "chat"); };
+const enter = async (pg, u) => { if (NOSTORE) { await pg.goto(L.SITE, { waitUntil: "networkidle2" }); await pg.waitForSelector("#auth-email", { visible: true, timeout: 20000 }); await sleep(500); await L.login(pg, u); } else { await pg.goto(L.SITE, { waitUntil: "networkidle0" }); await pg.waitForSelector("#app-view:not(.hidden)"); await sleep(1200); } if ((await pg.$eval("#send", (e) => e.title)) !== "Send") await pickMode(pg, "chat"); };
 const pickMode = async (p, mode) => { await p.click("#mode-btn"); await p.waitForSelector(`#mode-menu:not(.hidden) .mode-opt[data-mode="${mode}"]`); await p.click(`#mode-menu .mode-opt[data-mode="${mode}"]`); await sleep(700); };
 async function setting(p, value) {
   await p.evaluate(() => document.querySelector("#open-settings").click());
@@ -88,7 +88,7 @@ async function setting(p, value) {
     check("…and is kept with the reply after a reload", (am2?.meta?.tools || []).filter((t) => t.image).length === 2);
 
     // --- E. reload: still inline ---
-    await p.reload({ waitUntil: "networkidle0" }); await sleep(1500);
+    await p.reload({ waitUntil: "networkidle2" }); await sleep(1500);
     if (NOSTORE) { await L.login(p, u).catch(() => {}); }
     await p.evaluate((id) => document.querySelector(`#conv-list .conv[data-id="${id}"]`).click(), conv); await sleep(1500);
     await waitFor(p, () => document.querySelectorAll("#messages .ai-img").length === 2, null, 30000);

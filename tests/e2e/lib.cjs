@@ -42,7 +42,7 @@ async function open(br, { width = 1366, height = 860, mobile = false, nullLS = f
   return p;
 }
 async function login(p, { email, pw }) {
-  await p.goto(SITE, { waitUntil: "networkidle0" });
+  await p.goto(SITE, { waitUntil: "networkidle2" });
   await p.type("#auth-email", email); await p.type("#auth-password", pw); await p.click("#auth-submit");
   await p.waitForSelector("#app-view:not(.hidden)"); await sleep(1200);
 }
