@@ -222,7 +222,8 @@ export function makeImageGen({ comfyBase, vault = null, gpu = null, loras = null
       return fail(String(e.message || e).slice(0, 400));
     }
   }
-  return { generate, ready, lastReady, catalog };
+  function invalidate() { catCache = { key: null, at: 0, text: "" }; }
+  return { generate, ready, lastReady, catalog, invalidate };
 }
 
 // The gallery row (comfy_generations: id, prompt_id, client_id, params, images) and the small record the chat message keeps.

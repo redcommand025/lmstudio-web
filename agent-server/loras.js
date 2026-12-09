@@ -8,6 +8,7 @@
 //   GET  /api/loras/ckpt?name=     → base model of a checkpoint
 //   GET  /api/loras/browse         → search Civitai / Hugging Face (normalised, descriptions as plain text)
 //   GET  /api/loras/hf?repo=       → .safetensors files of a Hugging Face repo
+//   POST /api/loras/get            → (1.7.5) ONE request: { src, id, versionId?, hfFile?, ckpt?, base?, categories?, clientId? } — the helper resolves, downloads, verifies, files and registers it; progress is pushed on /api/runs/watch
 //   POST /api/loras/download       → download a .safetensors into the loras folder (civitai.com / huggingface.co only)
 //   GET  /api/loras/jobs, POST /api/loras/jobs/<id>/(cancel|resume|discard)
 // Data lives in ~/.lmstudio-agent/loras.json keyed by the file's SHA256 (hashed once, cached by size + mtime).
@@ -290,7 +291,7 @@ export function makeLoras({ cfg, save, dir, vault = null, helperInfo = () => und
   function queueLookup(hash, reason = "") { if (reason) lookupWhy.set(hash, reason); if (!lookQ.includes(hash)) lookQ.push(hash); pumpLook(); }
   async function pumpLook() {
     if (looking) return;
-    looking = (async () => { while (lookQ.length) { const h = lookQ.shift(); try { await civitaiLookup(h); } catch (e) { log.warn?.(`[loras] Civitai lookup failed: ${e.message}`); } await new Promise((r) => setTimeout(r, 300)); } })().finally(() => { looking = null; });
+    looking = (async () => { while (lookQ.length) { const h = lookQ.shift(); try { await civitaiLookup(h); emitChange(); } catch (e) { log.warn?.(`[loras] Civitai lookup failed: ${e.message}`); } await new Promise((r) => setTimeout(r, 300)); } })().finally(() => { looking = null; });
   }
   const civHeaders = () => (conf().civitaiKey ? { Authorization: "Bearer " + conf().civitaiKey } : {});
   async function getJson(url, headers = {}, timeout = 15000) {
@@ -514,7 +515,7 @@ export function makeLoras({ cfg, save, dir, vault = null, helperInfo = () => und
     await migratePlain();
     const items = scan.files.map((f) => { const h = data.files[f.rel]?.hash; const it = (h && data.items[h]) || data.items["f:" + f.rel] || {}; return view(h ? { ...it, hash: h } : it, f); });
     return {
-      ok: true, helper: helperInfo(), dir: scan.dir, dirHow: scan.how, dirSet: !!conf().dir, items, categories: data.categories, stacks: data.stacks,
+      ok: true, helper: helperInfo(), loraDl: true, dir: scan.dir, dirHow: scan.how, dirSet: !!conf().dir, items, categories: data.categories, stacks: data.stacks,
       hashing: { pending: hashQ.length + (hashing ? 1 : 0), total: hashTotal }, looking: lookQ.length + (looking ? 1 : 0),
       civitaiKey: !!conf().civitaiKey, hfToken: !!conf().hfToken, jobs: jobsView(), vault: !!vault?.active?.(),
     };
@@ -704,14 +705,95 @@ export function makeLoras({ cfg, save, dir, vault = null, helperInfo = () => und
     const words = LC.splitWords([card.instance_prompt, ...(Array.isArray(card.widget) ? [] : [])].filter(Boolean).join(","));
     const tags = (m.tags || []).map(String);
     const bm = card.base_model ? (Array.isArray(card.base_model) ? card.base_model[0] : card.base_model) : "";
-    return { ok: true, repo, files: files.map((f) => ({ ...f, installed: !!f.sha256 && inst.has(f.sha256) })), triggers: words, base: LC.normBase(bm) || "", image: img ? `${HF}/${repo}/resolve/main/${img.split("/").map(encodeURIComponent).join("/")}` : "", nsfw: tags.includes("not-for-all-audiences"), gated: !!m.gated };
+    return { ok: true, repo, files: files.map((f) => ({ ...f, installed: !!f.sha256 && inst.has(f.sha256) })), triggers: words, base: LC.normBase(bm) || "", image: img ? `${HF}/${repo}/resolve/main/${img.split("/").map(encodeURIComponent).join("/")}` : "", nsfw: tags.includes("not-for-all-audiences"), gated: !!m.gated, tags: tags.filter((t) => !/[:/]/.test(t)).slice(0, 10) };
   }
 
   // ---------- downloads ----------
+  // 1.7.5: the page presses ONE button (POST /api/loras/get with a model/version/repo id). The helper resolves the
+  // version that fits the checkpoint, downloads straight from Civitai / Hugging Face (Range resume, backoff, two at a
+  // time), verifies size + SHA256, files it, fetches the preview and info, adds it to the library and the chosen
+  // category, and pushes small throttled progress events to every open page (GET /api/runs/watch).
+  // The older POST /api/loras/download (page-resolved url) still works for older sites.
+  const MAX_ACTIVE = Math.max(1, Number(env.LMW_LORA_DL_CONCURRENCY) || 2);
+  const RETRY_BASE = Number(env.LMW_LORA_DL_BACKOFF_MS) || 2000;   // 2 s, 4 s, 8 s … capped at 30 s
+  const MAX_RETRIES = Number(env.LMW_LORA_DL_RETRIES) || 8;
+  const STALL_MS = Number(env.LMW_LORA_DL_STALL_MS) || 60_000;
+  const MIN_FREE = Number(env.LMW_LORA_MIN_FREE) || 256 * 1024 * 1024;
+  const ACTIVE = ["queued", "downloading", "verifying"];
   const jobs = new Map();
   for (const d of data.downloads) if (d && d.id && d.fileName) jobs.set(d.id, { ...d, state: d.state === "done" ? "done" : d.state === "error" ? "error" : "paused", speed: 0 });
-  function jobsView() { return [...jobs.values()].sort((a, b) => b.at - a.at).slice(0, 30).map((j) => ({ id: j.id, fileName: j.fileName, name: j.meta?.name || j.fileName, src: j.src, state: j.state, got: j.got || 0, total: j.total || 0, speed: Math.round(j.speed || 0), error: j.error || "", at: j.at, hash: j.hash || "" })); }
-  function persistJobs() { data.downloads = [...jobs.values()].filter((j) => j.state !== "done" || Date.now() - j.at < 86400_000).slice(-30).map(({ ctrl, speed, ...j }) => j); persist(); }
+  const toView = (j) => ({ id: j.id, fileName: j.fileName, name: j.meta?.name || j.fileName, src: j.src, ref: j.ref || "", vid: j.vid || "", state: j.state, got: j.got || 0, total: j.total || 0, speed: Math.round(j.speed || 0), error: j.error || "", fix: j.fix || "", note: j.note || "", at: j.at, hash: j.hash || "" });
+  function jobsView(limit = 30) { return [...jobs.values()].sort((a, b) => b.at - a.at).slice(0, limit).map(toView); }
+  const persistable = ({ ctrl, speed, running, ...j }) => Object.fromEntries(Object.entries(j).filter(([k]) => !k.startsWith("_")));
+  function persistJobs() { data.downloads = [...jobs.values()].filter((j) => j.state !== "done" || Date.now() - j.at < 86400_000).slice(-30).map(persistable); persist(); }
+  // Push stream: small events, progress at most once a second per job. A state change sends the whole (small) job; a
+  // progress tick sends only the numbers; "done" carries the slim library row so pages don't re-fetch the list.
+  const dlListeners = new Set(), changeListeners = new Set();
+  const onDl = (fn) => { dlListeners.add(fn); return () => dlListeners.delete(fn); };
+  const onChange = (fn) => { changeListeners.add(fn); return () => changeListeners.delete(fn); };
+  const emitDl = (ev) => { for (const fn of dlListeners) { try { fn(ev); } catch {} } };
+  const emitChange = () => { for (const fn of changeListeners) { try { fn(); } catch {} } };
+  function pushJob(j, force = false) {
+    const now = Date.now();
+    const sig = `${j.state}|${j.note || ""}|${j.error || ""}`;
+    const stateChanged = sig !== j._sig;
+    if (!force && !stateChanged && j._at && now - j._at < 1000) {
+      if (!j._t && dlListeners.size) j._t = setTimeout(() => { j._t = null; pushJob(j, false); }, 1000 - (now - j._at));
+      return;
+    }
+    clearTimeout(j._t); j._t = null; j._at = now; j._sig = sig;
+    if (!dlListeners.size) return;
+    if (j.state === "discarded") return emitDl({ type: "dl", jobs: [{ id: j.id, state: "cancelled" }] });
+    const v = toView(j);
+    const out = stateChanged || force ? v : { id: v.id, state: v.state, got: v.got, total: v.total, speed: v.speed };
+    if (j.state === "done" && j.hash) { const item = itemViewByHash(j.hash); if (item) out.item = item; }
+    emitDl({ type: "dl", jobs: [out] });
+  }
+  function itemViewByHash(h) {
+    const f = scan.files.find((x) => data.files[x.rel]?.hash === h), it = data.items[h];
+    return f && it ? view({ ...it, hash: h }, f) : null;
+  }
+  const keyOfUrl = (src, u) => { const m = /\/api\/download\/models\/(\d+)/.exec(u.pathname || ""); return src === "civitai" && m ? `civitai:v${m[1]}` : ""; };
+  function queueJob(job) { jobs.set(job.id, job); persistJobs(); pushJob(job, true); pump(); }
+  const runningCount = () => [...jobs.values()].filter((j) => j.state === "downloading" || j.state === "verifying").length;
+  function pump() {
+    const q = [...jobs.values()].filter((j) => j.state === "queued" && !j.ctrl).sort((a, b) => a.at - b.at);
+    for (const j of q) { if (runningCount() >= MAX_ACTIVE) break; run(j); }
+  }
+  // Free space on the drive that holds the loras folder (null when this Node can't tell).
+  async function freeBytes(dirPath) {
+    if (env.LMW_LORA_FAKE_FREE) return Number(env.LMW_LORA_FAKE_FREE);
+    try { if (typeof fsp.statfs !== "function") return null; const s = await fsp.statfs(dirPath); return Number(s.bavail) * Number(s.bsize); } catch { return null; }
+  }
+  const fmtB = (n) => (n >= 1e9 ? (n / 1e9).toFixed(1) + " GB" : n >= 1e6 ? Math.round(n / 1e6) + " MB" : Math.round(n / 1e3) + " KB");
+  const civKeyMsg = (withKey) => withKey
+    ? "Civitai turned down the saved API key (or this download needs a Civitai login). Check the key in the LoRA tab → ⚙ → Civitai API key (civitai.com → Account settings → API keys)."
+    : "Civitai needs an API key for this download. Add one in the LoRA tab → ⚙ → Civitai API key (civitai.com → Account settings → API keys), then press Download again.";
+  const withFix = (msg, fix, status) => Object.assign(new Error(msg), { fix, ...(status ? { status } : {}) });
+  // Plain-language errors for disk / permission trouble; everything else keeps its own (already plain) message.
+  function plainError(e, job) {
+    const c = e?.code;
+    if (c === "ENOSPC") return withFix("The PC's disk is full, so the file couldn't be saved. Free some space (or pick another loras folder in LoRA settings) and press Download again.", "disk");
+    if (c === "EACCES" || c === "EPERM" || c === "EROFS" || c === "EBUSY") return withFix(`The helper isn't allowed to write to the loras folder${job?.dir ? " (" + job.dir + ")" : ""}. Check the folder's permissions, or choose another folder in LoRA settings.`, "folder");
+    return e;
+  }
+  const NET_CODES = /^(ECONNRESET|ETIMEDOUT|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EPIPE|ENETUNREACH|EHOSTUNREACH|UND_ERR_.*)$/;
+  function retryable(e) {
+    if (e?.retry === true) return true;
+    if (e?.retry === false || e?.fix) return false;
+    if (["ENOSPC", "EACCES", "EPERM", "EROFS", "EBUSY", "EISDIR", "ENOENT"].includes(e?.code)) return false;
+    const c = e?.cause?.code || e?.code || "";
+    if (NET_CODES.test(String(c))) return true;
+    return e instanceof TypeError || /terminated|fetch failed|socket|network|ended early|stalled/i.test(String(e?.message || ""));
+  }
+  const sleepAbortable = (ms, signal) => new Promise((res, rej) => {
+    const t = setTimeout(() => { signal.removeEventListener("abort", onA); res(); }, ms);
+    const onA = () => { clearTimeout(t); rej(Object.assign(new Error("aborted"), { name: "AbortError" })); };
+    if (signal.aborted) return onA();
+    signal.addEventListener("abort", onA, { once: true });
+  });
+
+  // ----- old explicit download (the page resolved everything) -----
   async function download(b = {}) {
     const fileName = LC.safeLoraName(b.fileName);
     const src = b.src === "hf" ? "hf" : "civitai";
@@ -725,7 +807,7 @@ export function makeLoras({ cfg, save, dir, vault = null, helperInfo = () => und
     const sha = String(b.sha256 || "").toLowerCase();
     if (sha && !/^[0-9a-f]{64}$/.test(sha)) throw Object.assign(new Error("Bad SHA256"), { status: 400 });
     if (sha && installedHashes().has(sha)) throw Object.assign(new Error("You already have this LoRA."), { status: 409 });
-    if ([...jobs.values()].some((j) => j.fileName.toLowerCase() === fileName.toLowerCase() && ["queued", "downloading", "verifying"].includes(j.state))) throw Object.assign(new Error("That file is already downloading."), { status: 409 });
+    if ([...jobs.values()].some((j) => j.fileName.toLowerCase() === fileName.toLowerCase() && ACTIVE.includes(j.state))) throw Object.assign(new Error("That file is already downloading."), { status: 409 });
     if (fs.existsSync(path.join(d, fileName))) throw Object.assign(new Error(`${fileName} is already in the loras folder.`), { status: 409 });
     const bm = b.meta && typeof b.meta === "object" ? b.meta : {};
     const meta = {
@@ -734,18 +816,142 @@ export function makeLoras({ cfg, save, dir, vault = null, helperInfo = () => und
       tags: (bm.tags || []).slice(0, 100).map((t) => String(t).slice(0, 60)), categories: (bm.categories || []).slice(0, 10).map((t) => String(t).slice(0, 40)),
       author: htmlToText(String(bm.author || ""), 80), description: htmlToBlocks(String(bm.description || ""), 8000),
     };
-    const job = { id: crypto.randomBytes(6).toString("hex"), src, url: url.toString(), fileName, sha256: sha, size: Number(b.size) || 0, meta, dir: d, state: "queued", got: 0, total: Number(b.size) || 0, at: Date.now() };
-    jobs.set(job.id, job); persistJobs();
-    run(job);
-    return { ok: true, job: jobsView().find((x) => x.id === job.id) };
+    const key = keyOfUrl(src, url);
+    const job = { id: crypto.randomBytes(6).toString("hex"), src, key, url: url.toString(), fileName, sha256: sha, size: Number(b.size) || 0, meta, dir: d, state: "queued", got: 0, total: Number(b.size) || 0, at: Date.now() };
+    queueJob(job);
+    return { ok: true, job: toView(job) };
   }
+
+  // ----- 1.7.5: one request does it all -----
+  const civAuthFail = (r) => (r.status === 401 || r.status === 403 ? withFix(civKeyMsg(!!conf().civitaiKey), "civkey", 409) : null);
+  const bestFit = (versions, target) => {
+    if (!target || versions.length < 2) return versions[0];
+    const rank = { ok: 3, soft: 2, "": 1, bad: 0 };
+    let best = versions[0], br = rank[LC.baseMatch(LC.normBase(best.baseModel), target)] ?? 1;
+    for (const v of versions.slice(1)) { const r = rank[LC.baseMatch(LC.normBase(v.baseModel), target)] ?? 1; if (r > br) { best = v; br = r; } }
+    return best;
+  };
+  async function resolveCivitai(b) {
+    let modelId = /^\d{1,10}$/.test(String(b.id || "")) ? String(b.id) : "";
+    const versionId = /^\d{1,10}$/.test(String(b.versionId || "")) ? String(b.versionId) : "";
+    if (!modelId && !versionId) throw Object.assign(new Error("Say which Civitai model to download."), { status: 400 });
+    if (!modelId) {
+      const rv = await getJson(`${CIV}/api/v1/model-versions/${versionId}`, civHeaders());
+      const af = civAuthFail(rv); if (af) throw af;
+      if (!rv.ok || !rv.j?.modelId) throw Object.assign(new Error(rv.status === 404 ? "Civitai doesn't have that version any more." : `Civitai answered ${rv.status}`), { status: rv.status === 404 ? 404 : 502 });
+      modelId = String(rv.j.modelId);
+    }
+    const r = await getJson(`${CIV}/api/v1/models/${modelId}`, civHeaders());
+    const af = civAuthFail(r); if (af) throw af;
+    if (r.status === 404) throw Object.assign(new Error("Civitai doesn't have that model any more."), { status: 404 });
+    if (!r.ok || !r.j) throw Object.assign(new Error(r.j?.error || `Civitai answered ${r.status}`), { status: 502 });
+    const m = r.j;
+    const vers = (m.modelVersions || []).filter((v) => v && v.id);
+    const withFile = vers.filter((v) => (v.files || []).some((f) => /\.safetensors$/i.test(String(f.name || ""))));
+    if (!withFile.length) throw Object.assign(new Error("That model has no .safetensors file to download."), { status: 409 });
+    let v = versionId ? vers.find((x) => String(x.id) === versionId) : null;
+    if (versionId && !v) throw Object.assign(new Error("That version isn't on Civitai any more."), { status: 404 });
+    let fit = "";
+    if (!v) {
+      let target = "";
+      if (b.ckpt) { try { target = LC.normBase((await ckptBase(String(b.ckpt))).base) || ""; } catch {} }
+      if (!target) target = LC.normBase(b.base) || "";
+      v = bestFit(withFile, target);
+      if (target && withFile.length > 1) fit = `Picked ${String(v.name || "").slice(0, 60)} (${LC.normBase(v.baseModel) || v.baseModel || "?"}) for ${target}`;
+    }
+    const files = (v.files || []).map(civFile).filter((f) => f.ok);
+    const f = files.find((x) => x.primary) || files[0];
+    if (!f) throw Object.assign(new Error("That version has no .safetensors file to download."), { status: 409 });
+    const fileName = LC.safeLoraName(f.name);
+    const dl = f.url || `${CIV}/api/download/models/${v.id}`;
+    const img = pickImage(v.images || [])?.url || "";
+    const creator = htmlToText(String(m.creator?.username || ""), 80);
+    const tags = tagList(m.tags);
+    const triggers = (v.trainedWords || []).flatMap((w) => LC.splitWords(w)).slice(0, 30).map((w) => String(w).slice(0, 120));
+    const baseModel = String(v.baseModel || "");
+    return {
+      src: "civitai", key: `civitai:v${v.id}`, ref: `civitai:${m.id}`, vid: String(v.id), fileName, url: dl, sha256: f.sha256, size: f.size,
+      note: fit,
+      meta: { name: htmlToText(String(m.name || ""), 200), base: LC.normBase(baseModel) || "", triggers, image: /^https:\/\//.test(img) || extraHosts.includes(safeHost(img)) ? img : "", url: `https://civitai.com/models/${m.id}`, tags, categories: [], author: creator, description: "" },
+      civ: {
+        modelId: m.id, versionId: v.id, name: htmlToText(String(m.name || ""), 200), version: htmlToText(String(v.name || ""), 120), url: `https://civitai.com/models/${m.id}?modelVersionId=${v.id}`,
+        tags, nsfw: !!m.nsfw, description: htmlToText(m.description || "", 1500), info: htmlToBlocks(m.description || "", 8000), author: creator,
+        authorUrl: creator ? `https://civitai.com/user/${encodeURIComponent(creator)}` : "", images: imageList(v.images || []), baseModel,
+      },
+    };
+  }
+  const safeHost = (u) => { try { return new URL(u).host; } catch { return ""; } };
+  async function resolveHf(b) {
+    const repo = String(b.id || "");
+    const r = await hfRepo(repo);
+    if (!r.files.length) throw Object.assign(new Error("That repo has no .safetensors file."), { status: 409 });
+    let f = b.hfFile ? r.files.find((x) => x.path === String(b.hfFile)) : r.files.length === 1 ? r.files[0] : null;
+    if (b.hfFile && !f) throw Object.assign(new Error("That file isn't in the repo any more."), { status: 404 });
+    if (!f) return { pick: r.files.map((x) => ({ path: x.path, name: x.name, size: x.size })) };
+    return {
+      src: "hf", key: `hf:${repo}/${f.path}`, ref: `hf:${repo}`, vid: "", fileName: LC.safeLoraName(f.name), url: f.url, sha256: f.sha256 || "", size: f.size || 0, note: "",
+      meta: { name: repo, base: r.base || LC.normBase(b.base) || "", triggers: r.triggers || [], image: r.image || "", url: `https://huggingface.co/${repo}`, tags: r.tags || [], categories: [], author: "", description: "" },
+    };
+  }
+  const uniqueName = (d, name, vid) => {
+    const taken = (n) => fs.existsSync(path.join(d, n)) || [...jobs.values()].some((j) => ACTIVE.includes(j.state) && j.fileName.toLowerCase() === n.toLowerCase());
+    if (!taken(name)) return name;
+    const m = /^(.*?)(\.safetensors)$/i.exec(name); const stem = m ? m[1] : name, ext = m ? m[2] : ".safetensors";
+    let n = `${stem}${vid ? "_v" + vid : ""}${ext}`;
+    for (let i = 2; taken(n); i++) n = `${stem}${vid ? "_v" + vid : ""}_${i}${ext}`;
+    return n;
+  };
+  function resumeJob(j) { j.error = ""; j.fix = ""; j.note = ""; j.state = "queued"; j.at = Date.now(); persistJobs(); pushJob(j, true); pump(); }
+  async function get(b = {}) {
+    const src = b.src === "hf" ? "hf" : "civitai";
+    const clientId = /^[\w-]{8,64}$/.test(String(b.clientId || "")) ? String(b.clientId) : "";
+    const cats = (Array.isArray(b.categories) ? b.categories : []).slice(0, 10).map((t) => String(t).trim().slice(0, 40)).filter(Boolean);
+    // A repeated press (same page retry, or the outbox re-sending) is answered before any network call.
+    const dup = (j) => ({ ok: true, deduped: true, job: toView(j) });
+    if (clientId) { const j = [...jobs.values()].find((x) => x.clientId === clientId); if (j) return dup(j); }
+    const early = src === "civitai" && /^\d{1,10}$/.test(String(b.versionId || "")) ? `civitai:v${b.versionId}` : "";
+    const byKey = (key) => [...jobs.values()].find((x) => x.key === key && ACTIVE.includes(x.state));
+    if (early && byKey(early)) return dup(byKey(early));
+    const d = scan.dir || (await detectDir()).dir;
+    if (!d) throw Object.assign(new Error("The helper couldn't find ComfyUI's loras folder. Set it in LoRA settings."), { status: 409, fix: "folder" });
+    const r = src === "hf" ? await resolveHf(b) : await resolveCivitai(b);
+    if (r.pick) return { ok: true, pick: r.pick };
+    const sha = /^[0-9a-f]{64}$/.test(r.sha256 || "") ? r.sha256 : "";
+    // Same version/file already in the library: nothing to do (add the category if one was chosen).
+    if (sha && installedHashes().has(sha)) {
+      const hit = itemViewByHash(sha);
+      const it = data.items[sha];
+      if (it && cats.length) { it.categories = [...new Set([...(it.categories || []), ...cats])]; persist(); }
+      return { ok: true, already: true, item: itemViewByHash(sha) || hit };
+    }
+    const same = [...jobs.values()].find((x) => x.key === r.key && x.state !== "discarded" && x.state !== "done");
+    if (same) { const was = same.state; if (["paused", "error"].includes(was)) resumeJob(same); if (clientId && !same.clientId) same.clientId = clientId; return { ok: true, deduped: true, resumed: ["paused", "error"].includes(was), job: toView(same) }; }
+    const fileName = uniqueName(d, r.fileName, r.vid);
+    const free = await freeBytes(d);
+    if (free != null && r.size && free < r.size + MIN_FREE) throw withFix(`There isn't enough free space on the PC: this needs ${fmtB(r.size)} and the loras drive has ${fmtB(Math.max(0, free))} free. Free some space and press Download again.`, "disk", 409);
+    const url = checkDownloadUrl(r.url, { extraHosts });
+    if (!extraHosts.includes(url.host)) {
+      if (src === "civitai" && !(/(^|\.)civitai\.com$/i.test(url.hostname) && /^\/api\/download\/models\/\d+/.test(url.pathname))) throw Object.assign(new Error("That isn't a Civitai download link."), { status: 400 });
+      if (src === "hf" && !(/(^|\.)(huggingface\.co|hf\.co)$/i.test(url.hostname) && /\/resolve\/[^/]+\/.+\.safetensors$/i.test(url.pathname))) throw Object.assign(new Error("That isn't a Hugging Face file link."), { status: 400 });
+    }
+    r.meta.categories = cats;
+    const job = { id: crypto.randomBytes(6).toString("hex"), src, key: r.key, ref: r.ref, vid: r.vid, clientId, url: url.toString(), fileName, sha256: sha, size: r.size || 0, verifySize: true, meta: r.meta, civ: r.civ || null, dir: d, state: "queued", got: 0, total: r.size || 0, note: r.note || "", at: Date.now() };
+    queueJob(job);
+    log.info?.(`[loras] queued ${fileName}`);
+    return { ok: true, job: toView(job), ...(r.note ? { note: r.note } : {}) };
+  }
+
   const partOf = (job) => path.join(job.dir, ".lmw-downloads", job.fileName + ".part");
-  async function run(job) {
-    job.ctrl = new AbortController(); job.state = "downloading"; job.error = ""; job.speed = 0;
-    const part = partOf(job);
-    fs.mkdirSync(path.dirname(part), { recursive: true });
+  // One network attempt: GET (with Range when a partial file exists), following redirects by hand (every hop is
+  // re-checked against the host allowlist, and the API key only goes to civitai.com). Appends to the .part file.
+  async function fetchPart(job, part) {
+    let have = 0; try { have = fs.statSync(part).size; } catch {}
+    const ac = new AbortController();
+    const link = () => ac.abort(); job.ctrl.signal.addEventListener("abort", link, { once: true });
+    let stalled = false, wd = null, fh = null;
+    const poke = () => { clearTimeout(wd); wd = setTimeout(() => { stalled = true; ac.abort(); }, STALL_MS); };
     try {
-      let have = 0; try { have = fs.statSync(part).size; } catch {}
+      poke();
       let u = new URL(job.url), res = null;
       const origin = u.hostname;
       for (let hop = 0; hop < 8; hop++) {
@@ -754,39 +960,68 @@ export function makeLoras({ cfg, save, dir, vault = null, helperInfo = () => und
         if (/(^|\.)(huggingface\.co|hf\.co)$/i.test(u.hostname) && u.hostname === origin && conf().hfToken) h.Authorization = "Bearer " + conf().hfToken;
         if (extraHosts.includes(u.host) && conf().civitaiKey && /^\/api\//.test(u.pathname)) h.Authorization = "Bearer " + conf().civitaiKey;
         if (have) h.Range = `bytes=${have}-`;
-        res = await fetchImpl(u, { headers: h, redirect: "manual", signal: job.ctrl.signal });
+        res = await fetchImpl(u, { headers: h, redirect: "manual", signal: ac.signal });
         if (res.status >= 300 && res.status < 400 && res.headers.get("location")) { u = checkDownloadUrl(new URL(res.headers.get("location"), u).toString(), { extraHosts, redirect: true }); try { await res.body?.cancel(); } catch {} continue; }
         break;
       }
-      if (res.status === 401 || res.status === 403) throw new Error(job.src === "civitai" ? "Civitai needs an API key for this download. Add one in LoRA settings (civitai.com → Account → API keys)." : "This Hugging Face file is gated. Add a token in LoRA settings.");
-      if (res.status === 416 && have) { /* already complete */ }
-      else {
-        if (!res.ok) throw new Error(`Download failed (${res.status})`);
-        if (/text\/html/i.test(res.headers.get("content-type") || "")) throw new Error(job.src === "civitai" ? "Civitai sent a web page instead of the file (it may need an API key or a login)." : "The server sent a web page instead of the file.");
-        const append = res.status === 206 && have > 0;
-        if (!append) have = 0;
-        const len = Number(res.headers.get("content-length")) || 0;
-        job.total = len ? len + have : job.total; job.got = have;
-        const out = fs.createWriteStream(part, { flags: append ? "a" : "w", mode: 0o600 });
-        let t0 = Date.now(), g0 = have;
-        try {
-          for await (const c of res.body) {
-            if (!out.write(c)) await new Promise((r) => out.once("drain", r));
-            job.got += c.length;
-            const dt = Date.now() - t0; if (dt > 1000) { job.speed = ((job.got - g0) * 1000) / dt; t0 = Date.now(); g0 = job.got; }
-            if (job.got > 20 * 1024 ** 3) throw new Error("That file is too big.");
-          }
-        } finally { await new Promise((r) => out.end(r)); }
+      if (res.status === 401 || res.status === 403) throw job.src === "civitai" ? withFix(civKeyMsg(!!conf().civitaiKey), "civkey") : withFix("This Hugging Face file is gated. Add a token in the LoRA tab → ⚙ → Hugging Face token.", "hftoken");
+      if (res.status === 404) throw Object.assign(new Error("The file isn't on the server any more (404)."), { retry: false });
+      if (res.status === 416 && have) { try { await res.body?.cancel(); } catch {} return; } // already complete
+      if (!res.ok) throw Object.assign(new Error(`Download failed (${res.status})`), { retry: res.status >= 500 || res.status === 429 || res.status === 408 });
+      if (/text\/html/i.test(res.headers.get("content-type") || "")) throw job.src === "civitai" ? withFix(civKeyMsg(!!conf().civitaiKey), "civkey") : Object.assign(new Error("The server sent a web page instead of the file."), { retry: false });
+      const append = res.status === 206 && have > 0;
+      if (!append) have = 0;
+      const len = Number(res.headers.get("content-length")) || 0;
+      job.total = len ? len + have : job.total; job.got = have;
+      const free = await freeBytes(job.dir);
+      const need = job.total ? job.total - have : 0;
+      if (free != null && need > 0 && free < need + MIN_FREE) { try { await res.body?.cancel(); } catch {} throw withFix(`There isn't enough free space on the PC: this needs ${fmtB(need)} more and the loras drive has ${fmtB(Math.max(0, free))} free. Free some space and press Download again.`, "disk"); }
+      fh = await fsp.open(part, append ? "a" : "w", 0o600);
+      let t0 = Date.now(), g0 = have;
+      for await (const c of res.body) {
+        poke();
+        await fh.write(c);
+        job.got += c.length;
+        const dt = Date.now() - t0; if (dt > 1000) { job.speed = ((job.got - g0) * 1000) / dt; t0 = Date.now(); g0 = job.got; }
+        if (job.got > 20 * 1024 ** 3) throw Object.assign(new Error("That file is too big."), { retry: false });
+        pushJob(job);
       }
-      job.state = "verifying"; job.speed = 0;
-      const { headerBytes } = await readSafetensorsHeader(part).catch(() => { throw new Error("The downloaded file isn't a valid .safetensors file."); });
-      void headerBytes;
+      if (job.total && job.got < job.total) throw Object.assign(new Error("The connection ended early"), { retry: true });
+    } catch (e) {
+      if (stalled && !job.ctrl.signal.aborted) throw Object.assign(new Error("The download stalled"), { retry: true });
+      throw e;
+    } finally { clearTimeout(wd); job.ctrl?.signal.removeEventListener("abort", link); try { await fh?.close(); } catch {} }
+  }
+  async function run(job) {
+    job.ctrl = new AbortController(); job.state = "downloading"; job.error = ""; job.fix = ""; job.speed = 0; job.running = true;
+    if (!/^Picked /.test(job.note || "")) job.note = "";
+    pushJob(job, true);
+    log.info?.(`[loras] downloading ${job.fileName}`);
+    const part = partOf(job);
+    try {
+      try { fs.mkdirSync(path.dirname(part), { recursive: true }); } catch (e) { throw plainError(e, job); }
+      const keepNote = job.note;
+      for (let attempt = 0; ; attempt++) {
+        try { await fetchPart(job, part); break; }
+        catch (e0) {
+          const e = plainError(e0, job);
+          if (job.ctrl.signal.aborted || e.fix || !retryable(e) || attempt >= MAX_RETRIES) throw e;
+          const wait = Math.min(30000, RETRY_BASE * 2 ** attempt);
+          job.speed = 0; job.note = `Connection problem, retrying in ${Math.max(1, Math.round(wait / 1000))} s (${attempt + 1}/${MAX_RETRIES})`; pushJob(job, true);
+          await sleepAbortable(wait, job.ctrl.signal);
+          job.note = keepNote; pushJob(job, true);
+        }
+      }
+      job.state = "verifying"; job.speed = 0; pushJob(job, true);
+      await readSafetensorsHeader(part).catch(() => { throw Object.assign(new Error("The downloaded file isn't a valid .safetensors file."), { retry: false }); });
+      if (job.verifySize && job.size) { const sz = fs.statSync(part).size; if (Math.abs(sz - job.size) > Math.max(2048, job.size * 0.001)) { try { fs.unlinkSync(part); } catch {} throw new Error(`The file size (${fmtB(sz)}) doesn't match what the site lists (${fmtB(job.size)}), so it was deleted. Press Download again.`); } }
       const hash = await sha256File(part, job.ctrl.signal);
-      if (job.sha256 && hash !== job.sha256) { try { fs.unlinkSync(part); } catch {} throw new Error("The file's SHA256 didn't match, so it was deleted. Try again."); }
+      if (job.sha256 && hash !== job.sha256) { try { fs.unlinkSync(part); } catch {} throw new Error("The file's SHA256 didn't match, so it was deleted. Press Download again."); }
+      if (installedHashes().has(hash)) { try { fs.unlinkSync(part); } catch {} job.hash = hash; job.state = "done"; job.note = "Already in your library"; job.got = job.total = job.total || job.got; log.info?.(`[loras] ${job.fileName}: already in the library`); return; }
       const dest = path.join(job.dir, job.fileName);
       if (fs.existsSync(dest)) throw new Error(`${job.fileName} is already in the loras folder.`);
       await fsp.rename(part, dest);
-      job.hash = hash; job.state = "done"; job.got = job.total = fs.statSync(dest).size;
+      job.hash = hash; job.got = job.total = fs.statSync(dest).size;
       const st = fs.statSync(dest);
       const f = { rel: job.fileName, size: st.size, mtimeMs: Math.round(st.mtimeMs) };
       data.files[f.rel] = { size: f.size, mtimeMs: f.mtimeMs, hash };
@@ -797,8 +1032,13 @@ export function makeLoras({ cfg, save, dir, vault = null, helperInfo = () => und
       if (job.meta.categories?.length) it.categories = [...new Set([...(it.categories || []), ...job.meta.categories])];
       await readMeta(it, dest);
       if (scan.dir === job.dir && !scan.files.some((x) => x.rel === f.rel)) scan.files.push(f);
-      if (job.src === "civitai") queueLookup(hash);
-      else if (job.meta.image) await storePreview(it, await fetchImage(job.meta.image)).catch(() => {});
+      if (job.civ) it.civitai = { found: true, at: Date.now(), infoV: INFO_V, ...job.civ };
+      if (job.src === "civitai" && !job.civ) queueLookup(hash);
+      else if (job.meta.image) {
+        let u = job.meta.image; if (/image\.civitai\.com/.test(u)) u = u.replace(/\/(width|original)=[^/]*\//, "/width=450/");
+        await storePreview(it, await fetchImage(u)).catch((e) => log.warn?.(`[loras] preview for ${job.fileName}: ${e.message}`));
+      }
+      if (job.civ?.images?.length > 1) saveExtraPreviews(it, job.civ.images).catch(() => {});
       if (job.src === "hf") {
         const repo = /^https:\/\/huggingface\.co\/([^/]+\/[^/?#]+)/.exec(job.meta.url || "")?.[1] || "";
         const owner = repo.split("/")[0] || job.meta.author || "";
@@ -806,19 +1046,25 @@ export function makeLoras({ cfg, save, dir, vault = null, helperInfo = () => und
         persist();
         if (repo) hfInfoLater(hash, repo);
       }
+      job.state = "done"; job.note = "";
       persist();
       log.info?.(`[loras] downloaded ${job.fileName}`);
-    } catch (e) {
-      if (job.ctrl?.signal.aborted) { job.state = job.discard ? "discarded" : "paused"; job.error = ""; }
-      else { job.state = "error"; job.error = String(e.message || e).slice(0, 300); }
+    } catch (e0) {
+      const e = plainError(e0, job);
+      if (job.ctrl?.signal.aborted) { job.state = job.discard ? "discarded" : "paused"; job.error = ""; job.note = ""; }
+      else { job.state = "error"; job.error = String(e.message || e).slice(0, 300); job.fix = e.fix || ""; job.note = ""; log.warn?.(`[loras] ${job.fileName}: failed (${job.error.slice(0, 120)})`); }
       if (job.discard) { try { fs.unlinkSync(part); } catch {} jobs.delete(job.id); }
-    } finally { job.ctrl = null; job.speed = 0; persistJobs(); }
+    } finally {
+      job.ctrl = null; job.speed = 0; job.running = false; persistJobs(); pushJob(job, true);
+      if (job.state === "done") emitChange();
+      pump();
+    }
   }
   function jobAction(id, act) {
     const job = jobs.get(id); if (!job) throw Object.assign(new Error("No such download"), { status: 404 });
-    if (act === "cancel") { job.ctrl?.abort(); if (!job.ctrl) { job.state = "paused"; persistJobs(); } }
-    else if (act === "resume") { if (["paused", "error"].includes(job.state)) run(job); }
-    else if (act === "discard") { job.discard = true; if (job.ctrl) job.ctrl.abort(); else { try { fs.unlinkSync(partOf(job)); } catch {} jobs.delete(id); persistJobs(); } }
+    if (act === "cancel") { job.ctrl?.abort(); if (!job.ctrl) { job.state = "paused"; persistJobs(); pushJob(job, true); } }
+    else if (act === "resume") { if (["paused", "error"].includes(job.state)) resumeJob(job); }
+    else if (act === "discard") { job.discard = true; if (job.ctrl) job.ctrl.abort(); else { try { fs.unlinkSync(partOf(job)); } catch {} job.state = "discarded"; jobs.delete(id); persistJobs(); pushJob(job, true); } }
     else throw Object.assign(new Error("Unknown action"), { status: 400 });
     return { ok: true, jobs: jobsView() };
   }
@@ -875,6 +1121,7 @@ export function makeLoras({ cfg, save, dir, vault = null, helperInfo = () => und
       if (p === "/api/loras/stacks") return ok(stacks(b));
       if (p === "/api/loras/config") return ok(await setConfig(b));
       if (p === "/api/loras/download") return ok(await download(b));
+      if (p === "/api/loras/get") return ok(await get(b));
       const jm = p.match(/^\/api\/loras\/jobs\/([0-9a-f]{12})\/(cancel|resume|discard)$/);
       if (jm) return ok(jobAction(jm[1], jm[2]));
       return send(res, 404, { error: "Not found" }, nc);
@@ -882,9 +1129,9 @@ export function makeLoras({ cfg, save, dir, vault = null, helperInfo = () => und
       const st = e.status || (e.locked ? 423 : 500);
       if (st >= 500) log.warn?.(`[loras] ${req.method} ${p} failed: ${e.stack || e.message || e}`);
       if (res.headersSent) { try { res.end(); } catch {} return; }
-      return send(res, st, { error: e.message || String(e), locked: !!e.locked }, nc);
+      return send(res, st, { error: e.message || String(e), locked: !!e.locked, ...(e.fix ? { fix: e.fix } : {}) }, nc);
     }
   }
   function boot() { rescan().catch(() => {}); for (const j of jobs.values()) if (j.state === "paused" && !fs.existsSync(partOf(j))) jobs.delete(j.id); }
-  return { route, boot, rescan, list, patch, used, categories, stacks, browse, hfRepo, download, jobAction, ckptBase, lookup, remove, setConfig, itemDetail, _data: () => data, _jobs: jobs, _pump: () => Promise.all([hashing, looking]) };
+  return { route, boot, rescan, list, patch, used, categories, stacks, browse, hfRepo, download, get, onDl, onChange, jobsView, jobAction, ckptBase, lookup, remove, setConfig, itemDetail, _data: () => data, _jobs: jobs, _pump: () => Promise.all([hashing, looking]) };
 }

@@ -154,8 +154,13 @@ function runWatch(req, res, cors, userId) {
   res.writeHead(200, { ...cors, "Content-Type": "text/event-stream", "Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no", Connection: "keep-alive" });
   res.write(": watching\n\n");
   const unsub = runEngine.watch(userId, (o) => { try { res.write(`data: ${JSON.stringify(o)}\n\n`); } catch {} });
+  // 1.7.5: LoRA download progress rides the same stream (small, throttled events; a short snapshot on connect so a
+  // reloaded page shows what is still downloading).
+  const send = (o) => { try { res.write(`data: ${JSON.stringify(o)}\n\n`); } catch {} };
+  send({ type: "dl", full: true, jobs: loras.jobsView(12) });
+  const unDl = loras.onDl(send);
   const hb = setInterval(() => { try { res.write(": hb\n\n"); } catch {} }, 25000);
-  res.on("close", () => { clearInterval(hb); unsub(); });
+  res.on("close", () => { clearInterval(hb); unsub(); unDl(); });
 }
 
 function toolList() {
@@ -267,6 +272,7 @@ comfy.setGpu(gpu);
 sillyTavern.setGpu(gpu, { lmBegin: () => { lmInflight++; let done = false; return () => { if (!done) { done = true; lmInflight--; } }; } });
 // "Let AI make images" (1.6.5): the generate_image tool, for rig runs and for POST /api/images/generate.
 const imagegen = makeImageGen({ comfyBase: () => comfy.base(), vault, gpu, loras, canStart: () => !!(gpu.conf().startOnGenerate && comfyProc.canStart()), log: { info: (m) => console.log(m), warn: (m) => console.warn(m) } });
+loras.onChange(() => imagegen.invalidate()); // 1.7.5: a finished LoRA download (or its Civitai info) refreshes the image tool's LoRA list at once
 const imageIO = {
   generate: (a, s, o) => imagegen.generate(a, s, o),
   catalog: (ckpt) => imagegen.catalog(ckpt),
@@ -506,7 +512,7 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://x");
   const p = url.pathname.replace(/\/+$/, "") || "/";
   try {
-    if (p === "/health" || p === "/") return send(res, 200, { ok: true, name: "lmstudio-web-agent", version: VERSION, commit: COMMIT, runs: true, stages: true, phases: true, modelJobs: true, effort: true, recover: true, longchat: true, comfyui: true, comfyVault: true, comfyGpu: true, previews: true, sillytavern: true, loras: true, dedupe: true, serverLoops: true, aiImage: true, aiImageReady: (imagegen.ready().catch(() => {}), imagegen.lastReady()), tailscale: tailscaleCheck.health() }, cors);
+    if (p === "/health" || p === "/") return send(res, 200, { ok: true, name: "lmstudio-web-agent", version: VERSION, commit: COMMIT, runs: true, stages: true, phases: true, modelJobs: true, effort: true, recover: true, longchat: true, comfyui: true, comfyVault: true, comfyGpu: true, previews: true, sillytavern: true, loras: true, dedupe: true, serverLoops: true, aiImage: true, loraDownloads: true, aiImageReady: (imagegen.ready().catch(() => {}), imagegen.lastReady()), tailscale: tailscaleCheck.health() }, cors);
     if (p === "/oauth/callback" && req.method === "GET") {
       // Browser redirect from an OAuth provider. Validated by the one-time "state" value, not the helper token.
       const code = url.searchParams.get("code"), state = url.searchParams.get("state"), err = url.searchParams.get("error");

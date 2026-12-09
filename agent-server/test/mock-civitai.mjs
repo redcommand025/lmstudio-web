@@ -19,13 +19,19 @@ export function makeSafetensors(meta = {}, keys = ["lora_unet_down_blocks_0.lora
 const sha = (b) => crypto.createHash("sha256").update(b).digest("hex");
 
 export function startMockCivitai(port = 0, opts = {}) {
-  const st = { hits: [], downloads: 0, auth: [] };
+  const st = { hits: [], downloads: 0, auth: [], ranges: [], active: 0, maxActive: 0, ctl: { delayMs: null, chunk: 16384, failAfter: 0, failTimes: 0, corrupt: {}, noRange: false, status: 0, statusTimes: 0 } };
   const files = {
     // Civitai model 101 "Pixel Hero" (SDXL), version 1001
     "1001": makeSafetensors({ ss_output_name: "pixelhero", ss_base_model_version: "sdxl_base_v1-0" }, ["lora_te2_text_model.x", "lora_unet_y"], 256 * 1024),
     // Civitai model 102 needs an API key, version 1002
     "1002": makeSafetensors({ "modelspec.architecture": "flux-1-dev/lora" }, ["lora_unet_double_blocks_0_x"], 8192),
     hf: makeSafetensors({ "modelspec.trigger_phrase": "hfstyle" }, ["lora_te_text_model_x"], 8192),
+    // Civitai model 103 "Twin Style": v1004 is the newer Pony build, v1003 the SDXL build; same file name in both
+    "1003": makeSafetensors({ ss_output_name: "twin_sdxl", ss_base_model_version: "sdxl_base_v1-0" }, ["lora_te2_text_model.x", "lora_unet_y"], 96 * 1024),
+    "1004": makeSafetensors({ ss_output_name: "twin_pony" }, ["lora_te2_text_model.x", "lora_unet_z"], 96 * 1024),
+    "1005": makeSafetensors({ ss_output_name: "big" }, ["lora_te2_text_model.x", "lora_unet_q"], 384 * 1024),
+    hf2a: makeSafetensors({}, ["lora_te_text_model_x"], 4096),
+    hf2b: makeSafetensors({}, ["lora_te_text_model_y"], 6144),
   };
   const known = new Map(); // sha256 → by-hash response (tests add their own local files with st.addKnown)
   const base = () => `http://127.0.0.1:${srv.address().port}`;
@@ -34,20 +40,28 @@ export function startMockCivitai(port = 0, opts = {}) {
       images: [{ url: base() + "/img/101.png", type: "image", nsfwLevel: 1 }, { url: base() + "/img/102.png", type: "image", nsfwLevel: 1 }, { url: base() + "/img/103.mp4", type: "video" }], files: [{ id: 5001, name: "pixel_hero.safetensors", sizeKB: files["1001"].length / 1024, primary: true, hashes: { SHA256: sha(files["1001"]).toUpperCase() }, downloadUrl: base() + "/api/download/models/1001" }] },
     "1002": { id: 1002, modelId: 102, name: "v2", baseModel: "Flux.1 D", trainedWords: ["glowfx"], model: { name: "Glow FX", type: "LORA", nsfw: false }, description: "Glow",
       images: [{ url: base() + "/img/102.png", type: "image", nsfwLevel: 1 }], files: [{ id: 5002, name: "glow_fx.safetensors", sizeKB: files["1002"].length / 1024, primary: true, hashes: { SHA256: sha(files["1002"]).toUpperCase() }, downloadUrl: base() + "/api/download/models/1002" }] },
+    "1003": { id: 1003, modelId: 103, name: "v1 SDXL", baseModel: "SDXL 1.0", trainedWords: ["twinstyle"], model: { name: "Twin Style", type: "LORA", nsfw: false }, description: "Twin",
+      images: [{ url: base() + "/img/103.png", type: "image", nsfwLevel: 1 }], files: [{ id: 5003, name: "twin_style.safetensors", sizeKB: files["1003"].length / 1024, primary: true, hashes: { SHA256: sha(files["1003"]).toUpperCase() }, downloadUrl: base() + "/api/download/models/1003" }] },
+    "1004": { id: 1004, modelId: 103, name: "v2 Pony", baseModel: "Pony", trainedWords: ["twinstyle"], model: { name: "Twin Style", type: "LORA", nsfw: false }, description: "Twin",
+      images: [{ url: base() + "/img/103.png", type: "image", nsfwLevel: 1 }], files: [{ id: 5004, name: "twin_style.safetensors", sizeKB: files["1004"].length / 1024, primary: true, hashes: { SHA256: sha(files["1004"]).toUpperCase() }, downloadUrl: base() + "/api/download/models/1004" }] },
+    "1005": { id: 1005, modelId: 105, name: "v1", baseModel: "SDXL 1.0", trainedWords: ["bigfx"], model: { name: "Big FX", type: "LORA", nsfw: false }, description: "Big",
+      images: [{ url: base() + "/img/101.png", type: "image", nsfwLevel: 1 }], files: [{ id: 5005, name: "big_fx.safetensors", sizeKB: files["1005"].length / 1024, primary: true, hashes: { SHA256: sha(files["1005"]).toUpperCase() }, downloadUrl: base() + "/api/download/models/1005" }] },
   })[vid];
   const send = (res, code, body, type = "application/json") => { res.writeHead(code, { "Content-Type": type }); res.end(typeof body === "string" || Buffer.isBuffer(body) ? body : JSON.stringify(body)); };
   const srv = http.createServer((req, res) => {
     const u = new URL(req.url, "http://x");
     st.hits.push(u.pathname + u.search); st.auth.push(req.headers.authorization || "");
     let m;
-    if (u.pathname === "/__state") return send(res, 200, { hits: st.hits, downloads: st.downloads, auth: st.auth });
+    if (u.pathname === "/__state") return send(res, 200, { hits: st.hits, downloads: st.downloads, auth: st.auth, ranges: st.ranges, maxActive: st.maxActive });
     if ((m = u.pathname.match(/^\/api\/v1\/model-versions\/by-hash\/([0-9a-fA-F]+)$/))) {
       const h = m[1].toLowerCase();
       if (known.has(h)) return send(res, 200, known.get(h));
       for (const v of ["1001", "1002"]) if (sha(files[v]) === h) return send(res, 200, versionFor(v));
       return send(res, 404, { error: "Model not found" });
     }
-    if ((m = u.pathname.match(/^\/api\/v1\/models\/(\d+)$/))) return send(res, 200, { id: Number(m[1]), name: m[1] === "101" ? "Pixel Hero" : "Model " + m[1], tags: ["pixel art", "style", "game"], nsfw: false, description: "<p>Model page: <a href=\"https://civitai.com/user/artist\">artist</a> <a href=\"javascript:alert(1)\">bad</a></p><script>window.x=1</script><p>Second paragraph.</p>", creator: { username: "artist" } });
+    if ((m = u.pathname.match(/^\/api\/v1\/model-versions\/(\d+)$/))) { const v = versionFor(m[1]); return v ? send(res, 200, v) : send(res, 404, { error: "not found" }); }
+    if (u.pathname === "/__ctl") { try { const c = JSON.parse(u.searchParams.get("set") || "{}"); Object.assign(st.ctl, c); } catch {} return send(res, 200, { ctl: st.ctl }); }
+    if ((m = u.pathname.match(/^\/api\/v1\/models\/(\d+)$/))) return send(res, 200, { id: Number(m[1]), name: m[1] === "101" ? "Pixel Hero" : m[1] === "103" ? "Twin Style" : m[1] === "105" ? "Big FX" : "Model " + m[1], tags: ["pixel art", "style", "game"], nsfw: false, description: "<p>Model page: <a href=\"https://civitai.com/user/artist\">artist</a> <a href=\"javascript:alert(1)\">bad</a></p><script>window.x=1</script><p>Second paragraph.</p>", creator: { username: "artist" }, type: "LORA", modelVersions: ({ 101: ["1001"], 102: ["1002"], 103: ["1004", "1003"], 105: ["1005"] }[m[1]] || []).map(versionFor) });
     if (u.pathname === "/api/v1/models") {
       const items = [101, 102].map((id) => { const v = versionFor(String(id + 900)); return { id, name: v.model.name, type: "LORA", nsfw: false, creator: { username: "tester" }, tags: ["style"], description: v.description, stats: { downloadCount: id * 10, rating: 4.8, ratingCount: 12, thumbsUpCount: 50 }, modelVersions: [v] }; })
         .filter((x) => !u.searchParams.get("query") || x.name.toLowerCase().includes(u.searchParams.get("query").toLowerCase()))
@@ -58,23 +72,43 @@ export function startMockCivitai(port = 0, opts = {}) {
       if (m[1] === "1002" && req.headers.authorization !== "Bearer test-civitai-key-123") return send(res, 401, "<html>login</html>", "text/html");
       res.writeHead(307, { Location: `/cdn/${m[1]}?sig=abc` }); return res.end();
     }
-    if ((m = u.pathname.match(/^\/cdn\/(\w+)$/)) || u.pathname === "/someone/hfrepo/resolve/main/style.safetensors") {
-      const buf = m ? files[m[1]] : files.hf;
+    let hm;
+    if ((m = u.pathname.match(/^\/cdn\/(\w+)$/)) || u.pathname === "/someone/hfrepo/resolve/main/style.safetensors" || (hm = u.pathname.match(/^\/someone\/multi\/resolve\/main\/(a|b)\.safetensors$/))) {
+      const key = m ? m[1] : hm ? "hf2" + hm[1] : "hf";
+      let buf = files[key];
       if (!buf) return send(res, 404, "no");
+      const ctl = st.ctl;
+      if (ctl.status && ctl.statusTimes > 0) { ctl.statusTimes--; return send(res, ctl.status, "busy", "text/plain"); }
+      if (ctl.corrupt[key]) { buf = Buffer.from(buf); buf[buf.length - 1] ^= 0xff; }
       if (req.headers.authorization && m) st.cdnAuth = (st.cdnAuth || 0) + 1;
       st.downloads++;
-      const delay = opts.slow ? 40 : 0;
-      const r = /bytes=(\d+)-/.exec(req.headers.range || "");
+      if (req.headers.range) st.ranges.push(req.headers.range);
+      const delay = ctl.delayMs != null ? ctl.delayMs : opts.slow ? 40 : 0;
+      const r = ctl.noRange ? null : /bytes=(\d+)-/.exec(req.headers.range || "");
       const start = r ? Number(r[1]) : 0;
       if (start >= buf.length) { res.writeHead(416); return res.end(); }
       res.writeHead(r ? 206 : 200, { "Content-Type": "application/octet-stream", "Content-Length": buf.length - start, ...(r ? { "Content-Range": `bytes ${start}-${buf.length - 1}/${buf.length}` } : {}) });
-      if (!delay) return res.end(buf.subarray(start));
-      let o = start; const t = setInterval(() => { if (res.destroyed) return clearInterval(t); const n = Math.min(buf.length, o + 16384); res.write(buf.subarray(o, n)); o = n; if (o >= buf.length) { clearInterval(t); res.end(); } }, delay);
+      // fail the connection once `failAfter` bytes of THIS response went out (ctl.failTimes responses fail)
+      const failAt = ctl.failAfter > 0 && ctl.failTimes > 0 ? start + ctl.failAfter : 0;
+      if (failAt) ctl.failTimes--;
+      st.active++; st.maxActive = Math.max(st.maxActive, st.active);
+      let ended = false; const done = () => { if (!ended) { ended = true; st.active--; } };
+      res.on("close", done);
+      if (!delay && !failAt) return res.end(buf.subarray(start));
+      let o = start; const step = ctl.chunk || 16384;
+      const t = setInterval(() => {
+        if (res.destroyed) return clearInterval(t);
+        let n = Math.min(buf.length, o + step); if (failAt) n = Math.min(n, failAt);
+        res.write(buf.subarray(o, n)); o = n;
+        if (failAt && o >= failAt && o < buf.length) { clearInterval(t); setTimeout(() => { try { req.socket.destroy(); } catch {} }, 20); return; }
+        if (o >= buf.length) { clearInterval(t); res.end(); }
+      }, delay || 1);
       return;
     }
     if (u.pathname === "/someone/hfrepo/raw/main/README.md") return send(res, 200, "---\nlicense: mit\n---\n# HF style\n\nA **nice** style. See [docs](https://example.com/d).\n\n![x](a.png)", "text/plain");
     if ((m = u.pathname.match(/^\/img\/(\d+)\.png$/))) return send(res, 200, solidPng(48, 32, [m[1] === "101" ? 200 : 20, 120, 60]), "image/png");
     if (u.pathname === "/api/models") return send(res, 200, [{ id: "someone/hfrepo", author: "someone", downloads: 77, likes: 5, tags: ["lora", "base_model:stabilityai/stable-diffusion-xl-base-1.0", "base_model:adapter:stabilityai/stable-diffusion-xl-base-1.0"] }]);
+    if (u.pathname === "/api/models/someone/multi") return send(res, 200, { id: "someone/multi", cardData: { instance_prompt: "multistyle", base_model: "stabilityai/stable-diffusion-xl-base-1.0" }, tags: ["lora", "style"], siblings: [{ rfilename: "a.safetensors", lfs: { size: files.hf2a.length, sha256: sha(files.hf2a) } }, { rfilename: "b.safetensors", lfs: { size: files.hf2b.length, sha256: sha(files.hf2b) } }] });
     if (u.pathname === "/api/models/someone/hfrepo") return send(res, 200, { id: "someone/hfrepo", cardData: { instance_prompt: "hfstyle", base_model: "stabilityai/stable-diffusion-xl-base-1.0" }, tags: ["lora"], siblings: [{ rfilename: "style.safetensors", lfs: { size: files.hf.length, sha256: sha(files.hf) } }, { rfilename: "README.md" }] });
     send(res, 404, { error: "nope" });
   });
