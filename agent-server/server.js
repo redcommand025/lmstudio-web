@@ -89,7 +89,7 @@ if (args.printToken) { console.log(cfg.token); process.exit(0); }
 const save = () => saveConfig(cfg, CONFIG_FILE);
 const panicOpts = panicArgs();
 if (panicOpts.force) { // `--panic-window` while a helper is already running: ask it to (re)open its window, then leave.
-  try { const r = await fetch(`http://127.0.0.1:${cfg.port}/panic/open`, { method: "POST", headers: { Authorization: "Bearer " + cfg.token }, signal: AbortSignal.timeout(4000) }); if (r.ok) { console.log("Opened the stop-everything window on the running helper."); process.exit(0); } } catch {}
+  try { const r = await fetch(`http://127.0.0.1:${cfg.port}/panic/open`, { method: "POST", headers: { Authorization: "Bearer " + cfg.token }, signal: AbortSignal.timeout(4000) }); if (r.ok) { console.log(`Reached the running helper v${VERSION} on port ${cfg.port}: asked it to (re)open the stop-everything window. If nothing appears within about 8 s it opens the page in your browser instead.`); process.exit(0); } console.log(`A helper answered on port ${cfg.port} but refused (HTTP ${r.status}); starting a new one.`); } catch { console.log(`No running helper answered on port ${cfg.port}; starting one now, with the stop-everything window.`); }
 }
 
 const sandbox = makeSandbox(cfg);
@@ -808,7 +808,7 @@ server.listen(cfg.port, cfg.host, async () => {
   console.log(` SillyTavern  : ${sillyTavern.status().installed ? "installed" : "not installed"} · gateway http://127.0.0.1:${sillyTavern.conf().gatewayPort}${sillyTavern.conf().autostart ? " · autostart on" : ""}`);
   console.log(` Config file  : ${CONFIG_FILE}${created ? "  (created)" : ""}`);
   console.log(`${line}\n Next: expose this port with a stable https URL (Tailscale Funnel is recommended):\n   tailscale funnel --bg ${cfg.port}\n or a tunnel such as cloudflared. Then paste the https address and this access token\n into the site → Settings → Rig address.\n${line}\n`);
-  console.log(` Stop button  : ${panicOpts.off ? "window off (--no-panic-window)" : "a window on this PC with a red \"Press this to stop everything\" button"} · reopen it with: npx github:redcommand025/lmstudio-web --panic-window`);
+  console.log(` Stop button  : helper v${VERSION} · ${panicOpts.off ? "window off (--no-panic-window)" : "a window on this PC with a red \"Press this to stop everything\" button"} · reopen it with: npx github:redcommand025/lmstudio-web --panic-window`);
   if (!panicOpts.off) panic.openWindow({ force: panicOpts.force });
   sillyTavern.boot();
   comfyProc.boot().catch(() => {});

@@ -67,7 +67,7 @@ export function makePanic(o) {
     abortRuns = () => 0, comfyBase = () => "http://127.0.0.1:8188", lmUrl = () => "http://localhost:1234", lmToken = () => "",
     lockVault = () => ({}), stopSillyTavern = async () => {}, stopComfyProc = async () => {}, stopTailscaleWatch = () => {},
     stPort = () => 8000, bearerOk = () => false, exit = () => process.exit(0), dir = null, spawnFn = spawn, openUrl = null,
-    log = console, selfPids = [process.pid, process.ppid], exitDelayMs = 2500, hardExitMs = 9000,
+    log = console, selfPids = [process.pid, process.ppid], exitDelayMs = 2500, hardExitMs = 9000, helloTimeoutMs = 8000,
     timeouts = {}, tsPaths = null,
   } = o;
   const TO = { abort: 8000, comfy: 20000, lm: 30000, lock: 5000, close: 45000, tsFunnel: 15000, tsDown: 20000, tsService: 20000, ...timeouts };
@@ -250,7 +250,9 @@ export function makePanic(o) {
 
   // ---------- the window ----------
   const winUrl = () => `http://127.0.0.1:${port}/panic#t=${token}`;
-  let child = null, openedAt = 0;
+  const winDir = () => dir || path.join(process.env.LOCALAPPDATA || process.env.TEMP || ".", "lmstudio-agent");
+  const logPath = () => path.join(winDir(), "panic-window.log");
+  let child = null, openedAt = 0, checkedIn = false, hbTimer = null, fellBack = false;
   function browserOpen() {
     const url = winUrl();
     if (openUrl) return openUrl(url);
@@ -259,23 +261,47 @@ export function makePanic(o) {
       const p = spawnFn(cmd, args, { stdio: "ignore", windowsHide: true, detached: true }); p.on?.("error", () => {}); p.unref?.();
     } catch {}
   }
+  // The window never checked in: open the browser fallback instead, and say why (never the token).
+  function fallback(why) {
+    if (fellBack || S.state !== "idle") return;
+    fellBack = true;
+    log.warn?.(`[panic] The stop-everything window didn't check in: ${why}. Opening it in your browser instead: http://127.0.0.1:${port}/panic`);
+    try { if (fs.existsSync(logPath()) && fs.statSync(logPath()).size) log.warn?.(`[panic] Window log: ${logPath()}`); } catch {}
+    browserOpen();
+  }
   function openWindow({ force = false } = {}) {
-    if (child && child.exitCode == null && !child.killed) return { ok: true, already: true };
+    if (child && child.exitCode == null && !child.killed) {
+      if (!(force && !checkedIn)) return { ok: true, already: true };
+      try { child.kill(); } catch {}   // --panic-window, and the old window never checked in: start a fresh one
+      child = null;
+    }
     if (!isWin) {
       if (force) { browserOpen(); return { ok: true, via: "browser" }; }
       return { ok: false, via: "none", url: winUrl() };
     }
     try {
-      const d = dir || path.join(process.env.LOCALAPPDATA || process.env.TEMP || ".", "lmstudio-agent");
-      fs.mkdirSync(d, { recursive: true });
-      const file = path.join(d, "panic.ps1");
-      fs.writeFileSync(file, "\ufeff" + PS_SCRIPT, "utf8");
-      const c = spawnFn("powershell.exe", ["-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", file], { windowsHide: true, stdio: "ignore", env: { ...process.env, LMW_PANIC_PORT: String(port), LMW_PANIC_TOKEN: token } });
-      child = c; openedAt = Date.now();
-      c.on?.("error", () => { child = null; browserOpen(); });
-      c.on?.("exit", (code) => { child = null; if (code !== 0 && code !== null && Date.now() - openedAt < 6000 && S.state === "idle") browserOpen(); });
+      fs.mkdirSync(winDir(), { recursive: true });
+      const file = path.join(winDir(), "panic.ps1");
+      const body = "\ufeff" + PS_SCRIPT;
+      let same = false; try { same = fs.readFileSync(file, "utf8") === body; } catch {}
+      if (!same) fs.writeFileSync(file, body, "utf8");   // don't rewrite a file another window may be reading
+      try { fs.rmSync(logPath(), { force: true }); } catch {}
+      // NOT windowsHide: Node's windowsHide makes Windows hide the process's first ShowWindow call, i.e. the WinForms window itself.
+      // The script hides its own console instead (and -WindowStyle Hidden covers PowerShell's console).
+      const c = spawnFn("powershell.exe", ["-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", file], { stdio: "ignore", env: { ...process.env, LMW_PANIC_PORT: String(port), LMW_PANIC_TOKEN: token, LMW_PANIC_LOG: logPath() } });
+      child = c; openedAt = Date.now(); checkedIn = false; fellBack = false;
+      clearTimeout(hbTimer);
+      hbTimer = setTimeout(() => { if (!checkedIn) fallback(`no check-in from it within ${Math.round(helloTimeoutMs / 1000)} s`); }, helloTimeoutMs);
+      hbTimer.unref?.();
+      c.on?.("error", (e) => { child = null; clearTimeout(hbTimer); fallback(`PowerShell couldn't be started (${e?.message || "error"})`); });
+      c.on?.("exit", (code) => {
+        child = null;
+        if (checkedIn || S.state !== "idle" || Date.now() - openedAt > 60000) return;   // user closed it, or it did its job
+        clearTimeout(hbTimer);
+        fallback(`PowerShell exited (code ${code}) before showing the window`);
+      });
       return { ok: true, via: "window" };
-    } catch (e) { browserOpen(); return { ok: true, via: "browser", error: e.message }; }
+    } catch (e) { fallback(`couldn't write or start the window script (${e.message})`); return { ok: true, via: "browser", error: e.message }; }
   }
   function closeWindow() { try { child?.kill(); } catch {} }
 
@@ -296,6 +322,7 @@ export function makePanic(o) {
     const authed = tokenOk(tokenOfReq(req)) || (p === "/panic/open" && bearer && bearerOk(bearer));
     if (!authed) { json(res, 403, { error: "Not available here." }); return true; }
     if (p === "/panic/status" && req.method === "GET") { json(res, 200, status()); return true; }
+    if (p === "/panic/hello" && req.method === "POST") { checkedIn = true; clearTimeout(hbTimer); json(res, 200, { ok: true }); return true; }
     if (p === "/panic/stop" && req.method === "POST") { run(); json(res, 202, status()); return true; }
     if (p === "/panic/open" && req.method === "POST") { json(res, 200, openWindow({ force: true })); return true; }
     json(res, 404, { error: "Not found" }); return true;

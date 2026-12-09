@@ -145,5 +145,68 @@ const stepState = (p) => Object.fromEntries(p.status().steps.map((s) => [s.id, s
   server.close();
 }
 
+
+// ---------- window spawn + heartbeat fallback ----------
+{
+  const os = await import("node:os"), fsp = await import("node:fs"), pathm = await import("node:path");
+  const mk = (opts = {}) => {
+    const d = fsp.mkdtempSync(pathm.join(os.tmpdir(), "lmw-panic-"));
+    const spawns = [], opened = [], logs = [];
+    const p = makePanic({ port: 8765, platform: "win32", dir: d, token: "W".repeat(30), helloTimeoutMs: 150, exitDelayMs: 5, hardExitMs: 60000,
+      log: { info: (m) => logs.push(m), warn: (m) => logs.push(m) }, openUrl: (u) => opened.push(u),
+      spawnFn: (cmd, args, o) => { const c = { cmd, args, o, exitCode: null, killed: false, on(ev, fn) { (this.h ||= {})[ev] = fn; }, unref() {}, kill() { this.killed = true; } }; spawns.push(c); return c; },
+      exec: async () => ({ code: 0, stdout: "", stderr: "" }), fetch: async () => ({ ok: true, json: async () => ({}) }), ...opts });
+    return { p, d, spawns, opened, logs };
+  };
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  {
+    const { p, spawns } = mk();
+    p.openWindow();
+    const ps = spawns.find((c) => c.cmd === "powershell.exe");
+    check("PowerShell window is spawned", !!ps);
+    check("spawn options do NOT include windowsHide (it hid the WinForms window)", ps && !("windowsHide" in ps.o), JSON.stringify(ps?.o && Object.keys(ps.o)));
+    check("PowerShell still gets -WindowStyle Hidden for its console", ps && ps.args.includes("-WindowStyle") && ps.args[ps.args.indexOf("-WindowStyle") + 1] === "Hidden");
+    check("the script gets a log-file path, and the token only through the environment", ps && /panic-window\.log$/.test(ps.o.env.LMW_PANIC_LOG) && ps.o.env.LMW_PANIC_TOKEN === p.token && !ps.args.join(" ").includes(p.token));
+  }
+  {
+    const { p, opened, logs } = mk();
+    p.openWindow();
+    await sleep(400);
+    check("no check-in within the timeout → browser fallback opened", opened.length === 1 && opened[0].startsWith("http://127.0.0.1:8765/panic#t="), JSON.stringify(opened.map((u) => u.split("#")[0])));
+    check("…and one console line says why, without the token", logs.filter((l) => /didn't check in/.test(l)).length === 1 && !logs.join(" ").includes(p.token), logs.join(" | ").slice(0, 200));
+  }
+  {
+    const { p, opened } = mk({ helloTimeoutMs: 250 });
+    p.openWindow();
+    // the window checks in via POST /panic/hello
+    const server = http.createServer((req, res) => { if (!p.handle(req, res)) { res.writeHead(404); res.end(); } });
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    const pt = server.address().port;
+    const r = await new Promise((resolve) => { const q = http.request({ host: "127.0.0.1", port: pt, method: "POST", path: "/panic/hello", headers: { Host: `127.0.0.1:8765`, "X-Panic-Token": p.token } }, (res) => { res.resume(); res.on("end", () => resolve(res.statusCode)); }); q.end(); });
+    const bad = await new Promise((resolve) => { const q = http.request({ host: "127.0.0.1", port: pt, method: "POST", path: "/panic/hello", headers: { Host: `127.0.0.1:8765` } }, (res) => { res.resume(); res.on("end", () => resolve(res.statusCode)); }); q.end(); });
+    await sleep(500);
+    check("POST /panic/hello needs the token", r === 200 && bad === 403, `${r} ${bad}`);
+    check("a check-in from the window → no browser fallback", opened.length === 0, JSON.stringify(opened.length));
+    server.close();
+  }
+  {
+    const d = fsp.mkdtempSync(pathm.join(os.tmpdir(), "lmw-panic-"));
+    const spawns = [], opened = [], logs = [];
+    const p = makePanic({ port: 8765, platform: "win32", dir: d, token: "W".repeat(30), helloTimeoutMs: 5000, log: { info: (m) => logs.push(m), warn: (m) => logs.push(m) }, openUrl: (u) => opened.push(u),
+      spawnFn: (cmd, args, o) => { const c = { cmd, on(ev, fn) { (this.h ||= {})[ev] = fn; }, unref() {}, kill() {} }; spawns.push(c); return c; } });
+    p.openWindow();
+    fsp.writeFileSync(pathm.join(d, "panic-window.log"), "ERROR: Add-Type failed\n");
+    spawns[0].h.exit(1);
+    check("PowerShell exits before checking in → browser fallback, and the log path is printed", opened.length === 1 && logs.some((l) => /exited \(code 1\)/.test(l)) && logs.some((l) => l.includes("panic-window.log")), logs.join(" | ").slice(0, 250));
+  }
+  {
+    // --panic-window while the old window is alive but never checked in → a new PowerShell window is started
+    const { p, spawns } = mk({ helloTimeoutMs: 5000 });
+    p.openWindow();
+    const r1 = p.openWindow({ force: true });
+    check("--panic-window restarts a window that never checked in", spawns.filter((c) => c.cmd === "powershell.exe").length === 2 && spawns[0].killed && !r1.already, JSON.stringify(r1));
+  }
+}
+
 console.log(fails ? `\n${fails} FAILED` : "\nall panic tests passed");
 process.exit(fails ? 1 : 0);

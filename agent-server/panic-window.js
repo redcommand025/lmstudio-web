@@ -5,10 +5,22 @@
 //            URL fragment, so it is never sent to any server and never appears in a log.
 
 export const PS_SCRIPT = String.raw`# LM Studio Web helper: stop-everything window. Started by the helper; closing it does not stop the helper.
+$logFile = $env:LMW_PANIC_LOG
+try {
+function Write-LmwLog($m) { if ($logFile) { try { Add-Content -LiteralPath $logFile -Value ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' ' + $m) -Encoding UTF8 } catch {} } }
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
-$ErrorActionPreference = 'SilentlyContinue'
+# Hide our own console (the helper no longer passes Node's windowsHide, which also hid this window).
+try {
+  Add-Type -Namespace Lmw -Name Con -ErrorAction Stop -MemberDefinition @"
+[DllImport("kernel32.dll")] public static extern System.IntPtr GetConsoleWindow();
+[DllImport("user32.dll")] public static extern bool ShowWindow(System.IntPtr h, int c);
+"@
+  [void][Lmw.Con]::ShowWindow([Lmw.Con]::GetConsoleWindow(), 0)
+} catch {}
+$ErrorActionPreference = 'Continue'
+function Say-Hello { try { Invoke-RestMethod -Uri ($base + '/panic/hello') -Method Post -Headers $hdr -TimeoutSec 3 | Out-Null } catch { Write-LmwLog ('check-in failed: ' + $_.Exception.Message) } }
 $base = 'http://127.0.0.1:' + $env:LMW_PANIC_PORT
 $hdr = @{ 'X-Panic-Token' = $env:LMW_PANIC_TOKEN }
 $nl = [Environment]::NewLine
@@ -22,8 +34,12 @@ $form.MaximizeBox = $false
 $form.MinimizeBox = $true
 $form.TopMost = $true
 $form.StartPosition = 'Manual'
+$form.WindowState = 'Normal'
+$form.ShowInTaskbar = $true
 $wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
-$form.Location = New-Object System.Drawing.Point(($wa.Right - 380), ($wa.Bottom - 370))
+$x = [Math]::Max($wa.Left, $wa.Right - 380)
+$y = [Math]::Max($wa.Top, $wa.Bottom - 370)
+$form.Location = New-Object System.Drawing.Point($x, $y)
 
 $list = New-Object System.Windows.Forms.TextBox
 $list.Multiline = $true
@@ -98,9 +114,23 @@ $timer.Add_Tick({
     if ($script:fails -ge 4) { $form.Close() }
   }
 })
-$form.Add_Shown({ $timer.Start() })
+$form.Add_Shown({
+  $form.WindowState = 'Normal'
+  $form.Show()
+  $form.Activate()
+  $form.BringToFront()
+  $form.TopMost = $false
+  $form.TopMost = $true
+  Say-Hello
+  $timer.Start()
+})
 $form.Add_FormClosed({ $timer.Stop() })
-[void]$form.ShowDialog()
+[System.Windows.Forms.Application]::Run($form)
+Write-LmwLog 'window closed'
+} catch {
+  Write-LmwLog ('ERROR: ' + ($_ | Out-String).Trim() + ' (line ' + $_.InvocationInfo.ScriptLineNumber + ')')
+  exit 1
+}
 `;
 
 export const PAGE_HTML = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Stop everything</title>
