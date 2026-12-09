@@ -1005,7 +1005,8 @@ export function makeLoras({ cfg, save, dir, vault = null, helperInfo = () => und
         try { await fetchPart(job, part); break; }
         catch (e0) {
           const e = plainError(e0, job);
-          if (job.ctrl.signal.aborted || e.fix || !retryable(e) || attempt >= MAX_RETRIES) throw e;
+          if (job.ctrl.signal.aborted || e.fix || !retryable(e)) throw e;
+          if (attempt >= MAX_RETRIES) throw Object.assign(new Error(`The connection kept dropping (${fmtB(job.got)} of ${job.total ? fmtB(job.total) : "?"} saved). Press Retry to continue from where it stopped.`), { retry: false });
           const wait = Math.min(30000, RETRY_BASE * 2 ** attempt);
           job.speed = 0; job.note = `Connection problem, retrying in ${Math.max(1, Math.round(wait / 1000))} s (${attempt + 1}/${MAX_RETRIES})`; pushJob(job, true);
           await sleepAbortable(wait, job.ctrl.signal);
@@ -1027,10 +1028,10 @@ export function makeLoras({ cfg, save, dir, vault = null, helperInfo = () => und
       data.files[f.rel] = { size: f.size, mtimeMs: f.mtimeMs, hash };
       const it = ensureItem(hash, f);
       it.source = job.src; it.addedAt = Date.now();
-      if (job.meta.base) { it.base = job.meta.base; it.baseSrc = job.src === "civitai" ? "civitai" : "hf"; }
       it.triggers = LC.mergeWords(it.triggers, job.meta.triggers.map((w) => ({ w, on: true, src: job.src === "civitai" ? "civitai" : "user" })));
       if (job.meta.categories?.length) it.categories = [...new Set([...(it.categories || []), ...job.meta.categories])];
       await readMeta(it, dest);
+      if (job.meta.base) { it.base = job.meta.base; it.baseSrc = job.src === "civitai" ? "civitai" : "hf"; } // what the site says beats a guess from tensor names
       if (scan.dir === job.dir && !scan.files.some((x) => x.rel === f.rel)) scan.files.push(f);
       if (job.civ) it.civitai = { found: true, at: Date.now(), infoV: INFO_V, ...job.civ };
       if (job.src === "civitai" && !job.civ) queueLookup(hash);
