@@ -66,6 +66,16 @@ export function startMockCivitai(port = 0, opts = {}) {
     if (u.pathname === "/api/v1/models") {
       st.browseQ = (st.browseQ || []).concat([u.search]);
       // Sort-audit models: 6 extra LoRAs with distinct downloads / rating / date, served 3 per page (cursor "c1").
+      // Load-more audit: 5 pages x 8 LoRAs (cursor p1..p4). Page 3 carries bigger download numbers than the end of page 1 (a real feed does that
+      // when popularity moves between requests), descriptions differ in length, and images have different shapes (tall / wide / square).
+      if (u.searchParams.get("query") === "loadmore") {
+        const pg = (m = /^p(\d)$/.exec(u.searchParams.get("cursor") || "")) ? Number(m[1]) : 0;
+        const items = Array.from({ length: 8 }, (_, j) => {
+          const n = pg * 8 + j, id = 300 + n, dl = 10000 - n * 100 + (pg === 2 && j % 3 === 0 ? 4000 : 0), shape = ["tall", "wide", "square"][n % 3];
+          return { id, name: "Card " + String(n + 1).padStart(2, "0"), type: "LORA", nsfw: false, creator: { username: "tester" }, tags: [], description: "d".repeat(20 + (n % 4) * 60), stats: { downloadCount: dl, thumbsUpCount: 50 + n, rating: 4 }, modelVersions: [{ id: id + 1000, name: "v1", baseModel: "SDXL 1.0", publishedAt: "2026-01-01", images: [{ url: `https://image.civitai.com/t/width=1200/lm-${shape}-${id}.png`, type: "image", nsfwLevel: 1 }], files: [{ id: id + 2000, name: `card${n}.safetensors`, type: "Model", sizeKB: 100, primary: true, hashes: { SHA256: "A".repeat(63) + String(n % 10) } }] }] };
+        });
+        return send(res, 200, { items, metadata: { nextCursor: pg >= 4 ? null : "p" + (pg + 1) } });
+      }
       if (u.searchParams.get("query") === "sorttest") {
         const M = [
           { id: 201, name: "Alpha", dl: 50, likes: 5, rating: 4.1, date: "2026-03-01", base: "SDXL 1.0" }, { id: 202, name: "Bravo", dl: 900, likes: 80, rating: 3.2, date: "2026-01-01", base: "Pony" },

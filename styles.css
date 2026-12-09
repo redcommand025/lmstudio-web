@@ -1465,8 +1465,8 @@ body.gal-selecting .gal-check, .gal-tile.sel .gal-check { display: flex; }
 .lp-grid.browse { grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); }
 .lp-card { position: relative; background: var(--panel); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; display: flex; flex-direction: column; }
 .lp-card.on { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
-.lp-thumb { position: relative; aspect-ratio: 4 / 3; background: var(--panel-2); display: grid; place-items: center; overflow: hidden; border: 0; padding: 0; width: 100%; cursor: pointer; color: var(--muted); }
-.lp-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.lp-thumb { position: relative; aspect-ratio: 1; background: var(--panel-2); display: grid; place-items: center; overflow: hidden; border: 0; padding: 0; width: 100%; cursor: pointer; color: var(--muted); }
+.lp-thumb img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; display: block; }   /* 1.7.9: the whole picture, never cropped (the box keeps its size, so nothing shifts when the image arrives) */
 .lp-thumb.sm { width: 52px; height: 52px; aspect-ratio: auto; border-radius: 8px; flex: none; cursor: default; }
 .lp-ph { font-size: 22px; font-weight: 700; letter-spacing: 1px; opacity: .7; }
 .lp-thumb.sm .lp-ph { font-size: 14px; }
@@ -1499,7 +1499,8 @@ body.gal-selecting .gal-check, .gal-tile.sel .gal-check { display: flex; }
 .lp-d-row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
 .lp-d-row .spacer { flex: 1; }
 .lp-inst { color: var(--green); font-size: 12.5px; font-weight: 650; }
-.lp-more { text-align: center; margin: 16px 0; }
+.lp-more, .lp-end { text-align: center; margin: 16px 0; }
+.lp-grid.browse .lp-thumb { aspect-ratio: 4 / 5; }
 .lp-seg { display: inline-flex; background: var(--panel-2); border: 1px solid var(--border); border-radius: 9px; padding: 2px; }
 .lp-seg button { background: none; border: 0; color: var(--muted); padding: 4px 10px; border-radius: 7px; cursor: pointer; font-size: 13px; }
 .lp-seg button[aria-pressed="true"] { background: var(--accent); color: #fff; }
@@ -1569,8 +1570,8 @@ body.gal-selecting .gal-check, .gal-tile.sel .gal-check { display: flex; }
 .lp-pop-t { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .lp-pop-t b, .lp-pop-t span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .lp-pop-b { overflow-y: auto; padding: 12px 14px 14px; display: flex; flex-direction: column; gap: 12px; -webkit-overflow-scrolling: touch; }
-.lp-pop-img { position: relative; background: var(--panel-2); border-radius: 10px; overflow: hidden; display: grid; place-items: center; min-height: 180px; max-height: 46vh; aspect-ratio: 4 / 3; }
-.lp-pop-img img { max-width: 100%; max-height: 46vh; width: 100%; height: 100%; object-fit: contain; display: block; }
+.lp-pop-img { position: relative; background: var(--panel-2); border-radius: 10px; overflow: hidden; display: grid; place-items: center; min-height: 180px; max-height: 62vh; aspect-ratio: 3 / 4; }
+.lp-pop-img img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; display: block; }   /* fills exactly the box: before, its max-height was shorter than the box and the bottom was cut off */
 .lp-lockmsg { color: var(--muted); font-size: 13px; padding: 20px; text-align: center; }
 .lp-nav { position: absolute; top: 50%; transform: translateY(-50%); width: 36px; height: 44px; border: 0; border-radius: 10px; background: #000a; color: #fff; font-size: 26px; line-height: 1; cursor: pointer; }
 .lp-nav.prev { left: 6px; } .lp-nav.next { right: 6px; }
@@ -1745,7 +1746,6 @@ details.think summary { padding: 2px 0; }
   .icon-btn { min-width: 40px; min-height: 40px; }
   .lp-tools select, .lp-tools .lp-q, .lp-tools .btn { min-height: 40px; }
   .lp-grid.browse { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .lp-grid.browse .lp-thumb { aspect-ratio: 1; }
   .md table { font-size: 13.5px; }
   .gal-grid { gap: 6px; }
 }

@@ -561,6 +561,12 @@ window.__startLoras = () => {
     if (b.err) return tools + `<div class="lp-empty"><p>${esc(b.err)}</p><button type="button" class="btn sm" data-l="search">Try again</button></div>`;
     if (b.loading && !b.items.length) return tools + `<div class="lp-empty"><div class="spinner"></div></div>`;
     if (!b.items.length) return tools + `<div class="lp-empty"><p class="muted">${b.searched ? "No LoRAs found." : "Search to find LoRAs."}</p></div>`;
+    return tools + `<div class="lp-ldslot" data-ldslot="browse"></div><div class="lp-grid browse">${browseCards(0)}</div>${moreHtml()}`;
+  }
+  // Browse cards from index `from` on. Card numbers (data-bi) are positions in S.browse.items, which only ever grows at the end, so cards
+  // already on screen keep their number, their place and their DOM when Load more appends.
+  function browseCards(from) {
+    const b = S.browse, cb = ckptBase();
     const active = new Set((S.jobs || []).filter((j) => ["queued", "downloading", "verifying"].includes(j.state)).map((j) => j.fileName.toLowerCase()));
     const card = (x, i) => {
       const ref = refOf(x), dlh = dlCardHtml(ref);
@@ -583,25 +589,53 @@ window.__startLoras = () => {
         ${inst || multiVer(x) ? "" : dlh}
         ${S.hfPick && S.hfPick.id === x.id ? `<div class="lp-ask lp-hfpick" role="group" aria-label="Pick a file"><span>This repo has ${S.hfPick.files.length} files. Pick one:</span>${S.hfPick.files.map((y, k) => `<button type="button" class="btn sm" data-l="hffile" data-bi="${i}" data-k="${k}">${esc(y.path)}${y.size ? " · " + fmtBytes(y.size) : ""}</button>`).join("")}<button type="button" class="btn sm" data-l="hfcancel">Cancel</button></div>` : ""}</div></div>`;
     };
-    return tools + `<div class="lp-ldslot" data-ldslot="browse"></div><div class="lp-grid browse">${b.items.map(card).join("")}</div>${b.next ? `<div class="lp-more"><button type="button" class="btn sm" data-l="more" ${b.loading ? "disabled" : ""}>${b.loading ? "Loading…" : "Load more"}</button></div>` : ""}`;
+    return b.items.slice(from).map((x, k) => card(x, from + k)).join("");
+  }
+  const moreHtml = () => { const b = S.browse; return b.next ? `<div class="lp-more"><button type="button" class="btn sm" data-l="more" ${b.loading ? "disabled" : ""}>${b.loading ? "Loading…" : "Load more"}</button></div>` : b.items.length > 24 ? `<p class="lp-end muted small">That's everything for this search.</p>` : ""; };
+  // Load more: touch only what changed. The cards already on screen are not re-rendered or re-sorted (the old code painted the whole page
+  // twice and put every loaded card back in order, so a page with a bigger number pushed the cards you were reading around, and replacing
+  // the list cancelled a touch scroll that was still gliding). New cards are appended below and the button is swapped in place.
+  function moreSlot() { return S.tab === "browse" && S.el && !S.detail ? S.el.querySelector(".lp-more, .lp-end") : null; }
+  function setMoreBusy(on) {
+    const btn = S.el?.querySelector('.lp-more [data-l="more"]'); if (!btn) return;
+    btn.disabled = on; btn.textContent = on ? "Loading…" : "Load more";
+  }
+  function appendBrowse(from) {
+    const grid = S.el?.querySelector(".lp-grid.browse"), slot = moreSlot();
+    if (S.tab !== "browse" || !grid || grid.children.length !== from) return false;
+    grid.insertAdjacentHTML("beforeend", browseCards(from));
+    const tmp = document.createElement("div"); tmp.innerHTML = moreHtml();
+    if (slot) slot.replaceWith(...tmp.childNodes); else if (tmp.firstElementChild) grid.insertAdjacentElement("afterend", tmp.firstElementChild);
+    ldSyncBars();
+    return true;
   }
   async function search(more = false) {
     const b = S.browse;
     if (!base() || S.old) return;
+    if (more && (b.loading || !b.next || !b.items.length)) return;   // a second tap while the page is on its way would ask for the same cursor again
     // Every search gets a number; an answer from an older search (slow link, quick sort change) is dropped.
     const seq = b.seq = (b.seq || 0) + 1;
-    b.loading = true; b.err = ""; if (!more) { b.items = []; b.next = ""; } paint();
+    b.loading = true; b.err = "";
+    if (more) setMoreBusy(true); else { b.items = []; b.next = ""; paint(); }
     try {
       const qs = new URLSearchParams({ src: b.src, q: b.q, base: b.base, sort: b.sort, nsfw: b.nsfw ? "1" : "0", ...(more && b.next ? { cursor: b.next } : {}) });
       const r = await api("/browse?" + qs, null, { timeout: 30000 });
       if (seq !== b.seq) return;
       const got = Array.isArray(r.items) ? r.items : [];
-      // Append the new page, dropping repeats (same source + id), then put everything loaded in the chosen order by the number the
-      // card shows (downloads / likes / date). Stable: ties keep the order the site sent.
-      const all = more ? b.items.concat(got) : got, seen = new Set();
-      b.items = sortBrowse(all.filter((x) => { const k = `${x.src}:${x.id}`; if (seen.has(k)) return false; seen.add(k); return true; }), b.sort);
-      b.next = r.next || ""; b.searched = true;
-    } catch (e) { if (seq !== b.seq) return; b.err = "Couldn't search: " + e.message; }
+      // Drop repeats (same source + id) and put the NEW page in the chosen order by the number the card shows (downloads / likes / date).
+      // Stable: ties keep the order the site sent. Cards that are already shown never move.
+      const seen = new Set(more ? b.items.map((x) => `${x.src}:${x.id}`) : []);
+      const fresh = sortBrowse(got.filter((x) => { const k = `${x.src}:${x.id}`; if (seen.has(k)) return false; seen.add(k); return true; }), b.sort);
+      const from = b.items.length;
+      b.items = more ? b.items.concat(fresh) : fresh;
+      b.next = r.next || ""; b.searched = true; b.loading = false;
+      if (more && appendBrowse(from)) return;
+    } catch (e) {
+      if (seq !== b.seq) return;
+      b.loading = false;
+      if (more) { toast("Couldn't load more: " + e.message, true); setMoreBusy(false); return; }   // keep what is already on screen
+      b.err = "Couldn't search: " + e.message;
+    }
     b.loading = false; paint();
   }
   function sortBrowse(list, sort) {
@@ -920,7 +954,7 @@ window.__startLoras = () => {
       }
       case "lookup": if (it) { toast("Reading the file and checking Civitai…"); try { await api("/lookup", { id: it.id }, { timeout: 60000 }); await load(true); repaint(); toast(byId(it.id)?.civitai?.found ? "Found on Civitai" : "Not on Civitai; read what the file has"); } catch (er) { toast(er.message, true); } } return;
       case "delete": if (it) { S.ask = { kind: "loradel", id: it.id }; paintDetail(); } return;
-      case "src": S.browse.src = b.dataset.s; S.browse.items = []; saveBrowsePrefs(); return search();
+      case "src": S.browse.src = b.dataset.s; S.browse.items = []; if (S.browse.src === "hf" && S.browse.sort === "rated") S.browse.sort = "downloads"; saveBrowsePrefs(); return search();
       case "search": S.browse.q = val("bq"); return search();
       case "more": return search(true);
       case "basematch": S.browse.base = ckptBase(); return search();
