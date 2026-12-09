@@ -15,7 +15,8 @@ const H = process.env.HELPER, PW = "low-data-pass-123";
 const SHOT = (n) => `/workspace/screens-lmweb/low-data-${n}${NOSTORE ? "-nostorage" : ""}.png`;
 const hapi = (path, body) => fetch(H + path, { method: body ? "POST" : "GET", headers: { Authorization: "Bearer modes-token", "Content-Type": "application/json" }, body: body ? JSON.stringify(body) : undefined }).then((r) => r.json());
 const IMG = fs.readFileSync(__dirname + "/zoom-grid.png");
-const isImg = (u) => /\/comfyui\/view\?|\/api\/comfyui\/vault\/img\//.test(u);
+const isImg = (u) => /\/comfyui\/view\?|\/api\/comfyui\/vault\/img\/|\/api\/comfyui\/preview\?/.test(u);
+const isPreview = (u) => /\/api\/comfyui\/preview\?|[?&]w=\d+/.test(u) && !/download=/.test(u);
 const tiles = (p) => p.$$eval("#gallery-list .gal-tile", (els) => els.map((t) => ({ held: t.classList.contains("ld-held"), locked: t.classList.contains("locked"), load: !!t.querySelector('[data-ld="load"]'), img: !!t.querySelector("img[src]") })));
 const openGallery = async (p) => {
   if (MOBILE) await p.evaluate(() => { document.querySelector("#sidebar")?.classList.add("open"); document.querySelector("#scrim")?.classList.add("open"); });
@@ -37,18 +38,22 @@ const closeSidebar = async (p) => { if (MOBILE) await p.evaluate(() => { documen
   await p.setRequestInterception(true);
   p.on("request", (r) => {
     const url = r.url();
-    if (isImg(url) && r.method() === "GET") { reqs.push(url.replace(/^https?:\/\/[^/]+/, "")); return r.respond({ status: 200, contentType: "image/png", headers: { "Access-Control-Allow-Origin": "*" }, body: IMG }); }
+    // Preview requests go to the real (mock) helper so the downscaling is tested; originals from /view get the 1536×1024 grid.
+    if (isImg(url) && r.method() === "GET") { reqs.push(url.replace(/^https?:\/\/[^/]+/, "")); if (isPreview(url)) return r.continue(); return r.respond({ status: 200, contentType: "image/png", headers: { "Access-Control-Allow-Origin": "*" }, body: IMG }); }
     if (/comfy_generations\?/.test(url) && /select=[^&]*thumb/.test(decodeURIComponent(url))) thumbQ.push(url);
     r.continue();
   });
   const mark = () => ({ n: reqs.length, t: thumbQ.length });
   const since = (m) => ({ imgs: reqs.length - m.n, thumbs: thumbQ.length - m.t });
   try {
+    // The mock ComfyUI writes 64×64 files; put the 1536×1024 grid there so the preview downscale is visible.
+    const bigFiles = () => { if (!process.env.COMFY_DIR) return; const d = process.env.COMFY_DIR + "/output"; for (const f of fs.readdirSync(d)) if (/\.png$/.test(f)) fs.writeFileSync(d + "/" + f, IMG); };
+    bigFiles();
     await L.login(p, u);
     await L.pickMode(p, "comfy"); await sleep(1500);
     let m = mark();
     await p.click("#input"); await p.type("#input", "three foxes"); await p.keyboard.press("Enter");
-    await p.waitForSelector('.cf-card[data-status="done"]', { timeout: 30000 }); await sleep(2500);
+    await p.waitForSelector('.cf-card[data-status="done"]', { timeout: 30000 }); await sleep(1500); bigFiles(); await sleep(1000);
     const chat = await p.$$eval(".cf-card .cf-fig", (els) => els.map((f) => ({ held: f.classList.contains("ld-held"), load: !!f.querySelector('[data-ld="load"]'), src: f.querySelector("img")?.getAttribute("src") || "" })));
     let s = since(m);
     check("ComfyUI chat: finished images show a Load placeholder", chat.length >= 3 && chat.every((f) => f.held && f.load && !f.src), JSON.stringify(chat));
@@ -116,6 +121,7 @@ const closeSidebar = async (p) => { if (MOBILE) await p.evaluate(() => { documen
     // Reload: loaded state is per session, so everything waits again.
     m = mark();
     await p.reload({ waitUntil: "networkidle0" }); await sleep(2500);
+    if (NOSTORE) { await p.waitForSelector("#auth-email", { visible: true, timeout: 20000 }); await L.login(p, u); }   // no storage: sign in again
     await L.pickMode(p, "comfy").catch(() => {});
     await openGallery(p);
     t = await tiles(p); s = since(m);
@@ -126,6 +132,7 @@ const closeSidebar = async (p) => { if (MOBILE) await p.evaluate(() => { documen
     const en = await hapi("/api/comfyui/vault/config", { mode: "password", password: PW, acknowledge: true, idleMinutes: 15, outputDir: det.outputDir, tempDir: det.tempDir, inputDir: det.inputDir });
     check("vault in password mode", en.mode === "password", JSON.stringify({ mode: en.mode, err: en.error }));
     await p.reload({ waitUntil: "networkidle0" }); await sleep(2500);
+    if (NOSTORE) { await p.waitForSelector("#auth-email", { visible: true, timeout: 20000 }); await L.login(p, u); }
     await L.pickMode(p, "comfy").catch(() => {});
     m = mark();
     await openGallery(p);
@@ -148,10 +155,42 @@ const closeSidebar = async (p) => { if (MOBILE) await p.evaluate(() => { documen
     await admin("PATCH", `/rest/v1/user_settings?user_id=eq.${u.user.id}`, { agent_prefs: { dataSaver: "off" } });
     m = mark();
     await p.reload({ waitUntil: "networkidle0" }); await sleep(2500);
+    if (NOSTORE) { await p.waitForSelector("#auth-email", { visible: true, timeout: 20000 }); await L.login(p, u); }
     await L.pickMode(p, "comfy").catch(() => {});
     await openGallery(p);
+    if (NOSTORE && (await p.$('#gallery-list [data-gl="unlock"]'))) {   // no storage: the vault session lived in memory only
+      await p.evaluate(() => document.querySelector('#gallery-list [data-gl="unlock"]').click());
+      await p.waitForSelector(".cf-modal-ov .vu-pw", { visible: true, timeout: 15000 });
+      await p.type(".cf-modal-ov .vu-pw", PW); await p.keyboard.press("Enter");
+      await p.waitForFunction(() => !document.querySelector(".cf-modal-ov .vu-pw"), { timeout: 15000 }).catch(() => {});
+      await sleep(3000);
+    }
     t = await tiles(p); s = since(m);
     check("Data saver off: gallery images load by themselves", t.length >= 3 && t.every((x) => !x.held && !x.load) && s.imgs >= 1, JSON.stringify({ t, s }));
+    const offReqs = reqs.slice(m.n);
+    check("Data saver off: those are preview requests, no originals", offReqs.length >= 1 && offReqs.every(isPreview), offReqs.join(" "));
+
+    // Viewer: default view is the preview; "Full image" fetches the original.
+    await p.evaluate(() => document.querySelector("#gallery-list .gal-tile")?.click());
+    await p.waitForSelector(".cf-lightbox.gal-lb", { timeout: 8000 });
+    await p.waitForFunction(() => { const i = document.querySelector(".gal-lb-stage img"); return i && i.complete && i.naturalWidth > 0 && !i.classList.contains("hidden"); }, { timeout: 10000 }).catch(() => {});
+    await sleep(800);
+    const nat = () => p.evaluate(() => { const i = document.querySelector(".gal-lb-stage img"); return [i.naturalWidth, i.naturalHeight]; });
+    const btn = await p.$eval(".gal-lb-acts", (e) => ({ full: !!e.querySelector('[data-lb="full"]'), text: e.querySelector(".gal-lb-full")?.textContent || "" })).catch(() => null);
+    let n0 = await nat();
+    check("viewer: default view is the downscaled preview (768 px long edge)", Math.max(...n0) === 768, JSON.stringify(n0));
+    check("viewer: 'Full image' button shown", btn && btn.full, JSON.stringify(btn));
+    await p.screenshot({ path: SHOT("viewer-preview") });
+    m = mark();
+    await p.evaluate(() => document.querySelector('.gal-lb-acts [data-lb="full"]')?.click());
+    await p.waitForFunction(() => document.querySelector(".gal-lb-stage img")?.naturalWidth === 1536, { timeout: 10000 }).catch(() => {});
+    await sleep(800);
+    const n1 = await nat(); const fr = reqs.slice(m.n);
+    check("viewer: Full image loads the original (1536 px)", n1[0] === 1536, JSON.stringify(n1));
+    check("viewer: Full image → one original request, no preview", fr.length === 1 && !isPreview(fr[0]) && /\/comfyui\/view\?/.test(fr[0]), fr.join(" "));
+    const btn2 = await p.$eval(".gal-lb-acts", (e) => e.querySelector(".gal-lb-full")?.textContent || "").catch(() => "");
+    check("viewer: button turns into 'Full image ✓'", /✓/.test(btn2), btn2);
+    await p.screenshot({ path: SHOT("viewer-full") });
     check("no page errors", !errs.filter((e) => !/40[134]|423/.test(e)).length, errs.join(" | "));
   } finally {
     await hapi("/api/comfyui/vault/config", { mode: "off", password: PW }).catch(() => {});

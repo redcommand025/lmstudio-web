@@ -29,3 +29,11 @@ Needs the test servers from the modes harness (site on :8096, mock LM Studio :12
   Civitai/HF :8590, helper :8990, token `modes-token`).
 - Ports: every suite takes `SITE`, `HELPER`, `COMFY` (mock ComfyUI) and `LM` (fake LM Studio) from the environment, so
   harnesses for different suites can run side by side.
+- `node tests/e2e/low-data.cjs mobile|desktop|nostorage` — Low data (Settings → Slow connection → Data saver): gallery,
+  viewer and chat images wait for a tap on Load (zero image requests before, exactly one after one tap; Load all; reload
+  resets), locked vault images show the lock and never a Load shortcut; with Data saver off images load as the helper's
+  downscaled preview (768 px), and the viewer's "Full image" button fetches the original once. Put the 1536×1024 grid in
+  the mock ComfyUI output with `COMFY_DIR=<mock dir>`. Screenshots: `/workspace/screens-lmweb/low-data-*.png`.
+- `node agent-server/test/previews.mjs` — helper 1.7.1 previews: `/api/comfyui/preview?w=` JPEG downscale (768 px, clamped
+  256–1024), disk cache while protection is off and cleared when the vault is on, vault `?w=` → 423 when locked, never
+  written to disk; `/health` has `previews: true`.

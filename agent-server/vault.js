@@ -656,5 +656,5 @@ export function makeVault({ cfg, save, dir, comfyBase, log = console }) {
   const migration = () => job || { state: "idle" };
 
   const stItems = () => Object.entries(index.items).filter(([, v]) => v.st).map(([id, v]) => ({ id, at: v.at }));
-  return { storeBuffer, storePrivate, stItems, watchForeign, conf, status, setConfig, detect, testDir, unlock, lock, changePassword, readItem, deleteItems, seal, unseal, processPrompt, beforePrompt, afterPrompt, afterUpload, sweep, boot, active, needsSession, issueTicket, consumeTicket, migrate, migration, dir };
+  return { fileOf, storeBuffer, storePrivate, stItems, watchForeign, conf, status, setConfig, detect, testDir, unlock, lock, changePassword, readItem, deleteItems, seal, unseal, processPrompt, beforePrompt, afterPrompt, afterUpload, sweep, boot, active, needsSession, issueTicket, consumeTicket, migrate, migration, dir };
 }

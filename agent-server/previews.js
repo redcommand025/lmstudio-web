@@ -1,7 +1,8 @@
 // Downscaled previews (helper 1.7.1): the site shows a JPEG preview (long edge ≤ 768 px by default, quality 70) everywhere
 // and only fetches the original when the user taps "Full image" in the viewer. Resizing happens on the PC with pure-JS
 // code (the PNG decoder in vault-crypto.js and the vendored jpeg-js, BSD-3-Clause), so there's no native dependency.
-//   plain ComfyUI files → cached on disk in <helper home>/preview-cache (the originals are plain files too)
+//   plain ComfyUI files → cached on disk in <helper home>/preview-cache (the originals are plain files too); while image
+//                         protection (the vault) is on, plain previews are memory-only too and the disk cache is cleared
 //   vault images        → cached in memory only, after the vault has checked this browser's session, and dropped on lock
 import fs from "node:fs";
 import fsp from "node:fs/promises";
@@ -103,5 +104,9 @@ export function makePreviewStore({ dir, log = console }) {
     return p;
   }
   function clearMemory() { mem.clear(); memBytes = 0; }
-  return { get, clearMemory };
+  // 1.7.1: image protection turned on → drop plain previews written to disk while it was off.
+  async function clearDisk() {
+    try { for (const f of await fsp.readdir(dir)) if (/\.(jpg|tmp)$/.test(f)) await fsp.unlink(path.join(dir, f)).catch(() => {}); } catch {}
+  }
+  return { get, clearMemory, clearDisk };
 }

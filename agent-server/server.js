@@ -277,13 +277,18 @@ async function previewRoute(req, res, cors, url) {
   const vq = new URLSearchParams({ filename, subfolder: q.get("subfolder") || "", type: q.get("type") || "output" });
   const w = previewWidth(q.get("w"));
   try {
-    const pv = await previews.get("comfy:" + vq.toString(), w, async () => {
+    let stamp = "", gone = false;
+    try { const f = vault.fileOf?.({ filename, subfolder: q.get("subfolder") || "", type: q.get("type") || "output" }); if (f) { try { const st = await fs.promises.stat(f); stamp = `${st.mtimeMs}:${st.size}`; } catch (e) { gone = e.code === "ENOENT"; } } } catch {}
+    const guarded = vault.active();   // image protection on: no plain preview on disk
+    if (guarded) await previews.clearDisk?.();
+    if (guarded && gone) return send(res, 404, { error: "Not found" }, cors);   // moved into the vault: only the vault route (with its session) serves it
+    const pv = await previews.get("comfy:" + vq.toString() + ":" + stamp, w, async () => {
       const r = await fetch(comfy.base() + "/view?" + vq.toString(), { signal: AbortSignal.timeout(60000) });
       if (r.status === 404) throw Object.assign(new Error("Not found"), { status: 404 });
       if (!r.ok) throw Object.assign(new Error("ComfyUI answered " + r.status), { status: 502 });
       return Buffer.from(await r.arrayBuffer());
-    });
-    res.writeHead(200, { ...cors, "Content-Type": pv.original ? (VC.sniffMime(pv.buf) || "application/octet-stream") : "image/jpeg", "Content-Length": pv.buf.length, "Cache-Control": "private, max-age=86400", "X-Content-Type-Options": "nosniff", "X-LMW-Preview": pv.original ? "original" : "1" });
+    }, { memoryOnly: guarded });
+    res.writeHead(200, { ...cors, "Content-Type": pv.original ? (VC.sniffMime(pv.buf) || "application/octet-stream") : "image/jpeg", "Content-Length": pv.buf.length, "Cache-Control": guarded ? "private, no-store" : "private, max-age=86400", "X-Content-Type-Options": "nosniff", "X-LMW-Preview": pv.original ? "original" : "1" });
     return res.end(pv.buf);
   } catch (e) {
     if (e.status === 404) return send(res, 404, { error: "Not found" }, cors);

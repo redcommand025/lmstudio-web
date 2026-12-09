@@ -17,7 +17,7 @@ const GRID = process.env.LMW_GRID_PNG || __dirname + "/zoom-grid.png";
   p.on("dialog", (d) => d.accept());
   const IMG = fs.readFileSync(GRID);
   await p.setRequestInterception(true);
-  p.on("request", (r) => { if (/\/comfyui\/view\?/.test(r.url()) && !/preview=/.test(r.url()) && r.method() === "GET") r.respond({ status: 200, contentType: "image/png", headers: { "Access-Control-Allow-Origin": "*" }, body: IMG }); else r.continue(); });
+  p.on("request", (r) => { if ((/\/comfyui\/view\?/.test(r.url()) && !/preview=/.test(r.url()) || /\/api\/comfyui\/preview\?/.test(r.url())) && r.method() === "GET")   /* 1.7.1: the viewer shows the helper's downscaled preview by default */ r.respond({ status: 200, contentType: "image/png", headers: { "Access-Control-Allow-Origin": "*" }, body: IMG }); else r.continue(); });
   await L.login(p, u);
   await L.pickMode(p, "comfy"); await sleep(1200);
   await p.evaluate(() => document.querySelector('#comfy-strip [data-a="panel"]')?.click());
