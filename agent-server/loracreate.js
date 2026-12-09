@@ -1,0 +1,776 @@
+// Create LoRA (helper 1.7.14): gather a training set from e621 and Rule34 for a tag, caption it, keep it encrypted on
+// the rig, and train a LoRA with kohya sd-scripts, all on the PC (the page only starts, watches and reviews).
+//
+// Safety: the locked banned list (banned-tags.txt at the repo root, merged with the newest copy on GitHub and never
+// smaller than the bundled copy) plus the user's own banned tags are excluded in the search AND checked against
+// every post's full tag list before anything is downloaded. Nothing here can turn that off.
+//
+// Privacy: every image is sealed (vault-crypto seal: X25519 + AES-GCM) before it touches the disk: to the image
+// vault's key when image protection is on, else to a dataset key protected by Windows DPAPI (0600 file elsewhere).
+// Training decrypts into a temp folder that is overwritten and deleted afterwards, also on error, cancel, panic, and
+// at the next start if the helper was killed. Previews are downscaled in memory only. Never logs tags or image data.
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import crypto from "node:crypto";
+import { spawn, spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import * as V from "./vault-crypto.js";
+import * as D from "./dataset-core.js";
+import { wipeFile, protectLocalKey, unprotectLocalKey } from "./vault.js";
+import { previewWidth } from "./previews.js";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+export const BANNED_URL = "https://raw.githubusercontent.com/redcommand025/lmstudio-web/main/banned-tags.txt";
+export const BANNED_PAGE = "https://github.com/redcommand025/lmstudio-web/blob/main/banned-tags.txt";
+const sleep = (ms, signal) => new Promise((r) => { const t = setTimeout(r, ms); signal?.addEventListener?.("abort", () => { clearTimeout(t); r(); }, { once: true }); });
+const err = (status, message, extra = {}) => Object.assign(new Error(message), { status, ...extra });
+const MAX_IMG = 40 * 1024 * 1024;
+const ID_RE = /^[a-z0-9]{12}$/;
+
+export async function wipeDir(d) {
+  let ents = []; try { ents = await fsp.readdir(d, { withFileTypes: true }); } catch (e) { if (e.code === "ENOENT") return; throw e; }
+  for (const e of ents) {
+    const p = path.join(d, e.name);
+    if (e.isDirectory()) await wipeDir(p);
+    else await wipeFile(p).catch(() => fsp.rm(p, { force: true }).catch(() => {}));
+  }
+  await fsp.rm(d, { recursive: true, force: true }).catch(() => {});
+}
+
+export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, freeGpu = async () => ({}), log = console, fetchImpl = (...a) => fetch(...a), env = process.env, version = "", platform = process.platform }) {
+  const DS = path.join(dir, "lora-create");
+  fs.mkdirSync(DS, { recursive: true, mode: 0o700 }); try { fs.chmodSync(DS, 0o700); } catch {}
+  const conf = () => { const c = (cfg.loraCreate ||= {}); c.userBanned ||= []; c.r34 ||= {}; c.e621 ||= {}; return c; };
+  const E621 = (env.LMW_E621_BASE || "https://e621.net").replace(/\/+$/, "");
+  const R34 = (env.LMW_RULE34_BASE || "https://api.rule34.xxx").replace(/\/+$/, "");
+  const testHosts = String(env.LMW_BOORU_TEST_HOSTS || "").split(",").map((s) => s.trim()).filter(Boolean);
+  const GAP = env.LMW_BOORU_GAP_MS != null ? Number(env.LMW_BOORU_GAP_MS) : null;
+
+  // ---------- banned tags ----------
+  const bundledFile = env.LMW_BANNED_TAGS_FILE || path.join(here, "..", "banned-tags.txt");
+  const CACHE = path.join(DS, "banned-tags.cache.txt");
+  let bundled = { groups: [], tags: [] };
+  try { bundled = D.parseBannedText(fs.readFileSync(bundledFile, "utf8")); } catch (e) { log.warn?.("[create-lora] banned-tags.txt is missing from the helper: " + e.message); }
+  let remote = { groups: [], tags: [] }, remoteAt = 0, remoteErr = "";
+  try { remote = D.parseBannedText(fs.readFileSync(CACHE, "utf8")); remoteAt = fs.statSync(CACHE).mtimeMs; } catch {}
+  const lockedTags = () => D.mergeBanned(bundled.tags, remote.tags);
+  const lockedGroups = () => {
+    const m = new Map();
+    for (const g of [...bundled.groups, ...remote.groups]) { const x = m.get(g.name) || []; m.set(g.name, D.mergeBanned(x, g.tags)); }
+    return [...m].map(([name, tags]) => ({ name, tags }));
+  };
+  async function refreshBanned() {
+    const url = env.LMW_BANNED_TAGS_URL ?? BANNED_URL;
+    if (!url) return;
+    try {
+      const r = await fetchImpl(url, { headers: { "User-Agent": ua() }, signal: AbortSignal.timeout(10000) });
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      const txt = await r.text();
+      const p = D.parseBannedText(txt);
+      if (!p.tags.length) throw new Error("the file had no tags");
+      remote = p; remoteAt = Date.now(); remoteErr = "";
+      // The cache only ever ADDS to the bundled list (lockedTags merges both), so a shorter copy can't weaken it.
+      fs.writeFileSync(CACHE, txt, { mode: 0o600 });
+    } catch (e) { remoteErr = e.message; log.info?.("[create-lora] couldn't refresh banned-tags.txt from GitHub (" + e.message + "); using the copy the helper shipped with" + (remote.tags.length ? " plus the last download" : "")); }
+  }
+  const userBanned = () => D.mergeBanned(conf().userBanned).slice(0, 2000);
+  function setUserBanned(list) {
+    const clean = D.mergeBanned((Array.isArray(list) ? list : []).map(D.normTag).filter((t) => t && t.replace(/\*/g, "").length >= 2)).slice(0, 2000);
+    conf().userBanned = clean; save();
+    return clean;
+  }
+  const bannedView = () => ({ locked: lockedTags(), groups: lockedGroups(), user: userBanned(), source: BANNED_PAGE, remoteAt, remoteErr, bundled: bundled.tags.length });
+
+  // ---------- dataset key ----------
+  // Each job remembers which key sealed it ("vault" = the image vault's key, "local" = the dataset key).
+  async function localKey() {
+    const c = conf();
+    const file = path.join(DS, "dataset.key");
+    if (!c.key?.pub) {
+      const kp = V.generateKeypair();
+      const loc = await protectLocalKey(kp.priv, file); kp.priv.fill(0);
+      c.key = { pub: kp.pub.toString("base64"), local: loc }; save();
+    }
+    return c.key;
+  }
+  async function sealer() {
+    if (vault?.active?.() && vault.pubKey?.()) return { kind: "vault", seal: (buf) => vault.sealBuffer(buf), pubText: (t) => V.sealText(Buffer.from(vault.pubKey(), "base64"), t) };
+    const k = await localKey(); const pub = Buffer.from(k.pub, "base64");
+    return { kind: "local", seal: (buf) => V.seal(pub, buf), pubText: (t) => V.sealText(pub, t) };
+  }
+  let localPriv = null;
+  async function opener(kind, sid) {
+    if (kind === "vault") return { open: (buf) => vault.openBuffer(buf, sid) };
+    if (!localPriv) { const k = await localKey(); const raw = await unprotectLocalKey(k.local, path.join(DS, "dataset.key")); localPriv = V.privateKeyObject(raw); raw.fill(0); }
+    return { open: async (buf) => V.open(localPriv, buf) };
+  }
+  const openText = async (kind, sid, s) => (await opener(kind, sid)).open(Buffer.from(String(s).slice(6), "base64url")).then((b) => b.toString("utf8"));
+
+  // ---------- HTTP to the sites ----------
+  function ua() {
+    const u = conf().e621?.user;
+    return `lmstudio-web-lora/${version || "1"} (by ${u ? String(u).replace(/[^\w.-]/g, "") : "an lmstudio-web user"} on e621; +https://github.com/redcommand025/lmstudio-web)`;
+  }
+  const lastHit = new Map();
+  async function throttle(key, gapMs, signal) {
+    const gap = GAP ?? gapMs;
+    const prev = lastHit.get(key) || 0;
+    const wait = prev + gap - Date.now();
+    lastHit.set(key, Math.max(Date.now(), prev + gap));
+    if (wait > 0) await sleep(wait, signal);
+  }
+  async function getJson(url, { key, gap, headers = {}, signal, text = false }) {
+    for (let i = 0; ; i++) {
+      await throttle(key, gap, signal);
+      if (signal?.aborted) throw err(499, "cancelled");
+      let r;
+      try { r = await fetchImpl(url, { headers: { "User-Agent": ua(), Accept: text ? "*/*" : "application/json", ...headers }, signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(30000)]) : AbortSignal.timeout(30000) }); }
+      catch (e) { if (signal?.aborted) throw err(499, "cancelled"); if (i >= 3) throw err(502, `Couldn't reach ${new URL(url).host}: ${e.message}`); await sleep(1500 * (i + 1), signal); continue; }
+      if (r.status === 429 || r.status === 503) { if (i >= 4) throw err(429, `${new URL(url).host} is rate limiting the helper; try again in a few minutes.`); await sleep(3000 * (i + 1), signal); continue; }
+      const t = await r.text();
+      if (/Missing authentication/i.test(t)) throw err(401, "Rule34 needs your API key and user ID (rule34.xxx → My Account → Options → API Access Credentials). Paste them in Create LoRA → Sites.", { fix: "r34" });
+      if (r.status === 401 || r.status === 403) throw err(r.status, `${new URL(url).host} refused the request (HTTP ${r.status}). Check the API key in Create LoRA → Sites.`, { fix: new URL(url).host.includes("e621") ? "e621" : "r34" });
+      if (!r.ok) throw err(502, `${new URL(url).host} answered HTTP ${r.status}`);
+      if (text) return t;
+      if (!t.trim()) return null;
+      try { return JSON.parse(t); } catch { throw err(502, `${new URL(url).host} sent something that isn't JSON`); }
+    }
+  }
+  function imgHostOk(u, src) {
+    let url; try { url = new URL(u); } catch { return false; }
+    if (testHosts.includes(url.host)) return true;
+    if (url.protocol !== "https:") return false;
+    return src === "e621" ? /(^|\.)e621\.net$|(^|\.)e926\.net$/i.test(url.hostname) : /(^|\.)rule34\.xxx$/i.test(url.hostname);
+  }
+  async function getImage(u, src, signal) {
+    if (!imgHostOk(u, src)) throw err(400, "image host not allowed");
+    await throttle("img:" + src, src === "e621" ? 500 : 400, signal);
+    const r = await fetchImpl(u, { headers: { "User-Agent": ua() }, signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(60000)]) : AbortSignal.timeout(60000) });
+    if (!r.ok) throw err(502, "image HTTP " + r.status);
+    const len = Number(r.headers.get("content-length") || 0);
+    if (len > MAX_IMG) throw err(413, "image too big");
+    const buf = Buffer.from(await r.arrayBuffer());
+    if (buf.length > MAX_IMG) throw err(413, "image too big");
+    return buf;
+  }
+
+  // ---------- the two sites ----------
+  const ORDER = {
+    e621: { score: "order:score", favs: "order:favcount", newest: "order:id_desc", random: "order:random" },
+    rule34: { score: "sort:score:desc", favs: "sort:score:desc", newest: "sort:id:desc", random: "sort:random" },
+  };
+  const TAG_BUDGET = { e621: 40, rule34: 30 };
+  function buildQuery(src, req) {
+    const base = [...req.tags, ...(req.minScore > 0 ? [`score:>${req.minScore}`] : []), ORDER[src][req.order] || ORDER[src].score];
+    const anim = src === "e621" ? ["-animated"] : ["-video", "-animated"];
+    const excl = req.exclude.filter((t) => !t.includes("*"));
+    const budget = TAG_BUDGET[src] - base.length - anim.length - excl.length;
+    // Most important banned tags go into the search; every post is checked against the whole list anyway.
+    const ban = D.queryExclusions([...lockedTags(), ...userBanned()].filter((t) => !req.tags.includes(t)), Math.max(0, budget));
+    return [...base, ...anim, ...excl.map((t) => "-" + t), ...ban.map((t) => "-" + t)].join(" ");
+  }
+  function e621Post(p) {
+    const tags = {};
+    for (const [k, v] of Object.entries(p.tags || {})) if (Array.isArray(v)) tags[k] = v.map(D.normTag);
+    const variants = [];
+    const f = p.file || {};
+    const add = (w, h, url, kind) => { if (url && w && h) variants.push({ w: Number(w), h: Number(h), url: String(url), kind }); };
+    add(p.preview?.width, p.preview?.height, p.preview?.url, "preview");
+    if (p.sample?.has !== false) add(p.sample?.width, p.sample?.height, p.sample?.url, "sample");
+    const alts = p.sample?.alternates;
+    if (alts && typeof alts === "object") for (const [k, a] of Object.entries(alts)) {
+      if (!a || typeof a !== "object") continue;
+      const url = a.url || (Array.isArray(a.urls) ? a.urls.find((u) => u && /\.(jpe?g|png|webp)(\?|$)/i.test(u)) : null);
+      if (url && /\.(jpe?g|png|webp)(\?|$)/i.test(url) && a.type !== "video") add(a.width, a.height, url, "alt:" + k);
+    }
+    add(f.width, f.height, f.url, "original");
+    return { src: "e621", id: String(p.id), md5: String(f.md5 || "").toLowerCase(), ext: String(f.ext || ""), score: Number(p.score?.total ?? 0), favs: Number(p.fav_count || 0), deleted: !!p.flags?.deleted, tags, flat: Object.values(tags).flat(), variants };
+  }
+  function r34Post(p) {
+    const flat = D.splitTags(p.tags);
+    const ext = String(p.image || p.file_url || "").split("?")[0].split(".").pop();
+    const w = Number(p.width), h = Number(p.height);
+    const variants = [];
+    if (p.preview_url && w && h) { const s = Math.min(1, 250 / Math.max(w, h)); variants.push({ w: Math.round(w * s), h: Math.round(h * s), url: p.preview_url, kind: "preview" }); }
+    if (p.sample_url && (p.sample === true || p.sample === 1 || p.sample === "1" || p.sample === "true") && p.sample_width && p.sample_height && p.sample_url !== p.file_url) variants.push({ w: Number(p.sample_width), h: Number(p.sample_height), url: p.sample_url, kind: "sample" });
+    if (p.file_url && w && h) variants.push({ w, h, url: p.file_url, kind: "original" });
+    return { src: "rule34", id: String(p.id), md5: String(p.hash || p.md5 || "").toLowerCase(), ext, score: Number(p.score || 0), favs: 0, deleted: p.status === "deleted", tags: { "": flat }, flat, variants };
+  }
+  async function fetchPage(src, req, page, signal) {
+    const q = buildQuery(src, req);
+    if (src === "e621") {
+      const c = conf().e621 || {};
+      const headers = c.user && c.key ? { Authorization: "Basic " + Buffer.from(`${c.user}:${c.key}`).toString("base64") } : {};
+      const j = await getJson(`${E621}/posts.json?limit=320&page=${page + 1}&tags=${encodeURIComponent(q)}`, { key: "e621", gap: 1000, headers, signal });
+      return (j?.posts || []).map(e621Post);
+    }
+    const c = conf().r34 || {};
+    if (!c.key || !c.user) throw err(401, "Rule34 needs your API key and user ID (rule34.xxx → My Account → Options → API Access Credentials). Paste them in Create LoRA → Sites.", { fix: "r34" });
+    const j = await getJson(`${R34}/index.php?page=dapi&s=post&q=index&json=1&limit=1000&pid=${page}&tags=${encodeURIComponent(q)}&api_key=${encodeURIComponent(c.key)}&user_id=${encodeURIComponent(c.user)}`, { key: "rule34", gap: 1100, signal });
+    return (Array.isArray(j) ? j : j?.post || []).map(r34Post);
+  }
+  // Rule34 posts carry only a flat tag list: ask its tag API for the types (artist / copyright / meta …), memory only.
+  const r34Types = new Map();
+  async function r34TagTypes(tags, signal, maxReq = 15) {
+    const c = conf().r34 || {};
+    const need = [...new Set(tags)].filter((t) => !r34Types.has(t));
+    for (let i = 0, n = 0; i < need.length && n < maxReq; i += 100, n++) {
+      try {
+        const names = need.slice(i, i + 100).join(" ");
+        const x = await getJson(`${R34}/index.php?page=dapi&s=tag&q=index&limit=100&names=${encodeURIComponent(names)}&api_key=${encodeURIComponent(c.key || "")}&user_id=${encodeURIComponent(c.user || "")}`, { key: "rule34", gap: 1100, signal, text: true });
+        for (const m of String(x).matchAll(/<tag\b([^>]*)\/?>/g)) {
+          const a = Object.fromEntries([...m[1].matchAll(/(\w+)="([^"]*)"/g)].map((y) => [y[1], y[2]]));
+          if (a.name) r34Types.set(D.normTag(a.name.replace(/&amp;/g, "&").replace(/&#039;|&apos;/g, "'").replace(/&quot;/g, '"')), D.R34_TYPES[a.type] || "general");
+        }
+      } catch (e) { if (signal?.aborted) throw e; break; }
+    }
+  }
+  // e621 implications for the commonest tags (antecedent → consequents), memory only; the simple rules cover the rest.
+  async function e621Implications(tags, signal, maxReq = 5) {
+    const out = new Map();
+    for (let i = 0, n = 0; i < tags.length && n < maxReq; i += 40, n++) {
+      try {
+        const j = await getJson(`${E621}/tag_implications.json?limit=320&search[status]=active&search[antecedent_name]=${encodeURIComponent(tags.slice(i, i + 40).join(","))}`, { key: "e621", gap: 1000, signal });
+        for (const r of Array.isArray(j) ? j : []) { const a = D.normTag(r.antecedent_name), c = D.normTag(r.consequent_name); if (a && c) out.set(a, [...(out.get(a) || []), c]); }
+      } catch (e) { if (signal?.aborted) throw e; break; }
+    }
+    return out;
+  }
+
+  // ---------- jobs ----------
+  // job.json holds only numbers and sealed blobs (the request, md5 list and captions are sealed), so the tag searched
+  // for, the posts and the pictures can't be read off the disk.
+  const jobs = new Map();
+  const jdir = (id) => path.join(DS, id);
+  let ver = 0; const waiters = new Set();
+  function bump() { ver++; for (const w of [...waiters]) { waiters.delete(w); w(); } }
+  function persistJob(j) {
+    const keep = { id: j.id, v: 1, kind: j.kind, state: j.state, phase: j.phase, createdAt: j.createdAt, updatedAt: Date.now(), sealedReq: j.sealedReq, sealedSeen: j.sealedSeen, items: j.items, counts: j.counts, error: j.error, fix: j.fix, review: j.review, base: j.base, size: j.size, settings: j.settings, progress: j.progress, result: j.result, target: j.target };
+    try { fs.mkdirSync(jdir(j.id), { recursive: true, mode: 0o700 }); const f = path.join(jdir(j.id), "job.json"); fs.writeFileSync(f + ".tmp", JSON.stringify(keep), { mode: 0o600 }); fs.renameSync(f + ".tmp", f); } catch (e) { log.warn?.("[create-lora] couldn't save a job: " + e.message); }
+  }
+  function view(j, full = false) {
+    const o = { id: j.id, state: j.state, phase: j.phase || "", createdAt: j.createdAt, counts: j.counts, target: j.target, error: j.error || "", fix: j.fix || "", review: !!j.review, base: j.base || "", size: j.size, kept: j.items.filter((x) => !x.rej).length, total: j.items.length, progress: j.progress || null, result: j.result || null, hasSample: !!j.sample, needsUnlock: !!j.needsUnlock };
+    if (j.req) o.req = { tags: j.req.tags, trigger: j.req.trigger, exclude: j.req.exclude, minScore: j.req.minScore, order: j.req.order, sources: j.req.sources, count: j.req.count, ckpt: j.req.ckpt };
+    else o.locked = true;
+    if (full) o.settings = j.settings || null;
+    return o;
+  }
+  function boot() {
+    let ents = []; try { ents = fs.readdirSync(DS, { withFileTypes: true }); } catch {}
+    for (const e of ents) {
+      if (e.isDirectory() && e.name.startsWith(".train-")) { wipeDir(path.join(DS, e.name)).then(() => log.info?.("[create-lora] wiped a training folder left by an earlier run")).catch(() => {}); continue; }
+      if (!e.isDirectory() || !ID_RE.test(e.name)) continue;
+      try {
+        const j = JSON.parse(fs.readFileSync(path.join(DS, e.name, "job.json"), "utf8"));
+        j.items ||= []; j.counts ||= {};
+        if (["gathering", "queued"].includes(j.state)) { j.state = "paused"; j.error = "The helper closed while gathering. Press Resume to carry on."; }
+        if (["training", "starting"].includes(j.state)) { j.state = "ready"; j.error = "The helper closed during training, so it stopped. The training folder was wiped. Press Train to start again."; j.progress = null; }
+        jobs.set(j.id, j); persistJob(j);
+      } catch {}
+    }
+    refreshBanned().catch(() => {});
+  }
+  async function unsealReq(j, sid) {
+    if (j.req) return j.req;
+    try { const r = JSON.parse(await openText(j.kind, sid, j.sealedReq)); j.seen = new Set(j.sealedSeen ? JSON.parse(await openText(j.kind, sid, j.sealedSeen)) : []); j.req = r; }
+    catch (e) { if (e.locked || e.status === 423) throw err(423, "The image vault is locked. Unlock it to open this job.", { locked: true }); throw e; }
+    return j.req;
+  }
+  function cleanReq(b) {
+    const tags = D.splitTags(b.tags).filter((t) => !/^(order|sort|score|rating|limit|id|md5):/.test(t) && !t.startsWith("-")).slice(0, 6);
+    if (!tags.length) throw err(400, "Type a tag to gather images for.");
+    const exclude = D.splitTags(b.exclude).map((t) => t.replace(/^-/, "")).filter(Boolean).slice(0, 40);
+    const match = D.banMatcher([...lockedTags(), ...userBanned()]);
+    const hit = tags.find((t) => match(t));
+    if (hit) throw err(400, `“${hit}” is on the banned list, so it can't be gathered.`, { banned: true });
+    const sources = ["e621", "rule34"].filter((s) => (Array.isArray(b.sources) ? b.sources : ["e621", "rule34"]).includes(s));
+    if (!sources.length) throw err(400, "Pick at least one site.");
+    const trigger = String(b.trigger || "").trim().replace(/[,\n\r]/g, " ").slice(0, 60) || tags[0].replace(/_\([^)]*\)$/, "").replace(/_/g, " ");
+    if (match(D.normTag(trigger))) throw err(400, "That trigger word is on the banned list.", { banned: true });
+    const size = D.SIZES.includes(Number(b.size)) ? Number(b.size) : D.recommendedSize(b.base);
+    return {
+      tags, exclude, sources, trigger, size,
+      count: D.clampInt(b.count, D.COUNT_MIN, D.COUNT_MAX, D.DEFAULT_COUNT),
+      minScore: D.clampInt(b.minScore, 0, 100000, 0),
+      order: D.GRAB_ORDERS[b.order] ? b.order : "score",
+      review: b.review !== false, ckpt: String(b.ckpt || "").slice(0, 300), base: String(b.base || "").slice(0, 40),
+      advanced: b.advanced && typeof b.advanced === "object" ? b.advanced : {},
+    };
+  }
+  async function create(b = {}, sid = "") {
+    if (Array.isArray(b.userBanned)) setUserBanned(b.userBanned);
+    const req = cleanReq(b);
+    if (req.sources.includes("rule34") && !(conf().r34.key && conf().r34.user)) throw err(400, "Rule34 needs your API key and user ID first (rule34.xxx → My Account → Options → API Access Credentials). Paste them under Sites, or untick Rule34.", { fix: "r34" });
+    const running = [...jobs.values()].find((x) => ["gathering", "training", "starting"].includes(x.state));
+    if (running) throw err(409, "Another Create LoRA job is running. Wait for it or stop it first.", { busy: true });
+    const s = await sealer();
+    const id = crypto.randomBytes(9).toString("base64url").toLowerCase().replace(/[^a-z0-9]/g, "x").slice(0, 12);
+    const j = { id, kind: s.kind, state: "gathering", phase: "searching", createdAt: Date.now(), req, seen: new Set(), sealedReq: s.pubText(JSON.stringify(req)), items: [], counts: { checked: 0, banned: 0, excluded: 0, dup: 0, small: 0, lowScore: 0, animated: 0, failed: 0 }, review: req.review, base: req.base, size: req.size, target: req.count, sid };
+    jobs.set(id, j); persistJob(j); bump();
+    gather(j).catch(() => {});
+    return view(j);
+  }
+  async function resume(j, sid) {
+    await unsealReq(j, sid);
+    if (j.state !== "paused") return view(j);
+    j.state = "gathering"; j.error = ""; j.sid = sid; persistJob(j); bump();
+    gather(j).catch(() => {});
+    return view(j);
+  }
+
+  async function gather(j) {
+    const ac = new AbortController(); j.ac = ac; const signal = ac.signal;
+    const req = j.req; const s = await sealer().catch(() => null);
+    const sealFn = j.kind === "vault" ? (buf) => vault.sealBuffer(buf) : s?.seal;
+    const match = D.banMatcher([...lockedTags(), ...userBanned()]);
+    const excl = D.banMatcher(req.exclude);
+    const pages = Object.fromEntries(req.sources.map((x) => [x, 0]));
+    const done = Object.fromEntries(req.sources.map((x) => [x, false]));
+    const kept = () => j.items.length;
+    let lastSave = Date.now();
+    const saveSeen = () => { j.sealedSeen = (j.kind === "vault" ? V.sealText(Buffer.from(vault.pubKey(), "base64"), JSON.stringify([...j.seen])) : s.pubText(JSON.stringify([...j.seen]))); persistJob(j); };
+    try {
+      while (kept() < req.count && req.sources.some((x) => !done[x])) {
+        for (const src of req.sources) {
+          if (done[src] || kept() >= req.count) continue;
+          if (pages[src] >= 40) { done[src] = true; continue; }
+          j.phase = "searching"; bump();
+          let posts;
+          try { posts = await fetchPage(src, req, pages[src]++, signal); }
+          catch (e) {
+            if (signal.aborted) throw e;
+            // One site failing (no key, rate limit, down) doesn't stop the other; the page shows why.
+            j.counts[src + "Error"] = e.message; done[src] = true; log.warn?.(`[create-lora] ${src}: ${e.message}`);
+            if (req.sources.every((x) => done[x]) && !kept()) throw e;
+            continue;
+          }
+          if (!posts.length) { done[src] = true; continue; }
+          j.phase = "downloading";
+          for (const p of posts) {
+            if (signal.aborted) throw err(499, "cancelled");
+            if (kept() >= req.count) break;
+            j.counts.checked++;
+            // 1. Banned tags: the WHOLE tag list of the post, whatever the search did.
+            if (D.bannedHit(p.flat, match)) { j.counts.banned++; continue; }
+            if (p.deleted) { j.counts.failed++; continue; }
+            if (p.md5 && j.seen.has(p.md5)) { j.counts.dup++; continue; }
+            if (D.bannedHit(p.flat, excl)) { j.counts.excluded++; continue; }
+            if (D.isAnimated(p.ext, p.flat) || !D.isStillImage(p.ext)) { j.counts.animated++; continue; }
+            if (req.minScore > 0 && !(p.score > req.minScore)) { j.counts.lowScore++; continue; }
+            const v = D.pickVariant(p.variants, req.size);
+            if (!v) { j.counts.small++; continue; }
+            if (!imgHostOk(v.url, src)) { j.counts.failed++; continue; }
+            let buf;
+            try { buf = await getImage(v.url, src, signal); }
+            catch (e) { if (signal.aborted) throw err(499, "cancelled"); j.counts.failed++; continue; }
+            const mime = V.sniffMime(buf);
+            if (!/^image\/(jpeg|png|webp)$/.test(mime)) { j.counts.animated++; buf.fill(0); continue; }
+            const dim = V.imageSize(buf) || { w: v.w, h: v.h };
+            const md5 = crypto.createHash("md5").update(buf).digest("hex");
+            if (j.seen.has(md5)) { j.counts.dup++; buf.fill(0); continue; }
+            if (p.md5) j.seen.add(p.md5); j.seen.add(md5);
+            const n = j.items.length ? j.items[j.items.length - 1].n + 1 : 1;
+            const meta = { v: 1, mime, src, post: p.id, tags: p.tags, w: dim.w, h: dim.h, variant: v.kind, caption: "" };
+            const plain = V.packItem(meta, buf, null);
+            const sealed = sealFn(plain); plain.fill(0); buf.fill(0);
+            const f = path.join(jdir(j.id), n + ".bin");
+            await fsp.writeFile(f + ".tmp", sealed, { mode: 0o600 }); await fsp.rename(f + ".tmp", f);
+            j.items.push({ n, w: dim.w, h: dim.h, src: src === "e621" ? "e" : "r", rej: false, bytes: sealed.length, vk: v.kind });
+            bump();
+            if (Date.now() - lastSave > 3000) { saveSeen(); lastSave = Date.now(); }
+          }
+        }
+      }
+      saveSeen();
+      if (!kept()) throw err(404, j.counts.checked ? `None of the ${j.counts.checked} posts found could be used (banned ${j.counts.banned}, excluded ${j.counts.excluded}, too small ${j.counts.small}, animated ${j.counts.animated}, score too low ${j.counts.lowScore}).` : "The sites found no posts for that search. Check the tag spelling, or lower the minimum score.");
+      j.phase = "captioning"; bump();
+      await caption(j, signal);
+      j.ac = null;
+      if (j.review) { j.state = "review"; j.phase = ""; persistJob(j); bump(); return; }
+      j.state = "ready"; persistJob(j); bump();
+      train(j, { sid: j.sid }).catch(() => {});
+    } catch (e) {
+      j.ac = null;
+      if (e.status === 499 || signal.aborted) { if (j.state !== "cancelled") { j.state = j.items.length ? "paused" : "cancelled"; j.error = j.stopWhy || (j.items.length ? "Stopped. Press Resume to carry on." : ""); } }
+      else { j.state = j.items.length ? "paused" : "error"; j.error = e.message; j.fix = e.fix || ""; }
+      try { saveSeen(); } catch { persistJob(j); }
+      bump();
+    }
+  }
+  // Captions: the post's useful tags only (see dataset-core buildCaptions), trigger word first.
+  async function caption(j, signal, sid = j.sid) {
+    const op = await opener(j.kind, sid);
+    const s = j.kind === "vault" ? (b) => vault.sealBuffer(b) : (await sealer()).seal;
+    const live = j.items;
+    const metas = [];
+    for (const it of live) { const pl = await op.open(await fsp.readFile(path.join(jdir(j.id), it.n + ".bin"))); const u = V.unpackItem(pl); metas.push({ it, meta: u.meta }); pl.fill(0); }
+    if (j.req.sources.includes("rule34")) {
+      const all = metas.filter((m) => m.meta.src === "rule34").flatMap((m) => m.meta.tags[""] || []);
+      const freq = new Map(); for (const t of all) freq.set(t, (freq.get(t) || 0) + 1);
+      await r34TagTypes([...freq].sort((a, b) => b[1] - a[1]).map(([t]) => t), signal);
+      for (const m of metas) if (m.meta.src === "rule34") {
+        const by = {};
+        for (const t of m.meta.tags[""] || []) { const c = r34Types.get(t) ?? ""; (by[c] ||= []).push(t); }
+        m.byCat = by;
+      }
+    }
+    const freq = new Map(); for (const m of metas) for (const t of Object.values(m.byCat || m.meta.tags).flat()) freq.set(t, (freq.get(t) || 0) + 1);
+    const top = [...freq].sort((a, b) => b[1] - a[1]).slice(0, 200).map(([t]) => t);
+    const implies = await e621Implications(top, signal).catch((e) => { if (signal?.aborted) throw e; return new Map(); });
+    const st = D.cleanAdvanced(j.req.advanced, D.recommendSettings(j.base, live.length, j.size));
+    const caps = D.buildCaptions(metas.map((m) => ({ tags: m.byCat || m.meta.tags })), { trigger: j.req.trigger, drop: [...j.req.tags, ...j.req.exclude], banned: D.banMatcher([...lockedTags(), ...userBanned()]), maxTags: st.maxTags, nearAll: st.nearAll, keepCopyright: st.keepCopyright, implies });
+    for (let i = 0; i < metas.length; i++) {
+      const m = metas[i];
+      if (m.meta.captionEdited) continue;
+      const f = path.join(jdir(j.id), m.it.n + ".bin");
+      const u = V.unpackItem(await op.open(await fsp.readFile(f)));
+      u.meta.caption = caps[i];
+      const pl = V.packItem(u.meta, u.image, null);
+      await fsp.writeFile(f + ".tmp", s(pl), { mode: 0o600 }); await fsp.rename(f + ".tmp", f);
+      pl.fill(0); u.image.fill(0);
+    }
+  }
+  async function readItem(j, n, sid) {
+    const it = j.items.find((x) => x.n === n); if (!it) throw err(404, "Not found");
+    const op = await opener(j.kind, sid);
+    let pl; try { pl = await op.open(await fsp.readFile(path.join(jdir(j.id), n + ".bin"))); } catch (e) { if (e.status === 423 || e.locked) throw e; throw err(422, "This file is damaged or was sealed with another key."); }
+    return { it, ...V.unpackItem(pl) };
+  }
+  async function items(j, sid) {
+    await unsealReq(j, sid);
+    const op = await opener(j.kind, sid);
+    const out = [];
+    for (const it of j.items) {
+      let caption = "";
+      try { const u = V.unpackItem(await op.open(await fsp.readFile(path.join(jdir(j.id), it.n + ".bin")))); caption = u.meta.caption || ""; u.image.fill(0); } catch (e) { if (e.status === 423 || e.locked) throw e; }
+      out.push({ n: it.n, w: it.w, h: it.h, src: it.src, rej: !!it.rej, caption });
+    }
+    return { ok: true, job: view(j, true), items: out };
+  }
+  async function patchItems(j, b, sid) {
+    const s = j.kind === "vault" ? (x) => vault.sealBuffer(x) : (await sealer()).seal;
+    for (const ch of (Array.isArray(b.items) ? b.items : [b]).slice(0, 1000)) {
+      const it = j.items.find((x) => x.n === Number(ch.n)); if (!it) continue;
+      if (typeof ch.rej === "boolean") it.rej = ch.rej;
+      if (typeof ch.caption === "string") {
+        const r = await readItem(j, it.n, sid);
+        r.meta.caption = ch.caption.replace(/[\r\n]+/g, " ").slice(0, 2000); r.meta.captionEdited = true;
+        const pl = V.packItem(r.meta, r.image, null);
+        const f = path.join(jdir(j.id), it.n + ".bin");
+        await fsp.writeFile(f + ".tmp", s(pl), { mode: 0o600 }); await fsp.rename(f + ".tmp", f);
+        pl.fill(0); r.image.fill(0);
+      }
+    }
+    persistJob(j); bump();
+    return view(j);
+  }
+
+  // ---------- trainer ----------
+  const home = () => env.LMW_HOME || os.homedir();
+  const TRAINER_HOME = () => path.join(dir, "trainer");
+  const pyIn = (venv) => (platform === "win32" ? path.join(venv, "Scripts", "python.exe") : path.join(venv, "bin", "python"));
+  function detectTrainer() {
+    const c = conf().trainer || {};
+    const cands = [];
+    if (env.LMW_LORA_TRAINER_DIR) cands.push({ dir: env.LMW_LORA_TRAINER_DIR, python: env.LMW_LORA_TRAINER_PYTHON || "", how: "test" });
+    if (c.dir) cands.push({ dir: c.dir, python: c.python || "", how: "set by you" });
+    const h = home();
+    const roots = [[path.join(TRAINER_HOME(), "sd-scripts"), path.join(TRAINER_HOME(), "venv"), "installed by the helper"], [path.join(h, "kohya_ss", "sd-scripts"), path.join(h, "kohya_ss", "venv"), "kohya_ss"], [path.join(h, "sd-scripts"), path.join(h, "sd-scripts", "venv"), "sd-scripts"]];
+    if (platform === "win32") for (const d of ["C:\\kohya_ss", "D:\\kohya_ss", "C:\\AI\\kohya_ss"]) roots.push([path.join(d, "sd-scripts"), path.join(d, "venv"), "kohya_ss"]);
+    for (const [d, venv, how] of roots) cands.push({ dir: d, python: pyIn(venv), how });
+    for (const x of cands) {
+      if (!x.dir || !fs.existsSync(path.join(x.dir, "train_network.py"))) continue;
+      const py = x.python || (platform === "win32" ? "python" : "python3");
+      if (x.python && !fs.existsSync(x.python) && path.isAbsolute(x.python)) continue;
+      return { found: true, kind: "kohya", dir: x.dir, python: py, how: x.how, sdxl: fs.existsSync(path.join(x.dir, "sdxl_train_network.py")) };
+    }
+    const aitk = [path.join(h, "ai-toolkit"), "C:\\ai-toolkit"].find((d) => fs.existsSync(path.join(d, "run.py")));
+    return { found: false, aiToolkit: aitk || "", install: installPlan() };
+  }
+  function installPlan() {
+    return {
+      dir: TRAINER_HOME(),
+      needs: ["Python 3.10 or 3.11 on the PC (python.org; tick “Add to PATH”)", "Git (git-scm.com)", "An NVIDIA GPU with 8 GB+ (12 GB+ for SDXL / Pony / Illustrious)"],
+      steps: [
+        { what: "Download kohya sd-scripts (git clone)", mb: 30 },
+        { what: "Create a Python environment in " + path.join(TRAINER_HOME(), "venv"), mb: 0 },
+        { what: "Download PyTorch 2.4 with CUDA 12.4", mb: 2600 },
+        { what: "Download sd-scripts' packages (diffusers, transformers, accelerate, safetensors …)", mb: 700 },
+        { what: "Download bitsandbytes (8-bit optimizer)", mb: 120 },
+      ],
+      downloadMB: 3450, diskMB: 7500,
+    };
+  }
+  let install = null;
+  function findPython() {
+    const tries = platform === "win32" ? [["py", ["-3.11"]], ["py", ["-3.10"]], ["python", []]] : [["python3.11", []], ["python3.10", []], ["python3", []]];
+    if (env.LMW_TRAINER_SYSTEM_PYTHON) tries.unshift([env.LMW_TRAINER_SYSTEM_PYTHON, []]);
+    for (const [cmd, pre] of tries) {
+      const r = spawnSync(cmd, [...pre, "--version"], { encoding: "utf8", windowsHide: true, timeout: 15000 });
+      const m = /Python 3\.(\d+)/.exec((r.stdout || "") + (r.stderr || ""));
+      if (r.status === 0 && m && Number(m[1]) >= 10 && Number(m[1]) <= 12) return [cmd, pre];
+    }
+    return null;
+  }
+  function startInstall() {
+    if (install && install.state === "running") return install;
+    const T = TRAINER_HOME(); const sd = path.join(T, "sd-scripts"), venv = path.join(T, "venv");
+    install = { state: "running", step: 0, log: [], startedAt: Date.now() };
+    const logl = (s) => { for (const l of String(s).split(/[\r\n]+/)) if (l.trim()) { install.log.push(l.slice(0, 300)); if (install.log.length > 60) install.log.shift(); } bump(); };
+    const run = (cmd, args, cwd) => new Promise((res, rej) => {
+      if (env.LMW_TRAINER_INSTALL_DRY) { logl("$ " + [cmd, ...args].join(" ")); return res(); }
+      logl("$ " + [path.basename(cmd), ...args].join(" "));
+      const p = spawn(cmd, args, { cwd, windowsHide: true, env: { ...process.env, PYTHONUNBUFFERED: "1", PIP_DISABLE_PIP_VERSION_CHECK: "1" } });
+      install.proc = p;
+      p.stdout.on("data", logl); p.stderr.on("data", logl);
+      p.on("error", rej); p.on("close", (c) => (c === 0 ? res() : rej(new Error(`${path.basename(cmd)} ${args[0] || ""} failed (exit ${c})`))));
+    });
+    (async () => {
+      fs.mkdirSync(T, { recursive: true });
+      const py = env.LMW_TRAINER_INSTALL_DRY ? ["python", []] : findPython();
+      if (!py) throw new Error("Python 3.10 or 3.11 isn't installed (or isn't on PATH). Install it from python.org, tick “Add python.exe to PATH”, then press Install again.");
+      install.step = 1; if (!fs.existsSync(path.join(sd, "train_network.py"))) await run("git", ["clone", "--depth", "1", "https://github.com/kohya-ss/sd-scripts.git", sd], T);
+      install.step = 2; await run(py[0], [...py[1], "-m", "venv", venv], T);
+      const vp = env.LMW_TRAINER_INSTALL_DRY ? "python" : pyIn(venv);
+      install.step = 3; await run(vp, ["-m", "pip", "install", "torch==2.4.1", "torchvision==0.19.1", "--index-url", "https://download.pytorch.org/whl/cu124"], T);
+      install.step = 4; await run(vp, ["-m", "pip", "install", "-r", "requirements.txt"], sd);
+      install.step = 5; await run(vp, ["-m", "pip", "install", "bitsandbytes>=0.44.0"], sd);
+      install.state = "done"; install.proc = null; logl("Trainer installed."); bump();
+    })().catch((e) => { install.state = "error"; install.error = e.message; install.proc = null; logl(e.message); bump(); });
+    return install;
+  }
+  const installView = () => (install ? { state: install.state, step: install.step, error: install.error || "", log: install.log.slice(-20) } : null);
+
+  function argsFor(t, j, st, p) {
+    const xl = st.family === "sdxl";
+    const a = [
+      "-u", path.join(t.dir, xl ? "sdxl_train_network.py" : "train_network.py"),
+      `--pretrained_model_name_or_path=${p.ckpt}`, `--train_data_dir=${p.img}`, `--output_dir=${p.out}`, `--output_name=${p.name}`,
+      `--resolution=${st.resolution},${st.resolution}`, "--enable_bucket", "--min_bucket_reso=256", `--max_bucket_reso=${Math.min(2048, st.resolution * 2)}`, "--bucket_no_upscale",
+      "--caption_extension=.txt", `--keep_tokens=${st.keepTokens}`, ...(st.shuffle ? ["--shuffle_caption"] : []),
+      "--network_module=networks.lora", `--network_dim=${st.rank}`, `--network_alpha=${st.alpha}`,
+      `--learning_rate=${st.unetLr}`, `--unet_lr=${st.unetLr}`, ...(st.unetOnly ? ["--network_train_unet_only"] : [`--text_encoder_lr=${st.teLr}`]),
+      `--optimizer_type=${st.optimizer}`, `--lr_scheduler=${st.scheduler}`, `--lr_warmup_steps=${st.warmup}`,
+      `--train_batch_size=${st.batch}`, `--max_train_epochs=${st.epochs}`, `--mixed_precision=${st.precision}`, "--save_precision=fp16", "--save_model_as=safetensors",
+      "--sdpa", "--max_data_loader_n_workers=0", "--seed=42", ...(st.flipAug ? ["--flip_aug"] : ["--cache_latents"]), ...(st.gradCheckpoint ? ["--gradient_checkpointing"] : []),
+      ...(st.noiseOffset ? [`--noise_offset=${st.noiseOffset}`] : []), ...(xl ? ["--no_half_vae"] : []),
+      `--training_comment=lmstudio-web Create LoRA; trigger: ${j.req.trigger}`,
+    ];
+    if (st.samples) a.push(`--sample_every_n_epochs=${Math.max(1, Math.round(st.epochs / 3))}`, `--sample_prompts=${p.prompts}`, "--sample_sampler=euler_a");
+    return a;
+  }
+  // kohya / tqdm: "steps:  12%|█▏ | 120/1000 [01:23<10:00,  1.20it/s, avr_loss=0.123]"
+  function parseProgress(line, prog) {
+    const m = /(\d+)\/(\d+)\s*\[([\d:]+)<([\d:?]+)/.exec(line);
+    if (m && /steps|it\/s|s\/it/.test(line)) { prog.step = Number(m[1]); prog.total = Number(m[2]); const toS = (s) => s.split(":").reduce((a, x) => a * 60 + (Number(x) || 0), 0); prog.eta = /\?/.test(m[4]) ? null : toS(m[4]); prog.elapsed = toS(m[3]); }
+    const l = /avr_loss=([\d.eE+-]+)/.exec(line) || /\bloss[=:]\s*([\d.eE+-]+)/.exec(line); if (l) prog.loss = Number(l[1]);
+    const ep = /epoch (\d+)\/(\d+)/i.exec(line); if (ep) { prog.epoch = Number(ep[1]); prog.epochs = Number(ep[2]); }
+    return prog;
+  }
+  function killTree(p) {
+    if (!p || p.exitCode !== null) return;
+    if (platform === "win32") { try { spawnSync("taskkill", ["/PID", String(p.pid), "/T", "/F"], { windowsHide: true }); } catch {} }
+    else { try { process.kill(-p.pid, "SIGTERM"); } catch { try { p.kill("SIGTERM"); } catch {} } setTimeout(() => { try { process.kill(-p.pid, "SIGKILL"); } catch {} }, 4000).unref?.(); }
+  }
+  async function resolveCkpt(name) {
+    if (!name) throw err(400, "Pick the checkpoint to train on.");
+    if (path.isAbsolute(name) && fs.existsSync(name) && /\.safetensors$/i.test(name)) return name;
+    const list = await loras.ckptFiles();
+    const f = list.find((x) => x.name === name || path.basename(x.name) === path.basename(name));
+    if (!f) throw err(404, `The checkpoint “${name}” isn't in ComfyUI's models/checkpoints folder.`);
+    return f.full;
+  }
+
+  async function train(j, { sid = "", advanced = null } = {}) {
+    if (j.state === "training") return view(j);
+    if (j.state === "gathering") throw err(409, "Still gathering images.", { busy: true });
+    if (!j.items.length) throw err(400, "This job has no images.");
+    const running = [...jobs.values()].find((x) => x !== j && ["gathering", "training", "starting"].includes(x.state));
+    if (running) throw err(409, "Another Create LoRA job is running.", { busy: true });
+    await unsealReq(j, sid);
+    if (advanced && typeof advanced === "object") j.req.advanced = { ...j.req.advanced, ...advanced };
+    const t = detectTrainer();
+    if (!t.found) { j.state = j.review ? "review" : "ready"; j.error = "No LoRA trainer is installed on the PC yet. Press “Install trainer” in Create LoRA."; j.fix = "trainer"; persistJob(j); bump(); throw err(409, j.error, { fix: "trainer" }); }
+    const use = j.items.filter((x) => !x.rej);
+    if (use.length < 5) throw err(400, "Keep at least 5 images to train on.");
+    const fam = D.familyOfBase(j.base);
+    if (!D.trainable(j.base)) throw err(400, j.base ? `Training for ${j.base} checkpoints isn't supported yet; pick an SD 1.5 or SDXL / Pony / Illustrious checkpoint.` : "Pick the checkpoint to train on (SD 1.5 or SDXL / Pony / Illustrious).");
+    if (fam === "sdxl" && !t.sdxl) throw err(409, "Your sd-scripts copy has no SDXL trainer (sdxl_train_network.py). Update it.");
+    const ckpt = await resolveCkpt(j.req.ckpt);
+    const st = D.cleanAdvanced(j.req.advanced, D.recommendSettings(j.base, use.length, j.size));
+    st.warmup = Math.round(D.totalSteps(use.length, st) * 0.05); st.steps = D.totalSteps(use.length, st);
+    j.settings = st; j.state = "training"; j.phase = "freeing"; j.error = ""; j.fix = ""; j.progress = { step: 0, total: st.steps, loss: null, eta: null, epoch: 0, epochs: st.epochs }; j.result = null; j.sample = null; j.needsUnlock = false;
+    persistJob(j); bump();
+    const tmp = path.join(DS, ".train-" + j.id + "-" + crypto.randomBytes(4).toString("hex"));
+    j.tmp = tmp;
+    const ac = new AbortController(); j.ac = ac;
+    let proc = null;
+    try {
+      await freeGpu().catch((e) => log.warn?.("[create-lora] couldn't free the GPU fully: " + e.message));
+      if (ac.signal.aborted) throw err(499, "cancelled");
+      j.phase = "decrypting"; bump();
+      const trig = j.req.trigger.replace(/[^\w-]+/g, "_").slice(0, 40) || "subject";
+      const img = path.join(tmp, "img"), sub = path.join(img, `${st.repeats}_${trig}`), out = path.join(tmp, "out");
+      await fsp.mkdir(sub, { recursive: true, mode: 0o700 }); await fsp.mkdir(out, { recursive: true, mode: 0o700 });
+      let op;
+      try { op = await opener(j.kind, sid); } catch (e) { throw e; }
+      let capTop = new Map();
+      for (const it of use) {
+        if (ac.signal.aborted) throw err(499, "cancelled");
+        const u = V.unpackItem(await op.open(await fsp.readFile(path.join(jdir(j.id), it.n + ".bin"))));
+        const ext = /png/.test(u.meta.mime) ? "png" : /webp/.test(u.meta.mime) ? "webp" : "jpg";
+        await fsp.writeFile(path.join(sub, `${it.n}.${ext}`), u.image, { mode: 0o600 });
+        await fsp.writeFile(path.join(sub, `${it.n}.txt`), u.meta.caption || j.req.trigger, { mode: 0o600 });
+        for (const w of String(u.meta.caption || "").split(",").slice(1, 8).map((x) => x.trim()).filter(Boolean)) capTop.set(w, (capTop.get(w) || 0) + 1);
+        u.image.fill(0);
+      }
+      const prompts = path.join(tmp, "prompts.txt");
+      await fsp.writeFile(prompts, `${j.req.trigger}, ${[...capTop].sort((a, b) => b[1] - a[1]).slice(0, 6).map(([w]) => w).join(", ")} --w ${st.resolution} --h ${st.resolution} --s 20 --l 6 --d 42\n`, { mode: 0o600 });
+      const name = ("lmw_" + trig + "_" + new Date().toISOString().slice(0, 10).replace(/-/g, "")).slice(0, 80);
+      j.phase = "starting"; bump();
+      const args = argsFor(t, j, st, { ckpt, img, out, name, prompts });
+      const logs = []; j.logs = logs;
+      const code = await new Promise((res, rej) => {
+        proc = spawn(t.python, args, { cwd: t.dir, windowsHide: true, detached: platform !== "win32", env: { ...process.env, PYTHONUNBUFFERED: "1", PYTHONIOENCODING: "utf-8", TQDM_MININTERVAL: "2" } });
+        j.proc = proc;
+        let lastPush = 0;
+        const onData = (d) => {
+          for (const line of String(d).split(/[\r\n]+/)) {
+            if (!line.trim()) continue;
+            if (!/\d+\/\d+\s*\[/.test(line)) { logs.push(line.slice(0, 300)); if (logs.length > 40) logs.shift(); }
+            parseProgress(line, j.progress);
+            if (/\d+\/\d+\s*\[/.test(line)) j.phase = "training";
+          }
+          if (Date.now() - lastPush > 1500) { lastPush = Date.now(); bump(); pickSample(j, out).catch(() => {}); }
+        };
+        proc.stdout.on("data", onData); proc.stderr.on("data", onData);
+        proc.on("error", rej); proc.on("close", (c) => res(c));
+        ac.signal.addEventListener("abort", () => killTree(proc), { once: true });
+      });
+      j.proc = null;
+      if (ac.signal.aborted) throw err(499, "cancelled");
+      const outFile = path.join(out, name + ".safetensors");
+      if (code !== 0 || !fs.existsSync(outFile)) {
+        const tail = logs.filter((l) => /error|exception|out of memory|cuda/i.test(l)).slice(-3).join(" | ") || logs.slice(-2).join(" | ");
+        throw err(500, /out of memory/i.test(tail) ? "The GPU ran out of memory. In Advanced, lower the batch size or rank, or train at a smaller size." : `The trainer stopped (exit ${code}). ${tail}`.slice(0, 600));
+      }
+      j.phase = "saving"; bump();
+      await pickSample(j, out).catch(() => {});
+      const r = await loras.importTrained(outFile, { fileName: name, triggers: [j.req.trigger], base: j.base, categories: ["Trained"] });
+      j.state = "done"; j.phase = ""; j.result = { file: r.file, hash: r.hash, trigger: j.req.trigger, at: Date.now() };
+      if (j.progress) j.progress.step = j.progress.total;
+      log.info?.(`[create-lora] training finished: ${r.file}`);
+    } catch (e) {
+      killTree(proc); j.proc = null;
+      if (e.status === 499 || ac.signal.aborted) { j.state = "ready"; j.error = j.stopWhy || "Training stopped."; }
+      else if (e.status === 423 || e.locked) { j.state = j.review ? "review" : "ready"; j.needsUnlock = true; j.error = "The image vault is locked, so the training images couldn't be opened. Unlock it and press Train."; }
+      else { j.state = j.review ? "review" : "ready"; j.error = e.message; j.fix = e.fix || ""; }
+      log.warn?.("[create-lora] training didn't finish: " + (e.status === 499 ? "stopped" : e.message));
+    } finally {
+      j.ac = null;
+      // Always: overwrite and delete every decrypted file (images, captions, latents cache, samples, the model copy).
+      await wipeDir(tmp).catch((e) => log.warn?.("[create-lora] couldn't wipe the training folder: " + e.message));
+      j.tmp = null; persistJob(j); bump();
+    }
+    return view(j);
+  }
+  // A sample picture kohya made: read into memory, then wiped at once (never left on the disk).
+  async function pickSample(j, out) {
+    const sd = path.join(out, "sample");
+    let fsn = []; try { fsn = (await fsp.readdir(sd)).filter((f) => /\.(png|jpe?g|webp)$/i.test(f)); } catch { return; }
+    if (!fsn.length) return;
+    fsn.sort();
+    const f = path.join(sd, fsn[fsn.length - 1]);
+    const buf = await fsp.readFile(f).catch(() => null);
+    for (const x of fsn) await wipeFile(path.join(sd, x)).catch(() => {});
+    if (buf) { j.sample = buf; j.sampleAt = Date.now(); bump(); }
+  }
+
+  async function stop(j, why = "") {
+    j.stopWhy = why;
+    j.ac?.abort();
+    if (j.proc) killTree(j.proc);
+    if (j.state === "review" || j.state === "paused") return view(j);
+    for (let i = 0; i < 100 && (j.ac || j.tmp); i++) await sleep(100);
+    return view(j);
+  }
+  async function remove(j) {
+    await stop(j, "Deleted.");
+    jobs.delete(j.id);
+    await wipeDir(jdir(j.id));
+    bump();
+    return { ok: true };
+  }
+  // Panic window: stop every gathering and training job and wipe their temp folders before the helper closes.
+  async function panic() {
+    let n = 0;
+    for (const j of jobs.values()) if (j.ac || j.proc) { n++; j.stopWhy = "Stopped by the stop-everything button."; j.ac?.abort(); if (j.proc) killTree(j.proc); }
+    if (install?.proc) { killTree(install.proc); n++; }
+    for (let i = 0; i < 80 && [...jobs.values()].some((j) => j.ac || j.tmp); i++) await sleep(100);
+    let ents = []; try { ents = await fsp.readdir(DS); } catch {}
+    for (const e of ents) if (e.startsWith(".train-")) await wipeDir(path.join(DS, e)).catch(() => {});
+    localPriv = null; previews?.clearMemory?.();
+    return n;
+  }
+  const busy = () => [...jobs.values()].some((j) => ["gathering", "training"].includes(j.state));
+
+  // ---------- routes: /api/loras/create/… ----------
+  async function route(req, res, url, { send, readJson, cors }) {
+    const nc = { ...cors, "Cache-Control": "private, no-store" };
+    const sid = String(req.headers["x-lmw-vault"] || "");
+    const p = url.pathname.replace(/\/+$/, "").slice("/api/loras/create".length) || "/";
+    const fail = (e) => send(res, e.status && e.status >= 400 && e.status < 600 ? e.status : 500, { error: e.message || String(e), fix: e.fix || "", locked: !!e.locked, banned: !!e.banned, busy: !!e.busy }, nc);
+    try {
+      if (p === "/" && req.method === "GET") {
+        // Long poll: ?since=<ver>&wait=25000 answers as soon as something changes (light on a slow link).
+        const since = Number(url.searchParams.get("since")); const wait = Math.min(28000, Number(url.searchParams.get("wait")) || 0);
+        if (wait && since === ver) await new Promise((r) => { const w = () => r(); waiters.add(w); const t = setTimeout(() => { waiters.delete(w); r(); }, wait); req.on("close", () => { clearTimeout(t); waiters.delete(w); r(); }); });
+        for (const j of jobs.values()) if (!j.req && j.sealedReq) await unsealReq(j, sid).catch(() => {});
+        const c = conf();
+        return send(res, 200, { ok: true, ver, jobs: [...jobs.values()].sort((a, b) => b.createdAt - a.createdAt).slice(0, 20).map((j) => view(j)), sites: { r34: !!(c.r34.key && c.r34.user), r34User: c.r34.user ? String(c.r34.user).replace(/\d(?=\d{2})/g, "•") : "", e621: !!(c.e621.user && c.e621.key), e621User: c.e621.user || "" }, banned: { locked: lockedTags().length, user: userBanned().length, source: BANNED_PAGE }, trainer: detectTrainer(), install: installView(), vault: { active: !!vault?.active?.(), needsSession: !!vault?.needsSession?.() } }, nc);
+      }
+      if (p === "/banned" && req.method === "GET") return send(res, 200, { ok: true, ...bannedView() }, nc);
+      if (p === "/banned" && req.method === "POST") { const b = await readJson(req); return send(res, 200, { ok: true, ...((setUserBanned(b.user), bannedView())) }, nc); }
+      if (p === "/sites" && req.method === "POST") {
+        const b = await readJson(req); const c = conf();
+        if (b.r34 && typeof b.r34 === "object") { if (b.r34.clear) c.r34 = {}; else { if (typeof b.r34.key === "string" && b.r34.key.trim()) c.r34.key = b.r34.key.trim().slice(0, 300); if (b.r34.user != null && String(b.r34.user).trim()) c.r34.user = String(b.r34.user).replace(/\D/g, "").slice(0, 20); } }
+        if (b.e621 && typeof b.e621 === "object") { if (b.e621.clear) c.e621 = {}; else { if (typeof b.e621.user === "string") c.e621.user = b.e621.user.trim().slice(0, 60); if (typeof b.e621.key === "string" && b.e621.key.trim()) c.e621.key = b.e621.key.trim().slice(0, 200); } }
+        save(); return send(res, 200, { ok: true, r34: !!(c.r34.key && c.r34.user), e621: !!(c.e621.user && c.e621.key) }, nc);
+      }
+      if (p === "/ckpts" && req.method === "GET") { const list = await loras.ckptFiles(); const out = []; for (const f of list.slice(0, 200)) { const b = await loras.ckptBase(f.name).catch(() => ({ base: "" })); out.push({ name: f.name, size: f.size, base: b.base || "" }); } return send(res, 200, { ok: true, ckpts: out }, nc); }
+      if (p === "/recommend" && req.method === "GET") { const base = url.searchParams.get("base") || ""; const n = Number(url.searchParams.get("n")) || D.DEFAULT_COUNT; const size = Number(url.searchParams.get("size")) || D.recommendedSize(base); return send(res, 200, { ok: true, recommendedSize: D.recommendedSize(base), settings: D.recommendSettings(base, n, size) }, nc); }
+      if (p === "/trainer" && req.method === "GET") return send(res, 200, { ok: true, trainer: detectTrainer(), install: installView() }, nc);
+      if (p === "/trainer/install" && req.method === "POST") { const b = await readJson(req); if (b.confirm !== true) throw err(400, "Confirm the install first."); return send(res, 200, { ok: true, install: (startInstall(), installView()) }, nc); }
+      if (p === "/trainer/config" && req.method === "POST") { const b = await readJson(req); const c = conf(); if (b.clear) delete c.trainer; else c.trainer = { dir: String(b.dir || "").trim(), python: String(b.python || "").trim() }; save(); return send(res, 200, { ok: true, trainer: detectTrainer() }, nc); }
+      if (p === "/jobs" && req.method === "POST") return send(res, 200, { ok: true, job: await create(await readJson(req), sid) }, nc);
+      const m = p.match(/^\/jobs\/([a-z0-9]{12})(?:\/(.+))?$/);
+      if (m) {
+        const j = jobs.get(m[1]); if (!j) throw err(404, "That job isn't on the PC any more.");
+        const sub = m[2] || "";
+        if (!sub && req.method === "GET") { await unsealReq(j, sid).catch(() => {}); return send(res, 200, { ok: true, job: view(j, true), logs: (j.logs || []).slice(-8) }, nc); }
+        if (sub === "items" && req.method === "GET") return send(res, 200, await items(j, sid), nc);
+        if (sub === "items" && req.method === "POST") return send(res, 200, { ok: true, job: await patchItems(j, await readJson(req), sid) }, nc);
+        if (sub === "train" && req.method === "POST") { const b = await readJson(req); if (j.state === "training") return send(res, 200, { ok: true, job: view(j) }, nc); await unsealReq(j, sid); train(j, { sid, advanced: b.advanced }).catch(() => {}); await sleep(50); return send(res, 200, { ok: true, job: view(j) }, nc); }
+        if (sub === "recaption" && req.method === "POST") { const b = await readJson(req); await unsealReq(j, sid); if (b.advanced) j.req.advanced = { ...j.req.advanced, ...b.advanced }; j.sid = sid; await caption(j, null, sid); persistJob(j); bump(); return send(res, 200, await items(j, sid), nc); }
+        if (sub === "stop" && req.method === "POST") return send(res, 200, { ok: true, job: await stop(j, "Stopped.") }, nc);
+        if (sub === "resume" && req.method === "POST") return send(res, 200, { ok: true, job: await resume(j, sid) }, nc);
+        if (sub === "delete" && req.method === "POST") return send(res, 200, await remove(j), nc);
+        const im = sub.match(/^img\/(\d{1,5}|sample)$/);
+        if (im && req.method === "GET") {
+          // Downscaled, memory-only previews of the decrypted image (the full image only with ?full=1).
+          let buf, mime, key;
+          if (im[1] === "sample") { if (!j.sample) throw err(404, "No sample yet"); buf = j.sample; mime = V.sniffMime(buf); key = "lc:" + j.id + ":s:" + j.sampleAt; }
+          else { const r = await readItem(j, Number(im[1]), sid); buf = r.image; mime = r.meta.mime; key = "lc:" + j.id + ":" + im[1]; }
+          let body = buf, pv = false;
+          if (!url.searchParams.get("full") && previews) { const x = await previews.get(key, previewWidth(url.searchParams.get("w") || "384"), async () => buf, { memoryOnly: true }); body = x.buf; pv = !x.original; }
+          res.writeHead(200, { ...nc, "Content-Type": pv ? "image/jpeg" : mime || "application/octet-stream", "Content-Length": body.length, "X-Content-Type-Options": "nosniff", "X-LMW-Preview": pv ? "1" : "original" });
+          return res.end(body);
+        }
+      }
+      return send(res, 404, { error: "Not found" }, nc);
+    } catch (e) { return fail(e); }
+  }
+  return { route, boot, panic, busy, refreshBanned, lockedTags, userBanned, setUserBanned, bannedView, detectTrainer, _jobs: jobs, _buildQuery: buildQuery, _parseProgress: parseProgress, _dir: DS };
+}

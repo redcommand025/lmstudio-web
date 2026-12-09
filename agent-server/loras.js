@@ -1148,7 +1148,7 @@ export function makeLoras({ cfg, save, dir, vault = null, helperInfo = () => und
     }
   }
   function boot() { rescan().catch(() => {}); for (const j of jobs.values()) if (j.state === "paused" && !fs.existsSync(partOf(j))) jobs.delete(j.id); }
-  // ---------- Create LoRA (1.8.0): a LoRA trained on the rig joins the library ----------
+  // ---------- Create LoRA (1.7.14): a LoRA trained on the rig joins the library ----------
   async function loraDir() { const d = scan.dir || (await detectDir()).dir; if (!d) throw Object.assign(new Error("The helper couldn't find ComfyUI's loras folder. Set it in LoRA ⚙ settings."), { status: 409, fix: "dir" }); return d; }
   async function importTrained(src, { fileName, triggers = [], base = "", categories = [] } = {}) {
     const d = await loraDir();

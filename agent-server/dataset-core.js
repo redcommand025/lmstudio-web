@@ -1,4 +1,4 @@
-// Create LoRA (1.8.0): the pure parts shared by the rig helper (agent-server/loracreate.js) and the site
+// Create LoRA (1.7.14): the pure parts shared by the rig helper (agent-server/loracreate.js) and the site
 // (loracreate.js): the banned-tags file format, banned-tag matching, picking the smallest usable image variant,
 // trimming booru tags into short training captions, and recommended training settings.
 // No I/O here. The locked banned list itself lives in ONE place: banned-tags.txt at the repo root.

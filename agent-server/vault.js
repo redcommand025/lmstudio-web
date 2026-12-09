@@ -40,7 +40,7 @@ function psRun(script, input) {
 }
 const DPAPI = (fn) => `$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Security; $i=[Console]::In.ReadToEnd().Trim(); $b=[Convert]::FromBase64String($i); $o=[System.Security.Cryptography.ProtectedData]::${fn}($b,[Text.Encoding]::UTF8.GetBytes('lmw-comfy-vault'),[System.Security.Cryptography.DataProtectionScope]::CurrentUser); [Console]::Out.Write([Convert]::ToBase64String($o))`;
 
-// Create LoRA (1.8.0): its own dataset key when image protection is off (DPAPI on Windows, a 0600 file elsewhere).
+// Create LoRA (1.7.14): its own dataset key when image protection is off (DPAPI on Windows, a 0600 file elsewhere).
 export async function protectLocalKey(raw, file) {
   if (process.platform === "win32" && !process.env.LMW_VAULT_NO_DPAPI) {
     try { return { method: "dpapi", blob: await psRun(DPAPI("Protect"), raw.toString("base64")) }; } catch {}
@@ -669,7 +669,7 @@ export function makeVault({ cfg, save, dir, comfyBase, log = console }) {
   }
   const migration = () => job || { state: "idle" };
 
-  // Create LoRA (1.8.0): training images are sealed to the same key as the gallery; opening needs the same session.
+  // Create LoRA (1.7.14): training images are sealed to the same key as the gallery; opening needs the same session.
   function sealBuffer(buf) { if (!conf().keys.pub) throw err(409, "Protection hasn't been set up yet."); return V.seal(Buffer.from(conf().keys.pub, "base64"), buf); }
   async function openBuffer(buf, secret) { const key = await privKey(secret); return V.open(key, buf); }
   const pubKey = () => conf().keys.pub || "";
