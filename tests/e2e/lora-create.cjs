@@ -20,8 +20,14 @@ const stats = () => fetch(BOORU + "/__stats").then((r) => r.json());
   const p = await L.open(br, { width: MOBILE ? 390 : 1280, height: MOBILE ? 844 : 860, mobile: MOBILE, nullLS: NOSTORE, errs });
   p.on("dialog", (d) => { dialogs++; d.dismiss().catch(() => {}); });
   const imgReqs = [];
-  p.on("request", (r) => { if (/\/api\/loras\/create\/jobs\/[a-z0-9]+\/img\//.test(r.url())) imgReqs.push(r.url()); });
-  const click = async (sel) => { const e = await p.waitForSelector(sel, { visible: true, timeout: 15000 }); await e.evaluate((x) => x.scrollIntoView({ block: "center" })); await sleep(150); if (MOBILE) await e.tap(); else await e.click(); };
+  p.on("request", (r) => { if (/\/api\/loras\/create\/jobs\/[a-z0-9]+\/img\//.test(r.url()) && r.method() === "GET") imgReqs.push(r.url()); });
+  // The pane repaints when the helper pushes a change, so an element can be replaced between finding and tapping it: retry.
+  const click = async (sel) => {
+    for (let i = 0; ; i++) {
+      try { const e = await p.waitForSelector(sel, { visible: true, timeout: 15000 }); await e.evaluate((x) => x.scrollIntoView({ block: "center" })); await sleep(150); if (MOBILE) await e.tap(); else await e.click(); return; }
+      catch (er) { if (i >= 3 || !/detached|not clickable|not an Element/i.test(er.message)) throw er; await sleep(300); }
+    }
+  };
   const setVal = (sel, v) => p.evaluate((sel, v) => { const e = document.querySelector(sel); e.value = v; e.dispatchEvent(new Event("input", { bubbles: true })); e.dispatchEvent(new Event("change", { bubbles: true })); }, sel, v);
   const jobState = () => p.$eval(".lc-job", (e) => e.dataset.state).catch(() => "");
   const shotBody = async (n) => { await p.screenshot({ path: SHOT(n) }); };
@@ -147,9 +153,11 @@ const stats = () => fetch(BOORU + "/__stats").then((r) => r.json());
       check("after a reload: the job and the form are back", (await jobState()) === "done" && (await p.$eval('[data-lk="lc-tags"]', (e) => e.value)) === "testchar");
     }
     // delete via the in-page dialog
+    if (NOSTORE) { await click('.lora-page [data-l="tab"][data-t="create"]'); await p.waitForSelector(".lc-job", { timeout: 20000 }); }
+    const nJobs = await p.$$eval(".lc-job", (e) => e.length);
     await click('.lc-job [data-lc="del"]'); await p.waitForSelector(".lc-ask"); await click('[data-lc="askyes"]');
-    await p.waitForFunction(() => !document.querySelector(".lc-job"), { timeout: 10000 }).catch(() => {});
-    check("Delete through the in-page dialog", !(await p.$(".lc-job")) && dialogs === 0);
+    await p.waitForFunction((n) => document.querySelectorAll(".lc-job").length === n - 1, { timeout: 10000 }, nJobs).catch(() => {});
+    check("Delete through the in-page dialog", (await p.$$eval(".lc-job", (e) => e.length)) === nJobs - 1 && dialogs === 0);
   } catch (e) { check("no exception: " + e.message, false); await p.screenshot({ path: SHOT("error") }).catch(() => {}); }
   check("no page errors", !errs.length, errs.slice(0, 4).join(" | "));
   check("no native dialogs", dialogs === 0);
