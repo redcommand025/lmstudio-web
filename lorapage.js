@@ -159,10 +159,37 @@ window.__startLoras = () => {
   }
 
   // ---------- using LoRAs in the next image ----------
-  const inUse = (it) => params().loras.some((l) => l.name && norm(l.name) === norm(it.file));
+  // 1.7.13: one list, one value per LoRA. The library item's strength / CLIP / trigger words and the row in ⚙ Settings
+  // (params.loras) are the same setting seen from two places: an edit in either one is copied to the other at once.
+  const rowsOf = (it) => params().loras.filter((l) => l.name && norm(l.name) === norm(it.file));
+  const inUse = (it) => rowsOf(it).some((l) => l.on !== false);
+  // Library edit → the rows already in the generation list (strength, CLIP; a word / auto-add edit drops the row's own word list).
+  function syncRows(it, p) {
+    const rows = rowsOf(it); if (!rows.length) return;
+    for (const l of rows) {
+      for (const k of ["strength", "clipStrength"]) if (k in p && Number.isFinite(Number(p[k]))) l[k] = Number(p[k]);
+      if ("triggers" in p || "autoAdd" in p) delete l.words;
+    }
+    CF().savePrefs();
+  }
+  // Settings row edit → the library item (debounced; typing in a number box sends one save, not one per key).
+  const rowQ = new Map();
+  function rowEdited(name, v, now = false) {
+    const it = byName(name); if (!it || it.readonly || it.id?.startsWith("n:")) return;
+    const key = norm(it.file); const q = rowQ.get(key) || {}; clearTimeout(q.t); q.v = { ...(q.v || {}), ...v };
+    const send = () => {
+      rowQ.delete(key); const cur = byName(name); if (!cur) return;
+      const p = {}; for (const k of ["strength", "clipStrength"]) if (k in q.v && Number.isFinite(Number(q.v[k])) && Number(cur[k] ?? (k === "clipStrength" ? cur.strength : 1) ?? 1) !== Number(q.v[k])) p[k] = Number(q.v[k]);
+      if (Object.keys(p).length) patch(cur, p, { fromRow: true });
+    };
+    if (now) return send();
+    q.t = setTimeout(send, 600); rowQ.set(key, q);
+  }
   function use(it, on = true) {
     const p = params();
-    if (on && !inUse(it)) p.loras.push({ name: it.file, strength: Number(it.strength ?? 1), clipStrength: Number(it.clipStrength ?? it.strength ?? 1) });
+    const had = rowsOf(it);
+    if (on && had.length) { for (const l of had) l.on = true; }
+    else if (on) p.loras.push({ name: it.file, strength: Number(it.strength ?? 1), clipStrength: Number(it.clipStrength ?? it.strength ?? 1) });
     if (!on) p.loras = p.loras.filter((l) => norm(l.name) !== norm(it.file));
     if (P().useAdvanced && P().advanced && on && P().advanced.applyLoras === undefined) P().advanced.applyLoras = true;
     CF().savePrefs(); CF().paint();
@@ -198,8 +225,14 @@ window.__startLoras = () => {
   function triggers() { return LC() ? LC().activeTriggers(params().loras.filter((l) => l.name), byName) : []; }
   function removeTrigger(w, lora) {
     const p = params(); const l = p.loras.find((x) => norm(x.name) === norm(lora)); if (!l) return;
-    const cur = Array.isArray(l.words) ? l.words : (byName(lora)?.triggers || []).filter((x) => x.on).map((x) => x.w);
-    l.words = cur.filter((x) => x.toLowerCase() !== String(w).toLowerCase());
+    const it = byName(lora), lw = String(w).toLowerCase();
+    // A library LoRA: turn the word off in the library too (the same switch as in its sheet), so both places agree.
+    if (it && !it.readonly && !String(it.id).startsWith("n:") && Array.isArray(it.triggers) && it.triggers.some((x) => x.w.toLowerCase() === lw)) {
+      delete l.words; CF().savePrefs();
+      return void patch(it, { triggers: it.triggers.map((x) => (x.w.toLowerCase() === lw ? { ...x, on: false } : x)) });
+    }
+    const cur = Array.isArray(l.words) ? l.words : (it?.triggers || []).filter((x) => x.on).map((x) => x.w);
+    l.words = cur.filter((x) => x.toLowerCase() !== lw);
     CF().savePrefs(); CF().paint();
   }
   function used(names) { if (!S.old && base() && names.length) api("/used", { files: names }).then(() => { for (const n of names) { const it = byName(n); if (it) { it.uses = (it.uses || 0) + 1; it.lastUsed = Date.now(); } } }).catch(() => {}); }
@@ -509,9 +542,9 @@ window.__startLoras = () => {
           <div class="lp-words">${(it.triggers || []).map((t, i) => `<span class="lp-word ${t.on ? "on" : ""}"><button type="button" data-l="wtoggle" data-i="${i}" aria-pressed="${!!t.on}" title="From ${esc(srcLabel[t.src] || "you")}" ${ro ? "disabled" : ""}>${t.on ? "✓ " : ""}${esc(t.w)}</button><button type="button" class="x" data-l="wdel" data-i="${i}" aria-label="Remove ${esc(t.w)}" ${ro ? "disabled" : ""}>✕</button></span>`).join("") || `<span class="muted small">No trigger words found${civ && !civ.found ? " (not on Civitai)" : ""}. Add your own below.</span>`}</div>
           <div class="cf-inline lp-addrow"><input type="text" data-lk="neww" data-enter="1" placeholder="Add trigger words (comma separated)" maxlength="300" ${ro ? "disabled" : ""}/><button type="button" class="btn sm" data-l="wadd" ${ro ? "disabled" : ""}>Add</button></div>
           <label class="row-check"><input type="checkbox" data-d="autoAdd" ${it.autoAdd !== false ? "checked" : ""} ${ro ? "disabled" : ""}/> Auto-add the selected words to my prompt</label></div>
-        <div class="cf-sec"><div class="cf-sec-h">Default strength</div>
+        <div class="cf-sec"><div class="cf-sec-h">Strength</div>
           <div class="cf-grid"><label class="cf-l">Model<input type="number" step="0.05" min="-4" max="4" data-d="strength" value="${esc(it.strength ?? 1)}" ${ro ? "disabled" : ""}/></label><label class="cf-l">CLIP<input type="number" step="0.05" min="-4" max="4" data-d="clipStrength" value="${esc(it.clipStrength ?? it.strength ?? 1)}" ${ro ? "disabled" : ""}/></label></div>
-          <p class="muted small">Used when you turn this LoRA on. You can still change it per image in ⚙ Settings.</p></div>
+          <p class="muted small">Shared with ⚙ Settings: change it here or there and the other one follows.</p></div>
         <div class="cf-sec"><div class="cf-sec-h">Categories</div>
           <div class="lp-words">${(it.categories || []).map((c) => `<span class="lp-word on"><span class="lbl">${esc(c)}</span><button type="button" class="x" data-l="cdel" data-c="${esc(c)}" aria-label="Remove from ${esc(c)}" ${ro ? "disabled" : ""}>✕</button></span>`).join("") || `<span class="muted small">Not in any category yet.</span>`}</div>
           <div class="cf-inline lp-addrow"><input type="text" list="lp-catlist" data-lk="newc" data-enter="1" placeholder="Add to a category" maxlength="40" ${ro ? "disabled" : ""}/><datalist id="lp-catlist">${cats.map((c) => `<option value="${esc(c)}"></option>`).join("")}</datalist><button type="button" class="btn sm" data-l="cadd" ${ro ? "disabled" : ""}>Add</button></div>
@@ -528,14 +561,14 @@ window.__startLoras = () => {
   // Edits of one LoRA go to the helper one after another: two quick edits (e.g. default strength, then ★) sent in
   // parallel could be saved in the other order on a slow link, and the older answer would undo the newer edit.
   const patchQ = new Map();
-  function patch(it, p) {
+  function patch(it, p, o = {}) {
     const key = it.file || it.id;
-    const run = (patchQ.get(key) || Promise.resolve()).catch(() => {}).then(() => patchNow(byName(it.file) || it, p));
+    const run = (patchQ.get(key) || Promise.resolve()).catch(() => {}).then(() => patchNow(byName(it.file) || it, p, o));
     patchQ.set(key, run);
     run.finally(() => { if (patchQ.get(key) === run) patchQ.delete(key); }).catch(() => {});
     return run;
   }
-  async function patchNow(it, p) {
+  async function patchNow(it, p, o = {}) {
     try {
       const r = await api("/item", { id: it.id, patch: p });
       S.loadSeq++; // a list request that started before this edit is stale now
@@ -549,7 +582,8 @@ window.__startLoras = () => {
         S.lib.items[i] = upd;
       }
       const cs = new Set(S.lib.categories); for (const c of p.categories || []) if (!cs.has(c)) S.lib.categories.push(c);
-      repaint();
+      if (!o.fromRow) syncRows(it, p);
+      if (o.fromRow) { if (S.el) paint(); } else repaint();   // a Settings edit must not repaint the panel under the typing finger
       return true;
     }
     catch (e) { toast(e.message, true); return false; }
@@ -1248,5 +1282,5 @@ window.__startLoras = () => {
   document.querySelector("#set-datasaver")?.addEventListener("change", () => setTimeout(ldRefresh, 0));
   try { navigator.connection?.addEventListener?.("change", () => setTimeout(ldRefresh, 0)); } catch {}
 
-  window.LMWLoras = { open, close, load, sendQueued, get browseItems() { return S.browse.items; }, repaint: () => paint(), openInfo: (name, anchor) => { const it = byName(name); if (it && !it.readonly) openInfo({ kind: "lib", id: it.id }, anchor); else toast("No info for this LoRA yet", true); }, openInfoId: (id, anchor) => openInfo({ kind: "lib", id }, anchor), ensure: () => (S.lib || S.old ? Promise.resolve(S.lib) : load().catch(() => null)), byName, triggers, removeTrigger, used, ckptBase, matchNote, applyStack, saveStack, get stacks() { return S.lib?.stacks || []; }, get lib() { return S.lib; }, get old() { return S.old; }, onLocked: () => { dropPreviews(); if (S.el) paint(); }, get isOpen() { return !!S.el; } };
+  window.LMWLoras = { rowEdited, open, close, load, sendQueued, get browseItems() { return S.browse.items; }, repaint: () => paint(), openInfo: (name, anchor) => { const it = byName(name); if (it && !it.readonly) openInfo({ kind: "lib", id: it.id }, anchor); else toast("No info for this LoRA yet", true); }, openInfoId: (id, anchor) => openInfo({ kind: "lib", id }, anchor), ensure: () => (S.lib || S.old ? Promise.resolve(S.lib) : load().catch(() => null)), byName, triggers, removeTrigger, used, ckptBase, matchNote, applyStack, saveStack, get stacks() { return S.lib?.stacks || []; }, get lib() { return S.lib; }, get old() { return S.old; }, onLocked: () => { dropPreviews(); if (S.el) paint(); }, get isOpen() { return !!S.el; } };
 };

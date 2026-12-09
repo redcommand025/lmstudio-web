@@ -1213,16 +1213,17 @@ window.__startComfy = () => {
     }
     if (t.dataset.lk) {
       const i = Number(t.closest(".cf-lora").dataset.i), k = t.dataset.lk, cur = p.loras[i] || {};
-      if (k === "on") { if (e.type !== "change") return; p.loras[i] = { ...cur, on: t.checked }; savePrefs(); return paintPanel(); }
+      if (k === "on") { if (e.type !== "change") return; p.loras[i] = { ...cur, on: t.checked }; savePrefs(); window.LMWLoras?.isOpen && window.LMWLoras.repaint(); return paintPanel(); }
       if (k === "name") {
         if (e.type !== "change") return;
         const it = window.LMWLoras?.byName(t.value);
         const { words, ...rest } = cur; void words;
         p.loras[i] = { ...rest, name: t.value, ...(it ? { strength: Number(it.strength ?? 1), clipStrength: Number(it.clipStrength ?? it.strength ?? 1) } : {}) };
-        savePrefs(); return paintPanel();
+        savePrefs(); window.LMWLoras?.isOpen && window.LMWLoras.repaint(); return paintPanel();
       }
       const n = parseFloat(t.value);
       p.loras[i] = { ...cur, [k]: Number.isFinite(n) ? n : 0, ...(k === "strength" && (cur.clipStrength == null || cur.clipStrength === cur.strength) && Number.isFinite(n) ? { clipStrength: n } : {}) };
+      window.LMWLoras?.rowEdited?.(p.loras[i].name, { strength: p.loras[i].strength, clipStrength: p.loras[i].clipStrength ?? p.loras[i].strength }, e.type === "change");   // the library item follows
       if (k === "strength" && e.type === "change") { savePrefs(); return paintPanel(); }
       return savePrefs();
     }
@@ -1276,7 +1277,7 @@ window.__startComfy = () => {
     else if (a === "lorainfo") { window.LMWLoras?.openInfo?.(b.dataset.name, b); }
     else if (a === "loralib") { closePanel(); window.LMWLoras?.open?.("library"); }
     else if (a === "stacksave") { const n = await lmwAskText("Name this LoRA stack", { ok: "Save stack", maxLength: 60 }); if (n && n.trim()) window.LMWLoras?.saveStack(n.trim(), p.loras.filter((l) => l.name)).catch((er) => toast(er.message, true)); }
-    else if (a === "dellora") { p.loras.splice(Number(b.closest(".cf-lora").dataset.i), 1); savePrefs(); paintPanel(); }
+    else if (a === "dellora") { p.loras.splice(Number(b.closest(".cf-lora").dataset.i), 1); savePrefs(); window.LMWLoras?.isOpen && window.LMWLoras.repaint(); paintPanel(); }
     else if (a === "clearinit") { p.init = null; savePrefs(); paintPanel(); }
     else if (a === "reloadinfo") { await loadObjectInfo(true); toast("Models reloaded from ComfyUI"); }
     else if (a === "saveurl") saveUrl(C.panel.pop.querySelector(".cf-url").value);
