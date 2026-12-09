@@ -125,7 +125,8 @@ try {
   evs = await chat();
   const ce = of(evs, "error")[0];
   ok(S.reqs.length === 3 && ce?.data.retry === true && /known gpt-oss issue/.test(ce.data.message) && !/peg-native/.test(ce.data.message) && evs.at(-1).data.status === "error", `chat fails every time: clear message with Retry flag (${ce?.data.message?.slice(0, 60)})`);
-  ok(/peg-native/.test(log), "raw error is logged on the helper console");
+  // 1.7.0 privacy: the console says it happened (with a size) but never the raw text, which can carry model output.
+  ok(/output-format error/.test(log) && !/peg-native/.test(log), "the error is noted on the helper console without its raw text");
 
   // ---- agent ----
   reset({ mode: "stream", fails: 1, when: "tools" });
@@ -158,7 +159,7 @@ try {
   evs = await agent({ protocol: "native" });
   const ae = of(evs, "error")[0];
   ok(S.reqs.length === 3 && of(evs, "toolmode").length === 0 && ae?.data.retry === true && /switch tool calling to Text in Agent settings/.test(ae.data.message) && S.reqs.every((r) => r.tools), "agent in Native mode never switches: clear message with Retry");
-  ok(/peg-native/.test(log), "agent: raw error logged on the helper console");
+  ok(/output-format error/.test(log) && !/peg-native/.test(log), "agent: error noted on the helper console without its raw text");
   reset({ mode: "stream", fails: 9, when: "tools" });
   evs = await agent({ textTools: true });
   ok(S.reqs[0].tools === undefined && of(evs, "toolmode").length === 0 && of(evs, "retry").length === 0 && evs.at(-1).data.status === "done", "agent starts in text mode when the model is remembered (no native attempt, no retry)");
