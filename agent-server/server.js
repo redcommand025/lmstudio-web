@@ -21,6 +21,8 @@ import { makeGpuMeter, fixtureRunner } from "./gpumem.js";
 import { makeVault } from "./vault.js";
 import { makeLoras } from "./loras.js";
 import { makeImageGen, packResult } from "./imagegen.js";
+import { makePreviewStore, previewWidth } from "./previews.js";
+import * as VC from "./vault-crypto.js";
 import { makeSillyTavern } from "./sillytavern.js";
 import { makeStVault } from "./st-vault.js";
 import { maskServers, unmaskServer, unmaskServers, stillMasked, validateAndSanitizeServer } from "./secrets.js";
@@ -32,7 +34,7 @@ import zlib from "node:zlib";
 import { makeTailscaleCheck, tailscaleOptionsFromArgs } from "./tailscale.js";
 import { makePanic, panicArgs } from "./panic.js";
 
-const VERSION = "1.6.9";
+const VERSION = "1.7.1";
 // 1.6.3: which code is this? A stale npx cache can keep running an older helper. npx github:… unpacks the repo tarball,
 // whose package.json has no commit, so the commit is stamped here on each release (and read from git when run from a clone).
 const RELEASE_COMMIT = "";
@@ -225,6 +227,7 @@ function tokenOk(tok, req) {
   return ok;
 }
 
+const previews = makePreviewStore({ dir: path.join(path.dirname(CONFIG_FILE), "preview-cache") });
 const vault = makeVault({ cfg, save, dir: path.join(path.dirname(CONFIG_FILE), "comfy-vault"), comfyBase: () => comfy.base(), log: { info: (m) => console.log(m), warn: (m) => console.warn(m) } });
 const comfy = makeComfy({ cfg, save, corsHeaders, tokenOk, vault, log: { info: (m) => console.log(m), warn: (m) => console.warn(m) } });
 // LoRA library (1.6.0): ~/.lmstudio-agent/loras.json, previews in the vault, downloads from Civitai / Hugging Face.
@@ -265,17 +268,46 @@ modelJobs.hooks = { beforeLoad: (job) => gpu.beforeLm({ model: job.model, kind: 
 // ---------- ComfyUI image vault ----------
 // Every route already passed the helper token. Reading images, prompts or deleting needs the vault session too
 // (X-LMW-Vault header) when the vault is password protected.
+// 1.7.1: GET /api/comfyui/preview?filename=&subfolder=&type=&w=768 → a downscaled JPEG of a plain ComfyUI image, cached on
+// the PC. Vault images use /api/comfyui/vault/img/<id>?w=. If the image can't be decoded, the original bytes are returned.
+async function previewRoute(req, res, cors, url) {
+  const q = url.searchParams;
+  const filename = q.get("filename") || "";
+  if (!filename || /[\\/]/.test(filename) || /(^|[\\/])\.\.([\\/]|$)/.test(q.get("subfolder") || "")) return send(res, 400, { error: "Bad filename" }, cors);
+  const vq = new URLSearchParams({ filename, subfolder: q.get("subfolder") || "", type: q.get("type") || "output" });
+  const w = previewWidth(q.get("w"));
+  try {
+    const pv = await previews.get("comfy:" + vq.toString(), w, async () => {
+      const r = await fetch(comfy.base() + "/view?" + vq.toString(), { signal: AbortSignal.timeout(60000) });
+      if (r.status === 404) throw Object.assign(new Error("Not found"), { status: 404 });
+      if (!r.ok) throw Object.assign(new Error("ComfyUI answered " + r.status), { status: 502 });
+      return Buffer.from(await r.arrayBuffer());
+    });
+    res.writeHead(200, { ...cors, "Content-Type": pv.original ? (VC.sniffMime(pv.buf) || "application/octet-stream") : "image/jpeg", "Content-Length": pv.buf.length, "Cache-Control": "private, max-age=86400", "X-Content-Type-Options": "nosniff", "X-LMW-Preview": pv.original ? "original" : "1" });
+    return res.end(pv.buf);
+  } catch (e) {
+    if (e.status === 404) return send(res, 404, { error: "Not found" }, cors);
+    return send(res, 502, { error: e.message || String(e), comfyDown: true }, cors);
+  }
+}
+
 async function vaultRoute(req, res, cors, p, url) {
   const nc = { ...cors, "Cache-Control": "private, no-store", "Pragma": "no-cache" };
   const sid = String(req.headers["x-lmw-vault"] || "");
   const fail = (e) => send(res, e.status || 500, { error: e.message || String(e), locked: !!e.locked, wrong: !!e.wrong, retryAfter: e.retryAfter || 0, missing: !!e.missing }, nc);
   try {
     const sub = p.slice("/api/comfyui/vault".length) || "/";
+    if (sub === "/lock" && req.method === "POST") previews.clearMemory();
     if (sub === "/" && req.method === "GET") return send(res, 200, vault.status(sid), nc);
     if (req.method === "GET") {
       const m = sub.match(/^\/img\/([A-Za-z0-9_-]{16})$/);
       if (m) {
         const it = await vault.readItem(m[1], sid);
+        if (url.searchParams.get("w")) {   // 1.7.1: downscaled preview (memory cache only; readItem already checked the session)
+          const pv = await previews.get("vault:" + m[1], previewWidth(url.searchParams.get("w")), async () => it.image, { memoryOnly: true });
+          const ph = { ...nc, "Content-Type": pv.original ? (it.meta.mime || "application/octet-stream") : "image/jpeg", "Content-Length": pv.buf.length, "X-Content-Type-Options": "nosniff", "X-LMW-Preview": pv.original ? "original" : "1" };
+          res.writeHead(200, ph); return res.end(pv.buf);
+        }
         const thumb = url.searchParams.get("size") === "thumb" && it.thumb;
         const body = thumb ? it.thumb : it.image;
         const h = { ...nc, "Content-Type": thumb ? (it.meta.thumbMime || "image/png") : (it.meta.mime || "application/octet-stream"), "Content-Length": body.length, "X-Content-Type-Options": "nosniff" };
@@ -458,7 +490,7 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://x");
   const p = url.pathname.replace(/\/+$/, "") || "/";
   try {
-    if (p === "/health" || p === "/") return send(res, 200, { ok: true, name: "lmstudio-web-agent", version: VERSION, commit: COMMIT, runs: true, stages: true, phases: true, modelJobs: true, effort: true, recover: true, longchat: true, comfyui: true, comfyVault: true, comfyGpu: true, sillytavern: true, loras: true, dedupe: true, aiImage: true, aiImageReady: (imagegen.ready().catch(() => {}), imagegen.lastReady()), tailscale: tailscaleCheck.health() }, cors);
+    if (p === "/health" || p === "/") return send(res, 200, { ok: true, name: "lmstudio-web-agent", version: VERSION, commit: COMMIT, runs: true, stages: true, phases: true, modelJobs: true, effort: true, recover: true, longchat: true, comfyui: true, comfyVault: true, comfyGpu: true, previews: true, sillytavern: true, loras: true, dedupe: true, aiImage: true, aiImageReady: (imagegen.ready().catch(() => {}), imagegen.lastReady()), tailscale: tailscaleCheck.health() }, cors);
     if (p === "/oauth/callback" && req.method === "GET") {
       // Browser redirect from an OAuth provider. Validated by the one-time "state" value, not the helper token.
       const code = url.searchParams.get("code"), state = url.searchParams.get("state"), err = url.searchParams.get("error");
@@ -476,7 +508,7 @@ const server = http.createServer(async (req, res) => {
     if (p.startsWith("/lmstudio/") || p === "/lmstudio") return await proxyLmStudio(req, res, cors, req.url.replace(/^\/lmstudio\/?/, ""));
     if (p === "/api/comfyui" && req.method === "GET") {
       const [h, g] = await Promise.all([comfy.health(), gpu.status({ fresh: url.searchParams.get("fresh") === "1" })]);
-      return send(res, 200, { ...h, gpu: g, proc: comfyProc.status() }, { ...cors, "Cache-Control": "no-store" });
+      return send(res, 200, { ...h, gpu: g, proc: comfyProc.status(), previews: true }, { ...cors, "Cache-Control": "no-store" });
     }
     if (p === "/api/comfyui/gpu" && req.method === "GET") return send(res, 200, { gpu: await gpu.status({ fresh: url.searchParams.get("fresh") === "1" }), proc: comfyProc.status() }, { ...cors, "Cache-Control": "no-store" });
     if (p.startsWith("/api/comfyui/gpu/") && req.method === "POST") {
@@ -537,6 +569,7 @@ const server = http.createServer(async (req, res) => {
         return send(res, 200, r, { ...cors, "Cache-Control": "no-store" });
       } catch (e) { return send(res, e.status || 500, { error: e.message || String(e) }, cors); }
     }
+    if (p === "/api/comfyui/preview" && req.method === "GET") return await previewRoute(req, res, cors, url);
     if (p.startsWith("/comfyui/") || p === "/comfyui") return comfy.proxy(req, res, cors, req.url.replace(/^\/comfyui\/?/, ""));
     if (p === "/api/info" && req.method === "GET") {
       return send(res, 200, {

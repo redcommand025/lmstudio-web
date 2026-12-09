@@ -58,14 +58,22 @@ window.__startAiImage = () => {
   const keyOf = (im) => (im.vault ? "v:" + im.vault : `${im.type || "output"}|${im.subfolder || ""}|${im.filename}`);
   // Low data (Data saver): no preview bytes until the user taps Load on that image. Shared session set with comfy.js.
   const LD = (window.LMWLowData ||= { ok: new Set() });
+  const PV = (window.LMWPreviews ||= { ok: null });   // null = unknown, true/false = helper has the preview endpoint
   const ldHeld = (im) => saver() && !!im && !LD.ok.has(keyOf(im)) && !cache.has(keyOf(im));
   async function preview(im) {
     const k = keyOf(im);
     if (cache.has(k)) return cache.get(k);
     const base = L.rigBase; let sess = window.LMWComfy?.state?.vsess || ""; if (!sess) try { sess = sessionStorage.getItem("lmw-vault-sess") || ""; } catch {}
-    const url = im.vault ? `${base}/api/comfyui/vault/img/${encodeURIComponent(im.vault)}?size=thumb`
-      : `${base}/comfyui/view?filename=${encodeURIComponent(im.filename)}&subfolder=${encodeURIComponent(im.subfolder || "")}&type=${encodeURIComponent(im.type || "output")}&preview=${encodeURIComponent(saver() ? "jpeg;55" : "jpeg;75")}`;
-    const r = await fetch(url, { headers: { ...hdr(), ...(sess ? { "X-LMW-Vault": sess } : {}) } });
+    const cq = `filename=${encodeURIComponent(im.filename)}&subfolder=${encodeURIComponent(im.subfolder || "")}&type=${encodeURIComponent(im.type || "output")}`;
+    const oldUrl = im.vault ? `${base}/api/comfyui/vault/img/${encodeURIComponent(im.vault)}?size=thumb`
+      : `${base}/comfyui/view?${cq}&preview=${encodeURIComponent(saver() ? "jpeg;55" : "jpeg;75")}`;
+    // Helper 1.7.1+: a downscaled preview (long edge 768 px). Older helpers answer 404 → the previous preview.
+    const pvUrl = im.vault ? `${base}/api/comfyui/vault/img/${encodeURIComponent(im.vault)}?w=768` : `${base}/api/comfyui/preview?${cq}&w=768`;
+    const h = { headers: { ...hdr(), ...(sess ? { "X-LMW-Vault": sess } : {}) } };
+    let r = PV.ok === false ? null : await fetch(pvUrl, h).catch(() => null);
+    if (r && r.status === 404 && !im.vault) { PV.ok = false; r = null; }
+    if (r && r.ok) PV.ok = true;
+    if (!r || (!r.ok && r.status !== 423)) r = await fetch(oldUrl, h);
     if (r.status === 423) throw Object.assign(new Error("locked"), { locked: true });
     if (!r.ok) throw Object.assign(new Error(r.status === 404 ? "gone" : "error"), { gone: r.status === 404 });
     const u = URL.createObjectURL(await r.blob()); cache.set(k, u); return u;

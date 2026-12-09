@@ -397,7 +397,7 @@ window.__startComfy = () => {
   const ldId = (im) => (!im ? "" : im.vault ? "v:" + im.vault : `${im.type || "output"}|${im.subfolder || ""}|${im.filename || ""}`);
   const ldHeld = (im) => ldOn() && !!im && !LD.ok.has(ldId(im));
   const ldAllow = (im) => { if (im) LD.ok.add(ldId(im)); };
-  const ldCached = (im) => { const k = imKey(im); return C.blobs.has(k) || C.blobs.has(k + "#thumb") || C.blobs.has(k + "#disp"); };
+  const ldCached = (im) => { const k = imKey(im); return C.blobs.has(k) || C.blobs.has(k + "#thumb") || C.blobs.has(k + "#disp") || C.blobs.has(k + "#pv"); };
   const GEN_COLS = "id,conversation_id,client_id,prompt_id,status,params,images,thumb,error,favorited,created_at,updated_at";
   const genCols = (extra = "") => (ldOn() ? GEN_COLS.replace(",thumb", "") : GEN_COLS) + extra;
   const ldFmt = (n) => (!n ? "" : n < 1024 * 1024 ? `${Math.max(1, Math.round(n / 1024))} KB` : `${(n / 1048576).toFixed(1)} MB`);
@@ -410,24 +410,40 @@ window.__startComfy = () => {
     const inner = btn ? `<button type="button" class="ld-btn" data-ld="load" aria-label="${label}">Load</button>` : `<span class="ld-btn" data-ld="load" aria-hidden="true">Load</span>`;
     return `<span class="ld-ph ${cls}">${inner}${size ? `<span class="ld-size">${esc(size)}</span>` : dims && cls.includes("chat") ? `<span class="ld-size">${esc(dims.replace(" / ", "×"))}</span>` : ""}</span>`;
   }
+  // Every picture on screen is a downscaled preview from the helper (1.7.1, /health "previews"): a JPEG with a long edge of
+  // 768 px, quality 70. The original is only fetched for Download, img2img and the viewer's "Full image" button.
+  // Older helpers: the previous behaviour (ComfyUI's preview= re-encode, which keeps the full resolution).
+  const PV_W = 768;
+  // Helper 1.7.1+ makes downscaled previews. Unknown until the ComfyUI probe answers; a 404 from the preview route means older.
+  const PV = (window.LMWPreviews ||= { ok: null });
+  const previewsOn = () => { if (PV.ok == null && C.info && "previews" in C.info) PV.ok = !!C.info.previews; return PV.ok !== false; };
+  // thumb: false → preview for showing, "full" → the original file, true → small gallery preview, "display" → chat copy.
   async function imageUrl(im, thumb = false) {
     const mk0 = imKey(im);
+    if (thumb === false) thumb = "pv";
     if (thumb === "display") {
-      if (C.blobs.has(mk0)) return C.blobs.get(mk0);
-      if (im.vault) thumb = saver();
+      if (C.blobs.has(mk0 + "#pv") || C.blobs.has(mk0)) return C.blobs.get(mk0 + "#pv") || C.blobs.get(mk0);
+      thumb = "pv";
     }
-    const mk = mk0, key = mk + (thumb === true ? "#thumb" : thumb === "display" ? "#disp" : "");
+    if (thumb === true && previewsOn()) thumb = "pv";
+    const mk = mk0, key = mk + (thumb === "full" ? "" : thumb === true ? "#thumb" : thumb === "pv" ? "#pv" : "");
+    if (thumb === "pv" && !C.blobs.has(key) && C.blobs.has(mk)) return C.blobs.get(mk);   // the original is already here
     if (C.blobs.has(key)) return C.blobs.get(key);
     if (G.missing.has(mk)) { const e = new Error("missing on PC"); e.missing = true; throw e; }
     if (vLocked()) throw lockedErr();
     let r;
     if (im.vault) {
-      r = await vraw("/img/" + encodeURIComponent(im.vault) + (thumb === true ? "?size=thumb" : ""), { timeout: 60000 });
+      r = await vraw("/img/" + encodeURIComponent(im.vault) + (thumb === true ? "?size=thumb" : thumb === "pv" && previewsOn() ? "?w=" + PV_W : ""), { timeout: 60000 });
       if (r.status === 423) { onLocked(); throw lockedErr(); }
       if (r.status === 404) { G.missing.add(mk); const e = new Error("missing from the vault"); e.missing = true; throw e; }
       if (!r.ok) throw new Error("The helper couldn't open the image (" + r.status + ")");
     } else {
-      r = await cfetch("/view?" + mk + (thumb === true ? "&preview=" + encodeURIComponent(saver() ? "jpeg;50" : "jpeg;70") : thumb === "display" ? "&preview=" + encodeURIComponent(saver() ? "jpeg;60" : "jpeg;88") : ""), { timeout: 60000 });
+      if (thumb === "pv" && previewsOn()) { const ctrl = new AbortController(); const t = setTimeout(() => ctrl.abort(), 60000); try { r = await fetch(base() + "/api/comfyui/preview?" + mk + "&w=" + PV_W, { signal: ctrl.signal, headers: { Authorization: "Bearer " + tok() } }); } finally { clearTimeout(t); } }
+      else r = await cfetch("/view?" + mk + (thumb === "full" ? "" : "&preview=" + encodeURIComponent(saver() ? "jpeg;55" : "jpeg;75")), { timeout: 60000 });
+      if (thumb === "pv" && r && r.status === 404 && previewsOn() && PV.ok == null) {   // older helper without the preview route
+        PV.ok = false;
+        r = await cfetch("/view?" + mk + "&preview=" + encodeURIComponent(saver() ? "jpeg;55" : "jpeg;75"), { timeout: 60000 });
+      } else if (thumb === "pv" && r?.ok) PV.ok = true;
       if (r.status === 404) { G.missing.add(mk); const e = new Error("missing on PC"); e.missing = true; throw e; }
       if (!r.ok) throw new Error("ComfyUI couldn't send the image (" + r.status + ")");
     }
@@ -759,27 +775,28 @@ window.__startComfy = () => {
     if (pane._cfWired) return;
     pane._cfWired = true;
     pane.addEventListener("click", async (e) => {
-      const b = e.target.closest("[data-a]");
+      const ld = e.target.closest('[data-ld="load"]');
+      const b = ld || e.target.closest("[data-a]");
       if (!b) return;
+      if (ld) {
+        const gl = genOf(ld), im0 = gl?.images?.[Number(ld.closest(".cf-fig")?.dataset.i || 0)];
+        if (im0 && !vLocked()) { ldAllow(im0); paintCard(gl); ldSyncTiles(im0); }
+        return;
+      }
       const a = b.dataset.a, g = genOf(b);
       if (a === "settings") return L.openSettings();
       if (a === "probe") { C.info = null; paintEmpty(true); await probe(true); return paintEmpty(true); }
       if (a === "saveurl") return saveUrl(pane.querySelector(".cf-url").value);
       if (a === "unlock") return openUnlock();
       if (!g) return;
-      if (b.dataset.ld === "load") {
-        const im0 = g.images?.[Number(b.closest(".cf-fig")?.dataset.i || 0)];
-        if (im0 && !vLocked()) { ldAllow(im0); paintCard(g); ldSyncTiles(im0); }
-        return;
-      }
       const im = g.images?.[Number(b.closest(".cf-fig")?.dataset.i || 0)];
       if (a === "interrupt") cancelGen(g);
       else if (a === "seed") L.copyText(String(g.params.seed)).then((ok) => toast(ok ? "Seed copied" : "Couldn't copy", !ok));
       else if (a === "reuse") reuse(g);
       else if (a === "again") { const P = prefs(), gp = prm(g); if (gp.hidden) return toast("Unlock first to run it again", true); if (gp.mode === "simple") { const keep = { ...P.params }; reuse(g, true); P.params.seedMode = "random"; await submit(gp.positive); P.params = keep; savePrefs(); } else await submit(gp.positive); }
       else if (a === "delete") delGen(g);
-      else if (a === "download" && im) { try { const u = await imageUrl(im); const x = document.createElement("a"); x.href = u; x.download = fileNameOf(im); document.body.appendChild(x); x.click(); x.remove(); } catch (err) { toast(err.message, true); } }
-      else if (a === "toimg2img" && im) { try { const blob = await (await fetch(await imageUrl(im))).blob(); await setInit(blob, fileNameOf(im)); } catch (err) { toast(err.message, true); } }
+      else if (a === "download" && im) { try { const u = await imageUrl(im, "full"); const x = document.createElement("a"); x.href = u; x.download = fileNameOf(im); document.body.appendChild(x); x.click(); x.remove(); } catch (err) { toast(err.message, true); } }
+      else if (a === "toimg2img" && im) { try { const blob = await (await fetch(await imageUrl(im, "full"))).blob(); await setInit(blob, fileNameOf(im)); } catch (err) { toast(err.message, true); } }
       else if (a === "view" && im) lightbox(g, Number(b.closest(".cf-fig").dataset.i));
     });
   }
@@ -1835,6 +1852,7 @@ window.__startComfy = () => {
     const im = g?.images?.[i];
     if (!g || !im) return;
     if (vLocked()) return;
+    { const k = imKey(im), have = C.blobs.get(k) || C.blobs.get(k + "#pv") || C.blobs.get(k + "#disp"); if (have) { img.src = have; return; } }   // already in memory: no second download for a thumbnail
     if (i === 0 && thumbOf(g) && !img.getAttribute("src")) img.src = thumbOf(g);
     const key = imKey(im);
     if (G.missing.has(key)) { tile.classList.add("missing"); if (!tile.querySelector(".gal-miss")) galMarkMissing(tile); return; }
@@ -2035,6 +2053,7 @@ window.__startComfy = () => {
         ${p.negative ? `<p class="muted small">Negative: ${esc(p.negative)}</p>` : ""}
         <div class="gal-lb-kv">${bits.join("")}${n ? `<span>${im ? (ii + 1) : "1"} / ${n}${im?.filename ? " · " + esc(im.filename) : im?.vault ? " · 🔒 protected" : ""}</span>` : ""}</div>
         <div class="gal-lb-acts">
+          ${im && previewsOn() && !vLocked() && !(ldHeld(im) && !ldCached(im)) ? (C.blobs.has(imKey(im)) ? `<span class="gal-lb-full muted small" title="The original file is shown">Full image ✓</span>` : `<button type="button" class="btn sm gal-lb-full" data-lb="full" title="Load the original file (the viewer shows a downscaled preview)">Full image${ldSize(im, gg) ? " · " + esc(ldSize(im, gg)) : ""}</button>`) : ""}
           <button type="button" class="btn sm" data-lb="download">Download</button>
           <button type="button" class="btn sm" data-lb="copyprompt">Copy prompt</button>
           ${p.seed != null ? `<button type="button" class="btn sm" data-lb="copyseed">Copy seed</button>` : ""}
@@ -2215,14 +2234,24 @@ window.__startComfy = () => {
       const p = prm(gg);
       try {
         if (a === "unlock") { await openUnlock(); return; }
+        if (a === "full" && im) {
+          if (vLocked()) return;
+          ldAllow(im);
+          const b = e.target.closest("button"); if (b) { b.disabled = true; b.textContent = "Loading full image…"; }
+          const u = await imageUrl(im, "full");
+          if (cur().im === im && img.isConnected) { img.src = u; img.classList.remove("hidden"); miss.classList.add("hidden"); }
+          paintMeta();
+          ldSyncTiles(im);
+          return;
+        }
         if (a === "ldload" && im) { if (vLocked()) return; ldAllow(im); await paintImg(); ldSyncTiles(im); return; }
         if (a === "download" && im) {
-          const u = await imageUrl(im);
+          const u = await imageUrl(im, "full");
           const x = document.createElement("a"); x.href = u; x.download = fileNameOf(im); document.body.appendChild(x); x.click(); x.remove();
         } else if (a === "copyprompt") { if (p.hidden) { toast("Unlock to see the prompt", true); return; } await L.copyText(p.positive || ""); toast("Prompt copied"); }
         else if (a === "copyseed") { await L.copyText(String(p.seed ?? "")); toast("Seed copied"); }
         else if (a === "reuse") { reuse(gg); closeLightbox(); L.closeSidebar?.(); }
-        else if (a === "img2img" && im) { const blob = await (await fetch(await imageUrl(im))).blob(); await setInit(blob, fileNameOf(im)); closeLightbox(); L.closeSidebar?.(); }
+        else if (a === "img2img" && im) { const blob = await (await fetch(await imageUrl(im, "full"))).blob(); await setInit(blob, fileNameOf(im)); closeLightbox(); L.closeSidebar?.(); }
         else if (a === "goto") await galGoTo(gg);
         else if (a === "fav") { await toggleFav(gg); paintMeta(); }
         else if (a === "delete") { if (await delGen(gg)) closeLightbox(); }
@@ -2246,7 +2275,7 @@ window.__startComfy = () => {
     const files = [];
     for (const it of items) {
       try {
-        const u = await imageUrl(it.im);
+        const u = await imageUrl(it.im, "full");
         const blob = await (await fetch(u)).blob();
         const base = fileNameOf(it.im).replace(/[^\w.-]+/g, "_");
         files.push({ name: `${it.g.id.slice(0, 8)}-${it.i}-${base}`, blob });

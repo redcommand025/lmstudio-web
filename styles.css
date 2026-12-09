@@ -1762,3 +1762,5 @@ details.think summary { padding: 2px 0; }
 .gal-ldbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 6px 0 2px; padding: 6px 8px; border: 1px dashed var(--border); border-radius: var(--r-md, 10px); color: var(--muted); font-size: var(--fs-xs, 11.5px); }
 .gal-lb-stage .gal-miss .ld-lb-ic { font-size: 28px; opacity: .7; }
 @media (max-width: 820px) { .ld-btn { min-height: 40px; } }
+.gal-lb-full { white-space: nowrap; }
+span.gal-lb-full { align-self: center; padding: 0 4px; }

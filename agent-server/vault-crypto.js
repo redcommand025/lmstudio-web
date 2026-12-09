@@ -163,16 +163,20 @@ export function sniffMime(buf) {
   if (buf.subarray(0, 3).toString("latin1") === "GIF") return "image/gif";
   return "application/octet-stream";
 }
-export function pngThumb(buf, max = 256) {
-  const sz = pngSize(buf); if (!sz) return null;
-  let o = 8, ihdr = null; const idat = [];
-  while (o + 8 <= buf.length) {
-    const len = buf.readUInt32BE(o), type = buf.subarray(o + 4, o + 8).toString("latin1");
-    const data = buf.subarray(o + 8, o + 8 + len);
-    if (type === "IHDR") ihdr = { w: data.readUInt32BE(0), h: data.readUInt32BE(4), depth: data[8], ct: data[9], il: data[12] };
-    else if (type === "IDAT") idat.push(data);
-    else if (type === "IEND") break;
-    o += 12 + len;
+// Decode an 8-bit, non-interlaced PNG (grey, grey+alpha, RGB, RGBA) → { px, w, h, ch } (px = unfiltered samples).
+function pngDecode(buf, ihdr0 = null, idat0 = null) {
+  let ihdr = ihdr0; const idat = idat0 || [];
+  if (!ihdr) {
+    if (!pngSize(buf)) return null;
+    let o = 8;
+    while (o + 8 <= buf.length) {
+      const len = buf.readUInt32BE(o), type = buf.subarray(o + 4, o + 8).toString("latin1");
+      const data = buf.subarray(o + 8, o + 8 + len);
+      if (type === "IHDR") ihdr = { w: data.readUInt32BE(0), h: data.readUInt32BE(4), depth: data[8], ct: data[9], il: data[12] };
+      else if (type === "IDAT") idat.push(data);
+      else if (type === "IEND") break;
+      o += 12 + len;
+    }
   }
   if (!ihdr || ihdr.depth !== 8 || ihdr.il !== 0) return null;
   const ch = { 0: 1, 2: 3, 4: 2, 6: 4 }[ihdr.ct]; if (!ch) return null;
@@ -190,6 +194,27 @@ export function pngThumb(buf, max = 256) {
       row[x] = v & 255;
     }
   }
+  return { px, w, h, ch };
+}
+export { pngDecode };
+export function pngThumb(buf, max = 256) {
+  const sz = pngSize(buf); if (!sz) return null;
+  let o = 8, ihdr = null; const idat = [];
+  while (o + 8 <= buf.length) {
+    const len = buf.readUInt32BE(o), type = buf.subarray(o + 4, o + 8).toString("latin1");
+    const data = buf.subarray(o + 8, o + 8 + len);
+    if (type === "IHDR") ihdr = { w: data.readUInt32BE(0), h: data.readUInt32BE(4), depth: data[8], ct: data[9], il: data[12] };
+    else if (type === "IDAT") idat.push(data);
+    else if (type === "IEND") break;
+    o += 12 + len;
+  }
+  if (!ihdr || ihdr.depth !== 8 || ihdr.il !== 0) return null;
+  const ch = { 0: 1, 2: 3, 4: 2, 6: 4 }[ihdr.ct]; if (!ch) return null;
+  const { w, h } = ihdr;
+  if (w * h > 64e6) return null;
+  const dec = pngDecode(buf, ihdr, idat);
+  if (!dec) return null;
+  const px = dec.px, stride = w * ch;
   const s = Math.min(1, max / Math.max(w, h)), tw = Math.max(1, Math.round(w * s)), th = Math.max(1, Math.round(h * s));
   const out = Buffer.alloc((tw * 3 + 1) * th);
   for (let ty = 0; ty < th; ty++) {
