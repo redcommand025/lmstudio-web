@@ -55,7 +55,7 @@ const waitFor = async (fn, ms = 20000) => { const t = Date.now(); while (Date.no
     check("helper: awake while the prompt runs", await waitFor(async () => (await status()).state === "awake", 8000), JSON.stringify(await status()));
     const st = await status();
     check("reason is 'generating an image'", (st.reasons || []).join() === "generating an image", JSON.stringify(st.reasons));
-    check("exactly one PowerShell was started", starts() === before + 1, `${starts() - before}`);
+    check("exactly one PowerShell was started", await waitFor(async () => starts() === before + 1, 6000) && (await sleep(800), starts() === before + 1), `${starts() - before}`);
     await p.evaluate(() => window.LMWKeepAwake.poll(true));
     check("pill: 'Keeping PC awake: generating an image'", await waitFor(async () => /Keeping PC awake: generating an image/.test(await pill()), 8000), await pill());
     await p.screenshot({ path: SHOT("2-pill") });
