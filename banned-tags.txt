@@ -1,0 +1,112 @@
+# LMStudio-Web: locked banned tags for Create LoRA
+#
+# Any post that has one of these tags is never downloaded, captioned or trained on. Nobody can switch this off
+# or remove a tag from the page. The rig helper and the site both read this file:
+#   - the helper ships with a copy and, when it starts, fetches the newest copy from GitHub (main). It merges the two,
+#     so a failed or shorter download can never make the list smaller than the copy it shipped with.
+#   - the site loads it to show the list in LoRA settings → Banned tags.
+# The helper checks the FULL tag list of every post (not just the search), so a tag here is enforced even when a
+# site's search misses it.
+#
+# Format: one tag per line, lower case, underscores for spaces (booru style). "#" starts a comment.
+# "[name]" starts a group. "*" is a wildcard: "*_loli" matches "toddler_loli", "loli_*" matches "loli_focus".
+# To add a tag: edit this file on GitHub (main) and commit. Restart the helper to pick it up.
+
+[minors]
+loli
+loli*
+*_loli
+*_loli_*
+lolicon
+shota
+shota*
+*_shota
+*_shota_*
+shotacon
+cub
+cub_*
+*_cub
+young
+young_*
+*_young
+younger_*
+child
+child_*
+*_child
+children
+kid
+kids
+kid_*
+*_kid
+toddler
+toddler*
+*_toddler
+infant
+infant*
+baby
+baby_*
+*_baby
+babies
+preteen
+preteen*
+pre-teen
+underage
+underage*
+minor
+minor_*
+*_minor
+juvenile
+juvenile*
+adolescent
+adolescent*
+teen
+teenager
+early_teen
+young_teen
+aged_down
+age_regression
+age_progression
+schoolchild
+elementary_school_student
+middle_school_student
+grade_schooler
+grade_school_uniform
+randoseru
+kindergarten
+kindergarten_uniform
+child_on_child
+human_child
+puppy_(young)
+kitten_(young)
+foal
+fawn
+pup
+chick_(young)
+youngster
+small_child
+little_girl
+little_boy
+smaller_female
+infantilism
+
+[real people and photorealistic]
+real_person
+real_people
+real_life
+irl
+photo
+photo_(medium)
+photograph
+photography_(artwork)
+photorealistic
+photorealism
+realistic
+hyperrealistic
+hyper_realistic
+photo_manipulation
+photoshop_(medium)
+real_world
+live_action
+cosplay_photo
+celebrity
+deepfake
