@@ -65,7 +65,8 @@ const SHOT = (n) => `/workspace/screens-lmweb/lora-${n}${MOBILE ? "-mobile" : NO
   await p.evaluate(() => document.querySelector('.lora-page [data-l="tab"][data-t="browse"]')?.click());
   await p.waitForFunction(() => document.querySelectorAll(".lp-bcard").length >= 2, { timeout: 15000 }); await sleep(500);
   check("ⓘ button on Browse cards", await p.evaluate(() => [...document.querySelectorAll(".lp-bcard")].every((e) => e.querySelector('[data-l="info"]'))));
-  await p.evaluate(() => document.querySelector('.lp-bcard [data-l="info"]')?.click()); await p.waitForSelector(".lp-pop"); await sleep(800);
+  // the default sort is Most downloaded since 1.7.7, so the first card isn't Pixel Hero any more: pick it by name
+  await p.evaluate(() => [...document.querySelectorAll(".lp-bcard")].find((e) => /Pixel Hero/.test(e.querySelector(".lp-name")?.textContent || ""))?.querySelector('[data-l="info"]')?.click()); await p.waitForSelector(".lp-pop"); await sleep(800);
   check("Browse ⓘ shows author and description", await p.evaluate(() => /tester/.test(document.querySelector(".lp-pop").innerText) && /Great pixel art|Glow/.test(document.querySelector(".lp-pop-desc")?.textContent || "")));
   await p.evaluate(() => document.querySelector('.lp-pop [data-i="close"]')?.click()); await sleep(200);
   await p.evaluate(() => document.querySelector('.lora-page [data-l="close"]')?.click()); await sleep(300);
