@@ -1004,7 +1004,7 @@ window.__startComfy = () => {
       let attempt = 0, result = null;
       for (;;) {
         try {
-          const body = K().expandChatBody({ model, idea, sys: P.expandSys, suggestNegative: P.expandNeg, effort: expandEffort(model) });
+          let body = K().expandChatBody({ model, idea, sys: P.expandSys, suggestNegative: P.expandNeg, effort: expandEffort(model) });
           if (attempt) body.temperature = window.LMWRecover?.retryTemp(0.7, attempt) ?? 0.4;
           const posted = await postExpand(body, ctrl.signal);
           body = posted.body;

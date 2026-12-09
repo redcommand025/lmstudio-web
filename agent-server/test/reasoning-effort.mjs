@@ -49,7 +49,8 @@ async function readSse(res) {
 
 try {
   let h; for (let i = 0; i < 50; i++) { try { h = await (await fetch(H + "/health")).json(); break; } catch { await sleep(100); } }
-  ok(h?.version === "1.7.8", "helper reports 1.7.8: " + h?.version);
+  const vAtLeast = (v, min) => { const a = String(v || "").split(".").map(Number), b = min.split(".").map(Number); for (let i = 0; i < 3; i++) { if ((a[i] || 0) !== (b[i] || 0)) return (a[i] || 0) > (b[i] || 0); } return true; };
+  ok(vAtLeast(h?.version, "1.7.8"), "helper reports 1.7.8 or newer (reasoning_effort fix): " + h?.version);
 
   // ---- the mapper ----
   const cases = [["off", "none"], [false, "none"], ["disabled", "none"], ["none", "none"], ["minimal", "minimal"], ["low", "low"], ["medium", "medium"], ["high", "high"], ["xhigh", "xhigh"], ["on", undefined], ["extreme", undefined]];

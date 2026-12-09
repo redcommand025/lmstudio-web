@@ -439,7 +439,7 @@ function startApp() {
   }
 
   async function streamChat(messages, model, signal, onDelta, effort = null, opts = {}) {
-    const body = { model, messages, stream: true, stream_options: { include_usage: true }, temperature: opts.temperature ?? Number(state.settings.temperature ?? 0.7) };
+    let body = { model, messages, stream: true, stream_options: { include_usage: true }, temperature: opts.temperature ?? Number(state.settings.temperature ?? 0.7) };
     if (opts.tools?.length) { body.tools = opts.tools; body.tool_choice = "auto"; }
     const calls = opts.calls || [];
     // An older helper proxy turns an LM Studio 400 into a 200 stream whose first event is the error. If that error says
