@@ -26,8 +26,42 @@ export function normComfyUrl(u) {
 
 const HOP = new Set(["connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade", "host", "authorization", "origin", "referer", "cookie"]);
 
-export function makeComfy({ cfg, save, corsHeaders, tokenOk, vault = null, log = console }) {
+// Keep the PC awake while a queued ComfyUI prompt is waiting or running (1.7.15). Every prompt the helper sees go through
+// POST /comfyui/prompt is watched through ComfyUI's /queue until it is in neither list; only then is its hold released.
+// If ComfyUI stops answering (closed, crashed) the holds are released after a few misses, and nothing is held for more than maxAgeMs.
+export function makePromptTracker({ keepAwake, base, fetchImpl = (...a) => fetch(...a), pollMs = 3000, maxMisses = 5, maxAgeMs = 6 * 3600_000, now = Date.now, log = console }) {
+  const held = new Map(); // prompt_id → { rel, at }
+  let timer = null, misses = 0;
+  const drop = (pid) => { const h = held.get(pid); if (h) { held.delete(pid); try { h.rel(); } catch {} } };
+  async function poll() {
+    timer = null;
+    try {
+      const r = await fetchImpl(base() + "/queue", { signal: AbortSignal.timeout(4000) });
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      const j = await r.json();
+      const live = new Set([...(j.queue_running || []), ...(j.queue_pending || [])].map((x) => (Array.isArray(x) ? x[1] : x?.prompt_id)));
+      misses = 0;
+      for (const pid of [...held.keys()]) if (!live.has(pid)) drop(pid);
+    } catch (e) {
+      if (++misses >= maxMisses) { for (const pid of [...held.keys()]) drop(pid); log.warn?.("[comfyui] couldn't reach ComfyUI's queue; no longer keeping the PC awake for its prompts"); }
+    }
+    for (const [pid, h] of [...held]) if (now() - h.at > maxAgeMs) drop(pid);
+    if (held.size && !timer) { timer = setTimeout(poll, pollMs); timer.unref?.(); }
+  }
+  function track(pid) {
+    if (!pid || !keepAwake) return;
+    pid = String(pid);
+    if (held.has(pid)) return;
+    held.set(pid, { rel: keepAwake.acquire("generating an image"), at: now() });
+    if (!timer) { timer = setTimeout(poll, Math.min(pollMs, 1500)); timer.unref?.(); }
+  }
+  const stop = () => { if (timer) clearTimeout(timer); timer = null; for (const pid of [...held.keys()]) drop(pid); };
+  return { track, poll, stop, size: () => held.size };
+}
+
+export function makeComfy({ cfg, save, corsHeaders, tokenOk, vault = null, keepAwake = null, log = console }) {
   const base = () => normComfyUrl(cfg.comfyuiUrl || DEFAULT_COMFY_URL);
+  const prompts = makePromptTracker({ keepAwake, base, log });
 
   async function health() {
     const url = base();
@@ -76,7 +110,7 @@ export function makeComfy({ cfg, save, corsHeaders, tokenOk, vault = null, log =
     try { r = await fetch(target, { method: "POST", headers, body }); }
     catch (e) { res.writeHead(502, { "Content-Type": "application/json", ...cors }); return res.end(JSON.stringify({ error: `The helper couldn't reach ComfyUI at ${base()} (${e.cause?.code || e.message}). ${START_HINT}`, comfyDown: true })); }
     const buf = Buffer.from(await r.arrayBuffer());
-    if (r.ok) { try { const j = JSON.parse(buf.toString("utf8")); if (rel === "prompt") vault.afterPrompt(j.prompt_id, meta); else vault.afterUpload(j); } catch {} }
+    if (r.ok) { try { const j = JSON.parse(buf.toString("utf8")); if (rel === "prompt") { vault.afterPrompt(j.prompt_id, meta); prompts.track(j.prompt_id); } else vault.afterUpload(j); } catch {} }
     res.writeHead(r.status, { "Content-Type": r.headers.get("content-type") || "application/json", "Cache-Control": "no-store", ...cors });
     res.end(buf);
   }
@@ -112,6 +146,11 @@ export function makeComfy({ cfg, save, corsHeaders, tokenOk, vault = null, log =
       for (const [k, v] of Object.entries(ur.headers)) if (!HOP.has(k.toLowerCase()) && !/^access-control-/i.test(k) && k.toLowerCase() !== "set-cookie") out[k] = v;
       out["cache-control"] = out["cache-control"] || "no-cache";
       res.writeHead(ur.statusCode || 502, out);
+      if (req.method === "POST" && rel === "prompt" && ur.statusCode === 200) { // a queued prompt: keep the PC awake until it leaves ComfyUI's queue
+        const parts = []; let n = 0;
+        ur.on("data", (c) => { if ((n += c.length) < 65536) parts.push(c); });
+        ur.on("end", () => { try { prompts.track(JSON.parse(Buffer.concat(parts).toString("utf8")).prompt_id); } catch {} });
+      }
       ur.pipe(res);
     });
     up.on("error", (e) => {
@@ -157,5 +196,5 @@ export function makeComfy({ cfg, save, corsHeaders, tokenOk, vault = null, log =
     return true;
   }
 
-  return { health, setUrl, proxy, upgrade, base, setGpu };
+  return { health, setUrl, proxy, upgrade, base, setGpu, prompts };
 }

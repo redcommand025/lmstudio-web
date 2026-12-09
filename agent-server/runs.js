@@ -88,8 +88,8 @@ function slimDisplay(d) {
 }
 
 export class RunEngine {
-  constructor({ cfg, dir, builtins, mcp, toolList, classifyCommand, log = console }) {
-    Object.assign(this, { cfg, dir, builtins, mcp, toolList, classifyCommand, log });
+  constructor({ cfg, dir, builtins, mcp, toolList, classifyCommand, log = console, keepAwake = null }) {
+    Object.assign(this, { cfg, dir, builtins, mcp, toolList, classifyCommand, log, keepAwake });
     this.runs = new Map();
     this.sessions = new Map(); // userId -> { url, key, access, exp }
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -441,7 +441,10 @@ export class RunEngine {
     this._stage(r, "thinking");
     this._startStageTick(r);
     this._patchConv(r, { run_status: "running", unseen: false }).catch(() => {});
+    // Keep the PC awake until the run has ended (done, error, stopped or the stop-everything button).
+    const awake = this.keepAwake?.acquire(kind === "agent" ? "agent task" : "chat reply") || (() => {});
     const job = kind === "chat" ? this._runChat(r) : this._runAgent(r);
+    job.then(awake, awake);
     job.catch((e) => {
       const why = describeUpstreamError(e) || e.message || String(e);
       this.log.warn?.(`[runs] ${r.id} ended abnormally: ${why}`);

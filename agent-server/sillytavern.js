@@ -33,7 +33,7 @@ export function stDefaults() {
   return { port: 8000, gatewayPort: 8766, publicPort: 8443, autostart: false, username: "st-" + rand(4).toLowerCase().replace(/[^a-z0-9]/g, "x"), password: rand(18), secret: rand(32), preconfigured: false, dir: "" };
 }
 
-export function makeSillyTavern({ cfg, save, configDir, corsHeaders, log = console, stVault: stVaultIn = null }) {
+export function makeSillyTavern({ cfg, save, configDir, corsHeaders, log = console, stVault: stVaultIn = null, keepAwake = null }) {
   let stVault = stVaultIn;
   // GPU sharing (1.5.0): requests that make an image or ask LM Studio for text wait here until the GPU is ready.
   let gpu = null, gpuLm = null;
@@ -119,8 +119,9 @@ export function makeSillyTavern({ cfg, save, configDir, corsHeaders, log = conso
     if (S.job) throw Object.assign(new Error(`SillyTavern is busy (${S.job.name}). Wait for it to finish.`), { status: 409 });
     S.job = { name, startedAt: Date.now() };
     S.lastError = "";
+    const awake = keepAwake?.acquire(`SillyTavern ${name}`) || (() => {});
     fn().catch((e) => { S.lastError = e.message || String(e); logLine("setup", "ERROR: " + S.lastError); if (["installing", "updating"].includes(S.state)) S.state = installed() ? "stopped" : "not_installed"; })
-      .finally(() => { S.job = null; });
+      .finally(() => { S.job = null; awake(); });
     return status();
   }
   function install() {

@@ -40,7 +40,7 @@ export function friendlyLoadError(msg, model, cfg = {}) {
 }
 
 export class ModelJobs {
-  constructor(cfg, log = console) { this.cfg = cfg; this.log = log; this.jobs = new Map(); }
+  constructor(cfg, log = console, keepAwake = null) { this.cfg = cfg; this.log = log; this.keepAwake = keepAwake; this.jobs = new Map(); }
   _headers() {
     const h = { "Content-Type": "application/json" };
     if (this.cfg.lmstudioToken) h.Authorization = "Bearer " + this.cfg.lmstudioToken;
@@ -77,7 +77,8 @@ export class ModelJobs {
       result: null, error: null, restored: false, unloaded: [],
     };
     this.jobs.set(job.id, job);
-    this._run(job).catch((e) => this.log.warn?.(`[models] job ${job.id} crashed: ${e.message}`));
+    const awake = this.keepAwake?.acquire("loading a model") || (() => {});
+    this._run(job).catch((e) => this.log.warn?.(`[models] job ${job.id} crashed: ${e.message}`)).finally(awake);
     for (const [id, j] of this.jobs) if (j.endedAt && Date.now() - j.endedAt > 15 * 60_000) this.jobs.delete(id);
     return this.view(job);
   }

@@ -35,8 +35,9 @@ import zlib from "node:zlib";
 import { makeTailscaleCheck, tailscaleOptionsFromArgs } from "./tailscale.js";
 import { makePanic, panicArgs } from "./panic.js";
 import { makeLoraCreate } from "./loracreate.js";
+import { makeKeepAwake } from "./keepawake.js";
 
-const VERSION = "1.7.14";
+const VERSION = "1.7.15";
 // 1.6.3: which code is this? A stale npx cache can keep running an older helper. npx github:… unpacks the repo tarball,
 // whose package.json has no commit, so the commit is stamped here on each release (and read from git when run from a clone).
 const RELEASE_COMMIT = "";
@@ -123,13 +124,15 @@ function oauthPage(res, ok, msg) {
 }
 const running = new Map(); // call id -> AbortController
 
+// Keep the PC awake while the helper is working (1.7.15, Windows only; see keepawake.js). On unless turned off in Settings.
+const keepAwake = makeKeepAwake({ enabled: cfg.keepAwake?.enabled !== false, log: { info: (m) => console.log(m), warn: (m) => console.warn(m) } });
 // Rig-side runs (chat + agent) that keep going when the browser disconnects.
 const runEngine = new RunEngine({
-  cfg, dir: path.join(path.dirname(CONFIG_FILE), "runs"), builtins, mcp,
+  cfg, dir: path.join(path.dirname(CONFIG_FILE), "runs"), builtins, mcp, keepAwake,
   toolList: () => toolList(), classifyCommand,
   log: { info: (m) => console.log(m), warn: (m) => console.warn(m) },
 });
-const modelJobs = new ModelJobs(cfg, { info: (m) => console.log(m), warn: (m) => console.warn(m) });
+const modelJobs = new ModelJobs(cfg, { info: (m) => console.log(m), warn: (m) => console.warn(m) }, keepAwake);
 function runEvents(req, res, cors, id, after, lite = false) {
   const r = runEngine.get(id);
   if (!r) return send(res, 404, { error: "No such run (it may have expired)." }, cors);
@@ -247,12 +250,12 @@ function tokenOk(tok, req) {
 
 const previews = makePreviewStore({ dir: path.join(path.dirname(CONFIG_FILE), "preview-cache") });
 const vault = makeVault({ cfg, save, dir: path.join(path.dirname(CONFIG_FILE), "comfy-vault"), comfyBase: () => comfy.base(), log: { info: (m) => console.log(m), warn: (m) => console.warn(m) } });
-const comfy = makeComfy({ cfg, save, corsHeaders, tokenOk, vault, log: { info: (m) => console.log(m), warn: (m) => console.warn(m) } });
+const comfy = makeComfy({ cfg, save, corsHeaders, tokenOk, vault, keepAwake, log: { info: (m) => console.log(m), warn: (m) => console.warn(m) } });
 // LoRA library (1.6.0): ~/.lmstudio-agent/loras.json, previews in the vault, downloads from Civitai / Hugging Face.
-const loras = makeLoras({ cfg, save, dir: path.dirname(CONFIG_FILE), vault, helperInfo, comfyBase: () => comfy.base(), log: { info: (m) => console.log(m), warn: (m) => console.warn(m) }, previews });
+const loras = makeLoras({ cfg, save, dir: path.dirname(CONFIG_FILE), vault, keepAwake, helperInfo, comfyBase: () => comfy.base(), log: { info: (m) => console.log(m), warn: (m) => console.warn(m) }, previews });
 
 const tailscaleCheck = makeTailscaleCheck({ ...tailscaleOptionsFromArgs(), helperPort: cfg.port, stGatewayPort: cfg.sillytavern?.gatewayPort || 8766, stPublicPort: cfg.sillytavern?.publicPort || 8443 });
-const sillyTavern = makeSillyTavern({ cfg, save, configDir: path.dirname(CONFIG_FILE), corsHeaders, log: { info: (m) => console.log(m), warn: (m) => console.warn(m) } });
+const sillyTavern = makeSillyTavern({ cfg, save, configDir: path.dirname(CONFIG_FILE), corsHeaders, keepAwake, log: { info: (m) => console.log(m), warn: (m) => console.warn(m) } });
 const stVault = makeStVault({ vault, stDir: () => sillyTavern.dir(), log: { info: (m) => console.log(m), warn: (m) => console.warn(m) } });
 sillyTavern.setVault(stVault);
 
@@ -271,7 +274,7 @@ const gpu = makeComfyGpu({
   }),
 });
 comfy.setGpu(gpu);
-sillyTavern.setGpu(gpu, { lmBegin: () => { lmInflight++; let done = false; return () => { if (!done) { done = true; lmInflight--; } }; } });
+sillyTavern.setGpu(gpu, { lmBegin: () => { lmInflight++; const ka = keepAwake.acquire("chat reply (SillyTavern)"); let done = false; return () => { if (!done) { done = true; lmInflight--; ka(); } }; } });
 // "Let AI make images" (1.6.5): the generate_image tool, for rig runs and for POST /api/images/generate.
 const imagegen = makeImageGen({ comfyBase: () => comfy.base(), vault, gpu, loras, canStart: () => !!(gpu.conf().startOnGenerate && comfyProc.canStart()), log: { info: (m) => console.log(m), warn: (m) => console.warn(m) } });
 // Create LoRA (1.7.14): gather a dataset from e621 / Rule34, keep it encrypted, train with kohya sd-scripts on the PC.
@@ -283,10 +286,10 @@ async function freeGpuForTraining() {
     for (const m of j.models || []) for (const i of m.loaded_instances || []) { try { await modelJobs._post("/api/v1/models/unload", { instance_id: i.id }); } catch {} }
   } catch {}
 }
-const loraCreate = makeLoraCreate({ cfg, save, dir: path.dirname(CONFIG_FILE), vault, loras, previews, freeGpu: freeGpuForTraining, version: VERSION, log: { info: (m) => console.log(m), warn: (m) => console.warn(m) } });
+const loraCreate = makeLoraCreate({ cfg, save, dir: path.dirname(CONFIG_FILE), vault, loras, previews, keepAwake, freeGpu: freeGpuForTraining, version: VERSION, log: { info: (m) => console.log(m), warn: (m) => console.warn(m) } });
 loras.onChange(() => imagegen.invalidate()); // 1.7.5: a finished LoRA download (or its Civitai info) refreshes the image tool's LoRA list at once
 const imageIO = {
-  generate: (a, s, o) => imagegen.generate(a, s, o),
+  generate: (a, s, o) => keepAwake.hold("generating an image", () => imagegen.generate(a, s, o)),
   catalog: (ckpt) => imagegen.catalog(ckpt),
   // Row for the gallery (comfy_generations) + the small record kept in the chat message. With "hide all prompts" the prompt is sealed.
   pack: async (res) => { const vs = vault.status(""); const hide = !!(vs.active && vs.allPrompts); let sealed = null; if (hide) sealed = vault.seal([JSON.stringify({ positive: res.params.positive, negative: res.params.negative, workflow: null })]).sealed[0]; return packResult(res, { hide, sealed }); },
@@ -476,7 +479,7 @@ async function proxyLmStudio(req, res, cors, rest) {
   let lmEnd = null;
   const gk = /(^|\/)(v1\/chat\/completions|v1\/completions|v1\/responses|api\/v1\/chat)$/i.test(rest.split("?")[0]) ? "chat" : /(^|\/)api\/v1\/models\/load$/i.test(rest.split("?")[0]) ? "load" : null;
   if (gk && req.method === "POST") {
-    if (gk === "chat") { lmInflight++; let d = false; lmEnd = () => { if (!d) { d = true; lmInflight--; } }; res.on("close", lmEnd); }
+    if (gk === "chat") { lmInflight++; const ka = keepAwake.acquire("chat reply"); let d = false; lmEnd = () => { if (!d) { d = true; lmInflight--; ka(); } }; res.on("close", lmEnd); }
     let model = ""; try { model = String(JSON.parse(bodyBuf?.toString("utf8") || "{}").model || ""); } catch {}
     try { await gpu.beforeLm({ model, kind: gk, src: "site" }); } catch (e) { console.warn("[gpu] " + e.message); }
   }
@@ -549,7 +552,7 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://x");
   const p = url.pathname.replace(/\/+$/, "") || "/";
   try {
-    if (p === "/health" || p === "/") return send(res, 200, { ok: true, name: "lmstudio-web-agent", version: VERSION, commit: COMMIT, runs: true, stages: true, phases: true, modelJobs: true, effort: true, recover: true, longchat: true, comfyui: true, comfyVault: true, comfyGpu: true, previews: true, sillytavern: true, loras: true, dedupe: true, serverLoops: true, aiImage: true, loraDownloads: true, createLora: true, aiImageReady: (imagegen.ready().catch(() => {}), imagegen.lastReady()), tailscale: tailscaleCheck.health() }, cors);
+    if (p === "/health" || p === "/") return send(res, 200, { ok: true, name: "lmstudio-web-agent", version: VERSION, commit: COMMIT, runs: true, stages: true, phases: true, modelJobs: true, effort: true, recover: true, longchat: true, comfyui: true, comfyVault: true, comfyGpu: true, previews: true, sillytavern: true, loras: true, dedupe: true, serverLoops: true, aiImage: true, loraDownloads: true, createLora: true, keepAwake: true, aiImageReady: (imagegen.ready().catch(() => {}), imagegen.lastReady()), tailscale: tailscaleCheck.health() }, cors);
     if (p === "/oauth/callback" && req.method === "GET") {
       // Browser redirect from an OAuth provider. Validated by the one-time "state" value, not the helper token.
       const code = url.searchParams.get("code"), state = url.searchParams.get("state"), err = url.searchParams.get("error");
@@ -631,10 +634,21 @@ const server = http.createServer(async (req, res) => {
     }
     if (p === "/api/comfyui/preview" && req.method === "GET") return await previewRoute(req, res, cors, url);
     if (p.startsWith("/comfyui/") || p === "/comfyui") return comfy.proxy(req, res, cors, req.url.replace(/^\/comfyui\/?/, ""));
+    // Keep the PC awake while working (1.7.15): GET = { state: "awake"|"idle"|"off", enabled, reasons, … }; POST { enabled } = the Settings toggle.
+    if (p === "/api/keepawake" && (req.method === "GET" || req.method === "POST")) {
+      if (req.method === "POST") {
+        let b; try { b = await readJson(req); } catch (e) { return send(res, 400, { error: e.message }, cors); }
+        if (typeof b?.enabled !== "boolean") return send(res, 400, { error: "enabled must be true or false." }, cors);
+        if ((cfg.keepAwake?.enabled !== false) !== b.enabled) { cfg.keepAwake = { ...(cfg.keepAwake || {}), enabled: b.enabled }; save(); }
+        keepAwake.setEnabled(b.enabled);
+      }
+      return send(res, 200, { ok: true, ...keepAwake.status() }, { ...cors, "Cache-Control": "no-store" });
+    }
     if (p === "/api/info" && req.method === "GET") {
       return send(res, 200, {
         version: VERSION,
         platform: process.platform,
+        keepAwake: keepAwake.status(),
         os: `${os.type()} ${os.release()} (${os.arch()})`,
         hostname: os.hostname(),
         shell: cfg.shell || (process.platform === "win32" ? "cmd.exe" : process.env.SHELL || "/bin/sh"),
@@ -648,7 +662,7 @@ const server = http.createServer(async (req, res) => {
         mcp: mcp.status().map((s) => ({ name: s.name, status: s.status, error: s.error, toolCount: s.tools.length })),
         configFile: CONFIG_FILE,
         prereqs: { node: process.version, npx: hasExe("npx"), uvx: hasExe("uvx"), docker: hasExe("docker") },
-        features: ["mcp-test", "mcp-oauth", "mcp-mask", "mcp-patch", "workspace-scan", "runs", "stages", "model-load", "effort", "longchat", "comfyui", "comfy-vault", "comfy-gpu", "sillytavern", "ai-image", "server-loops"],
+        features: ["mcp-test", "mcp-oauth", "mcp-mask", "mcp-patch", "workspace-scan", "runs", "stages", "model-load", "effort", "longchat", "comfyui", "comfy-vault", "comfy-gpu", "sillytavern", "ai-image", "server-loops", "keep-awake"],
       }, cors);
     }
     if (p === "/api/session" && req.method === "POST") {
@@ -859,6 +873,6 @@ server.listen(cfg.port, cfg.host, async () => {
   await mcp.syncAll(cfg.mcpServers);
 });
 
-const shutdown = async () => { try { tailscaleCheck.stop(); } catch {} try { runEngine.closeAll(); } catch {} try { await sillyTavern.shutdown(); } catch {} try { await comfyProc.shutdown(); } catch {} await mcp.closeAll(); process.exit(0); };
+const shutdown = async () => { try { keepAwake.shutdown(); } catch {} try { tailscaleCheck.stop(); } catch {} try { runEngine.closeAll(); } catch {} try { await sillyTavern.shutdown(); } catch {} try { await comfyProc.shutdown(); } catch {} await mcp.closeAll(); process.exit(0); };
 process.on("SIGINT", shutdown);
 process.on("SIGTERM", shutdown);

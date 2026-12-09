@@ -121,7 +121,7 @@ export function checkDownloadUrl(u, { extraHosts = [], redirect = false } = {}) 
   return url;
 }
 
-export function makeLoras({ cfg, save, dir, vault = null, helperInfo = () => undefined, comfyBase = () => "http://127.0.0.1:8188", log = console, fetchImpl = (...a) => fetch(...a), env = process.env, previews = null }) {
+export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, helperInfo = () => undefined, comfyBase = () => "http://127.0.0.1:8188", log = console, fetchImpl = (...a) => fetch(...a), env = process.env, previews = null }) {
   const FILE = path.join(dir, "loras.json");
   const PDIR = path.join(dir, "lora-previews");
   const CIV = (env.LMW_CIVITAI_BASE || "https://civitai.com").replace(/\/+$/, "");
@@ -1002,6 +1002,7 @@ export function makeLoras({ cfg, save, dir, vault = null, helperInfo = () => und
     } finally { clearTimeout(wd); job.ctrl?.signal.removeEventListener("abort", link); try { await fh?.close(); } catch {} }
   }
   async function run(job) {
+    const awake = keepAwake?.acquire("downloading " + (job.meta?.name || job.fileName || "a LoRA")) || (() => {}); // released in finally{}: done, error, cancel
     job.ctrl = new AbortController(); job.state = "downloading"; job.error = ""; job.fix = ""; job.speed = 0; job.running = true;
     if (!/^Picked /.test(job.note || "")) job.note = "";
     pushJob(job, true);
@@ -1065,6 +1066,7 @@ export function makeLoras({ cfg, save, dir, vault = null, helperInfo = () => und
       else { job.state = "error"; job.error = String(e.message || e).slice(0, 300); job.fix = e.fix || ""; job.note = ""; log.warn?.(`[loras] ${job.fileName}: failed (${job.error.slice(0, 120)})`); }
       if (job.discard) { try { fs.unlinkSync(part); } catch {} jobs.delete(job.id); }
     } finally {
+      awake();
       job.ctrl = null; job.speed = 0; job.running = false; persistJobs(); pushJob(job, true);
       if (job.state === "done") emitChange();
       pump();

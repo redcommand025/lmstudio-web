@@ -39,7 +39,7 @@ export async function wipeDir(d) {
   await fsp.rm(d, { recursive: true, force: true }).catch(() => {});
 }
 
-export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, freeGpu = async () => ({}), log = console, fetchImpl = (...a) => fetch(...a), env = process.env, version = "", platform = process.platform }) {
+export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, keepAwake = null, freeGpu = async () => ({}), log = console, fetchImpl = (...a) => fetch(...a), env = process.env, version = "", platform = process.platform }) {
   const DS = path.join(dir, "lora-create");
   fs.mkdirSync(DS, { recursive: true, mode: 0o700 }); try { fs.chmodSync(DS, 0o700); } catch {}
   const conf = () => { const c = (cfg.loraCreate ||= {}); c.userBanned ||= []; c.r34 ||= {}; c.e621 ||= {}; return c; };
@@ -320,7 +320,11 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
     return view(j);
   }
 
-  async function gather(j) {
+  // Keep the PC awake while gathering / training / installing the trainer (released in finally{}: done, error, stop, panic).
+  const awakeFor = async (reason, fn) => { const rel = keepAwake?.acquire(reason); try { return await fn(); } finally { rel?.(); } };
+  const gather = (j) => awakeFor("gathering training images", () => gatherNow(j));
+  const train = (j, o) => awakeFor("training a LoRA", () => trainNow(j, o));
+  async function gatherNow(j) {
     const ac = new AbortController(); j.ac = ac; const signal = ac.signal;
     const req = j.req; const s = await sealer().catch(() => null);
     const sealFn = j.kind === "vault" ? (buf) => vault.sealBuffer(buf) : s?.seal;
@@ -518,6 +522,7 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
     if (install && install.state === "running") return install;
     const T = TRAINER_HOME(); const sd = path.join(T, "sd-scripts"), venv = path.join(T, "venv");
     install = { state: "running", step: 0, log: [], startedAt: Date.now() };
+    const awake = keepAwake?.acquire("installing the LoRA trainer") || (() => {});
     const logl = (s) => { for (const l of String(s).split(/[\r\n]+/)) if (l.trim()) { install.log.push(l.slice(0, 300)); if (install.log.length > 60) install.log.shift(); } bump(); };
     const run = (cmd, args, cwd) => new Promise((res, rej) => {
       if (env.LMW_TRAINER_INSTALL_DRY) { logl("$ " + [cmd, ...args].join(" ")); return res(); }
@@ -538,7 +543,7 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
       install.step = 4; await run(vp, ["-m", "pip", "install", "-r", "requirements.txt"], sd);
       install.step = 5; await run(vp, ["-m", "pip", "install", "bitsandbytes>=0.44.0"], sd);
       install.state = "done"; install.proc = null; logl("Trainer installed."); bump();
-    })().catch((e) => { install.state = "error"; install.error = e.message; install.proc = null; logl(e.message); bump(); });
+    })().catch((e) => { install.state = "error"; install.error = e.message; install.proc = null; logl(e.message); bump(); }).finally(awake);
     return install;
   }
   const installView = () => (install ? { state: install.state, step: install.step, error: install.error || "", log: install.log.slice(-20) } : null);
@@ -583,7 +588,7 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
     return f.full;
   }
 
-  async function train(j, { sid = "", advanced = null } = {}) {
+  async function trainNow(j, { sid = "", advanced = null } = {}) {
     if (j.state === "training") return view(j);
     if (j.state === "gathering") throw err(409, "Still gathering images.", { busy: true });
     if (!j.items.length) throw err(400, "This job has no images.");
