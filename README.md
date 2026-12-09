@@ -454,6 +454,16 @@ The model can draw on your ComfyUI by itself, when you ask ("draw me …") or wh
 - Limits: LoRAs come only from the model's call (not your active LoRA stack), and Regenerate re-uses the saved strengths, not custom ones; progress is by phase, not per sampler step; in agent mode the tool-call arguments (with the prompt) stay in the saved chat history even with *Hide all prompts*.
 - Tests: `agent-server/test/aiimage.mjs`, `tests/e2e/ai-image.cjs`.
 
+### ⚡ Keep the PC awake while working (helper v1.7.15+, Windows)
+
+While the helper has real work (LoRA training or image gathering in Create LoRA, model / LoRA downloads, trainer and SillyTavern installs, ComfyUI prompts until they leave its queue, `generate_image`, chat replies and agent tasks through the helper, loading a model) Windows is told not to **sleep on idle**. About 2 minutes after the last job it lets go. Nothing is held while the helper is idle.
+
+- **How:** one hidden PowerShell child (`-NoProfile -WindowStyle Hidden`) calls `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)` and exits by itself when the helper's process is gone, so a crash or closing the helper can never leave the PC stuck awake. No admin rights, no `powercfg` changes. `ES_DISPLAY_REQUIRED` is **not** set: the screen can still turn off.
+- **Setting:** Settings → *Keep PC awake while working* (on by default, saved in your account, sent to the helper). A small "⚡ Keeping PC awake: training a LoRA" pill shows while it is holding.
+- **Status:** `GET /api/keepawake` (token needed) → `{ state: "awake" | "idle" | "off", enabled, reasons: [...], grace, error? }`; `POST /api/keepawake {enabled}` sets it. `off` also means "not Windows".
+- **Check it on Windows:** while a job runs, in an **admin** terminal `powercfg /requests` lists `powershell.exe` under SYSTEM; when idle it doesn't.
+- **Limits:** only idle sleep is blocked. Start → Sleep, closing a laptop lid, a power button set to sleep, or a low-battery sleep can still sleep the PC. Tests: `node agent-server/test/keepawake.mjs`, `node tests/e2e/keepawake.cjs desktop|mobile|nostorage` (`tests/e2e/keepawake-harness/start.sh`).
+
 ### ⏳ Waiting for the helper: the message queue (site; helper v1.6.4 for de-duplication)
 
 If your rig can't be reached when you press send (helper offline, tunnel down, no signal), or the send dies on the way, the message is **kept** instead of failing: it appears in the chat right away, dimmed, marked **⏳ Waiting for helper…**, with **Edit** and **Cancel**, and a small pill above the box counts what is waiting. When the helper answers again it is sent automatically, **in order, one at a time per chat** (the next one goes after the previous reply or task has finished), and the row turns into a normal message.
