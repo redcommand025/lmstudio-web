@@ -1,0 +1,384 @@
+/* Create LoRA tab (site 1.7.14, helper 1.7.14+), loaded on demand by lorapage.js.
+ * The PC does everything: searching e621 / Rule34, the banned-tag checks, downloading the smallest usable picture,
+ * captions, keeping the set encrypted, and training with kohya sd-scripts. This page only starts, watches (one long
+ * poll at a time, light on a slow link), reviews and stops. Form choices and the user's own banned tags are saved in
+ * the account's prefs (Supabase), never in localStorage. Pictures are downscaled previews, held in memory only, and
+ * wait for a tap when Data saver is on. No native confirm/prompt: every question is asked in the page. */
+window.__startLoraCreate = (ctx) => {
+  const { esc, toast } = window.LMW;
+  const BANNED_PAGE = "https://github.com/redcommand025/lmstudio-web/blob/main/banned-tags.txt";
+  const DC = () => window.LMWDatasetCore;
+  const S = { st: null, ver: -1, polling: false, pollGen: 0, err: "", review: null, ask: null, ckpts: null, banned: null, bannedErr: "", imgs: new Map(), loading: false, adv: false };
+  const prefs = () => (ctx.prefs().loraCreate ||= { form: {}, userBanned: [] });
+  const form = () => (prefs().form ||= {});
+  const save = () => ctx.savePrefs();
+  const ldOn = () => !!window.LMWNet?.slow?.();
+  const LD = (window.LMWLowData ||= { ok: new Set() });
+  const api = (p, body, opts) => ctx.api("/create" + p, body, opts);
+  const hdr = () => ({ Authorization: "Bearer " + window.LMW.helperToken(), ...(ctx.vsess() ? { "X-LMW-Vault": ctx.vsess() } : {}) });
+  const fmtMB = (mb) => (mb >= 1000 ? (mb / 1000).toFixed(1) + " GB" : mb + " MB");
+  const nfmt = (n) => Number(n || 0).toLocaleString();
+  const STATE = { gathering: "Gathering images", review: "Ready to review", ready: "Ready to train", training: "Training", done: "Done", paused: "Paused", error: "Didn't finish", cancelled: "Cancelled" };
+  const PHASE = { searching: "searching the sites…", downloading: "downloading pictures…", captioning: "writing captions…", freeing: "freeing the GPU (unloading LM Studio and ComfyUI)…", decrypting: "unlocking the pictures into a temporary folder…", starting: "starting the trainer…", training: "", saving: "adding it to your library…", wiping: "wiping the temporary folder…" };
+
+  // ---------- data ----------
+  async function core() {
+    if (DC()) return DC();
+    const u = window.__LMW_ASSET ? window.__LMW_ASSET("agent-server/dataset-core.js") : "agent-server/dataset-core.js";
+    window.LMWDatasetCore = await import(new URL(u, document.baseURI).href);
+    return DC();
+  }
+  async function refresh() {
+    try { const r = await api("/"); S.st = r; S.ver = r.ver; S.err = ""; } catch (e) { S.err = e.status === 404 || e.message === "old" ? "old" : e.message; }
+    ctx.repaint();
+  }
+  // One long poll at a time while the tab (or Review) is open: the helper answers when something changes.
+  async function poll() {
+    if (S.polling) return; S.polling = true; const gen = ++S.pollGen;
+    try {
+      while (gen === S.pollGen && ctx.isOpen() && (ctx.tab() === "create")) {
+        try {
+          const r = await api(`/?since=${S.ver}&wait=25000`, null, { timeout: 40000 });
+          if (gen !== S.pollGen) break;
+          const changed = r.ver !== S.ver; S.st = r; S.ver = r.ver; S.err = "";
+          if (changed) { if (S.review && !S.review.loading) syncReviewJob(); paintSoft(); }
+        } catch (e) { S.err = e.status === 404 || e.message === "old" ? "old" : e.message; paintSoft(); await new Promise((r) => setTimeout(r, 5000)); }
+      }
+    } finally { if (gen === S.pollGen) S.polling = false; }
+  }
+  function stopPoll() { S.pollGen++; S.polling = false; }
+  // Repaint only the Create pane (fields typed into stay: lorapage keeps them across paints).
+  function paintSoft() { if (ctx.tab() === "create") ctx.repaint(); }
+  async function loadCkpts() {
+    try { const r = await api("/ckpts"); S.ckpts = r.ckpts || []; } catch { S.ckpts = []; }
+    const f = form();
+    if (!f.ckpt) { const cur = ctx.ckptName(); const m = S.ckpts.find((c) => c.name === cur || c.name.endsWith("/" + cur)); f.ckpt = m ? m.name : S.ckpts[0]?.name || ""; }
+    ctx.repaint();
+  }
+  async function loadBanned() {
+    // The locked list comes from banned-tags.txt (the same file the helper enforces), served with the site.
+    try {
+      const r = await fetch(new URL("banned-tags.txt", document.baseURI).href, { cache: "no-cache" });
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      S.banned = (await core()).parseBannedText(await r.text());
+    } catch (e) {
+      try { const h = await api("/banned"); S.banned = { groups: h.groups || [], tags: h.locked || [] }; } catch { S.bannedErr = "Couldn't load the banned-tags list (" + e.message + ")."; }
+    }
+    ctx.repaint();
+  }
+
+  // ---------- form ----------
+  const curCkpt = () => (S.ckpts || []).find((c) => c.name === form().ckpt) || null;
+  const baseOf = () => curCkpt()?.base || ctx.baseFromName(form().ckpt || "") || "";
+  function recSize() { return DC() ? DC().recommendedSize(baseOf()) : 1024; }
+  function sizeNow() { const s = Number(form().size); return DC()?.SIZES.includes(s) ? s : recSize(); }
+  function recSettings() { return DC() ? DC().recommendSettings(baseOf(), Number(form().count) || 150, sizeNow()) : null; }
+  const val = (k) => ctx.root()?.querySelector(`[data-lk="lc-${k}"]`);
+  function readForm() {
+    const f = form();
+    for (const k of ["tags", "trigger", "exclude", "count", "minScore", "order", "ckpt", "size"]) { const el = val(k); if (el) f[k] = el.value; }
+    for (const k of ["e621", "rule34", "review"]) { const el = val(k); if (el) f[k] = el.checked; }
+    const adv = {};
+    for (const el of ctx.root()?.querySelectorAll("[data-lk^='lc-adv-']") || []) { const k = el.dataset.lk.slice(7); if (el.type === "checkbox") adv[k] = el.checked; else if (el.value !== "") adv[k] = el.tagName === "SELECT" ? el.value : Number(el.value); }
+    f.advanced = adv;
+    return f;
+  }
+
+  // ---------- HTML ----------
+  function html() {
+    if (!DC()) { core().then(() => ctx.repaint()).catch((e) => { S.err = e.message; ctx.repaint(); }); }
+    if (!S.st && !S.err) { refresh(); return `<div class="lp-empty"><p class="muted">Loading Create LoRA…</p></div>`; }
+    if (S.err === "old") return `<div class="lp-empty"><p>Create LoRA needs helper <b>1.7.14</b> or newer. Restart the helper on your PC with <code>npx --yes github:redcommand025/lmstudio-web --sillytavern</code>.</p></div>`;
+    if (!S.polling) setTimeout(poll, 0);
+    if (S.ckpts === null) { S.ckpts = []; loadCkpts(); }
+    if (S.review) return reviewHtml();
+    const st = S.st || {};
+    return `<div class="lc">${S.err ? `<p class="lp-warn bad">${esc(S.err)}</p>` : ""}${askHtml()}
+      ${(st.jobs || []).length ? `<div class="cf-sec lc-jobs"><div class="cf-sec-h">Your datasets</div>${st.jobs.map(jobHtml).join("")}</div>` : ""}
+      ${formHtml()}
+      ${sitesHtml()}
+      ${trainerHtml()}
+      <p class="muted small lc-foot">🔒 Pictures are encrypted on the PC${st.vault?.active ? " with your image vault's key" : " (image protection is off, so a key only this Windows account can open is used; turn on image protection with a password for full privacy)"}. Training unlocks them into a temporary folder that is wiped afterwards. Posts with a <a href="#" data-l="tab" data-t="settings">banned tag</a> are never downloaded.</p>
+    </div>`;
+  }
+  function jobHtml(j) {
+    const r = j.req || {};
+    const title = j.locked ? "🔒 Locked dataset" : `${esc((r.tags || []).join(" "))} <span class="muted">→ “${esc(r.trigger || "")}”</span>`;
+    const pr = j.progress;
+    const pct = j.state === "gathering" ? Math.min(100, Math.round((j.total / Math.max(1, j.target)) * 100)) : pr && pr.total ? Math.round((pr.step / pr.total) * 100) : 0;
+    const eta = pr?.eta != null ? ` · about ${pr.eta >= 3600 ? Math.floor(pr.eta / 3600) + " h " : ""}${Math.round((pr.eta % 3600) / 60)} min left` : "";
+    const c = j.counts || {};
+    const skipped = [c.banned ? `${nfmt(c.banned)} banned` : "", c.excluded ? `${nfmt(c.excluded)} excluded` : "", c.dup ? `${nfmt(c.dup)} duplicates` : "", c.lowScore ? `${nfmt(c.lowScore)} score too low` : "", c.small ? `${nfmt(c.small)} too small` : "", c.animated ? `${nfmt(c.animated)} animated` : "", c.failed ? `${nfmt(c.failed)} failed` : ""].filter(Boolean).join(" · ");
+    const siteErr = ["e621Error", "rule34Error"].filter((k) => c[k]).map((k) => `<p class="lp-warn small">${k === "e621Error" ? "e621" : "Rule34"}: ${esc(c[k])}</p>`).join("");
+    let line = "";
+    if (j.state === "gathering") line = `${nfmt(j.total)} of ${nfmt(j.target)} pictures · ${esc(PHASE[j.phase] || "")}`;
+    else if (j.state === "training") line = j.phase === "training" || (pr && pr.step) ? `Step ${nfmt(pr.step)} of ${nfmt(pr.total)}${pr.loss != null ? ` · loss ${Number(pr.loss).toFixed(3)}` : ""}${eta}` : esc(PHASE[j.phase] || "starting…");
+    else if (j.state === "done") line = `Added to your library as <b>${esc(j.result?.file || "")}</b>. Trigger word: <code>${esc(j.result?.trigger || r.trigger || "")}</code>`;
+    else line = `${nfmt(j.kept)} pictures kept${j.total !== j.kept ? ` (${nfmt(j.total - j.kept)} rejected)` : ""}`;
+    const b = [];
+    if (j.state === "gathering" || j.state === "training") b.push(`<button type="button" class="btn sm danger" data-lc="stop" data-j="${j.id}">Stop</button>`);
+    if (j.state === "paused") b.push(`<button type="button" class="btn sm primary" data-lc="resume" data-j="${j.id}">Resume</button>`);
+    if (["review", "ready", "paused", "done", "error"].includes(j.state) && j.total) b.push(`<button type="button" class="btn sm" data-lc="review" data-j="${j.id}">Review ${nfmt(j.total)}</button>`);
+    if (["review", "ready", "error"].includes(j.state) && j.kept) b.push(`<button type="button" class="btn sm primary" data-lc="train" data-j="${j.id}">${j.error ? "Train again" : "Train"}</button>`);
+    if (j.state === "done") b.push(`<button type="button" class="btn sm primary" data-lc="showlib" data-f="${esc(j.result?.file || "")}">Show in library</button>`, `<button type="button" class="btn sm" data-lc="train" data-j="${j.id}">Train again</button>`);
+    if (!["gathering", "training"].includes(j.state)) b.push(`<button type="button" class="btn sm danger" data-lc="del" data-j="${j.id}">Delete</button>`);
+    const fix = j.fix === "r34" || j.fix === "e621" ? `<button type="button" class="btn sm" data-lc="gosites">Add the API key</button>` : j.fix === "trainer" ? `<button type="button" class="btn sm" data-lc="gotrainer">Install trainer</button>` : j.fix === "dir" ? `<button type="button" class="btn sm" data-l="tab" data-t="settings">Set the loras folder</button>` : "";
+    return `<div class="lc-job" data-state="${esc(j.state)}" data-j="${j.id}">
+      <div class="lc-job-h"><span class="lc-badge s-${esc(j.state)}">${esc(STATE[j.state] || j.state)}</span><span class="lc-job-t">${title}</span></div>
+      ${j.state === "gathering" || j.state === "training" ? `<div class="lc-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"><i style="width:${pct}%"></i></div>` : ""}
+      <p class="small lc-line">${line}</p>
+      ${skipped ? `<p class="muted small">Skipped: ${skipped}</p>` : ""}${siteErr}
+      ${j.error && j.state !== "done" ? `<p class="lp-warn ${j.state === "paused" ? "" : "bad"} small">${esc(j.error)}</p>` : ""}
+      ${j.hasSample && (j.state === "training" || j.state === "done") ? `<div class="lc-sample">${imgBox(j.id, "sample", 320, "Sample from training")}</div>` : ""}
+      <div class="lp-d-row">${fix}${b.join("")}</div>
+    </div>`;
+  }
+  function formHtml() {
+    const f = form(); const D = DC();
+    const st = S.st || {};
+    const base = baseOf(), rec = recSize(), size = sizeNow();
+    const sizes = (D?.SIZES || [512, 768, 1024]).map((s) => `<option value="${s}" ${s === size ? "selected" : ""}>${s} px${s === rec ? " ★ recommended" : ""}</option>`).join("");
+    const orders = Object.entries(D?.GRAB_ORDERS || { score: "Highest score first" }).map(([k, n]) => `<option value="${k}" ${(f.order || "score") === k ? "selected" : ""}>${esc(n)}</option>`).join("");
+    const ck = (S.ckpts || []).map((c) => `<option value="${esc(c.name)}" ${c.name === f.ckpt ? "selected" : ""}>${esc(c.name.replace(/\.safetensors$/i, ""))}${c.base ? ` (${esc(c.base)})` : ""}</option>`).join("");
+    const trainOk = D ? D.trainable(base) : true;
+    const busy = (st.jobs || []).some((j) => ["gathering", "training"].includes(j.state));
+    return `<div class="cf-sec lc-form"><div class="cf-sec-h">New LoRA</div>
+      <label class="lc-f"><span>Tag to learn</span><input type="text" data-lk="lc-tags" placeholder="e.g. character_name or a style tag" value="${esc(f.tags || "")}" autocomplete="off" autocapitalize="off" spellcheck="false"/></label>
+      <label class="lc-f"><span>Trigger word</span><input type="text" data-lk="lc-trigger" placeholder="the word you'll type in prompts" value="${esc(f.trigger || "")}" autocomplete="off" autocapitalize="off" spellcheck="false"/></label>
+      <div class="lc-f"><span>Sites</span><div class="lc-row"><label class="lc-chk"><input type="checkbox" data-lk="lc-e621" ${f.e621 !== false ? "checked" : ""}/> e621</label><label class="lc-chk"><input type="checkbox" data-lk="lc-rule34" ${f.rule34 !== false ? "checked" : ""}/> Rule34</label>${st.sites && !st.sites.r34 ? `<a href="#" class="small" data-lc="gosites">Rule34 needs an API key</a>` : ""}</div></div>
+      <div class="lc-2">
+        <label class="lc-f"><span>How many pictures</span><input type="number" inputmode="numeric" min="10" max="1000" step="10" data-lk="lc-count" value="${esc(f.count || 150)}"/></label>
+        <label class="lc-f"><span>Score higher than</span><input type="number" inputmode="numeric" min="0" step="10" data-lk="lc-minScore" value="${esc(f.minScore ?? 0)}"/></label>
+      </div>
+      <p class="muted small">100–300 pictures is the sweet spot: fewer than about 50 and the LoRA learns poorly, more than 300 mostly adds gathering and training time. A higher score keeps only popular posts (usually better pictures), but finds fewer.</p>
+      <label class="lc-f"><span>Grab order</span><select data-lk="lc-order">${orders}</select></label>
+      ${(f.order === "favs") ? `<p class="muted small">Rule34 has no favourites count, so its posts come highest score first.</p>` : ""}
+      <label class="lc-f"><span>Leave out tags</span><input type="text" data-lk="lc-exclude" placeholder="space-separated, e.g. comic text" value="${esc(f.exclude || "")}" autocomplete="off" autocapitalize="off" spellcheck="false"/></label>
+      <label class="lc-f"><span>Train for checkpoint</span><select data-lk="lc-ckpt">${ck || `<option value="">${S.ckpts === null || (S.ckpts && !S.ckpts.length) ? "No checkpoints found in models/checkpoints" : ""}</option>`}</select></label>
+      ${base ? `<p class="muted small">${trainOk ? `Base model: <b>${esc(base)}</b>.` : `<span class="lp-warn bad">${esc(base)} checkpoints can't be trained here yet; pick an SD 1.5 or SDXL / Pony / Illustrious one.</span>`}</p>` : ""}
+      <label class="lc-f"><span>Training size</span><select data-lk="lc-size">${sizes}</select></label>
+      <p class="muted small">The PC downloads the smallest copy of each picture that's still big enough for this size (for 512, a 480×640 copy is used instead of the original), so it saves data. Pictures too small are skipped; videos and GIFs always are.</p>
+      <label class="lc-chk"><input type="checkbox" data-lk="lc-review" ${f.review !== false ? "checked" : ""}/> Let me review the pictures and captions before training</label>
+      ${advHtml()}
+      <div class="lp-d-row"><button type="button" class="btn primary" data-lc="start" ${busy ? "disabled" : ""}>${f.review !== false ? "Gather pictures" : "Gather and train"}</button>${busy ? `<span class="muted small">One job at a time: wait for the one above, or stop it.</span>` : ""}</div>
+    </div>`;
+  }
+  function advHtml() {
+    const r = recSettings(); if (!r) return "";
+    const a = form().advanced || {};
+    const num = (k, label, step, hint = "") => `<label class="lc-f"><span>${label}</span><input type="number" step="${step}" data-lk="lc-adv-${k}" placeholder="${esc(r[k])}" value="${a[k] != null && a[k] !== "" ? esc(a[k]) : ""}"/>${hint ? `<small class="muted">${hint}</small>` : ""}</label>`;
+    const chk = (k, label) => `<label class="lc-chk"><input type="checkbox" data-lk="lc-adv-${k}" ${(a[k] ?? r[k]) ? "checked" : ""}/> ${label}</label>`;
+    const sel = (k, label, opts) => `<label class="lc-f"><span>${label}</span><select data-lk="lc-adv-${k}">${opts.map((o) => `<option value="${o}" ${(a[k] || r[k]) === o ? "selected" : ""}>${o}${o === r[k] ? " (recommended)" : ""}</option>`).join("")}</select></label>`;
+    const n = Number(form().count) || 150;
+    return `<details class="lc-adv" ${S.adv ? "open" : ""}><summary data-lc="adv">Advanced</summary>
+      <p class="muted small">Empty boxes use the recommended value (shown faded), worked out from the checkpoint and how many pictures there are. About ${nfmt(r.steps)} training steps for ${nfmt(n)} pictures.</p>
+      <div class="lc-2">${num("rank", "Rank (network dim)", 1)}${num("alpha", "Alpha", 1)}</div>
+      <div class="lc-2">${num("unetLr", "Learning rate (UNet)", "0.00001")}${num("teLr", "Learning rate (text encoder)", "0.00001")}</div>
+      <div class="lc-2">${num("epochs", "Epochs", 1)}${num("repeats", "Repeats per picture", 1)}</div>
+      <div class="lc-2">${num("batch", "Batch size", 1, "Lower it if the GPU runs out of memory")}${num("noiseOffset", "Noise offset", "0.01")}</div>
+      <div class="lc-2">${sel("optimizer", "Optimizer", ["AdamW8bit", "AdamW", "Prodigy", "Adafactor", "Lion"])}${sel("precision", "Precision", ["bf16", "fp16"])}</div>
+      ${sel("scheduler", "LR schedule", ["cosine_with_restarts", "cosine", "constant", "constant_with_warmup", "linear"])}
+      <div class="lc-2">${num("maxTags", "Most tags per caption", 1)}${num("nearAll", "Drop tags on this share of pictures", "0.05", "0.9 = tags on 90% of pictures are left to the trigger word")}</div>
+      ${chk("unetOnly", "Train the UNet only (less memory)")}${chk("gradCheckpoint", "Gradient checkpointing (less memory, a bit slower)")}${chk("shuffle", "Shuffle caption tags (trigger word stays first)")}${chk("keepCopyright", "Keep series / copyright tags in captions")}${chk("flipAug", "Mirror pictures (more variety; off for asymmetric subjects)")}${chk("samples", "Make a sample picture during training")}
+      <button type="button" class="btn sm" data-lc="advreset">Use recommended values</button>
+    </details>`;
+  }
+  function sitesHtml() {
+    const s = S.st?.sites || {};
+    return `<div class="cf-sec lc-sites" id="lc-sites"><div class="cf-sec-h">Sites</div>
+      <p class="small"><b>Rule34</b> ${s.r34 ? `<span class="lp-inst">✓ key saved${s.r34User ? ` (user ${esc(s.r34User)})` : ""}</span>` : `<span class="lp-warn">needs an API key</span>`}</p>
+      <p class="muted small">Since August 2025 Rule34's API needs a key: on rule34.xxx open My Account → Options, find “API Access Credentials” (tick “Generate New Key?” and Save if it's empty), and copy the long key and the short user ID. They're stored on your PC only and never sent back to this page.</p>
+      <div class="lc-2"><input type="password" data-lk="lc-r34key" autocomplete="off" placeholder="${s.r34 ? "•••••••• (saved)" : "API key"}"/><input type="text" inputmode="numeric" data-lk="lc-r34user" autocomplete="off" placeholder="User ID"/></div>
+      <div class="lp-d-row"><button type="button" class="btn sm" data-lc="saver34">Save</button>${s.r34 ? `<button type="button" class="btn sm danger" data-lc="clearr34">Remove</button>` : ""}</div>
+      <p class="small"><b>e621</b> ${s.e621 ? `<span class="lp-inst">✓ signed in as ${esc(s.e621User)}</span>` : `<span class="muted">works without an account</span>`}</p>
+      <p class="muted small">Optional: your e621 username and API key (e621 → Account → Manage API access) show posts that are hidden from guests and put your name in the helper's User-Agent, as e621 asks. The PC keeps to e621's rate limits.</p>
+      <div class="lc-2"><input type="text" data-lk="lc-e6user" autocomplete="off" autocapitalize="off" placeholder="Username" value="${esc(s.e621User || "")}"/><input type="password" data-lk="lc-e6key" autocomplete="off" placeholder="${s.e621 ? "•••••••• (saved)" : "API key"}"/></div>
+      <div class="lp-d-row"><button type="button" class="btn sm" data-lc="savee6">Save</button>${s.e621 ? `<button type="button" class="btn sm danger" data-lc="cleare6">Remove</button>` : ""}</div>
+    </div>`;
+  }
+  function trainerHtml() {
+    const t = S.st?.trainer || {}, ins = S.st?.install;
+    if (t.found) return `<div class="cf-sec lc-trainer" id="lc-trainer"><div class="cf-sec-h">Trainer</div><p class="small">✓ kohya sd-scripts found <span class="muted">(${esc(t.how || "")}): <code>${esc(t.dir)}</code></span></p></div>`;
+    const p = t.install || {};
+    const running = ins?.state === "running";
+    return `<div class="cf-sec lc-trainer" id="lc-trainer"><div class="cf-sec-h">Trainer</div>
+      <p class="small">${t.found === false ? `<span class="lp-warn">No LoRA trainer found on the PC.</span>` : ""} Create LoRA trains with <b>kohya sd-scripts</b>. If you already use kohya_ss, set its folder below; otherwise the helper can install it once into <code>${esc(p.dir || "~/.lmstudio-agent/trainer")}</code>.${t.aiToolkit ? ` (ai-toolkit was found at <code>${esc(t.aiToolkit)}</code>, but Create LoRA uses sd-scripts.)` : ""}</p>
+      ${p.steps ? `<details class="lc-plan" open><summary>What the install downloads (about ${fmtMB(p.downloadMB)}, ${fmtMB(p.diskMB)} on disk)</summary><ol class="small">${p.steps.map((s) => `<li>${esc(s.what)}${s.mb ? ` <span class="muted">· ${fmtMB(s.mb)}</span>` : ""}</li>`).join("")}</ol><p class="muted small">Needs: ${(p.needs || []).map(esc).join("; ")}.</p></details>` : ""}
+      ${ins ? `<div class="lc-log"><p class="small">${ins.state === "running" ? `Installing… step ${ins.step} of 5` : ins.state === "done" ? "✓ Installed" : `<span class="lp-warn bad">${esc(ins.error || "The install failed.")}</span>`}</p>${(ins.log || []).length ? `<pre class="small">${esc(ins.log.slice(-6).join("\n"))}</pre>` : ""}</div>` : ""}
+      <div class="lp-d-row"><button type="button" class="btn sm primary" data-lc="install" ${running ? "disabled" : ""}>${running ? "Installing…" : "Install trainer"}</button></div>
+      <div class="lc-2"><input type="text" data-lk="lc-tdir" placeholder="sd-scripts folder, e.g. C:\\kohya_ss\\sd-scripts"/><input type="text" data-lk="lc-tpy" placeholder="python.exe in its venv (optional)"/></div>
+      <div class="lp-d-row"><button type="button" class="btn sm" data-lc="settrainer">Use this folder</button></div>
+    </div>`;
+  }
+  function askHtml() {
+    const a = S.ask; if (!a) return "";
+    return `<div class="lp-ask lc-ask" role="alertdialog" aria-label="${esc(a.title)}"><p><b>${esc(a.title)}</b></p>${a.body ? `<p class="small">${a.body}</p>` : ""}<div class="lp-d-row"><button type="button" class="btn sm ${a.danger ? "danger" : "primary"}" data-lc="askyes">${esc(a.yes)}</button><button type="button" class="btn sm" data-lc="askno">Cancel</button></div></div>`;
+  }
+
+  // ---------- pictures: memory-only blob URLs, downscaled, tap-to-load with Data saver ----------
+  const imgKey = (j, n) => "lc:" + j + ":" + n;
+  function imgBox(j, n, w, alt = "") {
+    const k = imgKey(j, n);
+    const have = S.imgs.get(k + ":" + w);
+    if (typeof have === "string") return `<span class="lc-img" data-lci="${esc(j)}|${esc(n)}|${w}"><img src="${have}" alt="${esc(alt)}" decoding="async"/></span>`;
+    if (ldOn() && !LD.ok.has(k)) return `<span class="lc-img ld-held" data-lci="${esc(j)}|${esc(n)}|${w}"><span class="ld-ph"><button type="button" class="ld-btn" data-lc="ldone" data-k="${esc(k)}">Load</button></span></span>`;
+    return `<span class="lc-img" data-lci="${esc(j)}|${esc(n)}|${w}" data-want="1"><span class="lp-ph">…</span></span>`;
+  }
+  async function fillImgs(root) {
+    for (const box of root.querySelectorAll(".lc-img[data-want]")) {
+      const [j, n, w] = box.dataset.lci.split("|"); box.removeAttribute("data-want");
+      const key = imgKey(j, n) + ":" + w;
+      if (S.imgs.has(key)) { const u = await S.imgs.get(key); if (box.isConnected && typeof u === "string") box.innerHTML = `<img src="${u}" alt="" decoding="async"/>`; continue; }
+      const p = (async () => {
+        const r = await fetch(`${ctx.base()}/api/loras/create/jobs/${j}/img/${n}?w=${w}`, { headers: hdr() });
+        if (r.status === 423) return "locked";
+        if (!r.ok) return null;
+        return URL.createObjectURL(await r.blob());
+      })().catch(() => null);
+      S.imgs.set(key, p);
+      const u = await p; S.imgs.set(key, u);
+      if (u === null || u === "locked") S.imgs.delete(key);
+      if (!box.isConnected) continue;
+      box.innerHTML = u === "locked" ? `<span class="lp-ph" title="Unlock the gallery to see these">🔒</span>` : typeof u === "string" ? `<img src="${u}" alt="" decoding="async"/>` : `<span class="lp-ph">✕</span>`;
+    }
+  }
+  function dropImgs() { for (const u of S.imgs.values()) if (typeof u === "string") URL.revokeObjectURL(u); S.imgs.clear(); }
+
+  // ---------- review ----------
+  function syncReviewJob() { const j = (S.st?.jobs || []).find((x) => x.id === S.review?.id); if (j) S.review.job = j; }
+  async function openReview(id) {
+    S.review = { id, items: null, loading: true, job: (S.st?.jobs || []).find((x) => x.id === id) || null, err: "", page: 60 };
+    ctx.repaint();
+    try { const r = await api(`/jobs/${id}/items`, null, { timeout: 60000 }); S.review.items = r.items; S.review.job = r.job; }
+    catch (e) { S.review.err = e.status === 423 ? "The image vault is locked. Unlock the gallery (ComfyUI → 🔒) to review these pictures." : e.message; }
+    S.review.loading = false; ctx.repaint();
+  }
+  function reviewHtml() {
+    const R = S.review, j = R.job || {};
+    const its = R.items || [];
+    const kept = its.filter((x) => !x.rej).length;
+    const ld = ldOn() && its.some((x) => !LD.ok.has(imgKey(R.id, x.n)));
+    return `<div class="lc lc-review">${askHtml()}<div class="lc-rev-h"><button type="button" class="btn sm" data-lc="revback">← Back</button><b>Review</b><span class="muted small">${nfmt(kept)} of ${nfmt(its.length)} kept</span><span class="spacer"></span>${["review", "ready", "error", "done"].includes(j.state) ? `<button type="button" class="btn sm primary" data-lc="train" data-j="${R.id}">Start training</button>` : ""}</div>
+      ${R.err ? `<p class="lp-warn bad">${esc(R.err)}</p>` : ""}${R.loading ? `<p class="muted">Opening the pictures on the PC…</p>` : ""}
+      <p class="muted small">Tap ✕ to leave a picture out. Captions are the post's useful tags (trigger word first); edit any of them. Changes are saved on the PC, encrypted.</p>
+      ${ld ? `<div class="ld-bar"><span class="small muted">Data saver is on: pictures load when you tap them.</span><button type="button" class="btn sm" data-lc="ldall">Load all ${Math.min(its.length, R.page)}</button></div>` : ""}
+      <div class="lc-grid">${its.slice(0, R.page).map((x) => `<div class="lc-tile ${x.rej ? "rej" : ""}" data-n="${x.n}">${imgBox(R.id, x.n, 256)}<button type="button" class="lc-x" data-lc="rej" data-n="${x.n}" aria-pressed="${x.rej}" aria-label="${x.rej ? "Put back" : "Leave out"}">${x.rej ? "↺" : "✕"}</button><span class="lc-src">${x.src === "e" ? "e621" : "R34"} · ${x.w}×${x.h}</span><textarea rows="3" data-lk="lc-cap-${x.n}" data-lc-cap="${x.n}" spellcheck="false" aria-label="Caption">${esc(x.caption)}</textarea></div>`).join("")}</div>
+      ${its.length > R.page ? `<div class="lp-d-row"><button type="button" class="btn sm" data-lc="revmore">Show ${Math.min(60, its.length - R.page)} more</button></div>` : ""}
+    </div>`;
+  }
+
+  // ---------- actions ----------
+  function ask(o) { S.ask = o; ctx.repaint(); ctx.root()?.querySelector(".lc-ask button")?.focus(); }
+  async function act(fn, okMsg) { try { const r = await fn(); if (okMsg) toast(okMsg); await refresh(); return r; } catch (e) { toast(e.message, true); if (e.fix === "r34" || e.fix === "e621") scrollTo("lc-sites"); if (e.fix === "trainer") scrollTo("lc-trainer"); return null; } }
+  function scrollTo(id) { setTimeout(() => ctx.root()?.querySelector("#" + id)?.scrollIntoView({ behavior: "smooth", block: "start" }), 50); }
+  async function start() {
+    const f = readForm(); save();
+    if (!String(f.tags || "").trim()) return toast("Type a tag to learn first", true);
+    const D = await core();
+    const base = baseOf();
+    if (!f.ckpt) return toast("Pick the checkpoint to train for", true);
+    if (base && !D.trainable(base)) return toast(`${base} checkpoints can't be trained here yet`, true);
+    const sources = [f.e621 !== false && "e621", f.rule34 !== false && "rule34"].filter(Boolean);
+    if (!sources.length) return toast("Pick at least one site", true);
+    const body = { tags: f.tags, trigger: f.trigger, exclude: f.exclude, count: Number(f.count) || 150, minScore: Number(f.minScore) || 0, order: f.order || "score", size: sizeNow(), base, ckpt: f.ckpt, review: f.review !== false, sources, advanced: f.advanced || {}, userBanned: prefs().userBanned || [] };
+    await act(() => api("/jobs", body), f.review !== false ? "Gathering pictures on the PC. You can close this page; it keeps going." : "Gathering on the PC, then training starts by itself. You can close this page.");
+  }
+  async function onClick(e) {
+    const b = e.target.closest("[data-lc]"); if (!b || b.disabled) return false;
+    const a = b.dataset.lc, id = b.dataset.j;
+    if (a !== "adv") e.preventDefault();
+    const job = (S.st?.jobs || []).find((x) => x.id === id);
+    switch (a) {
+      case "start": return start();
+      case "stop": return ask({ title: "Stop this job?", body: job?.state === "training" ? "Training stops and the temporary folder is wiped. The pictures stay, so you can train again." : "Gathering stops. The pictures found so far stay; press Resume to carry on.", yes: "Stop", danger: true, run: () => act(() => api(`/jobs/${id}/stop`, {}), "Stopped") });
+      case "resume": return act(() => api(`/jobs/${id}/resume`, {}), "Gathering again");
+      case "del": return ask({ title: "Delete this dataset?", body: "Its encrypted pictures and captions are wiped from the PC. A LoRA already trained from it stays in your library.", yes: "Delete", danger: true, run: () => act(() => api(`/jobs/${id}/delete`, {}), "Deleted") });
+      case "review": return openReview(id);
+      case "revback": S.review = null; dropImgs(); return ctx.repaint();
+      case "revmore": S.review.page += 60; return ctx.repaint();
+      case "train": {
+        readForm(); save();
+        const t = S.st?.trainer;
+        if (t && !t.found) { toast("Install the trainer first", true); S.review = null; ctx.repaint(); return scrollTo("lc-trainer"); }
+        const adv = form().advanced || {};
+        return ask({ title: "Start training on the PC?", body: "LM Studio and ComfyUI models are unloaded to free the GPU first. It keeps going with this page closed; the stop-everything window on the PC stops it too.", yes: "Train", run: async () => { const r = await act(() => api(`/jobs/${id}/train`, { advanced: adv }), "Training started on the PC"); if (r) { S.review = null; dropImgs(); ctx.repaint(); } } });
+      }
+      case "showlib": return ctx.showInLibrary(b.dataset.f || "");
+      case "rej": {
+        const it = S.review?.items?.find((x) => x.n === Number(b.dataset.n)); if (!it) return;
+        it.rej = !it.rej; ctx.repaint();
+        try { await api(`/jobs/${S.review.id}/items`, { n: it.n, rej: it.rej }); } catch (er) { it.rej = !it.rej; toast(er.message, true); ctx.repaint(); }
+        return;
+      }
+      case "ldone": LD.ok.add(b.dataset.k); return ctx.repaint();
+      case "ldall": for (const x of (S.review?.items || []).slice(0, S.review.page)) LD.ok.add(imgKey(S.review.id, x.n)); return ctx.repaint();
+      case "askyes": { const x = S.ask; S.ask = null; ctx.repaint(); return x?.run?.(); }
+      case "askno": S.ask = null; return ctx.repaint();
+      case "adv": S.adv = !b.closest("details")?.open; return;
+      case "advreset": form().advanced = {}; save(); for (const el of ctx.root()?.querySelectorAll("[data-lk^='lc-adv-']") || []) { if (el.type === "checkbox") el.checked = !!recSettings()?.[el.dataset.lk.slice(7)]; else if (el.tagName === "SELECT") el.value = recSettings()?.[el.dataset.lk.slice(7)]; else el.value = ""; } return toast("Back to the recommended values");
+      case "gosites": S.review = null; ctx.repaint(); return scrollTo("lc-sites");
+      case "gotrainer": S.review = null; ctx.repaint(); return scrollTo("lc-trainer");
+      case "saver34": { const k = val("r34key")?.value.trim(), u = val("r34user")?.value.trim(); if (!k || !u) return toast("Paste both the API key and the user ID", true); return act(() => api("/sites", { r34: { key: k, user: u } }), "Rule34 key saved on the PC"); }
+      case "clearr34": return act(() => api("/sites", { r34: { clear: true } }), "Rule34 key removed");
+      case "savee6": { const u = val("e6user")?.value.trim(), k = val("e6key")?.value.trim(); return act(() => api("/sites", { e621: { user: u || "", ...(k ? { key: k } : {}) } }), "e621 details saved on the PC"); }
+      case "cleare6": return act(() => api("/sites", { e621: { clear: true } }), "e621 details removed");
+      case "install": { const p = S.st?.trainer?.install || {}; return ask({ title: "Install kohya sd-scripts on the PC?", body: `It downloads about <b>${fmtMB(p.downloadMB || 3450)}</b> (${fmtMB(p.diskMB || 7500)} on disk) into <code>${esc(p.dir || "")}</code>: sd-scripts from GitHub, then PyTorch with CUDA and its packages from the Python package index. Python 3.10 or 3.11 and Git must already be on the PC.`, yes: "Install", run: () => act(() => api("/trainer/install", { confirm: true }), "Installing on the PC… this takes a while") }); }
+      case "settrainer": { const d = val("tdir")?.value.trim(); if (!d) return toast("Type the sd-scripts folder", true); return act(() => api("/trainer/config", { dir: d, python: val("tpy")?.value.trim() || "" }).then((r) => { if (!r.trainer?.found) throw new Error("train_network.py isn't in that folder"); return r; }), "Trainer folder saved"); }
+      case "bunadd": return addBanned();
+      case "bundel": { const t = b.dataset.t; prefs().userBanned = (prefs().userBanned || []).filter((x) => x !== t); save(); pushBanned(); return ctx.repaint(); }
+    }
+    return true;
+  }
+  async function onInput(e) {
+    const t = e.target;
+    if (!t.dataset?.lk?.startsWith("lc-")) return false;
+    if (t.dataset.lk === "lc-ckpt" || t.dataset.lk === "lc-size" || t.dataset.lk === "lc-order" || t.dataset.lk === "lc-count" || t.dataset.lk === "lc-review" || t.dataset.lk.startsWith("lc-adv-")) {
+      if (e.type === "change") {
+        readForm();
+        if (t.dataset.lk === "lc-ckpt") { form().size = ""; ctx.repaint(); const sz = val("size"); if (sz) sz.value = String(recSize()); readForm(); }
+        save(); ctx.repaint();
+      }
+    }
+    if (t.dataset.lcCap && e.type === "change") {
+      const n = Number(t.dataset.lcCap); const it = S.review?.items?.find((x) => x.n === n); if (!it) return true;
+      const v = t.value.replace(/\s*\n\s*/g, " ").trim();
+      try { await api(`/jobs/${S.review.id}/items`, { n, caption: v }); it.caption = v; toast("Caption saved"); } catch (er) { toast(er.message, true); }
+    }
+    return true;
+  }
+
+  // ---------- Settings → Banned tags ----------
+  function pushBanned() { api("/banned", { user: prefs().userBanned || [] }).catch(() => {}); }
+  function addBanned() {
+    const el = ctx.root()?.querySelector('[data-lk="lc-bannew"]'); if (!el) return;
+    const D = DC(); const add = String(el.value || "").split(/[\s,]+/).map((x) => (D ? D.normTag(x) : x.trim().toLowerCase())).filter((x) => x && x.replace(/\*/g, "").length >= 2);
+    if (!add.length) return toast("Type a tag to ban", true);
+    const cur = prefs().userBanned || [];
+    prefs().userBanned = [...new Set([...cur, ...add])].slice(0, 2000); save(); pushBanned();
+    el.value = ""; toast(add.length > 1 ? `${add.length} tags banned` : `“${add[0]}” banned`); ctx.repaint();
+  }
+  function bannedHtml() {
+    if (!S.banned && !S.bannedErr) { S.banned = { groups: [], tags: [], loading: true }; core().then(loadBanned); }
+    const B = S.banned || { groups: [] };
+    const mine = prefs().userBanned || [];
+    return `<div class="cf-sec lc-banned"><div class="cf-sec-h">Banned tags (Create LoRA)</div>
+      <p class="muted small">A post with any of these tags is never downloaded or trained on. The helper checks every post's full tag list, not just the search.</p>
+      <p class="small"><b>Locked list</b> · always on, can't be removed · <a href="${BANNED_PAGE}" target="_blank" rel="noopener noreferrer">banned-tags.txt on GitHub</a></p>
+      <p class="muted small">Minors (loli, shota, cub, young, child…) and real people / photorealistic content. To add to the locked list, edit that file on GitHub; the helper picks up the newest copy when it starts and never uses a shorter list than the one it shipped with.</p>
+      ${S.bannedErr ? `<p class="lp-warn small">${esc(S.bannedErr)}</p>` : B.loading ? `<p class="muted small">Loading the list…</p>` : B.groups.map((g) => `<details class="lc-lock"><summary class="small">${esc(g.name)} · ${g.tags.length} tags</summary><div class="lc-chips">${g.tags.map((t) => `<span class="lc-chip lock">${esc(t)}</span>`).join("")}</div></details>`).join("")}
+      <p class="small"><b>Your banned tags</b> · saved to your account${mine.length ? ` · ${mine.length}` : ""}</p>
+      <div class="lc-chips">${mine.length ? mine.map((t) => `<span class="lc-chip">${esc(t)}<button type="button" data-lc="bundel" data-t="${esc(t)}" aria-label="Remove ${esc(t)}">✕</button></span>`).join("") : `<span class="muted small">None yet.</span>`}</div>
+      <div class="cf-inline lp-addrow"><input type="text" data-lk="lc-bannew" data-enter="1" placeholder="tag (use * as a wildcard)" autocomplete="off" autocapitalize="off" spellcheck="false"/><button type="button" class="btn sm" data-lc="bunadd">Add</button></div>
+    </div>`;
+  }
+
+  window.LMWLoraCreate = {
+    html, bannedHtml, onClick, onInput,
+    mounted(root) { if (root) fillImgs(root); },
+    opened() { refresh(); },
+    closed() { stopPoll(); dropImgs(); S.review = null; S.ask = null; },
+    onLocked() { dropImgs(); },
+    onKey(e) { if (e.key === "Escape" && S.ask) { S.ask = null; ctx.repaint(); return true; } if (e.key === "Escape" && S.review) { S.review = null; dropImgs(); ctx.repaint(); return true; } if (e.key === "Enter" && e.target?.dataset?.lk === "lc-bannew") { e.preventDefault(); addBanned(); return true; } return false; },
+    get state() { return S; },
+  };
+};

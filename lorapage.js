@@ -371,6 +371,7 @@ window.__startLoras = () => {
     if (S.tab === "browse" && !S.browse.items.length && !S.browse.loading && S.lib) { restoreBrowsePrefs(); search(); }
   }
   function onKey(e) {
+    if (window.LMWLoraCreate?.onKey(e)) { e.stopPropagation(); return; }
     if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); if (S.ask) { S.ask = null; paint(); } else if (S.detail) closeDetail(); else close(); return; }
     if (e.key === "Enter" && e.target.dataset?.enter) {
       e.preventDefault();
@@ -378,10 +379,11 @@ window.__startLoras = () => {
       e.target.closest(".lp-addrow")?.querySelector("button[data-l]")?.click();
     }
   }
-  function close() { closeDetail(); closeInfo(); S.el?.remove(); S.el = null; document.body.classList.remove("lora-open"); clearTimeout(S.jobsT); S.jobsT = null; CF()?.paint?.(); }
+  function close() { window.LMWLoraCreate?.closed(); closeDetail(); closeInfo(); S.el?.remove(); S.el = null; document.body.classList.remove("lora-open"); clearTimeout(S.jobsT); S.jobsT = null; CF()?.paint?.(); }
   function tabsHtml() {
     const act = (S.jobs || []).filter((j) => ["queued", "downloading", "verifying"].includes(j.state)).length;
-    return [["library", "Library"], ["browse", "Browse"], ["downloads", `Downloads${act ? ` <b>${act}</b>` : ""}`], ["stacks", "Stacks"], ["settings", "⚙"]]
+    const lcAct = (window.LMWLoraCreate?.state?.st?.jobs || []).some((j) => ["gathering", "training"].includes(j.state));
+    return [["library", "Library"], ["browse", "Browse"], ["downloads", `Downloads${act ? ` <b>${act}</b>` : ""}`], ["stacks", "Stacks"], ["create", `Create${lcAct ? " <b>●</b>" : ""}`], ["settings", "⚙"]]
       .map(([k, n]) => `<button type="button" class="as-tab ${S.tab === k ? "active" : ""}" role="tab" aria-selected="${S.tab === k}" data-l="tab" data-t="${k}" ${k === "settings" ? 'aria-label="LoRA settings" title="LoRA settings"' : ""}>${n}</button>`).join("");
   }
   // ---------- keep what the user typed across re-renders ----------
@@ -430,7 +432,7 @@ window.__startLoras = () => {
     if (!base()) body = `<div class="lp-empty"><p>Connect the rig helper in Settings to manage LoRAs.</p></div>`;
     else if (S.old) body = `<div class="lp-empty"><p>The LoRA library needs helper <b>1.6.0</b>. Restart the helper on your PC (<code>npx github:redcommand025/lmstudio-web</code>) to get it.</p>${S.tab === "library" ? libraryHtml() : ""}</div>`;
     else if (S.err && !S.lib) body = `<div class="lp-empty"><p>${esc(S.err)}</p><button type="button" class="btn sm" data-l="reload">Try again</button></div>`;
-    else body = S.tab === "browse" ? browseHtml() : S.tab === "downloads" ? downloadsHtml() : S.tab === "stacks" ? stacksHtml() : S.tab === "settings" ? settingsHtml() : libraryHtml();
+    else body = S.tab === "browse" ? browseHtml() : S.tab === "downloads" ? downloadsHtml() : S.tab === "stacks" ? stacksHtml() : S.tab === "create" ? createHtml() : S.tab === "settings" ? settingsHtml() : libraryHtml();
     const hv = S.helper?.version || "";
     const older = hv && hv.split(".").map(Number).reduce((a, b, i) => a || (b - ([1, 6, 3][i] || 0)) * Math.pow(1000, 2 - i), 0) < 0;
     const note = older ? `<p class="lp-warn lp-hnotice">Your rig helper is v${esc(hv)}${S.helper.commit ? ` (${esc(S.helper.commit)})` : ""}. This page expects 1.6.3 or newer, which sends a much smaller LoRA list. Restart it on your PC with <code>npx github:redcommand025/lmstudio-web</code>.</p>` : "";
@@ -438,6 +440,7 @@ window.__startLoras = () => {
     const b = el.querySelector(".lp-body"); if (b) b.scrollTop = y;
     fillPreviews(el);
     ldSyncBars();
+    if (S.tab === "create" || S.tab === "settings") window.LMWLoraCreate?.mounted(el);
     if (S.detail) paintDetail();
     if (S.info) paintInfo();
     restoreFields(snap);
@@ -892,6 +895,30 @@ window.__startLoras = () => {
   }
 
   // ----- Settings -----
+  // ----- Create LoRA (1.7.14): loracreate.js, downloaded the first time the tab (or ⚙) opens -----
+  let lcLoad = null;
+  function ensureCreate() {
+    if (window.LMWLoraCreate || lcLoad) return lcLoad;
+    lcLoad = new Promise((res, rej) => {
+      const s = document.createElement("script");
+      s.src = window.__LMW_ASSET ? window.__LMW_ASSET("loracreate.js") : "loracreate.js"; s.async = true;
+      s.onload = res; s.onerror = () => { s.remove(); rej(new Error("Couldn't download the Create LoRA page. Check the connection and try again.")); };
+      document.head.appendChild(s);
+    }).then(() => {
+      window.__startLoraCreate({
+        api, prefs: P, savePrefs: saveView, repaint: () => paint(), root: () => S.el, isOpen: () => !!S.el, tab: () => S.tab, base, vsess,
+        ckptName, baseFromName: (n) => LC()?.baseFromName?.(n) || "",
+        showInLibrary: (f) => { S.tab = "library"; S.q = String(f || "").replace(/\.safetensors$/i, ""); load(true).then(paint); paint(); },
+      });
+      paint();
+    }).catch((e) => { lcLoad = null; S.lcErr = e.message; paint(); });
+    return lcLoad;
+  }
+  function createHtml() {
+    if (window.LMWLoraCreate) return window.LMWLoraCreate.html();
+    ensureCreate();
+    return `<div class="lp-empty"><p class="muted">${S.lcErr ? esc(S.lcErr) : "Loading Create LoRA…"}</p>${S.lcErr ? `<button type="button" class="btn sm" data-l="tab" data-t="create">Try again</button>` : ""}</div>`;
+  }
   function settingsHtml() {
     const l = S.lib || {};
     return `<div class="lp-settings">
@@ -904,6 +931,7 @@ window.__startLoras = () => {
       <div class="cf-sec"><div class="cf-sec-h">Hugging Face token ${l.hfToken ? `<span class="lp-inst">✓ saved</span>` : ""}</div>
         <p class="muted small">Only needed for gated repos. Kept on the PC like the Civitai key.</p>
         <div class="cf-inline lp-addrow"><input type="password" data-lk="hftok" autocomplete="off" placeholder="${l.hfToken ? "•••••••• (saved)" : "hf_…"}"/><button type="button" class="btn sm" data-l="sethf">Save</button>${l.hfToken ? `<button type="button" class="btn sm danger" data-l="clearhf">Remove</button>` : ""}</div></div>
+      ${window.LMWLoraCreate ? window.LMWLoraCreate.bannedHtml() : (ensureCreate(), `<div class="cf-sec"><div class="cf-sec-h">Banned tags (Create LoRA)</div><p class="muted small">Loading…</p></div>`)}
       <div class="cf-sec"><div class="cf-sec-h">Previews</div><p class="muted small">${l.vault ? "🔒 Preview images are encrypted in the image vault on the PC and shown only while it's unlocked." : "Preview images are kept in the helper's private folder (~/.lmstudio-agent/lora-previews), not in ComfyUI. Turn on image protection (⚙ Settings → Privacy) to encrypt them."}</p></div>
     </div>`;
   }
@@ -941,6 +969,7 @@ window.__startLoras = () => {
 
   // ---------- events ----------
   async function onClick(e) {
+    if (e.target.closest("[data-lc]") && window.LMWLoraCreate) { await window.LMWLoraCreate.onClick(e); return; }
     const ldl = e.target.closest('[data-ld="load"]');
     if (ldl) { e.preventDefault(); e.stopPropagation(); if (libLocked()) return; ldAllowEl(ldl); paint(); if (S.info) showInfoImage(); return; }
     const lda = e.target.closest('[data-l="ldall"]');
@@ -1027,11 +1056,13 @@ window.__startLoras = () => {
   let qT = null;
   function onInput(e) {
     const t = e.target;
+    if (t.dataset?.lk?.startsWith("lc-") && window.LMWLoraCreate) { window.LMWLoraCreate.onInput(e); return; }
     if (t.dataset.lk === "q") { S.q = t.value; clearTimeout(qT); qT = setTimeout(paint, 150); }
     if (t.dataset.lk === "bq") { const had = String(S.browse.q || "").trim(); S.browse.q = t.value; if (e.inputType === "insertReplacementText" && !had && t.value.trim()) { useRelevanceForNewWords(); search(); } }   // a phone's search-suggestion chip fills the box and searches
   }
   async function onChange(e) {
     const t = e.target, v = view();
+    if (t.dataset?.lk?.startsWith("lc-") && window.LMWLoraCreate) return window.LMWLoraCreate.onInput(e);
     if (t.dataset.lv) { v[t.dataset.lv] = t.value; saveView(); return paint(); }
     if (t.dataset.lb === "ver") { const x = S.browse.items[Number(t.dataset.bi)]; if (x) x.vSel = Number(t.value); return paint(); }
     if (t.dataset.lb === "sort") { S.browse.sort = t.value; S.browse.sortPicked = true; S.browse.autoRel = false; saveBrowsePrefs(); return search(); }
@@ -1282,5 +1313,5 @@ window.__startLoras = () => {
   document.querySelector("#set-datasaver")?.addEventListener("change", () => setTimeout(ldRefresh, 0));
   try { navigator.connection?.addEventListener?.("change", () => setTimeout(ldRefresh, 0)); } catch {}
 
-  window.LMWLoras = { rowEdited, open, close, load, sendQueued, get browseItems() { return S.browse.items; }, repaint: () => paint(), openInfo: (name, anchor) => { const it = byName(name); if (it && !it.readonly) openInfo({ kind: "lib", id: it.id }, anchor); else toast("No info for this LoRA yet", true); }, openInfoId: (id, anchor) => openInfo({ kind: "lib", id }, anchor), ensure: () => (S.lib || S.old ? Promise.resolve(S.lib) : load().catch(() => null)), byName, triggers, removeTrigger, used, ckptBase, matchNote, applyStack, saveStack, get stacks() { return S.lib?.stacks || []; }, get lib() { return S.lib; }, get old() { return S.old; }, onLocked: () => { dropPreviews(); if (S.el) paint(); }, get isOpen() { return !!S.el; } };
+  window.LMWLoras = { rowEdited, open, close, load, sendQueued, get browseItems() { return S.browse.items; }, repaint: () => paint(), openInfo: (name, anchor) => { const it = byName(name); if (it && !it.readonly) openInfo({ kind: "lib", id: it.id }, anchor); else toast("No info for this LoRA yet", true); }, openInfoId: (id, anchor) => openInfo({ kind: "lib", id }, anchor), ensure: () => (S.lib || S.old ? Promise.resolve(S.lib) : load().catch(() => null)), byName, triggers, removeTrigger, used, ckptBase, matchNote, applyStack, saveStack, get stacks() { return S.lib?.stacks || []; }, get lib() { return S.lib; }, get old() { return S.old; }, onLocked: () => { dropPreviews(); window.LMWLoraCreate?.onLocked(); if (S.el) paint(); }, get isOpen() { return !!S.el; } };
 };

@@ -7,8 +7,8 @@ import fs from "node:fs"; import path from "node:path"; import crypto from "node
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const ESBUILD_VERSION = "0.25.12";
 // Classic scripts, ES modules (shared with the helper), the stylesheet and the service worker shell list.
-const CLASSIC = ["config.js", "recover.js", "app.js", "models.js", "actions.js", "longchat.js", "outbox.js", "mcp-catalog.js", "skills-catalog.js", "agent.js", "comfy.js", "comfygpu.js", "lorapage.js", "sillytavern.js", "aiimage.js"];
-const MODULES = ["agent-server/context-core.js", "agent-server/phases.js", "agent-server/effort.js", "comfy-core.js", "agent-server/lora-core.js"];
+const CLASSIC = ["config.js", "recover.js", "app.js", "models.js", "actions.js", "longchat.js", "outbox.js", "mcp-catalog.js", "skills-catalog.js", "agent.js", "comfy.js", "comfygpu.js", "lorapage.js", "loracreate.js", "sillytavern.js", "aiimage.js"];
+const MODULES = ["agent-server/context-core.js", "agent-server/phases.js", "agent-server/effort.js", "comfy-core.js", "agent-server/lora-core.js", "agent-server/dataset-core.js"];
 const CSS = ["styles.css"];
 const VENDOR = ["vendor/supabase.slim.min.js", "vendor/marked.umd.min.js", "vendor/purify.min.js"]; // already minified: hashed, not copied
 const check = process.argv.includes("--check");
