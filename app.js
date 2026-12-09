@@ -1349,7 +1349,7 @@ function startApp() {
   }
 
   // Server-sent events over fetch (EventSource can't send the Authorization header). Resumes after drops.
-  // opts.lite (helper 1.7.0): this page already has the history it sent, so the helper doesn't echo it back.
+  // opts.lite (helper 1.7.2): this page already has the history it sent, so the helper doesn't echo it back.
   function attachRunStream(runId, after, onEvent, opts = {}) {
     const ctl = { closed: false, lastSeq: after, ctrl: null, reconnecting: false };
     const onOffline = () => { if (!ctl.closed) { ctl.reconnecting = true; onEvent({ type: "reconnect", data: { text: "Reconnecting…" } }); try { ctl.ctrl?.abort(); } catch {} } };
@@ -1417,7 +1417,7 @@ function startApp() {
     let started;
     try {
       const session = await sessionPayload().catch(() => null);
-      // Helper 1.7.0 (serverLoops) reads the thread, summaries and memory from your account itself, so a slow link only
+      // Helper 1.7.2 (serverLoops) reads the thread, summaries and memory from your account itself, so a slow link only
       // carries the last few messages up and nothing is echoed back. Older helpers get the whole thread as before.
       const lite = !!(rig.serverLoops && h.rigBuilds && session);
       const threadMsgs = run.messages.filter((m) => m !== h.asst || h.cont);
@@ -1487,7 +1487,7 @@ function startApp() {
     };
     initProg(run);
     setProgress(run, run.prog.stage || "thinking");
-    // A page that reattaches to a lite run (1.7.0) loads the thread from your account (the stream doesn't carry it);
+    // A page that reattaches to a lite run (1.7.2) loads the thread from your account (the stream doesn't carry it);
     // events wait until it's painted so the reply lands under it.
     let gate = null;
     const loadThread = async (d) => {
@@ -1673,7 +1673,7 @@ function startApp() {
     if (missing) loadConversations().then(renderSidebar).catch(() => {});
     updateRunIndicators();
   }
-  // Helper 1.7.0 (serverLoops): the rig pushes the run list (and refreshed tokens) over one light stream, so this page
+  // Helper 1.7.2 (serverLoops): the rig pushes the run list (and refreshed tokens) over one light stream, so this page
   // doesn't poll every few seconds. Polling stays as a slow safety net, and is the only path with older helpers.
   const watch = { ctl: null, live: false };
   function startWatch() {
@@ -1744,7 +1744,7 @@ function startApp() {
     // With the push stream up, only a slow safety-net check (it also re-sends a refreshed login token).
     rig.pollTimer = setTimeout(pollRigRuns, watch.live ? pollDelay(120000, false) : pollDelay(busy ? 4000 : 15000, busy));
   }
-  // With the push stream up (1.7.0) the rig sends the list when it changes, so there's nothing to ask for.
+  // With the push stream up (1.7.2) the rig sends the list when it changes, so there's nothing to ask for.
   function pollSoon() { if (watch.live) return; clearTimeout(rig.pollTimer); rig.pollTimer = setTimeout(pollRigRuns, 600); }
   // Background checks slow down when nobody is looking: hidden tab, no input for 3 minutes, or Data saver.
   // Something running (busy) keeps a quicker pace even then, so finished results still show up promptly.
@@ -2088,7 +2088,7 @@ function startApp() {
     initProg(run);
     setProgress(run, "thinking");
     let useRig = state.settings.agent_url ? await detectRigRuns().catch(() => false) && rigRunsUsable() : false;
-    // Continue runs on the rig with helper 1.7.0+ (serverLoops); older helpers continue in this tab.
+    // Continue runs on the rig with helper 1.7.2+ (serverLoops); older helpers continue in this tab.
     if (cont && !(useRig && rig.serverLoops && cont.id)) useRig = false;
 
     let savedUser = null, userMsg = null, userRow = null, saving = null;

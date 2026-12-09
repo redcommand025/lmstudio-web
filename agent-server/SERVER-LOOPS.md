@@ -1,4 +1,4 @@
-# What runs where (helper 1.7.0, `/health` → `serverLoops: true`)
+# What runs where (helper 1.7.2, `/health` → `serverLoops: true`)
 
 The site is a thin client on a slow link: on the rig path a task is **one request to start it and one stream to
 watch it**. Everything multi-step runs on the helper and keeps going when the phone drops off. Older helpers (no
@@ -12,13 +12,13 @@ watch it**. Everything multi-step runs on the helper and keeps going when the ph
 | Long-chat prompt building, compaction, summaries, memory suggestions | 1.2.4 | reads the thread, summaries and memory from the account itself |
 | Agent tasks: model → tool → result → model loop, approvals wait on the rig | 1.2 | approvals are `POST /api/runs/:id/approve` |
 | `generate_image`: LoRA choice + one trigger each + one LoRA per character, ComfyUI queue, progress, vault, gallery row | 1.6.5 | stream carries ids/URLs, never image bytes |
-| **Continue** a cut-off reply | **1.7.0** | `cont: {id, base}`; appended to the same message (PATCH) |
-| **Run list + refreshed login tokens pushed** | **1.7.0** | `GET /api/runs/watch?user=` (SSE, ~25 s heartbeat); replaces 4–15 s polling of `/api/runs?user=` + `/api/session` |
-| **Lite start/attach** | **1.7.0** | chat sends only the last 6 messages (the rig reads the rest from the account); `?lite=1` stops `init` echoing the history back |
-| **Screenshots by reference** | **1.7.0** | `imgRefs: true` → `{image:{ref:"/api/runs/:id/blob/:n", bytes}}`, fetched only when shown (>300 KB: tap to load) |
-| **LoRA list for `generate_image` in agent tasks** | **1.7.0** | the page no longer fetches it before starting a rig task |
-| **Model load progress** | **1.7.0** | `GET /api/model-jobs/:id?wait=20000&phase=P` answers on a phase change instead of every 0.9 s |
-| CORS preflight cached 2 h (was 10 min) | 1.7.0 | fewer OPTIONS round trips |
+| **Continue** a cut-off reply | **1.7.2** | `cont: {id, base}`; appended to the same message (PATCH) |
+| **Run list + refreshed login tokens pushed** | **1.7.2** | `GET /api/runs/watch?user=` (SSE, ~25 s heartbeat); replaces 4–15 s polling of `/api/runs?user=` + `/api/session` |
+| **Lite start/attach** | **1.7.2** | chat sends only the last 6 messages (the rig reads the rest from the account); `?lite=1` stops `init` echoing the history back |
+| **Screenshots by reference** | **1.7.2** | `imgRefs: true` → `{image:{ref:"/api/runs/:id/blob/:n", bytes}}`, fetched only when shown (>300 KB: tap to load) |
+| **LoRA list for `generate_image` in agent tasks** | **1.7.2** | the page no longer fetches it before starting a rig task |
+| **Model load progress** | **1.7.2** | `GET /api/model-jobs/:id?wait=20000&phase=P` answers on a phase change instead of every 0.9 s |
+| CORS preflight cached 2 h (was 10 min) | 1.7.2 | fewer OPTIONS round trips |
 
 Reattach: the stream resumes from the last event the page saw (`?after=N` / `Last-Event-ID`); the run never depends on
 the page. The outbox re-sends a message that never got an answer with the same `clientId`; the helper returns the run it

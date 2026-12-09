@@ -1,4 +1,4 @@
-// e2e (helper 1.7.0, serverLoops): multi-step work runs on the rig; the page sends one request and reads one stream.
+// e2e (helper 1.7.2, serverLoops): multi-step work runs on the rig; the page sends one request and reads one stream.
 // Usage: R=<repo> tests/e2e/server-loops-harness/start.sh, then node tests/e2e/server-loops.cjs desktop|mobile|nostorage
 // 1. an agent task with 3 tool calls: page→helper task requests on the rig path vs the in-tab loop (older helper)
 // 2. the phone drops off mid-task (offline 6 s): the task keeps going on the rig, the page reattaches from where it was
@@ -40,7 +40,7 @@ async function agentTask(p, u, reqs, text) {
   p.on("dialog", async (d) => { dialogs.push(d.type() + ": " + d.message().slice(0, 80)); await d.dismiss().catch(() => {}); });
   const reqs = track(p);
   await L.login(p, u); await sleep(2500);
-  check("the page sees helper 1.7.0 serverLoops", await p.evaluate(() => !!window.LMW.serverLoops));
+  check("the page sees helper 1.7.2 serverLoops", await p.evaluate(() => !!window.LMW.serverLoops));
 
   // 1. rig path
   const a = await agentTask(p, u, reqs, "tools=3 rig task");

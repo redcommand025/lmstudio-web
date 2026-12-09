@@ -125,7 +125,7 @@ try {
   evs = await chat();
   const ce = of(evs, "error")[0];
   ok(S.reqs.length === 3 && ce?.data.retry === true && /known gpt-oss issue/.test(ce.data.message) && !/peg-native/.test(ce.data.message) && evs.at(-1).data.status === "error", `chat fails every time: clear message with Retry flag (${ce?.data.message?.slice(0, 60)})`);
-  // 1.7.0 privacy: the console says it happened (with a size) but never the raw text, which can carry model output.
+  // 1.7.2 privacy: the console says it happened (with a size) but never the raw text, which can carry model output.
   ok(/output-format error/.test(log) && !/peg-native/.test(log), "the error is noted on the helper console without its raw text");
 
   // ---- agent ----

@@ -59,7 +59,7 @@ try {
   ok(sent.context_length === 16384 && sent.flash_attention === false && sent.eval_batch_size === 1024 && !("bogus" in sent) && sent.echo_load_config === true, "LM Studio got only valid options + echo_load_config: " + JSON.stringify(sent));
   ok(r.job?.result?.load_config?.context_length === 16384, "job returns the applied load_config");
 
-  // 1.7.0: long-poll — the page asks once per phase change instead of every second
+  // 1.7.2: long-poll — the page asks once per phase change instead of every second
   {
     const s0 = await api("/api/model-jobs", { method: "POST", body: JSON.stringify({ model: "qwen/qwen3-8b", config: { context_length: 8192 } }) });
     let j = s0.json.job, asks = 0;

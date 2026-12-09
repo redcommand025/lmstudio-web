@@ -27,7 +27,7 @@ Needs the test servers from the modes harness (site on :8096, mock LM Studio :12
   kept when two devices save one each, and sign-out → another account sees nothing of the first.
   Servers: `R=<repo> tests/e2e/bugpass-harness/start.sh` (site :8596, fake LM Studio :1590, mock ComfyUI :8589, mock
   Civitai/HF :8590, helper :8990, token `modes-token`).
-- `node tests/e2e/server-loops.cjs desktop|mobile|nostorage` — helper 1.7.0 `serverLoops`: an agent task with 3 tool calls is
+- `node tests/e2e/server-loops.cjs desktop|mobile|nostorage` — helper 1.7.2 `serverLoops`: an agent task with 3 tool calls is
   2 page→helper requests on the rig path vs 7 for the in-tab loop (older helper), offline for 6 s mid-task (keeps going, reattaches with
   `after=N`, shows once), Continue on the rig (same message), reload mid-reply (thread from the account, reply once), no run-list
   polling while idle (pushed), no native dialogs. Servers: `R=<repo> tests/e2e/server-loops-harness/start.sh` (site :8796, fake LM

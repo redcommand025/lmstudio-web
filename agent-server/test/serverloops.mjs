@@ -1,4 +1,4 @@
-// Helper 1.7.0 (serverLoops): the browser sends one request per task and reads one stream.
+// Helper 1.7.2 (serverLoops): the browser sends one request per task and reads one stream.
 // Covers: /health flag, an agent task with N tool calls (counts browser→helper requests vs LM Studio calls),
 // disconnect + reattach mid-run with ?after= (no gaps, no repeats), lite attach (no history echo), Continue on the rig,
 // the run-list push stream (/api/runs/watch), screenshots by reference (/api/runs/:id/blob/:n), and that the console
@@ -106,7 +106,7 @@ const agentBody = (convId, text, extra = {}) => ({
 
 try {
   const h = await startHelper();
-  ok(h.version === "1.7.0" && h.serverLoops === true && h.runs === true, `/health: 1.7.0 with serverLoops (${h.version}, ${h.serverLoops})`);
+  ok(/^1.(7.([2-9]|\d\d)|([89]|\d\d)\.\d+)$/.test(h.version) && h.serverLoops === true && h.runs === true, `/health: 1.7.2 with serverLoops (${h.version}, ${h.serverLoops})`);
 
   // 1) An agent task with N tool calls: the page makes 2 requests (start + one stream); the rig makes N+1 model calls.
   for (const N of [3, 6]) {

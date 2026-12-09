@@ -21,7 +21,7 @@ const proxy = http.createServer((req, res) => {
   req.on("data", (d) => chunks.push(d));
   req.on("end", () => {
     const body = Buffer.concat(chunks);
-    if (req.method === "POST" && req.url === "/api/runs") { try { const j = JSON.parse(body.toString()); px.runPosts.push({ clientId: j.clientId || null, convId: j.convId, last: (j.display || []).slice(-1)[0]?.content || (j.history || []).slice(-1)[0]?.content || (j.thread || []).filter((m) => m.role === "user").slice(-1)[0]?.content || "" }); /* 1.7.0 lite start: only the thread tail */ } catch {} }
+    if (req.method === "POST" && req.url === "/api/runs") { try { const j = JSON.parse(body.toString()); px.runPosts.push({ clientId: j.clientId || null, convId: j.convId, last: (j.display || []).slice(-1)[0]?.content || (j.history || []).slice(-1)[0]?.content || (j.thread || []).filter((m) => m.role === "user").slice(-1)[0]?.content || "" }); /* 1.7.2 lite start: only the thread tail */ } catch {} }
     if (/\/chat\/completions/.test(req.url) && req.method === "POST") px.chat++;
     if (req.method === "POST" && /\/prompt$/.test(req.url)) px.comfy++;
     const up = http.request({ host: "127.0.0.1", port: UPSTREAM, method: req.method, path: req.url, headers: req.headers }, (ur) => { res.writeHead(ur.statusCode, ur.headers); ur.pipe(res); });
