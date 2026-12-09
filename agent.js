@@ -649,6 +649,25 @@ window.__startAgent = () => {
       const img = document.createElement("img"); img.alt = "Tool screenshot"; img.src = `data:${mime};base64,${display.image.data.replace(/\s+/g, "")}`;
       el.querySelector(".tc-img").replaceChildren(img);
     }
+    // Helper 1.7.0: the run stream carries only a reference; fetch the screenshot from the rig when it's shown.
+    if (display?.image?.ref && typeof display.image.ref === "string" && /^\/api\/runs\/[\w-]{8,64}\/blob\/\d{1,5}$/.test(display.image.ref)) {
+      const host = el.querySelector(".tc-img"), ref = display.image.ref, kb = Math.round((Number(display.image.bytes) || 0) / 1024);
+      const load = async () => {
+        host.innerHTML = `<div class="muted small">Loading screenshot…</div>`;
+        try {
+          const res = await helperFetch(ref, { timeout: 60000 });
+          if (!res.ok) throw new Error((await res.json().catch(() => null))?.error || "HTTP " + res.status);
+          const b = await res.blob();
+          const img = document.createElement("img"); img.alt = "Tool screenshot"; img.src = URL.createObjectURL(b);
+          host.replaceChildren(img);
+        } catch (e) { host.innerHTML = `<div class="muted small">Screenshot not available (${esc(e.message || "the rig no longer has it")}).</div>`; }
+      };
+      if (kb && kb > 300) {
+        const b = document.createElement("button"); b.type = "button"; b.className = "btn"; b.textContent = `Show screenshot (${kb} KB)`;
+        b.addEventListener("click", load, { once: true });
+        host.replaceChildren(b);
+      } else load();
+    }
     // generate_image: the picture the AI made, as a light preview that opens the viewer (aiimage.js loads on first use).
     if (display?.aiimage?.images?.length) {
       const host = el.querySelector(".tc-img"), rec = display.aiimage, cid = A.cur?.id;
@@ -1032,7 +1051,8 @@ window.__startAgent = () => {
   // event stream and sends Approve/Reject. Closing the tab doesn't stop it; approvals wait until you come back.
   async function runRemote(ctx) {
     const p = prefs();
-    if (window.LMWLong?.loraCatalog) await window.LMWLong.loraCatalog().catch(() => "");   // 1.6.6: LoRA list for generate_image
+    // 1.6.6: LoRA list for generate_image. Helper 1.7.0+ adds it itself, so a slow link skips this round trip.
+    if (window.LMWLong?.loraCatalog && !L.serverLoops) await window.LMWLong.loraCatalog().catch(() => "");
     const session = await L.sessionPayload().catch(() => null);
     const LC = window.LMWLong, longRig = !!(LC && L.rigLongchat);
     ctx._noCtxTools = !longRig;
@@ -1053,6 +1073,7 @@ window.__startAgent = () => {
       maxSteps: Math.max(1, Number(p.maxSteps) || 25), toolOutputLimit: p.toolOutputLimit,
       autoApprove: p.autoApprove, disabledTools: p.disabledTools, planAct: A.planAct,
       afterTs: ctx.lastTs || null, session, clientId: ctx.sendId || undefined,
+      imgRefs: L.serverLoops || undefined, // 1.7.0: screenshots come as a small reference, fetched only when shown
     };
     if (!longRig && LC) {
       // Older helper: compact here once before starting, so at least the start of the run fits.
@@ -1268,7 +1289,7 @@ window.__startAgent = () => {
           break;
         }
       }
-    });
+    }, { lite: !replay });
   }
 
   // ---------- Plan / Act ----------

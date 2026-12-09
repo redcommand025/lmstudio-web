@@ -757,7 +757,7 @@ function startApp() {
     // Signing out: in-tab runs stop; rig-side runs keep going on the rig (this tab just detaches).
     for (const r of runs.values()) if (isActive(r)) try { r.remote ? r.sub?.close() : r.stop?.(); } catch {}
     else try { r.sub?.close(); } catch {}
-    runs.clear(); clearTimeout(rig.pollTimer); rig.known.clear(); rig.lastTok = "";
+    runs.clear(); clearTimeout(rig.pollTimer); stopWatch(); rig.known.clear(); rig.lastTok = "";
     updateRunIndicators();
   }
   // Only runs inside this tab die with it; rig-side runs keep going, so no "leave site?" prompt for those.
@@ -1297,7 +1297,7 @@ function startApp() {
     const base = helperBase();
     if (!base || !isHelperPassthrough()) { rig.ok = false; rig.base = base; return false; }
     if (!force && rig.base === base && Date.now() - rig.checkedAt < 60000) return rig.ok;
-    try { const { json } = await probeJson(base + "/health", "", 6000); window.LMWOutbox?.seen(true); rig.ok = !!(json && json.runs); rig.longchat = !!(json && json.longchat); rig.aiImage = !!(json && json.aiImage); rig.aiImageReady = !!(json && json.aiImageReady); rig.phases = !!(json && json.phases); }
+    try { const { json } = await probeJson(base + "/health", "", 6000); window.LMWOutbox?.seen(true); rig.ok = !!(json && json.runs); rig.longchat = !!(json && json.longchat); rig.aiImage = !!(json && json.aiImage); rig.aiImageReady = !!(json && json.aiImageReady); rig.phases = !!(json && json.phases); rig.serverLoops = !!(json && json.runs && json.serverLoops); }
     catch { window.LMWOutbox?.seen(false); if (rig.base !== base) rig.ok = false; } // keep the last answer through a network blip
     rig.base = base; rig.checkedAt = Date.now();
     return rig.ok;
@@ -1349,7 +1349,8 @@ function startApp() {
   }
 
   // Server-sent events over fetch (EventSource can't send the Authorization header). Resumes after drops.
-  function attachRunStream(runId, after, onEvent) {
+  // opts.lite (helper 1.7.0): this page already has the history it sent, so the helper doesn't echo it back.
+  function attachRunStream(runId, after, onEvent, opts = {}) {
     const ctl = { closed: false, lastSeq: after, ctrl: null, reconnecting: false };
     const onOffline = () => { if (!ctl.closed) { ctl.reconnecting = true; onEvent({ type: "reconnect", data: { text: "Reconnecting…" } }); try { ctl.ctrl?.abort(); } catch {} } };
     window.addEventListener("offline", onOffline);
@@ -1360,7 +1361,7 @@ function startApp() {
         let ended = false, got = 0;
         try {
           ctl.ctrl = new AbortController();
-          const res = await fetch(`${helperBase()}/api/runs/${encodeURIComponent(runId)}/events?after=${ctl.lastSeq}`,
+          const res = await fetch(`${helperBase()}/api/runs/${encodeURIComponent(runId)}/events?after=${ctl.lastSeq}${opts.lite && rig.serverLoops ? "&lite=1" : ""}`,
             { headers: { Authorization: "Bearer " + helperToken(), "Last-Event-ID": String(ctl.lastSeq) }, signal: ctl.ctrl.signal, cache: "no-store" });
           if (res.status === 404) { onEvent({ type: "gone", data: {} }); return; }
           if (!res.ok) throw new Error("HTTP " + res.status);
@@ -1416,11 +1417,18 @@ function startApp() {
     let started;
     try {
       const session = await sessionPayload().catch(() => null);
-      const display = run.messages.filter((m) => m !== h.asst).map((m) => ({ role: m.role, content: m.content, model: m.model || null }));
+      // Helper 1.7.0 (serverLoops) reads the thread, summaries and memory from your account itself, so a slow link only
+      // carries the last few messages up and nothing is echoed back. Older helpers get the whole thread as before.
+      const lite = !!(rig.serverLoops && h.rigBuilds && session);
+      const threadMsgs = run.messages.filter((m) => m !== h.asst || h.cont);
+      const payload = h.rigBuilds ? window.LMWLong.rigChatPayload(h.convId, threadMsgs, h.model) : {};
+      if (lite && payload.thread) payload.thread = payload.thread.slice(-6);
+      const display = lite ? [] : run.messages.filter((m) => m !== h.asst).map((m) => ({ role: m.role, content: m.content, model: m.model || null }));
       started = (await rigApi("/api/runs", { method: "POST", timeout: 20000, body: JSON.stringify({
         kind: "chat", convId: h.convId, model: h.model, clientId: h.clientId || undefined, temperature: Number(state.settings.temperature ?? 0.7), effort: run.effortReq || undefined,
-        messages: h.history, display, afterTs: h.afterTs || null, session,
-        ...(h.rigBuilds ? window.LMWLong.rigChatPayload(h.convId, run.messages.filter((m) => m !== h.asst), h.model) : {}),
+        ...(lite ? { lite: true } : { messages: h.history }), display, afterTs: h.afterTs || null, session,
+        ...(h.cont ? { cont: h.cont } : {}),
+        ...payload,
       }) })).run;
     } catch (e) {
       if (e.status === 409 || e.status === 429) {
@@ -1437,7 +1445,7 @@ function startApp() {
       return false;
     }
     run.history = h.history;
-    bindChatRun(run, started.id, { row: h.row, mdEl: h.mdEl, asst: h.asst });
+    bindChatRun(run, started.id, { row: h.row, mdEl: h.mdEl, asst: h.asst, base: h.cont ? h.cont.base : "", lite: true });
     if (run.ctrl?.signal.aborted) run.stop();
     pollSoon();
     return true;
@@ -1448,6 +1456,7 @@ function startApp() {
     const box = $("#messages");
     let { row, mdEl, asst } = ui;
     let reasoning = "", content = "", thinkOpen = false, timer = 0, failed = false, usage = null, tFirst = 0, savedId = null;
+    let pre = ui.base || ""; // Continue on the rig: the reply so far; new text is appended to it (same as the in-tab Continue)
     const ensureRow = () => {
       if (row) return;
       asst = { role: "assistant", content: "", model: run.model };
@@ -1456,7 +1465,7 @@ function startApp() {
       run.pane.appendChild(row);
       if (isShown(run.pane)) box.scrollTop = box.scrollHeight;
     };
-    const compose = () => (reasoning ? `<think>${reasoning}${thinkOpen ? "" : "</think>"}\n\n` : "") + content;
+    const compose = () => pre + (pre ? joinGap(pre, reasoning ? "\n" : content) : "") + (reasoning ? `<think>${reasoning}${thinkOpen ? "" : "</think>"}\n\n` : "") + content;
     const paint = () => {
       timer = 0;
       if (!row) return;
@@ -1478,21 +1487,45 @@ function startApp() {
     };
     initProg(run);
     setProgress(run, run.prog.stage || "thinking");
+    // A page that reattaches to a lite run (1.7.0) loads the thread from your account (the stream doesn't carry it);
+    // events wait until it's painted so the reply lands under it.
+    let gate = null;
+    const loadThread = async (d) => {
+      let rows = [];
+      try { rows = (await loadMessages(run.id)).filter((m) => m.role === "user" || m.role === "assistant"); } catch (e) { console.warn("Couldn't load the chat:", e.message); }
+      const contRow = d.cont ? rows.find((m) => m.id === d.cont.id) : null;
+      const first = run.pane.firstChild;
+      for (const m of rows) { run.messages.splice(run.messages.length - (row ? 1 : 0), 0, m); if (m !== contRow) run.pane.insertBefore(messageRow(m), first); }
+      if (contRow) {
+        asst = contRow; row = messageRow(contRow); mdEl = row.querySelector(".md"); mdEl.classList.add("cursor");
+        pre = String(contRow.content || "").replace(/<think>(?![\s\S]*<\/think>)[\s\S]*$/, "").replace(/\s+$/, "");
+        run.pane.insertBefore(row, first);
+      }
+      if (isShown(run.pane)) box.scrollTop = box.scrollHeight;
+    };
     run.sub = attachRunStream(runId, 0, (ev) => {
+      if (gate) { gate.push(ev); return; }
+      handleEv(ev);
+    }, { lite: !!ui.lite && !ui.replay });
+    function handleEv(ev) {
       const d = ev.data || {};
       noteRunEvent(run, ev);
       window.LMWLong?.onRunEvent(run, ev, run.messages);
       switch (ev.type) {
         case "cround":
           ensureRow(); clearTimeout(timer); timer = 0;
-          content = ""; reasoning = ""; thinkOpen = false; asst.content = ""; mdEl.innerHTML = "";
+          content = ""; reasoning = ""; thinkOpen = false; asst.content = pre; mdEl.innerHTML = pre ? renderMarkdown(pre) : "";
           break;
         case "ctool":
           ensureRow(); window.LMWLong?.addChip(row, d.label);
           if (d.image) showAiImage(row, d.image, run.id);
           break;
         case "init":
-          if (ui.replay) {
+          if (ui.replay && d.lite) {
+            run.messages.length = 0;
+            gate = [];
+            loadThread(d).finally(() => { const q = gate || []; gate = null; for (const e of q) { try { handleEv(e); } catch (err) { console.error("run event", err); } } });
+          } else if (ui.replay) {
             run.messages.length = 0;
             for (const m of d.history || []) { run.messages.push(m); if (m.role !== "system") run.pane.appendChild(messageRow(m)); }
             if (isShown(run.pane)) box.scrollTop = box.scrollHeight;
@@ -1510,8 +1543,10 @@ function startApp() {
           break;
         case "cmsg":
           ensureRow();
-          content = ""; reasoning = ""; thinkOpen = false;
+          content = ""; reasoning = ""; thinkOpen = false; pre = "";
           asst.content = d.msg?.content || "";
+          // The rig couldn't save a continued reply (no session): save it from here.
+          if (d.continued && d.unsaved && d.id) sb.from("messages").update({ content: asst.content }).eq("id", d.id).then(({ error }) => error && toast("Couldn't save reply: " + error.message, true));
           if (d.msg?.meta?.tools) asst.meta = { ...(asst.meta || {}), tools: d.msg.meta.tools };
           if (d.id) { asst.id = d.id; savedId = d.id; }
           finishRow();
@@ -1521,14 +1556,14 @@ function startApp() {
         case "retry":
           // The helper is trying the reply again (LM Studio couldn't read the model's output): drop the failed text.
           ensureRow(); clearTimeout(timer); timer = 0;
-          content = ""; reasoning = ""; thinkOpen = false; asst.content = "";
-          mdEl.innerHTML = `<div class="muted small">${esc(d.text || "Retrying…")}</div>`;
+          content = ""; reasoning = ""; thinkOpen = false; asst.content = pre;
+          mdEl.innerHTML = `${pre ? renderMarkdown(pre) : ""}<div class="muted small">${esc(d.text || "Retrying…")}</div>`;
           break;
         case "error": {
           ensureRow();
           const msg = d.message || "The model returned an error.";
           // A friendly (retryable) error replaces whatever the failed tries streamed.
-          if (d.retry) { content = ""; reasoning = ""; asst.content = ""; thinkOpen = false; }
+          if (d.retry) { content = ""; reasoning = ""; asst.content = pre; thinkOpen = false; }
           if (!content && !reasoning && !asst.content) {
             clearTimeout(timer); timer = 0;
             mdEl.classList.remove("cursor");
@@ -1568,7 +1603,7 @@ function startApp() {
           break;
         }
       }
-    });
+    }
   }
   // A run found on the rig that this tab isn't watching yet (page reloaded, or started on another device).
   function attachRemote(c, s, visible) {
@@ -1638,13 +1673,66 @@ function startApp() {
     if (missing) loadConversations().then(renderSidebar).catch(() => {});
     updateRunIndicators();
   }
+  // Helper 1.7.0 (serverLoops): the rig pushes the run list (and refreshed tokens) over one light stream, so this page
+  // doesn't poll every few seconds. Polling stays as a slow safety net, and is the only path with older helpers.
+  const watch = { ctl: null, live: false };
+  function startWatch() {
+    if (watch.ctl || !rig.serverLoops || !state.user || !rigRunsUsable()) return;
+    const ctl = { closed: false, ctrl: null, at: 0 };
+    watch.ctl = ctl;
+    const dog = setInterval(() => { if (watch.live && Date.now() - ctl.at > 70000) try { ctl.ctrl?.abort(); } catch {} }, 15000);
+    (async () => {
+      let backoff = 2000;
+      while (!ctl.closed && state.user && rig.serverLoops && rigRunsUsable()) {
+        try {
+          ctl.ctrl = new AbortController();
+          const res = await fetch(`${helperBase()}/api/runs/watch?user=${encodeURIComponent(state.user.id)}`, { headers: { Authorization: "Bearer " + helperToken() }, signal: ctl.ctrl.signal, cache: "no-store" });
+          if (res.status === 404 || res.status === 405) { rig.serverLoops = false; break; }
+          if (!res.ok) throw new Error("HTTP " + res.status);
+          watch.live = true; ctl.at = Date.now(); backoff = 2000;
+          window.LMWOutbox?.seen(true);
+          const rd = res.body.getReader(), dec = new TextDecoder();
+          let buf = "";
+          for (;;) {
+            const { value, done } = await rd.read();
+            if (done) break;
+            ctl.at = Date.now();
+            buf += dec.decode(value, { stream: true });
+            let i;
+            while ((i = buf.indexOf("\n\n")) >= 0) {
+              const block = buf.slice(0, i); buf = buf.slice(i + 2);
+              const data = block.split("\n").filter((l) => l.startsWith("data:")).map((l) => l.slice(5).replace(/^ /, "")).join("\n");
+              if (!data) continue;
+              let ev; try { ev = JSON.parse(data); } catch { continue; }
+              try {
+                if (ev.type === "runs") handleRunList(ev.runs || []);
+                else if (ev.type === "session" && ev.session) await applyHelperSession(ev.session);
+              } catch (e) { console.warn("run list push:", e); }
+            }
+          }
+        } catch { /* dropped: reconnect */ }
+        watch.live = false;
+        if (ctl.closed) break;
+        await new Promise((r) => setTimeout(r, backoff));
+        backoff = Math.min(backoff * 2, 30000);
+      }
+      clearInterval(dog);
+      watch.live = false;
+      if (watch.ctl === ctl) watch.ctl = null;
+    })();
+  }
+  function stopWatch() {
+    const c = watch.ctl; watch.ctl = null; watch.live = false;
+    if (c) { c.closed = true; try { c.ctrl?.abort(); } catch {} }
+  }
   async function pollRigRuns() {
     clearTimeout(rig.pollTimer); rig.pollTimer = 0;
     if (!state.user || rig.polling) return;
     rig.polling = true;
     try {
       if (await detectRigRuns()) {
-        await pullHelperSession();
+        if (rig.serverLoops) startWatch();
+        if (!watch.live) await pullHelperSession();
         await pushSession();
         const { runs: list } = await rigApi(`/api/runs?user=${encodeURIComponent(state.user.id)}`, { timeout: 8000 });
         handleRunList(list || []);
@@ -1653,7 +1741,8 @@ function startApp() {
     finally { rig.polling = false; }
     if (!state.user) return;
     const busy = [...rig.known.values()].some((s) => ACTIVE_ST(s.status)) || state.conversations.some((c) => ACTIVE_ST(c.run_status));
-    rig.pollTimer = setTimeout(pollRigRuns, pollDelay(busy ? 4000 : 15000, busy));
+    // With the push stream up, only a slow safety-net check (it also re-sends a refreshed login token).
+    rig.pollTimer = setTimeout(pollRigRuns, watch.live ? pollDelay(120000, false) : pollDelay(busy ? 4000 : 15000, busy));
   }
   function pollSoon() { clearTimeout(rig.pollTimer); rig.pollTimer = setTimeout(pollRigRuns, 600); }
   // Background checks slow down when nobody is looking: hidden tab, no input for 3 minutes, or Data saver.
@@ -1997,7 +2086,9 @@ function startApp() {
     setRunStatus(run, "running");
     initProg(run);
     setProgress(run, "thinking");
-    const useRig = cont ? false : state.settings.agent_url ? await detectRigRuns().catch(() => false) && rigRunsUsable() : false;
+    let useRig = state.settings.agent_url ? await detectRigRuns().catch(() => false) && rigRunsUsable() : false;
+    // Continue runs on the rig with helper 1.7.0+ (serverLoops); older helpers continue in this tab.
+    if (cont && !(useRig && rig.serverLoops && cont.id)) useRig = false;
 
     let savedUser = null, userMsg = null, userRow = null, saving = null;
     if (opts.resend || cont) {
@@ -2054,9 +2145,12 @@ function startApp() {
     }
     if (isShown(pane)) box.scrollTop = box.scrollHeight;
 
-    if (useRig && await startChatOnRig(run, { history, asst, row, mdEl, convId, model, afterTs: savedUser?.created_at, rigBuilds, clientId: opts.clientId })) { opts.onAccepted?.(); return; }
+    if (useRig && await startChatOnRig(run, { history, asst, row, mdEl, convId, model, afterTs: savedUser?.created_at, rigBuilds, clientId: opts.clientId, cont: cont ? { id: cont.id, base, prompt: CONTINUE_PROMPT } : null })) { opts.onAccepted?.(); return; }
     if (rigBuilds && !prep && LC) { // the rig refused (older helper): build the long-chat prompt here after all
-      try { prep = await LC.prepareChat({ run, convId, messages: messages.filter((m) => m !== asst), model }); if (prep?.history) history = prep.history; } catch {}
+      try {
+        prep = await LC.prepareChat({ run, convId, messages: cont ? messages.slice() : messages.filter((m) => m !== asst), model });
+        if (prep?.history) { history = prep.history; if (cont) { history[history.length - 1] = { role: "assistant", content: stripThink(base) }; history.push({ role: "user", content: CONTINUE_PROMPT }); } }
+      } catch {}
     }
 
     const ctrl = run.ctrl;
@@ -2623,6 +2717,7 @@ function startApp() {
     updateConversation, bumpConversation, renderSidebar, updateSend, openSettings, openModelMenu, closeSidebar,
     runs, isActive, setRunStatus, registerRun, updateRunIndicators, mountPane, newPane, isShown,
     noteRunEvent, setProgress, paintStage, hideStage, initProg, toolProgressLabel, notePrompt, renderBar, pushPhase,
+    get serverLoops() { return !!(rig.serverLoops && rigRunsUsable()); }, get watchLive() { return watch.live; },
     renderModelList, setModel, loadModelPlain: loadModel, rigRunsUsable, detectRigRuns, rigApi, rigRunSettled, addRetryButton, sessionPayload, attachRunStream, markSeen, pollSoon,
     send, submitPrompt, renderMessages, get rigLongchat() { return !!rig.longchat; }, get rigImage() { return { cap: !!rig.aiImage, ready: !!rig.aiImageReady }; }, get lazy() { return lazy; }, get currentRun() { return currentRun(); }, openConversation, loadMessages, copyText, downloadText, decorateCode, messageRow, replyMeta, estTok, CONTINUE_PROMPT,
     get rigBase() { return helperBase(); }, get rigPhases() { return !!rig.phases; }, helperToken, MODES, setMode, setModeStatus, convMode, closeModeMenu, isPhoneUi, leaveCurrent, autosize, newChat,
