@@ -57,7 +57,11 @@ try {
   await start();
   const h = (await api("/health")).j;
   ok(h.previews === true, "/health advertises previews: true");
+<<<<<<< HEAD
   ok(h.version.localeCompare("1.7.1", undefined, { numeric: true }) >= 0, "helper version 1.7.1 or later (" + h.version + ")");
+=======
+  ok(/^1\.7\.([1-9]|\d\d)$|^1\.([89]|\d\d)\.\d+$/.test(h.version) && h.previews === true, "helper 1.7.1+ with previews (" + h.version + ")");
+>>>>>>> b1309f9 (previews test: accept 1.7.1 or later)
   ok((await fetch(H + "/api/comfyui/preview?filename=x.png")).status === 401, "preview needs the helper token (401)");
   ok((await get("/api/comfyui/preview?filename=..%2F..%2Fetc%2Fpasswd")).status === 400, "bad filename → 400");
 
