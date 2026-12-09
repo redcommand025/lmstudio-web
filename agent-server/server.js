@@ -34,7 +34,7 @@ import zlib from "node:zlib";
 import { makeTailscaleCheck, tailscaleOptionsFromArgs } from "./tailscale.js";
 import { makePanic, panicArgs } from "./panic.js";
 
-const VERSION = "1.7.3";
+const VERSION = "1.7.4";
 // 1.6.3: which code is this? A stale npx cache can keep running an older helper. npx github:… unpacks the repo tarball,
 // whose package.json has no commit, so the commit is stamped here on each release (and read from git when run from a clone).
 const RELEASE_COMMIT = "";
@@ -128,7 +128,7 @@ const runEngine = new RunEngine({
   log: { info: (m) => console.log(m), warn: (m) => console.warn(m) },
 });
 const modelJobs = new ModelJobs(cfg, { info: (m) => console.log(m), warn: (m) => console.warn(m) });
-function runEvents(req, res, cors, id, after) {
+function runEvents(req, res, cors, id, after, lite = false) {
   const r = runEngine.get(id);
   if (!r) return send(res, 404, { error: "No such run (it may have expired)." }, cors);
   res.writeHead(200, { ...cors, "Content-Type": "text/event-stream", "Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no", Connection: "keep-alive" });
@@ -136,7 +136,9 @@ function runEvents(req, res, cors, id, after) {
   let ended = false;
   const write = (ev) => {
     if (ended) return;
-    try { res.write(`id: ${ev.seq}\ndata: ${JSON.stringify(ev)}\n\n`); } catch {}
+    // lite (1.7.0): the page that started the run already has the history it sent, so don't echo it back.
+    const out = lite && ev.type === "init" && ev.data?.history ? { ...ev, data: { ...ev.data, history: undefined, lite: true } } : ev;
+    try { res.write(`id: ${ev.seq}\ndata: ${JSON.stringify(out)}\n\n`); } catch {}
     if (ev.type === "end") { ended = true; cleanup(); res.end(); }
   };
   const hb = setInterval(() => { try { res.write(": hb\n\n"); } catch {} }, 15000);
@@ -145,6 +147,15 @@ function runEvents(req, res, cors, id, after) {
   res.on("close", cleanup);
   unsub = runEngine.subscribe(id, after, write) || (() => {});
   if (!ended && !["running", "waiting"].includes(r.status)) { ended = true; cleanup(); res.end(); }
+}
+
+// 1.7.0: one push stream per page for the run list (and refreshed Supabase tokens) instead of polling.
+function runWatch(req, res, cors, userId) {
+  res.writeHead(200, { ...cors, "Content-Type": "text/event-stream", "Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no", Connection: "keep-alive" });
+  res.write(": watching\n\n");
+  const unsub = runEngine.watch(userId, (o) => { try { res.write(`data: ${JSON.stringify(o)}\n\n`); } catch {} });
+  const hb = setInterval(() => { try { res.write(": hb\n\n"); } catch {} }, 25000);
+  res.on("close", () => { clearInterval(hb); unsub(); });
 }
 
 function toolList() {
@@ -358,7 +369,7 @@ async function handleToolCall(req, res, cors) {
   const ctx = { emit, signal: ctrl.signal, onAbort: (fn) => ctrl.signal.addEventListener("abort", fn, { once: true }) };
   emit({ type: "start", id });
   const started = Date.now();
-  console.log(`[tool] ${name} ${JSON.stringify(a).slice(0, 200)}`);
+  console.log(`[tool] ${name}`); // never the arguments: they can hold prompts, and the console shows on the rig
   try {
     let result;
     if (builtins[name]) result = await builtins[name].run(a, ctx);
@@ -495,7 +506,7 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://x");
   const p = url.pathname.replace(/\/+$/, "") || "/";
   try {
-    if (p === "/health" || p === "/") return send(res, 200, { ok: true, name: "lmstudio-web-agent", version: VERSION, commit: COMMIT, runs: true, stages: true, phases: true, modelJobs: true, effort: true, recover: true, longchat: true, comfyui: true, comfyVault: true, comfyGpu: true, previews: true, sillytavern: true, loras: true, dedupe: true, aiImage: true, aiImageReady: (imagegen.ready().catch(() => {}), imagegen.lastReady()), tailscale: tailscaleCheck.health() }, cors);
+    if (p === "/health" || p === "/") return send(res, 200, { ok: true, name: "lmstudio-web-agent", version: VERSION, commit: COMMIT, runs: true, stages: true, phases: true, modelJobs: true, effort: true, recover: true, longchat: true, comfyui: true, comfyVault: true, comfyGpu: true, previews: true, sillytavern: true, loras: true, dedupe: true, serverLoops: true, aiImage: true, aiImageReady: (imagegen.ready().catch(() => {}), imagegen.lastReady()), tailscale: tailscaleCheck.health() }, cors);
     if (p === "/oauth/callback" && req.method === "GET") {
       // Browser redirect from an OAuth provider. Validated by the one-time "state" value, not the helper token.
       const code = url.searchParams.get("code"), state = url.searchParams.get("state"), err = url.searchParams.get("error");
@@ -593,7 +604,7 @@ const server = http.createServer(async (req, res) => {
         mcp: mcp.status().map((s) => ({ name: s.name, status: s.status, error: s.error, toolCount: s.tools.length })),
         configFile: CONFIG_FILE,
         prereqs: { node: process.version, npx: hasExe("npx"), uvx: hasExe("uvx"), docker: hasExe("docker") },
-        features: ["mcp-test", "mcp-oauth", "mcp-mask", "mcp-patch", "workspace-scan", "runs", "stages", "model-load", "effort", "longchat", "comfyui", "comfy-vault", "comfy-gpu", "sillytavern", "ai-image"],
+        features: ["mcp-test", "mcp-oauth", "mcp-mask", "mcp-patch", "workspace-scan", "runs", "stages", "model-load", "effort", "longchat", "comfyui", "comfy-vault", "comfy-gpu", "sillytavern", "ai-image", "server-loops"],
       }, cors);
     }
     if (p === "/api/session" && req.method === "POST") {
@@ -622,6 +633,14 @@ const server = http.createServer(async (req, res) => {
       try { return send(res, 200, { run: runEngine.start(await readJson(req)) }, cors); }
       catch (e) { return send(res, e.status || 500, { error: e.message || String(e) }, cors); }
     }
+    if (p === "/api/runs/watch" && req.method === "GET") return runWatch(req, res, cors, url.searchParams.get("user") || null);
+    const bm = p.match(/^\/api\/runs\/([\w-]{8,64})\/blob\/(\d{1,5})$/);
+    if (bm && req.method === "GET") {
+      const b = runEngine.blob(bm[1], Number(bm[2]));
+      if (!b) return send(res, 404, { error: "That screenshot is no longer on the rig." }, cors);
+      res.writeHead(200, { ...cors, "Content-Type": b.mime, "Content-Length": b.data.length, "Cache-Control": "private, max-age=86400" });
+      return res.end(b.data);
+    }
     const rm = p.match(/^\/api\/runs\/([\w-]{8,64})(\/events|\/stop|\/approve|\/synced)?$/);
     if (rm) {
       const id = rm[1], act = rm[2] || "";
@@ -631,7 +650,7 @@ const server = http.createServer(async (req, res) => {
       }
       if (act === "/events" && req.method === "GET") {
         const after = Number(url.searchParams.get("after") ?? req.headers["last-event-id"] ?? 0);
-        return runEvents(req, res, cors, id, Number.isFinite(after) ? after : 0);
+        return runEvents(req, res, cors, id, Number.isFinite(after) ? after : 0, url.searchParams.get("lite") === "1");
       }
       if (act === "/stop" && req.method === "POST") return send(res, 200, { ok: runEngine.stop(id) }, cors);
       if (act === "/approve" && req.method === "POST") {

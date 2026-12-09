@@ -23,6 +23,12 @@ const SUPA_URL_RE = process.env.LMW_TEST_SUPABASE === "1"
   ? /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i
   : /^https:\/\/[a-z0-9-]+\.supabase\.(co|in)$/i;
 const ACTIVE = new Set(["running", "waiting"]);
+// 1.7.0 (serverLoops): Continue runs on the rig too; same text the site uses for its in-tab Continue.
+const CONTINUE_PROMPT = "Continue exactly where your previous reply stopped. Don't repeat anything you already wrote and don't add any introduction; just keep going.";
+const joinGap = (base, next) => (/[.!?:;)\]"'`*]$/.test(base) && /^[A-Za-z0-9#*\-]/.test(next) ? " " : "");
+const MAX_BLOB_BYTES = 24_000_000;    // screenshots kept in memory per run, served by id instead of inlined in the stream
+// Never put model output or prompts in the console (someone at the rig could read it): only sizes.
+const errShape = (t) => `${String(t || "").length} chars`;
 
 const safeParse = (s) => { try { return typeof s === "string" ? JSON.parse(s || "{}") : s; } catch { return undefined; } };
 const stripThink = (t) => String(t || "").replace(/<think>[\s\S]*?(<\/think>|$)/g, "").trim();
@@ -149,6 +155,7 @@ export class RunEngine {
     if (j.refresh_token) s.refresh = j.refresh_token;
     s.exp = p?.exp || (Math.floor(Date.now() / 1000) + (Number(j.expires_in) || 3600));
     s.rotated = true;
+    for (const [uid, x] of this.sessions) if (x === s) setTimeout(() => this._watchSession(uid), 0);
     this.log.info?.("[runs] refreshed the Supabase session (the site will pick up the new tokens when it reconnects)");
   }
   async _rest(userId, method, pathq, body, prefer) {
@@ -233,6 +240,7 @@ export class RunEngine {
     r.updatedAt = ev.t;
     for (const sub of r.subs) sub(ev);
     if (!live) this._journal(r);
+    if (type !== "delta" && type !== "adelta" && type !== "tout") this._watchSoon();
     return ev;
   }
   // Coalesce token deltas so replay stays small (~12 events/s).
@@ -344,6 +352,44 @@ export class RunEngine {
       .map((r) => this.summary(r));
   }
   get(id) { return this.runs.get(id) || null; }
+  // ---------- 1.7.0: push instead of poll ----------
+  // One light stream per signed-in page: the run list is pushed when something that matters changes (status,
+  // stage, phase, approvals, unsynced rows), plus refreshed Supabase tokens. Replaces the site's 4-15 s polling.
+  watch(userId, fn) {
+    this.watchers ||= new Set();
+    const w = { userId: userId || null, fn, key: "" };
+    this.watchers.add(w);
+    const sess = userId ? this.sessionPublic(userId) : null;
+    if (sess?.rotated) { try { fn({ type: "session", session: sess }); } catch {} }
+    this._watchPush(w, true);
+    return () => this.watchers.delete(w);
+  }
+  _watchKey(list) { return JSON.stringify(list.map((s) => [s.id, s.status, s.unsynced, s.waitingFor, s.stage, s.phase?.kind, s.phase?.label])); }
+  _watchPush(w, force = false) {
+    const list = this.list(w.userId), k = this._watchKey(list);
+    if (!force && k === w.key) return;
+    w.key = k;
+    try { w.fn({ type: "runs", runs: list }); } catch {}
+  }
+  _watchSoon() {
+    if (!this.watchers?.size || this.watchT) return;
+    this.watchT = setTimeout(() => { this.watchT = null; for (const w of this.watchers) this._watchPush(w); }, 700);
+  }
+  _watchSession(userId) {
+    const sess = this.sessionPublic(userId);
+    if (!sess || !this.watchers) return;
+    for (const w of this.watchers) if (w.userId === userId) { try { w.fn({ type: "session", session: sess }); } catch {} }
+  }
+  // Screenshots from tools: kept in memory and fetched by id (GET /api/runs/:id/blob/:n) only when shown.
+  _putBlob(r, img) {
+    r.blobs ||= []; r.blobBytes ||= 0;
+    const data = Buffer.from(String(img.data || "").replace(/\s+/g, ""), "base64");
+    r.blobs.push({ mime: /^image\/[a-z0-9.+-]+$/i.test(img.mime || "") ? img.mime : "image/png", data });
+    r.blobBytes += data.length;
+    for (let i = 0; r.blobBytes > MAX_BLOB_BYTES && i < r.blobs.length - 1; i++) { if (r.blobs[i]?.data) { r.blobBytes -= r.blobs[i].data.length; r.blobs[i] = null; } }
+    return { ref: `/api/runs/${r.id}/blob/${r.blobs.length - 1}`, mime: r.blobs[r.blobs.length - 1].mime, bytes: data.length };
+  }
+  blob(id, n) { const b = this.runs.get(id)?.blobs?.[n]; return b && b.data ? b : null; }
   pending(id) { const r = this.runs.get(id); return r ? r.pendingSave : null; }
   markSynced(id, ids) {
     const r = this.runs.get(id);
@@ -353,6 +399,7 @@ export class RunEngine {
     r.pendingSave = r.pendingSave.filter((x) => !set.has(x.id));
     if (!Array.isArray(ids)) r.convPatch = null;
     this._journal(r, true);
+    this._watchSoon();
     return before - r.pendingSave.length;
   }
 
@@ -372,15 +419,23 @@ export class RunEngine {
     const init = kind === "chat"
       ? { history: (body.display || []).slice(-400) }
       : { history: (body.history || []).slice(-2000) };
+    let cont = null;
+    if (kind === "chat" && body.cont && typeof body.cont === "object") {
+      const cid2 = String(body.cont.id || ""), base = String(body.cont.base ?? "");
+      if (!/^[0-9a-f-]{36}$/i.test(cid2)) throw Object.assign(new Error("cont.id is required"), { status: 400 });
+      if (base.length > 4_000_000) throw Object.assign(new Error("cont.base is too large"), { status: 413 });
+      cont = { id: cid2, base, prompt: typeof body.cont.prompt === "string" && body.cont.prompt.trim() && body.cont.prompt.length < 2000 ? body.cont.prompt : CONTINUE_PROMPT };
+    }
     const r = this._newRun({ convId: body.convId, kind, userId, model: String(body.model), init });
     r.opts = body;
+    r.cont = cont;
     r.effort = cleanEffort(body.effort);
     r.ctx = this._ctxInit(body);
     if (kind === "chat") r.thread = Array.isArray(body.thread) ? body.thread.slice(-5000).map((m) => ({ id: m.id || null, role: m.role, content: m.content || "", created_at: m.created_at || null })) : null;
     // Order after the site's own last row (DB clock), even if the rig clock lags behind.
     { const at = Date.parse(body.afterTs || ""); if (Number.isFinite(at)) r.lastTs = at; }
     this.runs.set(r.id, r);
-    this._emit(r, "init", { kind, convId: r.convId, model: r.model, startedAt: r.createdAt, history: init.history, stage: "thinking" });
+    this._emit(r, "init", { kind, convId: r.convId, model: r.model, startedAt: r.createdAt, history: init.history, stage: "thinking", ...(body.lite ? { lite: true } : {}), ...(cont ? { cont: { id: cont.id } } : {}) });
     this._emit(r, "status", { status: "running" });
     this._phase(r, "queued", "Queued", { detail: "accepted by the rig" });
     this._stage(r, "thinking");
@@ -586,7 +641,7 @@ export class RunEngine {
         this.log.warn?.(`[runs] ${r.id} LM Studio rejected the replayed reasoning fields (${String(msg).slice(0, 120)}); retrying without them`);
         return this._stream(r, { ...replayless, _replayRetried: true }, onDelta);
       }
-      if (isPegError(msg)) { this.log.warn?.(`[runs] ${r.id} LM Studio output-format error (HTTP ${res.status}): ${String(msg).slice(0, 400)}`); throw Object.assign(new Error(`The model returned an error: ${String(msg).slice(0, 500)}`), { peg: true, raw: String(msg) }); }
+      if (isPegError(msg)) { this.log.warn?.(`[runs] ${r.id} LM Studio output-format error (HTTP ${res.status}, ${errShape(msg)})`); throw Object.assign(new Error(`The model returned an error: ${String(msg).slice(0, 500)}`), { peg: true, raw: String(msg) }); }
       throw new Error(`The model returned an error: ${String(msg).slice(0, 500) || res.status}`);
     }
     const reader = res.body.getReader();
@@ -606,14 +661,14 @@ export class RunEngine {
           if (data === "[DONE]") continue;
           const j = safeParse(data);
           if (!j) {
-            if (isPegError(data)) { this.log.warn?.(`[runs] ${r.id} LM Studio output-format error (in stream): ${data.slice(0, 400)}`); throw Object.assign(new Error(data.slice(0, 500)), { peg: true, raw: data }); }
+            if (isPegError(data)) { this.log.warn?.(`[runs] ${r.id} LM Studio output-format error (in stream, ${errShape(data)})`); throw Object.assign(new Error(data.slice(0, 500)), { peg: true, raw: data }); }
             continue;
           }
           const inBand = j.error || (Number(j.code) >= 400 && j.message ? j : null);
           if (inBand) {
             const raw = JSON.stringify(inBand);
             const em = inBand.message || String(inBand);
-            if (isPegError(raw)) { this.log.warn?.(`[runs] ${r.id} LM Studio output-format error (in stream): ${raw.slice(0, 400)}`); throw Object.assign(new Error(em), { peg: true, raw }); }
+            if (isPegError(raw)) { this.log.warn?.(`[runs] ${r.id} LM Studio output-format error (in stream, ${errShape(raw)})`); throw Object.assign(new Error(em), { peg: true, raw }); }
             throw new Error(em);
           }
           if (j.usage) usage = j.usage;
@@ -663,6 +718,13 @@ export class RunEngine {
       const sys = C.composeSystem(String(o.system || ""), mode === "text" ? C.textToolPrompt(names, cat) : "", b.memText, C.summaryBlock(b.cpInfo));
       messages = [...(sys ? [{ role: "system", content: sys }] : []), ...C.withLeadingUser(b.list.filter((m) => m.role === "user" || m.role === "assistant")).map((m) => ({ role: m.role, content: m.role === "assistant" ? C.stripThink(m.content) : m.content }))];
       if (!names.length) mode = "off";
+      // Continue (1.7.0): the reply being continued is the thread's last message; send what's there so far, then ask to go on.
+      if (r.cont) {
+        const last = messages[messages.length - 1], prev = C.stripThink(r.cont.base);
+        if (last && last.role === "assistant") messages[messages.length - 1] = { role: "assistant", content: prev };
+        else messages.push({ role: "assistant", content: prev });
+        messages.push({ role: "user", content: r.cont.prompt });
+      }
     }
     if (r.stopRequested) return this._finish(r, "stopped");
     // One model call (with the same silent peg-native retries as before; the last try drops effort and native tools).
@@ -699,7 +761,7 @@ export class RunEngine {
           if (e.name === "AbortError") throw e;
           lastErr = e;
           if (!e.peg || r.stopRequested) break;
-          this.log.warn?.(`[runs] ${r.id} chat attempt ${i + 1}/3 hit LM Studio's output-format error: ${String(e.raw || e.message).slice(0, 300)}`);
+          this.log.warn?.(`[runs] ${r.id} chat attempt ${i + 1}/3 hit LM Studio's output-format error (${errShape(e.raw || e.message)})`);
           if (i === 2) lastErr = Object.assign(new Error(PEG_CHAT_MSG), { friendly: true, peg: true });
         }
       }
@@ -718,7 +780,21 @@ export class RunEngine {
     }
     this._flushDelta(r);
     if (usage) this._emit(r, "usage", { usage });
-    const full = (reasoning ? `<think>${reasoning}</think>\n\n` : "") + C.stripToolCalls(content);
+    const shown = C.stripToolCalls(content);
+    let full = (reasoning ? `<think>${reasoning}</think>\n\n` : "") + shown;
+    if (r.cont && full.trim()) {
+      const base = r.cont.base;
+      const all = base + (base ? joinGap(base, reasoning ? "\n" : shown) : "") + full;
+      this._stage(r, "reviewing", { reviewText: "Saving reply…" });
+      this._phase(r, "reviewing", "Saving reply");
+      let unsaved = false;
+      try { await this._rest(r.userId, "PATCH", `messages?id=eq.${encodeURIComponent(r.cont.id)}`, { content: all }); }
+      catch (e) { unsaved = true; this.log.warn?.(`[runs] ${r.id} couldn't save the continued reply (${e.message}); the site will save it`); }
+      const msg = { role: "assistant", content: all, id: r.cont.id };
+      if (r.thread) { const t = r.thread.find((m) => m.id === r.cont.id); if (t) t.content = all; }
+      this._emit(r, "cmsg", { msg, id: r.cont.id, continued: true, ...(unsaved ? { unsaved: true } : {}) });
+      full = ""; r.contSaved = true;
+    }
     if (full.trim()) {
       this._stage(r, "reviewing", { reviewText: "Saving reply…" });
       this._phase(r, "reviewing", "Saving reply");
@@ -731,7 +807,7 @@ export class RunEngine {
     if (err) {
       const why = err.friendly ? err.message : (describeUpstreamError(err) || err.message || String(err));
       this.log.warn?.(`[runs] ${r.id} chat ended abnormally: ${why}`);
-      this._emit(r, "error", { message: why, partial: !!full.trim(), ...(err.friendly ? { retry: true } : {}) });
+      this._emit(r, "error", { message: why, partial: !!full.trim() || !!r.contSaved, ...(err.friendly ? { retry: true } : {}) });
       this._stage(r, "error", { message: why });
     }
     await this._finish(r, r.stopRequested ? "stopped" : err ? "error" : "done");
@@ -959,7 +1035,7 @@ export class RunEngine {
         return resp;
       } catch (e) {
         if (!e.peg || e.name === "AbortError" || r.stopRequested) throw e;
-        last = e; this.log.warn?.(`[runs] ${r.id} attempt ${i + 1}/${plan.length} hit LM Studio's output-format error: ${String(e.raw || e.message).slice(0, 300)}`);
+        last = e; this.log.warn?.(`[runs] ${r.id} attempt ${i + 1}/${plan.length} hit LM Studio's output-format error (${errShape(e.raw || e.message)})`);
       }
     }
     throw Object.assign(new Error(PEG_AGENT_MSG), { friendly: true, raw: last?.raw, peg: true });
@@ -1112,7 +1188,13 @@ export class RunEngine {
           const tmsg = { role: "tool", tool_call_id: call.id, name, content, meta: { status, args, display: slimDisplay(display), ...extra } };
           r.history.push(tmsg);
           await this._save(r, tmsg);
-          this._emit(r, "tmsg", { msg: tmsg, display: display ? { ...slimDisplay(display) } : null });
+          let evMsg = tmsg, evDisp = display ? { ...slimDisplay(display) } : null;
+          // 1.7.0: the stream carries a small reference; the page fetches the screenshot only when it shows it.
+          if (o.imgRefs && evDisp?.image?.data) {
+            evDisp = { ...evDisp, image: this._putBlob(r, evDisp.image) };
+            evMsg = { ...tmsg, meta: { ...tmsg.meta, display: evDisp } };
+          }
+          this._emit(r, "tmsg", { msg: evMsg, display: evDisp });
         };
         if (halt || r.stopRequested) { await finish("skipped", "Skipped: an earlier action was rejected or the run was stopped."); continue; }
         const t = this._tool(name);
