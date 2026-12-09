@@ -58,6 +58,7 @@ export function parseArgs(argv) {
       case "--config": out.config = next(); break;
       case "--no-tailscale-check": case "--no-tailscale-fix": case "--no-tailscale-recheck": break; // handled in tailscale.js
       case "--rotate-token": out.rotateToken = true; break;
+      case "--no-panic-window": case "--panic-window": break; // read by panic.js
       case "--print-token": out.printToken = true; break;
       case "--install-browser": out.installBrowser = true; break;
       case "-h": case "--help": out.help = true; break;

@@ -30,6 +30,7 @@ import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 import zlib from "node:zlib";
 import { makeTailscaleCheck, tailscaleOptionsFromArgs } from "./tailscale.js";
+import { makePanic, panicArgs } from "./panic.js";
 
 const VERSION = "1.6.8";
 // 1.6.3: which code is this? A stale npx cache can keep running an older helper. npx github:… unpacks the repo tarball,
@@ -67,6 +68,8 @@ Options:
   --no-proxy           Disable the /lmstudio proxy.
   --comfyui-url <u>    ComfyUI server to proxy at /comfyui (default http://127.0.0.1:8188). Saved.
   --sillytavern        Start SillyTavern with the helper (installs nothing; saved). --no-sillytavern turns it off.
+  --no-panic-window    Don't open the "Press this to stop everything" window on the rig (env LMW_NO_PANIC_WINDOW=1).
+  --panic-window       Open that window now (asks a running helper to reopen it; also forces it on non-Windows).
   --rotate-token       Generate a new access token.
   --print-token        Print the token and exit.
   --install-browser    Install Playwright + Chromium for the browser tools, then exit.
@@ -82,6 +85,10 @@ if (args.installBrowser) await installBrowser();
 const { cfg, file: CONFIG_FILE, created } = loadConfig(args);
 if (args.printToken) { console.log(cfg.token); process.exit(0); }
 const save = () => saveConfig(cfg, CONFIG_FILE);
+const panicOpts = panicArgs();
+if (panicOpts.force) { // `--panic-window` while a helper is already running: ask it to (re)open its window, then leave.
+  try { const r = await fetch(`http://127.0.0.1:${cfg.port}/panic/open`, { method: "POST", headers: { Authorization: "Bearer " + cfg.token }, signal: AbortSignal.timeout(4000) }); if (r.ok) { console.log("Opened the stop-everything window on the running helper."); process.exit(0); } } catch {}
+}
 
 const sandbox = makeSandbox(cfg);
 const builtins = { ...builtinTools(cfg, sandbox), ...(cfg.browser?.enabled !== false ? browserTools(cfg) : {}) };
@@ -432,7 +439,18 @@ async function proxyLmStudio(req, res, cors, rest) {
   }
 }
 
+// "Press this to stop everything" window on the rig (panic.js): local-only routes, handled before CORS/auth below.
+const panic = makePanic({
+  port: cfg.port, dir: path.dirname(CONFIG_FILE), log: { info: (m) => console.log(m), warn: (m) => console.warn(m) },
+  abortRuns: () => { let n = 0; for (const r of [...runEngine.runs.values()]) if (runEngine.stop(r.id)) n++; for (const c of running.values()) { try { c.abort(); n++; } catch {} } return n; },
+  comfyBase: () => comfy.base(), lmUrl: () => cfg.lmstudioUrl, lmToken: () => cfg.lmstudioToken, stPort: () => sillyTavern.conf().port,
+  lockVault: () => vault.lock(null, true), stopSillyTavern: () => sillyTavern.shutdown(), stopComfyProc: () => comfyProc.stop(),
+  stopTailscaleWatch: () => { try { typeof tailscaleCheck !== "undefined" && tailscaleCheck.stop(); } catch {} },
+  bearerOk: (t) => tokenOk(t, { headers: {}, socket: { remoteAddress: "127.0.0.1" } }) === true, exit: () => shutdown(),
+});
+
 const server = http.createServer(async (req, res) => {
+  if (panic.handle(req, res)) return;
   res._lmwT0 = Date.now();
   const cors = corsHeaders(req);
   if (cors === null) return send(res, 403, { error: `Origin ${req.headers.origin} is not allowed. Add it with --origin.` });
@@ -720,6 +738,8 @@ server.listen(cfg.port, cfg.host, async () => {
   console.log(` SillyTavern  : ${sillyTavern.status().installed ? "installed" : "not installed"} · gateway http://127.0.0.1:${sillyTavern.conf().gatewayPort}${sillyTavern.conf().autostart ? " · autostart on" : ""}`);
   console.log(` Config file  : ${CONFIG_FILE}${created ? "  (created)" : ""}`);
   console.log(`${line}\n Next: expose this port with a stable https URL (Tailscale Funnel is recommended):\n   tailscale funnel --bg ${cfg.port}\n or a tunnel such as cloudflared. Then paste the https address and this access token\n into the site → Settings → Rig address.\n${line}\n`);
+  console.log(` Stop button  : ${panicOpts.off ? "window off (--no-panic-window)" : "a window on this PC with a red \"Press this to stop everything\" button"} · reopen it with: npx github:redcommand025/lmstudio-web --panic-window`);
+  if (!panicOpts.off) panic.openWindow({ force: panicOpts.force });
   sillyTavern.boot();
   comfyProc.boot().catch(() => {});
   imagegen.ready(true).catch(() => {});
