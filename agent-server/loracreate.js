@@ -533,8 +533,8 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
     (async () => {
       fs.mkdirSync(T, { recursive: true });
       let py;
-      if (env.LMW_TRAINER_SYSTEM_PYTHON && !simFile) py = [env.LMW_TRAINER_SYSTEM_PYTHON, []];
-      else if (env.LMW_TRAINER_INSTALL_DRY && !simFile) py = ["python", []];
+      if (env.LMW_TRAINER_SYSTEM_PYTHON && !simFile && !pySetup) py = [env.LMW_TRAINER_SYSTEM_PYTHON, []];
+      else if (env.LMW_TRAINER_INSTALL_DRY && !simFile && !pySetup) py = ["python", []];
       else {
         let lastStage = "";
         try {
