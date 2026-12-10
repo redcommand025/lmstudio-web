@@ -20,6 +20,7 @@ import * as V from "./vault-crypto.js";
 import * as D from "./dataset-core.js";
 import { wipeFile, protectLocalKey, unprotectLocalKey } from "./vault.js";
 import { previewWidth } from "./previews.js";
+import { makePySetup, realSystem, simSystem, PyDeclined, PyError } from "./pysetup.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 export const BANNED_URL = "https://raw.githubusercontent.com/redcommand025/lmstudio-web/main/banned-tags.txt";
@@ -39,7 +40,7 @@ export async function wipeDir(d) {
   await fsp.rm(d, { recursive: true, force: true }).catch(() => {});
 }
 
-export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, keepAwake = null, freeGpu = async () => ({}), log = console, fetchImpl = (...a) => fetch(...a), env = process.env, version = "", platform = process.platform }) {
+export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, keepAwake = null, pySetup = null, freeGpu = async () => ({}), log = console, fetchImpl = (...a) => fetch(...a), env = process.env, version = "", platform = process.platform }) {
   const DS = path.join(dir, "lora-create");
   fs.mkdirSync(DS, { recursive: true, mode: 0o700 }); try { fs.chmodSync(DS, 0o700); } catch {}
   const conf = () => { const c = (cfg.loraCreate ||= {}); c.userBanned ||= []; c.r34 ||= {}; c.e621 ||= {}; return c; };
@@ -496,7 +497,7 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
   function installPlan() {
     return {
       dir: TRAINER_HOME(),
-      needs: ["Python 3.10 or 3.11 on the PC (python.org; tick “Add to PATH”)", "Git (git-scm.com)", "An NVIDIA GPU with 8 GB+ (12 GB+ for SDXL / Pony / Illustrious)"],
+      needs: ["Python 3.10 or 3.11, 64-bit (if it's missing or not on PATH, the helper offers to set it up for you)", "Git (git-scm.com)", "An NVIDIA GPU with 8 GB+ (12 GB+ for SDXL / Pony / Illustrious)"],
       steps: [
         { what: "Download kohya sd-scripts (git clone)", mb: 30 },
         { what: "Create a Python environment in " + path.join(TRAINER_HOME(), "venv"), mb: 0 },
@@ -508,45 +509,76 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
     };
   }
   let install = null;
-  function findPython() {
-    const tries = platform === "win32" ? [["py", ["-3.11"]], ["py", ["-3.10"]], ["python", []]] : [["python3.11", []], ["python3.10", []], ["python3", []]];
-    if (env.LMW_TRAINER_SYSTEM_PYTHON) tries.unshift([env.LMW_TRAINER_SYSTEM_PYTHON, []]);
-    for (const [cmd, pre] of tries) {
-      const r = spawnSync(cmd, [...pre, "--version"], { encoding: "utf8", windowsHide: true, timeout: 15000 });
-      const m = /Python 3\.(\d+)/.exec((r.stdout || "") + (r.stderr || ""));
-      if (r.status === 0 && m && Number(m[1]) >= 10 && Number(m[1]) <= 12) return [cmd, pre];
-    }
-    return null;
-  }
+  // Python for the install (1.7.16): pysetup.js finds a real 64-bit 3.10 / 3.11, or (after the user says yes in the page) adds
+  // one that is already on the PC to the user PATH, or installs python.org's 3.11 and does the same. The venv is made with
+  // that interpreter's ABSOLUTE path, so it never depends on PATH order.
+  const simFile = env.LMW_PYSETUP_SIM || "";
+  const pys = pySetup || makePySetup({ sys: simFile ? simSystem(JSON.parse(fs.readFileSync(simFile, "utf8"))) : realSystem({ platform, env: process.env }), keepAwake, log, dir });
+  const simSave = () => { if (simFile && pys.sys?.state) try { fs.writeFileSync(simFile + ".out.json", JSON.stringify(pys.sys.state)); } catch {} };
+  const PY_ASK_TIMEOUT_MS = Number(env.LMW_PYSETUP_ASK_MS) || 30 * 60_000;
   function startInstall() {
-    if (install && install.state === "running") return install;
+    if (install && (install.state === "running" || install.state === "needs-python")) return install;
     const T = TRAINER_HOME(); const sd = path.join(T, "sd-scripts"), venv = path.join(T, "venv");
-    install = { state: "running", step: 0, log: [], startedAt: Date.now() };
-    const awake = keepAwake?.acquire("installing the LoRA trainer") || (() => {});
-    const logl = (s) => { for (const l of String(s).split(/[\r\n]+/)) if (l.trim()) { install.log.push(l.slice(0, 300)); if (install.log.length > 60) install.log.shift(); } bump(); };
+    const me = install = { state: "running", step: 0, phase: "python", log: [], startedAt: Date.now(), plan: null, prog: null, pyUsed: null, waiter: null, pyAc: null, ctl: { installing: false } };
+    let awake = null; const hold = () => { awake ||= keepAwake?.acquire("installing the LoRA trainer") || (() => {}); };
+    const logl = (s) => { for (const l of String(s).split(/[\r\n]+/)) if (l.trim()) { me.log.push(l.slice(0, 300)); if (me.log.length > 60) me.log.shift(); } bump(); };
     const run = (cmd, args, cwd) => new Promise((res, rej) => {
       if (env.LMW_TRAINER_INSTALL_DRY) { logl("$ " + [cmd, ...args].join(" ")); return res(); }
       logl("$ " + [path.basename(cmd), ...args].join(" "));
       const p = spawn(cmd, args, { cwd, windowsHide: true, env: { ...process.env, PYTHONUNBUFFERED: "1", PIP_DISABLE_PIP_VERSION_CHECK: "1" } });
-      install.proc = p;
+      me.proc = p;
       p.stdout.on("data", logl); p.stderr.on("data", logl);
       p.on("error", rej); p.on("close", (c) => (c === 0 ? res() : rej(new Error(`${path.basename(cmd)} ${args[0] || ""} failed (exit ${c})`))));
     });
     (async () => {
       fs.mkdirSync(T, { recursive: true });
-      const py = env.LMW_TRAINER_INSTALL_DRY ? ["python", []] : findPython();
-      if (!py) throw new Error("Python 3.10 or 3.11 isn't installed (or isn't on PATH). Install it from python.org, tick “Add python.exe to PATH”, then press Install again.");
-      install.step = 1; if (!fs.existsSync(path.join(sd, "train_network.py"))) await run("git", ["clone", "--depth", "1", "https://github.com/kohya-ss/sd-scripts.git", sd], T);
-      install.step = 2; await run(py[0], [...py[1], "-m", "venv", venv], T);
+      let py;
+      if (env.LMW_TRAINER_SYSTEM_PYTHON && !simFile) py = [env.LMW_TRAINER_SYSTEM_PYTHON, []];
+      else if (env.LMW_TRAINER_INSTALL_DRY && !simFile) py = ["python", []];
+      else {
+        let lastStage = "";
+        try {
+          const r = await pys.ensure({
+            signal: (me.pyAc = new AbortController()).signal, control: me.ctl,
+            ask: (plan) => new Promise((res) => {
+              me.plan = plan; me.state = "needs-python"; bump();
+              const t = setTimeout(() => me.waiter?.("cancel"), PY_ASK_TIMEOUT_MS);
+              me.waiter = (c) => { clearTimeout(t); me.waiter = null; if (c === "yes") { me.state = "running"; hold(); } bump(); res(c); };
+            }),
+            progress: (p) => { me.prog = p; if (p.label && (p.stage !== lastStage || p.stage === "check")) { lastStage = p.stage; logl(p.label); } else bump(); },
+          });
+          me.pyUsed = r; me.prog = null; logl(`Python ${r.version}: ${r.path} (${r.how})`);
+          py = [r.path, []];
+        } catch (e) {
+          if (e instanceof PyDeclined) { me.state = e.why === "cancel" ? "cancelled" : "declined"; me.plan = e.plan; logl(e.why === "cancel" ? "Python setup cancelled." : "Python setup declined: install it yourself, then press Install again."); bump(); return; }
+          if (e instanceof PyError && e.code === "cancelled") { me.state = "cancelled"; me.prog = null; logl("Python setup cancelled."); bump(); return; }
+          throw e;
+        } finally { simSave(); }
+      }
+      hold(); me.phase = "packages";
+      me.step = 1; if (!fs.existsSync(path.join(sd, "train_network.py"))) await run("git", ["clone", "--depth", "1", "https://github.com/kohya-ss/sd-scripts.git", sd], T);
+      me.step = 2; await run(py[0], [...py[1], "-m", "venv", venv], T);
       const vp = env.LMW_TRAINER_INSTALL_DRY ? "python" : pyIn(venv);
-      install.step = 3; await run(vp, ["-m", "pip", "install", "torch==2.4.1", "torchvision==0.19.1", "--index-url", "https://download.pytorch.org/whl/cu124"], T);
-      install.step = 4; await run(vp, ["-m", "pip", "install", "-r", "requirements.txt"], sd);
-      install.step = 5; await run(vp, ["-m", "pip", "install", "bitsandbytes>=0.44.0"], sd);
-      install.state = "done"; install.proc = null; logl("Trainer installed."); bump();
-    })().catch((e) => { install.state = "error"; install.error = e.message; install.proc = null; logl(e.message); bump(); }).finally(awake);
-    return install;
+      me.step = 3; await run(vp, ["-m", "pip", "install", "torch==2.4.1", "torchvision==0.19.1", "--index-url", "https://download.pytorch.org/whl/cu124"], T);
+      me.step = 4; await run(vp, ["-m", "pip", "install", "-r", "requirements.txt"], sd);
+      me.step = 5; await run(vp, ["-m", "pip", "install", "bitsandbytes>=0.44.0"], sd);
+      me.state = "done"; me.proc = null; logl("Trainer installed."); bump();
+    })().catch((e) => { me.state = "error"; me.error = e.message; me.proc = null; logl(e.message); bump(); }).finally(() => { me.waiter = null; me.pyAc = null; awake?.(); });
+    return me;
   }
-  const installView = () => (install ? { state: install.state, step: install.step, error: install.error || "", log: install.log.slice(-20) } : null);
+  // The page's answer to the Python question ("yes" | "no"), or "cancel" (also stops the Python download; not the installer).
+  function answerPython(choice) {
+    if (!install) throw err(409, "No install is running.");
+    if (!["yes", "no", "cancel"].includes(choice)) throw err(400, 'choice must be "yes", "no" or "cancel".');
+    if (choice === "cancel" && install.state === "running" && install.phase === "python" && install.pyAc) {
+      if (install.ctl?.installing) throw err(409, "The Python installer is running and can't be stopped safely. It takes about a minute; wait for it.");
+      install.pyAc.abort(); return installView();
+    }
+    if (install.state !== "needs-python" || !install.waiter) throw err(409, "The install isn't waiting for an answer.");
+    install.waiter(choice); return installView();
+  }
+  const planView = (p) => (p ? { problem: p.problem, action: p.action, mode: p.mode, canAuto: p.canAuto, message: p.message, offer: p.offer, found: p.found, existing: p.existing, stub: p.stub, version: p.version, sizeMB: p.sizeMB, manual: p.manual } : null);
+  const installView = () => (install ? { state: install.state, step: install.step, phase: install.phase || "", error: install.error || "", log: install.log.slice(-20), plan: ["needs-python", "declined", "cancelled"].includes(install.state) ? planView(install.plan) : null, progress: install.state === "running" && install.phase === "python" ? install.prog : null, python: install.pyUsed ? { path: install.pyUsed.path, version: install.pyUsed.version, how: install.pyUsed.how } : null, canCancel: !!(install.pyAc && !install.ctl?.installing) } : null);
 
   function argsFor(t, j, st, p) {
     const xl = st.family === "sdxl";
@@ -714,6 +746,8 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
     let n = 0;
     for (const j of jobs.values()) if (j.ac || j.proc) { n++; j.stopWhy = "Stopped by the stop-everything button."; j.ac?.abort(); if (j.proc) killTree(j.proc); }
     if (install?.proc) { killTree(install.proc); n++; }
+    if (install?.waiter) { install.waiter("cancel"); n++; }           // the Python question: treated as "cancel"
+    if (install?.pyAc && !install.ctl?.installing) { install.pyAc.abort(); n++; } // a Python download; a running Python installer is left to finish (stopping it half-way is worse)
     for (let i = 0; i < 60 && [...jobs.values()].some((j) => j.ac || j.tmp); i++) await sleep(100);
     let ents = []; try { ents = await fsp.readdir(DS); } catch {}
     for (const e of ents) if (e.startsWith(".train-")) await wipeDir(path.join(DS, e)).catch(() => {});
@@ -747,7 +781,8 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
       }
       if (p === "/ckpts" && req.method === "GET") { const list = await loras.ckptFiles(); const out = []; for (const f of list.slice(0, 200)) { const b = await loras.ckptBase(f.name).catch(() => ({ base: "" })); out.push({ name: f.name, size: f.size, base: b.base || "" }); } return send(res, 200, { ok: true, ckpts: out }, nc); }
       if (p === "/recommend" && req.method === "GET") { const base = url.searchParams.get("base") || ""; const n = Number(url.searchParams.get("n")) || D.DEFAULT_COUNT; const size = Number(url.searchParams.get("size")) || D.recommendedSize(base); return send(res, 200, { ok: true, recommendedSize: D.recommendedSize(base), settings: D.recommendSettings(base, n, size) }, nc); }
-      if (p === "/trainer" && req.method === "GET") return send(res, 200, { ok: true, trainer: detectTrainer(), install: installView() }, nc);
+      if (p === "/trainer" && req.method === "GET") return send(res, 200, { ok: true, trainer: detectTrainer(), install: installView(), python: pys.cached() }, nc);
+      if (p === "/trainer/python" && req.method === "POST") { const b = await readJson(req); return send(res, 200, { ok: true, install: (answerPython(String(b.choice || "")), installView()) }, nc); }
       if (p === "/trainer/install" && req.method === "POST") { const b = await readJson(req); if (b.confirm !== true) throw err(400, "Confirm the install first."); return send(res, 200, { ok: true, install: (startInstall(), installView()) }, nc); }
       if (p === "/trainer/config" && req.method === "POST") { const b = await readJson(req); const c = conf(); if (b.clear) delete c.trainer; else c.trainer = { dir: String(b.dir || "").trim(), python: String(b.python || "").trim() }; save(); return send(res, 200, { ok: true, trainer: detectTrainer() }, nc); }
       if (p === "/jobs" && req.method === "POST") return send(res, 200, { ok: true, job: await create(await readJson(req), sid) }, nc);
