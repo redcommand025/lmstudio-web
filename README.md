@@ -464,6 +464,19 @@ While the helper has real work (LoRA training or image gathering in Create LoRA,
 - **Check it on Windows:** while a job runs, in an **admin** terminal `powercfg /requests` should list `powershell.exe` under SYSTEM; when idle it does not.
 - **Limits:** only idle sleep is blocked. Start → Sleep, closing a laptop lid, a power button set to sleep, or a low-battery sleep can still sleep the PC. Tests: `node agent-server/test/keepawake.mjs`, `node tests/e2e/keepawake.cjs desktop|mobile|nostorage` (`tests/e2e/keepawake-harness/start.sh`).
 
+### 🐍 Python missing or not on PATH: the helper offers to fix it (helper v1.7.16+, Windows)
+
+The kohya trainer needs a 64-bit **Python 3.10 or 3.11**. When you press **Install trainer**, the helper checks first (`agent-server/pysetup.js`). "Usable" means the right version, found through `where python`, and *not* the Windows Store `python.exe` shortcut (`...\WindowsApps\python.exe`).
+
+- **Usable Python on PATH:** nothing is asked, the install continues with it.
+- **Otherwise** the page shows an in-page question (no browser dialogs, works on a phone and with storage blocked; the helper keeps the question, so a reload shows it again): *"Yes, set it up for me"* or *"No, I'll do it myself"*. *No* shows short manual steps and stops cleanly. Nobody answering for 30 minutes counts as *No* (`LMW_PYSETUP_ASK_MS` shortens it for tests).
+- **Yes, and a suitable Python is on the PC but not on PATH** (found through `py -0p`, the registry (HKCU, HKLM, WOW6432Node), `%LOCALAPPDATA%\Programs\Python\Python31x`, `C:\Python31x`, Program Files): its folder and its `Scripts` folder are added to your **user** Path (registry `HKCU\Environment`, no admin, no `setx` so nothing is cut at 1024 characters, REG_EXPAND_SZ kept, no duplicates, `WM_SETTINGCHANGE` broadcast). The previous value is saved next to the helper's config (`user-path-backup.txt`).
+- **Yes, and there is none:** the official **Python 3.11.9** 64-bit installer is downloaded from python.org (about 25 MB, pinned URL, SHA-256 and MD5 and size all checked, with a progress bar and a Cancel button), run as `/quiet InstallAllUsers=0 PrependPath=1 Include_launcher=1 Include_test=0`, then the helper looks again and makes sure the Path is set. The PC is kept awake meanwhile.
+- **Only 3.12 / 3.13 on PATH:** it says so and installs / finds 3.11 *beside* it. Your Python is never removed or reordered: 3.11 is **appended** to the user Path when a real Python is already on it (the installer is run with `PrependPath=0`), and **prepended** only when nothing real is on PATH (so it wins over the Store shortcut's folder).
+- The helper always creates the trainer's venv with the **absolute path** of the chosen interpreter, so the PATH order doesn't matter for the install itself. Terminals that were already open need a restart to see the new Path.
+- **Not Windows:** detect only, with manual steps (`apt` / `brew`).
+- Tests: `node agent-server/test/pysetup.mjs` (mocked registry, `py` launcher, filesystem, downloader and installer) and `node tests/e2e/pysetup.cjs desktop|mobile|nostorage` (harness `tests/e2e/pysetup-harness/start.sh`, which runs the helper with `LMW_PYSETUP_SIM`, a pretend Windows read from a JSON file).
+
 ### ⏳ Waiting for the helper: the message queue (site; helper v1.6.4 for de-duplication)
 
 If your rig can't be reached when you press send (helper offline, tunnel down, no signal), or the send dies on the way, the message is **kept** instead of failing: it appears in the chat right away, dimmed, marked **⏳ Waiting for helper…**, with **Edit** and **Cancel**, and a small pill above the box counts what is waiting. When the helper answers again it is sent automatically, **in order, one at a time per chat** (the next one goes after the previous reply or task has finished), and the row turns into a normal message.

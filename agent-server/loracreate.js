@@ -576,7 +576,12 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
   let pyKick = 0;
   function pyInfo() {
     if (detectTrainer().found) return null; // only matters until a trainer exists
-    if (!pyKick || Date.now() - pyKick > 60_000) { pyKick = Date.now(); const before = JSON.stringify(pys.summary()); pys.detect(true).then(() => { if (JSON.stringify(pys.summary()) !== before) bump(); }).catch(() => {}); }
+    if (!pyKick || Date.now() - pyKick > (simFile ? 500 : 60_000)) {
+      pyKick = Date.now();
+      if (simFile && !["running", "needs-python"].includes(install?.state)) { try { pys = newPys(); } catch {} } // tests: the pretend PC may have changed
+      const before = JSON.stringify(pys.summary());
+      pys.detect(true).then(() => { if (JSON.stringify(pys.summary()) !== before) bump(); }).catch(() => {});
+    }
     return pys.summary();
   }
   // The page's answer to the Python question ("yes" | "no"), or "cancel" (also stops the Python download; not the installer).

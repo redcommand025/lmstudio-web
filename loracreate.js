@@ -233,7 +233,7 @@ window.__startLoraCreate = (ctx) => {
   }
   function pyAskHtml() {
     const ins = S.st?.install, p = ins?.plan;
-    if (!ins || ins.state !== "needs-python" || !p) { S.pyShown = false; return ""; }
+    if (!ins || ins.state !== "needs-python" || !p) { if (S.pyShown) { S.pyShown = false; scrollTo("lc-trainer"); } return ""; } // answered: take the reader to the progress / result
     if (!S.pyShown) { S.pyShown = true; setTimeout(() => { const r = ctx.root(); r?.querySelector("#lc-pyask")?.scrollIntoView({ block: "center" }); r?.querySelector('[data-lc="pyyes"]')?.focus(); }, 60); }
     return `<div class="lp-ask lc-ask lc-pyask" id="lc-pyask" role="alertdialog" aria-label="Python is needed"><p><b>Python is needed for the trainer</b></p><p class="small">${esc(p.message)}</p><p class="small">${esc(p.offer)}</p><div class="lp-d-row"><button type="button" class="btn sm primary" data-lc="pyyes">Yes, set it up for me</button><button type="button" class="btn sm" data-lc="pyno">No, I'll do it myself</button></div></div>`;
   }
