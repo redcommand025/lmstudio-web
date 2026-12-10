@@ -93,7 +93,7 @@ window.__startLoraCreate = (ctx) => {
     if (S.ckpts === null) { S.ckpts = []; loadCkpts(); }
     if (S.review) return reviewHtml();
     const st = S.st || {};
-    return `<div class="lc">${S.err ? `<p class="lp-warn bad">${esc(S.err)}</p>` : ""}${askHtml()}
+    return `<div class="lc">${S.err ? `<p class="lp-warn bad">${esc(S.err)}</p>` : ""}${pyAskHtml()}${askHtml()}
       ${(st.jobs || []).length ? `<div class="cf-sec lc-jobs"><div class="cf-sec-h">Your datasets</div>${st.jobs.map(jobHtml).join("")}</div>` : ""}
       ${formHtml()}
       ${sitesHtml()}
@@ -201,15 +201,41 @@ window.__startLoraCreate = (ctx) => {
     const t = S.st?.trainer || {}, ins = S.st?.install;
     if (t.found) return `<div class="cf-sec lc-trainer" id="lc-trainer"><div class="cf-sec-h">Trainer</div><p class="small">✓ kohya sd-scripts found <span class="muted">(${esc(t.how || "")}): <code>${esc(t.dir)}</code></span></p></div>`;
     const p = t.install || {};
-    const running = ins?.state === "running";
+    const running = ins?.state === "running" || ins?.state === "needs-python";
     return `<div class="cf-sec lc-trainer" id="lc-trainer"><div class="cf-sec-h">Trainer</div>
       <p class="small">${t.found === false ? `<span class="lp-warn">No LoRA trainer found on the PC.</span>` : ""} Create LoRA trains with <b>kohya sd-scripts</b>. If you already use kohya_ss, set its folder below; otherwise the helper can install it once into <code>${esc(p.dir || "~/.lmstudio-agent/trainer")}</code>.${t.aiToolkit ? ` (ai-toolkit was found at <code>${esc(t.aiToolkit)}</code>, but Create LoRA uses sd-scripts.)` : ""}</p>
+      ${pyLineHtml()}
       ${p.steps ? `<details class="lc-plan" open><summary>What the install downloads (about ${fmtMB(p.downloadMB)}, ${fmtMB(p.diskMB)} on disk)</summary><ol class="small">${p.steps.map((s) => `<li>${esc(s.what)}${s.mb ? ` <span class="muted">· ${fmtMB(s.mb)}</span>` : ""}</li>`).join("")}</ol><p class="muted small">Needs: ${(p.needs || []).map(esc).join("; ")}.</p></details>` : ""}
-      ${ins ? `<div class="lc-log"><p class="small">${ins.state === "running" ? `Installing… step ${ins.step} of 5` : ins.state === "done" ? "✓ Installed" : `<span class="lp-warn bad">${esc(ins.error || "The install failed.")}</span>`}</p>${(ins.log || []).length ? `<pre class="small">${esc(ins.log.slice(-6).join("\n"))}</pre>` : ""}</div>` : ""}
+      ${installHtml(ins)}
       <div class="lp-d-row"><button type="button" class="btn sm primary" data-lc="install" ${running ? "disabled" : ""}>${running ? "Installing…" : "Install trainer"}</button></div>
       <div class="lc-2"><input type="text" data-lk="lc-tdir" placeholder="sd-scripts folder, e.g. C:\\kohya_ss\\sd-scripts"/><input type="text" data-lk="lc-tpy" placeholder="python.exe in its venv (optional)"/></div>
       <div class="lp-d-row"><button type="button" class="btn sm" data-lc="settrainer">Use this folder</button></div>
     </div>`;
+  }
+  // Python (helper 1.7.16): a line in the Trainer box, the install status, and the in-page question when Python is missing / not usable.
+  function pyLineHtml() {
+    const y = S.st?.python; if (!y || S.st?.install) return "";
+    if (y.ok) return `<p class="small lc-py">✓ Python ${esc(y.version)} is ready <span class="muted">(<code>${esc(y.path)}</code>)</span></p>`;
+    const why = y.problem === "stub" ? "“python” is only the Microsoft Store shortcut" : y.problem === "unsuitable" ? `Python ${esc(y.existing?.version || "")} is on PATH, but 3.10 or 3.11 is needed` : "Python isn't on PATH";
+    return `<p class="small lc-py"><span class="lp-warn">${why}.</span> ${y.canAuto ? "When you press Install, I'll ask whether to set it up for you." : "Install Python 3.10 or 3.11, then press Install."}</p>`;
+  }
+  function installHtml(ins) {
+    if (!ins) return "";
+    const pl = ins.plan, log = (ins.log || []).length ? `<pre class="small">${esc(ins.log.slice(-6).join("\n"))}</pre>` : "";
+    let head = "";
+    if (ins.state === "needs-python") head = `<span class="lp-warn">Waiting for your answer: Python is needed (see the question above).</span>`;
+    else if (ins.state === "running" && ins.phase === "python") { const pr = ins.progress || {}; head = `Setting up Python… ${esc(pr.label || "checking")}${pr.stage === "download" ? `<span class="lc-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pr.pct || 0}"><i style="width:${pr.pct || 0}%"></i></span>` : ""}${ins.canCancel ? ` <button type="button" class="btn sm" data-lc="pycancel">Cancel</button>` : ""}`; }
+    else if (ins.state === "running") head = `Installing… step ${ins.step} of 5`;
+    else if (ins.state === "done") head = `✓ Installed${ins.python ? ` <span class="muted">(Python ${esc(ins.python.version)}: <code>${esc(ins.python.path)}</code>)</span>` : ""}`;
+    else if (ins.state === "declined" || ins.state === "cancelled") head = `<b>${ins.state === "cancelled" ? "Cancelled." : "OK, nothing was installed."}</b> ${pl ? esc(pl.message) : ""}${pl?.manual?.length ? `<ol class="small lc-manual">${pl.manual.map((m) => `<li>${esc(m)}</li>`).join("")}</ol>` : ""}`;
+    else head = `<span class="lp-warn bad">${esc(ins.error || "The install failed.")}</span>`;
+    return `<div class="lc-log"><p class="small">${head}</p>${log}</div>`;
+  }
+  function pyAskHtml() {
+    const ins = S.st?.install, p = ins?.plan;
+    if (!ins || ins.state !== "needs-python" || !p) { S.pyShown = false; return ""; }
+    if (!S.pyShown) { S.pyShown = true; setTimeout(() => { const r = ctx.root(); r?.querySelector("#lc-pyask")?.scrollIntoView({ block: "center" }); r?.querySelector('[data-lc="pyyes"]')?.focus(); }, 60); }
+    return `<div class="lp-ask lc-ask lc-pyask" id="lc-pyask" role="alertdialog" aria-label="Python is needed"><p><b>Python is needed for the trainer</b></p><p class="small">${esc(p.message)}</p><p class="small">${esc(p.offer)}</p><div class="lp-d-row"><button type="button" class="btn sm primary" data-lc="pyyes">Yes, set it up for me</button><button type="button" class="btn sm" data-lc="pyno">No, I'll do it myself</button></div></div>`;
   }
   function askHtml() {
     const a = S.ask; if (!a) return "";
@@ -315,6 +341,9 @@ window.__startLoraCreate = (ctx) => {
       case "ldall": for (const x of (S.review?.items || []).slice(0, S.review.page)) LD.ok.add(imgKey(S.review.id, x.n)); return ctx.repaint();
       case "askyes": { const x = S.ask; S.ask = null; ctx.repaint(); return x?.run?.(); }
       case "askno": S.ask = null; return ctx.repaint();
+      case "pyyes": return act(() => api("/trainer/python", { choice: "yes" }));
+      case "pyno": return act(() => api("/trainer/python", { choice: "no" }));
+      case "pycancel": return act(() => api("/trainer/python", { choice: "cancel" }));
       case "adv": S.adv = !b.closest("details")?.open; return;
       case "advreset": form().advanced = {}; save(); for (const el of ctx.root()?.querySelectorAll("[data-lk^='lc-adv-']") || []) { if (el.type === "checkbox") el.checked = !!recSettings()?.[el.dataset.lk.slice(7)]; else if (el.tagName === "SELECT") el.value = recSettings()?.[el.dataset.lk.slice(7)]; else el.value = ""; } return toast("Back to the recommended values");
       case "gosites": S.review = null; ctx.repaint(); return scrollTo("lc-sites");
@@ -323,7 +352,7 @@ window.__startLoraCreate = (ctx) => {
       case "clearr34": return act(() => api("/sites", { r34: { clear: true } }), "Rule34 key removed");
       case "savee6": { const u = val("e6user")?.value.trim(), k = val("e6key")?.value.trim(); return act(() => api("/sites", { e621: { user: u || "", ...(k ? { key: k } : {}) } }), "e621 details saved on the PC"); }
       case "cleare6": return act(() => api("/sites", { e621: { clear: true } }), "e621 details removed");
-      case "install": { const p = S.st?.trainer?.install || {}; return ask({ title: "Install kohya sd-scripts on the PC?", body: `It downloads about <b>${fmtMB(p.downloadMB || 3450)}</b> (${fmtMB(p.diskMB || 7500)} on disk) into <code>${esc(p.dir || "")}</code>: sd-scripts from GitHub, then PyTorch with CUDA and its packages from the Python package index. Python 3.10 or 3.11 and Git must already be on the PC.`, yes: "Install", run: () => act(() => api("/trainer/install", { confirm: true }), "Installing on the PC… this takes a while") }); }
+      case "install": { const p = S.st?.trainer?.install || {}; return ask({ title: "Install kohya sd-scripts on the PC?", body: `It downloads about <b>${fmtMB(p.downloadMB || 3450)}</b> (${fmtMB(p.diskMB || 7500)} on disk) into <code>${esc(p.dir || "")}</code>: sd-scripts from GitHub, then PyTorch with CUDA and its packages from the Python package index. It needs Python 3.10 or 3.11 (if that's missing or not on PATH I'll ask whether to set it up for you) and Git, which must already be on the PC.`, yes: "Install", run: () => act(() => api("/trainer/install", { confirm: true }), "Installing on the PC… this takes a while") }); }
       case "settrainer": { const d = val("tdir")?.value.trim(); if (!d) return toast("Type the sd-scripts folder", true); return act(() => api("/trainer/config", { dir: d, python: val("tpy")?.value.trim() || "" }).then((r) => { if (!r.trainer?.found) throw new Error("train_network.py isn't in that folder"); return r; }), "Trainer folder saved"); }
       case "bunadd": return addBanned();
       case "bundel": { const t = b.dataset.t; prefs().userBanned = (prefs().userBanned || []).filter((x) => x !== t); save(); pushBanned(); return ctx.repaint(); }

@@ -513,12 +513,14 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
   // one that is already on the PC to the user PATH, or installs python.org's 3.11 and does the same. The venv is made with
   // that interpreter's ABSOLUTE path, so it never depends on PATH order.
   const simFile = env.LMW_PYSETUP_SIM || "";
-  const pys = pySetup || makePySetup({ sys: simFile ? simSystem(JSON.parse(fs.readFileSync(simFile, "utf8"))) : realSystem({ platform, env: process.env }), keepAwake, log, dir });
+  const newPys = () => pySetup || makePySetup({ sys: simFile ? simSystem(JSON.parse(fs.readFileSync(simFile, "utf8"))) : realSystem({ platform, env: process.env }), keepAwake, log, dir });
+  let pys = newPys(); // LMW_PYSETUP_SIM (tests only): a pretend Windows read from a JSON file again at every install
   const simSave = () => { if (simFile && pys.sys?.state) try { fs.writeFileSync(simFile + ".out.json", JSON.stringify(pys.sys.state)); } catch {} };
   const PY_ASK_TIMEOUT_MS = Number(env.LMW_PYSETUP_ASK_MS) || 30 * 60_000;
   function startInstall() {
     if (install && (install.state === "running" || install.state === "needs-python")) return install;
     const T = TRAINER_HOME(); const sd = path.join(T, "sd-scripts"), venv = path.join(T, "venv");
+    if (simFile) { try { pys = newPys(); } catch {} }
     const me = install = { state: "running", step: 0, phase: "python", log: [], startedAt: Date.now(), plan: null, prog: null, pyUsed: null, waiter: null, pyAc: null, ctl: { installing: false } };
     let awake = null; const hold = () => { awake ||= keepAwake?.acquire("installing the LoRA trainer") || (() => {}); };
     const logl = (s) => { for (const l of String(s).split(/[\r\n]+/)) if (l.trim()) { me.log.push(l.slice(0, 300)); if (me.log.length > 60) me.log.shift(); } bump(); };
@@ -536,7 +538,7 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
       if (env.LMW_TRAINER_SYSTEM_PYTHON && !simFile && !pySetup) py = [env.LMW_TRAINER_SYSTEM_PYTHON, []];
       else if (env.LMW_TRAINER_INSTALL_DRY && !simFile && !pySetup) py = ["python", []];
       else {
-        let lastStage = "";
+        let lastStage = "", lastPct = 0;
         try {
           const r = await pys.ensure({
             signal: (me.pyAc = new AbortController()).signal, control: me.ctl,
@@ -545,7 +547,11 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
               const t = setTimeout(() => me.waiter?.("cancel"), PY_ASK_TIMEOUT_MS);
               me.waiter = (c) => { clearTimeout(t); me.waiter = null; if (c === "yes") { me.state = "running"; hold(); } bump(); res(c); };
             }),
-            progress: (p) => { me.prog = p; if (p.label && (p.stage !== lastStage || p.stage === "check")) { lastStage = p.stage; logl(p.label); } else bump(); },
+            progress: (p) => {
+              me.prog = p;
+              if (p.label && (p.stage !== lastStage || p.stage === "check")) { lastStage = p.stage; lastPct = p.pct ?? 0; logl(p.label); }
+              else if ((p.pct ?? 0) - lastPct >= 2 || p.pct === 100) { lastPct = p.pct ?? 0; bump(); } // not on every downloaded chunk
+            },
           });
           me.pyUsed = r; me.prog = null; logl(`Python ${r.version}: ${r.path} (${r.how})`);
           py = [r.path, []];
@@ -565,6 +571,13 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
       me.state = "done"; me.proc = null; logl("Trainer installed."); bump();
     })().catch((e) => { me.state = "error"; me.error = e.message; me.proc = null; logl(e.message); bump(); }).finally(() => { me.waiter = null; me.pyAc = null; awake?.(); });
     return me;
+  }
+  // A short Python summary for the Trainer section (cached ~1 min; the first look runs in the background and wakes the page's poll).
+  let pyKick = 0;
+  function pyInfo() {
+    if (detectTrainer().found) return null; // only matters until a trainer exists
+    if (!pyKick || Date.now() - pyKick > 60_000) { pyKick = Date.now(); const before = JSON.stringify(pys.summary()); pys.detect(true).then(() => { if (JSON.stringify(pys.summary()) !== before) bump(); }).catch(() => {}); }
+    return pys.summary();
   }
   // The page's answer to the Python question ("yes" | "no"), or "cancel" (also stops the Python download; not the installer).
   function answerPython(choice) {
@@ -769,7 +782,7 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
         if (wait && since === ver) await new Promise((r) => { const w = () => r(); waiters.add(w); const t = setTimeout(() => { waiters.delete(w); r(); }, wait); req.on("close", () => { clearTimeout(t); waiters.delete(w); r(); }); });
         for (const j of jobs.values()) if (!j.req && j.sealedReq) await unsealReq(j, sid).catch(() => {});
         const c = conf();
-        return send(res, 200, { ok: true, ver, jobs: [...jobs.values()].sort((a, b) => b.createdAt - a.createdAt).slice(0, 20).map((j) => view(j)), sites: { r34: !!(c.r34.key && c.r34.user), r34User: c.r34.user ? String(c.r34.user).replace(/\d(?=\d{2})/g, "•") : "", e621: !!(c.e621.user && c.e621.key), e621User: c.e621.user || "" }, banned: { locked: lockedTags().length, user: userBanned().length, source: BANNED_PAGE }, trainer: detectTrainer(), install: installView(), vault: { active: !!vault?.active?.(), needsSession: !!vault?.needsSession?.() } }, nc);
+        return send(res, 200, { ok: true, ver, jobs: [...jobs.values()].sort((a, b) => b.createdAt - a.createdAt).slice(0, 20).map((j) => view(j)), sites: { r34: !!(c.r34.key && c.r34.user), r34User: c.r34.user ? String(c.r34.user).replace(/\d(?=\d{2})/g, "•") : "", e621: !!(c.e621.user && c.e621.key), e621User: c.e621.user || "" }, banned: { locked: lockedTags().length, user: userBanned().length, source: BANNED_PAGE }, trainer: detectTrainer(), install: installView(), python: pyInfo(), vault: { active: !!vault?.active?.(), needsSession: !!vault?.needsSession?.() } }, nc);
       }
       if (p === "/banned" && req.method === "GET") return send(res, 200, { ok: true, ...bannedView() }, nc);
       if (p === "/banned" && req.method === "POST") { const b = await readJson(req); return send(res, 200, { ok: true, ...((setUserBanned(b.user), bannedView())) }, nc); }
@@ -781,7 +794,7 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
       }
       if (p === "/ckpts" && req.method === "GET") { const list = await loras.ckptFiles(); const out = []; for (const f of list.slice(0, 200)) { const b = await loras.ckptBase(f.name).catch(() => ({ base: "" })); out.push({ name: f.name, size: f.size, base: b.base || "" }); } return send(res, 200, { ok: true, ckpts: out }, nc); }
       if (p === "/recommend" && req.method === "GET") { const base = url.searchParams.get("base") || ""; const n = Number(url.searchParams.get("n")) || D.DEFAULT_COUNT; const size = Number(url.searchParams.get("size")) || D.recommendedSize(base); return send(res, 200, { ok: true, recommendedSize: D.recommendedSize(base), settings: D.recommendSettings(base, n, size) }, nc); }
-      if (p === "/trainer" && req.method === "GET") return send(res, 200, { ok: true, trainer: detectTrainer(), install: installView(), python: pys.cached() }, nc);
+      if (p === "/trainer" && req.method === "GET") return send(res, 200, { ok: true, trainer: detectTrainer(), install: installView(), python: pyInfo() }, nc);
       if (p === "/trainer/python" && req.method === "POST") { const b = await readJson(req); return send(res, 200, { ok: true, install: (answerPython(String(b.choice || "")), installView()) }, nc); }
       if (p === "/trainer/install" && req.method === "POST") { const b = await readJson(req); if (b.confirm !== true) throw err(400, "Confirm the install first."); return send(res, 200, { ok: true, install: (startInstall(), installView()) }, nc); }
       if (p === "/trainer/config" && req.method === "POST") { const b = await readJson(req); const c = conf(); if (b.clear) delete c.trainer; else c.trainer = { dir: String(b.dir || "").trim(), python: String(b.python || "").trim() }; save(); return send(res, 200, { ok: true, trainer: detectTrainer() }, nc); }

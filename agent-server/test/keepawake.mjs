@@ -158,7 +158,7 @@ ok(DEFAULT_GRACE_MS === 120_000, "default grace is 2 minutes");
   const has = (f, re, m) => ok(re.test(src(f)), "wired: " + m);
   has("loracreate.js", /awakeFor\("gathering training images"/, "Create LoRA gathering");
   has("loracreate.js", /awakeFor\("training a LoRA"/, "kohya training (try/finally)");
-  has("loracreate.js", /acquire\("installing the LoRA trainer"\)[\s\S]*\.finally\(awake\)/, "kohya trainer install");
+  has("loracreate.js", /acquire\("installing the LoRA trainer"\)[\s\S]*\.finally\([^\n]*awake\?\.\(\)/, "kohya trainer install");
   has("loras.js", /acquire\("downloading[\s\S]*?awake\(\);[\s\S]*?pump\(\)/, "model / LoRA downloads (released in finally)");
   has("sillytavern.js", /acquire\(`SillyTavern \$\{name\}`\)[\s\S]*awake\(\)/, "SillyTavern install/update");
   has("runs.js", /job\.then\(awake, awake\)/, "chat + agent runs (rig-side streaming)");
