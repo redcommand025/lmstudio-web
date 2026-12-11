@@ -480,6 +480,15 @@ While the helper has real work (LoRA training or image gathering in Create LoRA,
 - **Errors you can read:** Python prints chained errors ("The above exception was the direct cause of the following exception"); the message now shows the root cause and the last error, and a **Show trainer log** button on the job shows the last 60 trainer lines (kept in memory only, fetched on demand).
 - Tests: `node agent-server/test/trainerenv.mjs` and `node agent-server/test/loracreate.mjs` (fake venv python with pip that reproduces the bug).
 
+### 🏷 Create LoRA: tag suggestions and different tags per site (helper v1.7.23)
+
+e621 and Rule34 often tag the same character differently, so Create LoRA search now handles each site on its own terms:
+- **Tag suggestions as you type** in *Tags to learn*, the per-site boxes and *Leave out tags*: each suggestion shows the post count on **e621** and on **R34** (or "not on R34"), its category, and the alias that matched. Arrow keys / Enter / Tab / Escape, or tap. The word at the caret is completed (a leading `-` or `~` is kept) with a space after it. The helper asks the sites (`GET /api/loras/create/autocomplete?q=…&site=e621|r34|both`, also at `/api/loras/tags/autocomplete`), waits 250 ms after typing, aborts stale requests, caches answers for 60 s, still answers from one site if the other is down, and **never suggests a tag on the locked banned list** (or your own banned tags, aliases included). Rule34's tag lookup works without the API key. Older helpers just show no suggestions.
+- **Different tags per site:** with both sites ticked, open *Different tags per site* to give e621 and/or Rule34 their own tags. A filled-in box is searched on that site **instead of** the main tags; a blank one uses the main tags. *Leave out tags* applies to both; a `-tag` typed in a site box is left out on that site only.
+- **Search operators:** `-tag` in any tag box now leaves the tag out (it used to be dropped silently); `~a ~b` means either one. It is sent as `~a ~b` to e621 and as `( a ~ b )` to Rule34 (a hand-typed `( a ~ b )` works too).
+- **See what was searched:** every job has a *Search used* line with the exact query each site got (the banned tags are summed up as "+N banned tags left out").
+- Old jobs and old pages (a `tags` string only) work as before. Tests: `node agent-server/test/loracreate.mjs`.
+
 ### 🔢 Create LoRA says when the score filter is why you got few pictures (helper v1.7.22)
 
 "Found 1 of 1000 pictures … Checked 2 posts" on a tag with 300+ posts was the **Score higher than** box, not a bug: e621 only has 2 `jett_fillmore` posts scoring above 900–1010 (top score 1447), so both sites ran out after 2 posts. The "found fewer than asked" note now says how many posts each site returned and that the score filter limited the search, and the form warns when the score is 300 or more. The number of pictures is the separate **count** box.

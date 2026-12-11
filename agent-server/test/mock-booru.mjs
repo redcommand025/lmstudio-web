@@ -84,12 +84,13 @@ export async function startMockBooru(port = 0) {
       if (st.e621Fail?.raw) { res.writeHead(st.e621Fail.status || 200, { "Content-Type": "text/html" }); return res.end(st.e621Fail.raw); }
       if (st.e621Fail) return json(st.e621Fail.body ?? { success: false, message: "failed" }, st.e621Fail.status || 500);
       if (q.split(/\s+/).filter(Boolean).length > (st.e621MaxTags || 40)) return json({ success: false, message: `You cannot search for more than ${st.e621MaxTags || 40} tags at a time`, code: null }, 422);
-      const pos = q.split(/\s+/).filter((t) => t && !t.startsWith("-") && !/:/.test(t));
+      const pos = q.split(/\s+/).filter((t) => t && !t.startsWith("-") && !t.startsWith("~") && !/:/.test(t));
+      const anyOf = q.split(/\s+/).filter((t) => t.startsWith("~")).map((t) => t.slice(1));
       let praw = u.searchParams.get("page") || "1", limit = st.e621Limit || Number(u.searchParams.get("limit") || 75);
       st.pages ||= []; st.pages.push({ site: "e621", page: praw });
       if (st.e621PageHook) { const h = st.e621PageHook(praw, q); if (h) { if (h.body === "__PAGE1__") praw = "1"; else return json(h.body, h.status || 200); } }
       let page = Number(praw) || 1;
-      const all0 = order(posts.filter((p) => p.site === "e621" && pos.every((t) => Object.values(p.tags).flat().includes(t))), q);
+      const all0 = order(posts.filter((p) => p.site === "e621" && pos.every((t) => Object.values(p.tags).flat().includes(t)) && (!anyOf.length || anyOf.some((t) => Object.values(p.tags).flat().includes(t)))), q);
       if (/^b\d+$/.test(praw)) { const bid = Number(praw.slice(1)); const i = all0.findIndex((p) => p.id < bid); page = -1; var cursorList = i < 0 ? [] : all0.slice(i, i + limit); }
       let list = page === -1 ? cursorList : all0.slice((page - 1) * limit, page * limit);
       if (st.e621Drop && page !== -1) list = list.filter((p, i) => !st.e621Drop(page, i));
@@ -105,6 +106,22 @@ export async function startMockBooru(port = 0) {
       const out = list.map(one);
       return json(v1 ? { posts: out } : out);
     }
+    // Tag autocomplete, in the live sites' shapes (checked Dec 2026). st.acFail = "e621" | "rule34" makes that one fail.
+    if (u.pathname === "/tags/autocomplete.json" || u.pathname === "/tags.json") {
+      st.acHits = (st.acHits || 0) + 1;
+      if (st.acFail === "e621") return json({ error: "down" }, 503);
+      const q = String(u.searchParams.get("search[name_matches]") || "").replace(/\*$/, "");
+      if (u.pathname === "/tags/autocomplete.json" && q.length < 3) return json({ error: "bad request" }, 400);
+      const all = [{ id: 1, name: "testchar", post_count: 326, category: 4, antecedent_name: null }, { id: 2, name: "testchar_(e621_name)", post_count: 40, category: 4, antecedent_name: null }, { id: 3, name: "loli", post_count: 9, category: 0, antecedent_name: null }, { id: 4, name: "test_tag", post_count: 5, category: 0, antecedent_name: "testchar_alias" }, { id: 5, name: "tess", post_count: 3, category: 0, antecedent_name: "tes_loli" }];
+      return json(all.filter((t) => t.name.startsWith(q) || (t.antecedent_name || "").startsWith(q)));
+    }
+    if (u.pathname === "/autocomplete.php") {
+      st.acHits = (st.acHits || 0) + 1;
+      if (st.acFail === "rule34") { res.writeHead(500); return res.end("oops"); }
+      const q = String(u.searchParams.get("q") || "");
+      const all = [{ label: "testchar (235)", value: "testchar", type: "character" }, { label: "testchar_(r34_name) (17)", value: "testchar_(r34_name)", type: "character" }, { label: "testchar_shota (4)", value: "testchar_shota" }, { label: "pok&eacute;mon_test (8)", value: "pok&eacute;mon_test" }];
+      return json(all.filter((t) => t.value.startsWith(q) || t.value.replace(/&eacute;/g, "é").startsWith(q)));
+    }
     if (u.pathname === "/tag_implications.json") return json([{ antecedent_name: "wolf", consequent_name: "canine" }, { antecedent_name: "canine", consequent_name: "mammal" }]);
     if (u.pathname === "/index.php") {
       if (st.requireR34Auth && !(u.searchParams.get("api_key") && u.searchParams.get("user_id"))) { res.writeHead(200, { "Content-Type": "text/plain" }); return res.end('"Missing authentication. Go to api.rule34.xxx for more information"'); }
@@ -115,10 +132,11 @@ export async function startMockBooru(port = 0) {
         res.writeHead(200, { "Content-Type": "text/xml" }); return res.end(`<?xml version="1.0"?><tags type="array">${names.map((n) => `<tag type="${type(n)}" count="5" name="${n}" ambiguous="false" id="1"/>`).join("")}</tags>`);
       }
       const q = u.searchParams.get("tags") || ""; st.queries.push({ site: "rule34", q });
-      const pos = q.split(/\s+/).filter((t) => t && !t.startsWith("-") && !/:/.test(t));
+      const groups = [...q.matchAll(/\( (.+?) \)/g)].map((m) => m[1].split(" ~ "));
+      const pos = q.replace(/\( .+? \)/g, " ").split(/\s+/).filter((t) => t && !t.startsWith("-") && !/:/.test(t));
       const pid = Number(u.searchParams.get("pid") || 0), limit = st.r34Limit || Number(u.searchParams.get("limit") || 100);
       st.pages ||= []; st.pages.push({ site: "rule34", page: pid });
-      const list = order(posts.filter((p) => p.site === "rule34" && pos.every((t) => p.tags[""].includes(t))), q).slice(pid * limit, (pid + 1) * limit);
+      const list = order(posts.filter((p) => p.site === "rule34" && pos.every((t) => p.tags[""].includes(t)) && groups.every((g) => g.some((t) => p.tags[""].includes(t)))), q).slice(pid * limit, (pid + 1) * limit);
       return json(list.map((p) => { const og = dims(p, "original"), sm = dims(p, "sample"); return { id: p.id, hash: p.md5, width: og.w, height: og.h, image: p.md5 + "." + p.ext, sample: true, sample_width: sm.w, sample_height: sm.h, preview_url: imgUrl(p, "preview"), sample_url: imgUrl(p, "sample"), file_url: imgUrl(p, "original"), score: p.score, tags: " " + p.tags[""].join(" ") + " ", rating: "explicit", status: "active" }; }));
     }
     const im = u.pathname.match(/^\/img\/(e621|rule34)\/([0-9a-f]{32})-(preview|sample|original)\./);

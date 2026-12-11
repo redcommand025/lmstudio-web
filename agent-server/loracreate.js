@@ -1,4 +1,4 @@
-// Create LoRA (helper 1.7.14): gather a training set from e621 and Rule34 for a tag, caption it, keep it encrypted on
+// Create LoRA (helper 1.7.14; per-site tags + tag autocomplete 1.7.23): gather a training set from e621 and Rule34 for a tag, caption it, keep it encrypted on
 // the rig, and train a LoRA with kohya sd-scripts, all on the PC (the page only starts, watches and reviews).
 //
 // Safety: the locked banned list (banned-tags.txt at the repo root, merged with the newest copy on GitHub and never
@@ -213,15 +213,28 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
   // e621 allows 40 tags per search (checked live: 41 → HTTP 422 "You cannot search for more than 40 tags at a time"). Rule34's limit
   // isn't published, so it gets a smaller budget; if a search comes back empty or is refused, it is repeated without the extras.
   const TAG_BUDGET = { e621: 40, rule34: 20 };
-  function buildQuery(src, req, core = false) {
-    const base = [...req.tags, ...(req.minScore > 0 ? [`score:>${req.minScore}`] : []), ORDER[src][req.order] || ORDER[src].score];
+  // 1.7.23: each site searches its own tags (req.siteTags[src]) when the job has them, else the shared ones, in that site's syntax
+  // ("~a ~b" on e621, "( a ~ b )" on Rule34), and leaves out the shared plus its own "-tags". Old jobs (tags only) build as before.
+  function queryParts(src, req) {
+    const pos = D.tagsFor(req, src);
+    const base = [...D.siteTagQuery(src, pos), ...(req.minScore > 0 ? [`score:>${req.minScore}`] : []), ORDER[src][req.order] || ORDER[src].score];
     const anim = src === "e621" ? ["-animated"] : ["-video", "-animated"];
-    const excl = req.exclude.filter((t) => !t.includes("*")).slice(0, Math.max(0, TAG_BUDGET[src] - base.length - anim.length - 2));
-    if (core) return [...base, ...anim].join(" ");
+    const excl = D.excludeFor(req, src).filter((t) => !t.includes("*")).slice(0, Math.max(0, TAG_BUDGET[src] - base.length - anim.length - 2));
     const budget = TAG_BUDGET[src] - base.length - anim.length - excl.length;
     // Most important banned tags go into the search; every post is checked against the whole list anyway.
-    const ban = D.queryExclusions([...lockedTags(), ...userBanned()].filter((t) => !req.tags.includes(t)), Math.max(0, budget));
-    return [...base, ...anim, ...excl.map((t) => "-" + t), ...ban.map((t) => "-" + t)].join(" ");
+    const bare = pos.map(D.bareTag);
+    const ban = D.queryExclusions([...lockedTags(), ...userBanned()].filter((t) => !bare.includes(t)), Math.max(0, budget));
+    return { base, anim, excl, ban };
+  }
+  function buildQuery(src, req, core = false) {
+    const q = queryParts(src, req);
+    if (core) return [...q.base, ...q.anim].join(" ");
+    return [...q.base, ...q.anim, ...q.excl.map((t) => "-" + t), ...q.ban.map((t) => "-" + t)].join(" ");
+  }
+  // What the job card shows as "searched": the real query, with the banned "-tags" summed up rather than listed.
+  function shownQuery(src, req, core = false) {
+    const q = queryParts(src, req);
+    return core ? [...q.base, ...q.anim].join(" ") + " (plain retry; banned tags checked on each post)" : [...q.base, ...q.anim, ...q.excl.map((t) => "-" + t)].join(" ") + (q.ban.length ? ` (+${q.ban.length} banned tags left out)` : "");
   }
   // e621 answers in two layouts. Since Nov 2026 the default is "v2": a bare ARRAY of posts with files{meta,original,preview,sample},
   // stats{score,fav_count} and (with mode=extended) tags as an object by category. The old "v1" ({posts:[…]} with file/preview/sample/score)
@@ -302,6 +315,54 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
     const j = await getJson(`${R34}/index.php?page=dapi&s=post&q=index&json=1&limit=1000&pid=${page}&tags=${encodeURIComponent(q)}&api_key=${encodeURIComponent(c.key)}&user_id=${encodeURIComponent(c.user)}`, { key: "rule34", gap: 1100, signal });
     return r34List(j).map(r34Post);
   }
+  // ---------- tag autocomplete (1.7.23) ----------
+  // Read-only tag lookups for the page's tag boxes, checked live: e621 /tags/autocomplete.json needs 3+ letters (2 letters → HTTP 400,
+  // so /tags.json "name*" by post count is used then) and gives {name, post_count, category, antecedent_name (an alias that matched)};
+  // Rule34 autocomplete.php works without the API key and gives [{label:"name (count)", value, type}] (ac.rule34.xxx adds the type).
+  // Answers are cached in memory for 60 s (300 entries at most), each site has 6 s, one failing site never fails the other, and
+  // every suggestion on the locked banned list (or the user's own) is left out, aliases included.
+  const R34_AC = (env.LMW_RULE34_AC_BASE || (env.LMW_RULE34_BASE ? R34 : "https://ac.rule34.xxx")).replace(/\/+$/, "");
+  const acCache = new Map();
+  const AC_TTL = 60_000, AC_MAX = 300;
+  async function acFetch(url, headers, signal) {
+    const r = await fetchImpl(url, { headers: { "User-Agent": ua(), Accept: "application/json", ...headers }, signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(6000)]) : AbortSignal.timeout(6000) });
+    if (!r.ok) throw err(r.status === 429 ? 429 : 502, `${new URL(url).host} answered HTTP ${r.status}`);
+    const t = await r.text();
+    if (!t.trim()) return [];
+    try { return JSON.parse(t); } catch { throw err(502, `${new URL(url).host} sent something that isn't JSON`); }
+  }
+  async function acSite(src, q, signal) {
+    const key = src + "|" + q, hit = acCache.get(key);
+    if (hit && Date.now() - hit.at < AC_TTL) return hit.list;
+    let list;
+    if (src === "e621") {
+      const c = conf().e621 || {};
+      const headers = c.user && c.key ? { Authorization: "Basic " + Buffer.from(`${c.user}:${c.key}`).toString("base64") } : {};
+      await throttle("e621-ac", 500, signal);
+      const url = q.length >= 3 ? `${E621}/tags/autocomplete.json?search%5Bname_matches%5D=${encodeURIComponent(q)}&expiry=7` : `${E621}/tags.json?search%5Bname_matches%5D=${encodeURIComponent(q + "*")}&search%5Border%5D=count&search%5Bhide_empty%5D=true&limit=10`;
+      list = D.parseE621Tags(await acFetch(url, headers, signal));
+    } else {
+      await throttle("rule34-ac", 300, signal);
+      try { list = D.parseR34Autocomplete(await acFetch(`${R34_AC}/autocomplete.php?q=${encodeURIComponent(q)}`, {}, signal)); }
+      catch (e) { if (signal?.aborted || R34_AC === R34) throw e; list = D.parseR34Autocomplete(await acFetch(`${R34}/autocomplete.php?q=${encodeURIComponent(q)}`, {}, signal)); }
+    }
+    acCache.set(key, { at: Date.now(), list });
+    while (acCache.size > AC_MAX) acCache.delete(acCache.keys().next().value);
+    return list;
+  }
+  async function autocomplete(qRaw, siteRaw, signal) {
+    const q = D.normTag(D.bareTag(String(qRaw || "")).replace(/\*/g, "")).slice(0, 60);
+    const want = String(siteRaw || "both").toLowerCase();
+    const sites = want === "e621" ? ["e621"] : want === "r34" || want === "rule34" ? ["rule34"] : ["e621", "rule34"];
+    const status = {};
+    if (q.length < 2) return { ok: true, q, sites: status, suggestions: [] };
+    const got = await Promise.allSettled(sites.map((x) => acSite(x, q, signal)));
+    const bySite = {};
+    sites.forEach((x, i) => { if (got[i].status === "fulfilled") { bySite[x] = got[i].value; status[x] = "ok"; } else status[x] = String(got[i].reason?.message || "failed").slice(0, 120); });
+    const banned = D.banMatcher([...lockedTags(), ...userBanned()]);
+    return { ok: true, q, sites: status, suggestions: D.mergeSuggestions(bySite, { banned, limit: 12 }) };
+  }
+
   // Rule34 posts carry only a flat tag list: ask its tag API for the types (artist / copyright / meta …), memory only.
   const r34Types = new Map();
   async function r34TagTypes(tags, signal, maxReq = 15) {
@@ -343,7 +404,13 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
   }
   function view(j, full = false) {
     const o = { id: j.id, state: j.state, phase: j.phase || "", createdAt: j.createdAt, counts: j.counts, target: j.target, error: j.error || "", fix: j.fix || "", review: !!j.review, base: j.base || "", size: j.size, kept: j.items.filter((x) => !x.rej).length, total: j.items.length, progress: j.progress || null, result: j.result || null, hasSample: !!j.sample, needsUnlock: !!j.needsUnlock, hasLog: !!j.trainLog?.length };
-    if (j.req) o.req = { tags: j.req.tags, trigger: j.req.trigger, exclude: j.req.exclude, minScore: j.req.minScore, order: j.req.order, sources: j.req.sources, count: j.req.count, ckpt: j.req.ckpt };
+    if (j.req) {
+      o.req = { tags: j.req.tags, trigger: j.req.trigger, exclude: j.req.exclude, minScore: j.req.minScore, order: j.req.order, sources: j.req.sources, count: j.req.count, ckpt: j.req.ckpt };
+      if (j.req.siteTags) o.req.siteTags = j.req.siteTags;
+      if (j.req.siteExclude) o.req.siteExclude = j.req.siteExclude;
+      // The exact search each site got (kept in memory only, like the request itself; never written to job.json in the clear).
+      try { o.queries = Object.fromEntries((j.req.sources || []).map((x) => [x, shownQuery(x, j.req, !!j.coreUsed?.[x])])); } catch {}
+    }
     else { o.locked = true; if (unsealing.has(j.id)) o.opening = true; else if (j.unsealErr) o.openErr = j.unsealErr; }
     if (j.scan) o.scan = j.scan;
     if (j.gatherNote) o.note = j.gatherNote;
@@ -388,19 +455,31 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
     return j.req;
   }
   function cleanReq(b) {
-    const tags = D.splitTags(b.tags).filter((t) => !/^(order|sort|score|rating|limit|id|md5):/.test(t) && !t.startsWith("-")).slice(0, 6);
-    if (!tags.length) throw err(400, "Type a tag to gather images for.");
-    const exclude = D.splitTags(b.exclude).map((t) => t.replace(/^-/, "")).filter(Boolean).slice(0, 40);
-    const match = D.banMatcher([...lockedTags(), ...userBanned()]);
-    const hit = tags.find((t) => match(t));
-    if (hit) throw err(400, `“${hit}” is on the banned list, so it can't be gathered.`, { banned: true });
+    // Shared tags: "-tag" in the box is left out (it used to be dropped), "~a ~b" means any of them.
+    const main = D.parseTagField(Array.isArray(b.tags) ? b.tags.join(" ") : b.tags);
+    const tags = main.tags.slice(0, 6);
+    const exclude = D.mergeBanned(main.exclude, D.splitTags(b.exclude).map((t) => t.replace(/^[-~]+/, "")).filter(Boolean)).slice(0, 40);
     const sources = ["e621", "rule34"].filter((s) => (Array.isArray(b.sources) ? b.sources : ["e621", "rule34"]).includes(s));
     if (!sources.length) throw err(400, "Pick at least one site.");
-    const trigger = String(b.trigger || "").trim().replace(/[,\n\r]/g, " ").slice(0, 60) || tags[0].replace(/_\([^)]*\)$/, "").replace(/_/g, " ");
+    // Per-site tags (1.7.23): a filled-in site box is used INSTEAD of the shared tags on that site; its "-tags" are left out there only.
+    const siteTags = {}, siteExclude = {};
+    for (const src of sources) {
+      const raw = b.siteTags && typeof b.siteTags === "object" ? b.siteTags[src] : "";
+      const f = D.parseTagField(Array.isArray(raw) ? raw.join(" ") : raw);
+      if (f.tags.length) siteTags[src] = f.tags.slice(0, 6);
+      if (f.exclude.length) siteExclude[src] = f.exclude.slice(0, 40);
+    }
+    if (!tags.length && !sources.every((s) => siteTags[s])) throw err(400, sources.some((s) => siteTags[s]) ? `Type a tag for ${sources.filter((s) => !siteTags[s]).map((s) => (s === "e621" ? "e621" : "Rule34")).join(" and ")} too (or in the main tag box).` : "Type a tag to gather images for.");
+    const match = D.banMatcher([...lockedTags(), ...userBanned()]);
+    const hit = [...tags, ...Object.values(siteTags).flat()].map(D.bareTag).find((t) => match(t));
+    if (hit) throw err(400, `“${hit}” is on the banned list, so it can't be gathered.`, { banned: true });
+    const first = [...tags, ...sources.flatMap((s) => siteTags[s] || [])].map(D.bareTag).find((t) => !t.includes("*")) || D.bareTag(tags[0] || Object.values(siteTags).flat()[0] || "").replace(/\*/g, "");
+    const trigger = String(b.trigger || "").trim().replace(/[,\n\r]/g, " ").slice(0, 60) || first.replace(/_\([^)]*\)$/, "").replace(/_/g, " ");
     if (match(D.normTag(trigger))) throw err(400, "That trigger word is on the banned list.", { banned: true });
     const size = D.SIZES.includes(Number(b.size)) ? Number(b.size) : D.recommendedSize(b.base);
     return {
       tags, exclude, sources, trigger, size,
+      ...(Object.keys(siteTags).length ? { siteTags } : {}), ...(Object.keys(siteExclude).length ? { siteExclude } : {}),
       count: D.clampInt(b.count, D.COUNT_MIN, D.COUNT_MAX, D.DEFAULT_COUNT),
       minScore: D.clampInt(b.minScore, 0, 100000, 0),
       order: D.GRAB_ORDERS[b.order] ? b.order : "score",
@@ -438,7 +517,8 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
     const req = j.req; const s = await sealer().catch(() => null);
     const sealFn = j.kind === "vault" ? (buf) => vault.sealBuffer(buf) : s?.seal;
     const match = D.banMatcher([...lockedTags(), ...userBanned()]);
-    const excl = D.banMatcher(req.exclude);
+    const exclBy = Object.fromEntries(req.sources.map((x) => [x, D.banMatcher(D.excludeFor(req, x))]));
+    j.coreUsed = {};
     const pages = Object.fromEntries(req.sources.map((x) => [x, 0]));
     const done = Object.fromEntries(req.sources.map((x) => [x, false]));
     const kept = () => j.items.length;
@@ -475,10 +555,10 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
             catch (e) {
               // A refused long query (HTTP 400/422, e.g. too many tags) is retried plain; the local checks still apply every banned tag.
               if (signal.aborted || core[src] || ![400, 422].includes(e.status) || buildQuery(src, req) === buildQuery(src, req, true)) throw e;
-              core[src] = true; posts = await fetchPage(src, req, pg, signal, true, useCursor ? cursor[src] : "");
+              core[src] = true; j.coreUsed[src] = true; posts = await fetchPage(src, req, pg, signal, true, useCursor ? cursor[src] : "");
             }
             // An empty FIRST page is repeated plain once, in case the extra "-tags" made the search come back empty.
-            if (!posts.length && pg === 0 && !core[src] && buildQuery(src, req) !== buildQuery(src, req, true)) { core[src] = true; posts = await fetchPage(src, req, pg, signal, true); }
+            if (!posts.length && pg === 0 && !core[src] && buildQuery(src, req) !== buildQuery(src, req, true)) { core[src] = true; j.coreUsed[src] = true; posts = await fetchPage(src, req, pg, signal, true); }
           } catch (e) {
             if (signal.aborted) throw e;
             // Past the first page, a "can't go further" answer (e.g. e621 410 "beyond page 750", which getJson reports as 502) means the site ran out, not a failure.
@@ -507,7 +587,7 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
             if (D.bannedHit(p.flat, match)) { j.counts.banned++; continue; }
             if (p.deleted) { failed("deleted post"); continue; }
             if (p.md5 && j.seen.has(p.md5)) { j.counts.dup++; continue; }
-            if (D.bannedHit(p.flat, excl)) { j.counts.excluded++; continue; }
+            if (D.bannedHit(p.flat, exclBy[src])) { j.counts.excluded++; continue; }
             if (D.isAnimated(p.ext, p.flat) || !D.isStillImage(p.ext)) { j.counts.animated++; continue; }
             if (req.minScore > 0 && !(p.score > req.minScore)) { j.counts.lowScore++; continue; }
             const v = D.pickVariant(p.variants, req.size);
@@ -601,7 +681,7 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
     const top = [...freq].sort((a, b) => b[1] - a[1]).slice(0, 200).map(([t]) => t);
     const implies = await e621Implications(top, signal).catch((e) => { if (signal?.aborted) throw e; return new Map(); });
     const st = D.cleanAdvanced(j.req.advanced, D.recommendSettings(j.base, live.length, j.size));
-    const caps = D.buildCaptions(metas.map((m) => ({ tags: m.byCat || m.meta.tags })), { trigger: j.req.trigger, drop: [...j.req.tags, ...j.req.exclude], banned: D.banMatcher([...lockedTags(), ...userBanned()]), maxTags: st.maxTags, nearAll: st.nearAll, keepCopyright: st.keepCopyright, implies });
+    const caps = D.buildCaptions(metas.map((m) => ({ tags: m.byCat || m.meta.tags })), { trigger: j.req.trigger, drop: [...D.allReqTags(j.req), ...D.allReqExclude(j.req)], banned: D.banMatcher([...lockedTags(), ...userBanned()]), maxTags: st.maxTags, nearAll: st.nearAll, keepCopyright: st.keepCopyright, implies });
     for (let i = 0; i < metas.length; i++) {
       const m = metas[i];
       if (m.meta.captionEdited) continue;
@@ -1095,7 +1175,7 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
   async function route(req, res, url, { send, readJson, cors }) {
     const nc = { ...cors, "Cache-Control": "private, no-store" };
     const sid = String(req.headers["x-lmw-vault"] || "");
-    const p = url.pathname.replace(/\/+$/, "").slice("/api/loras/create".length) || "/";
+    const p = url.pathname.startsWith("/api/loras/tags/autocomplete") ? "/autocomplete" : url.pathname.replace(/\/+$/, "").slice("/api/loras/create".length) || "/";
     const fail = (e) => send(res, e.status && e.status >= 400 && e.status < 600 ? e.status : 500, { error: e.message || String(e), fix: e.fix || "", locked: !!e.locked, banned: !!e.banned, busy: !!e.busy }, nc);
     try {
       if (p === "/" && req.method === "GET") {
@@ -1127,6 +1207,10 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
       if (p === "/trainer/repair" && req.method === "POST") return send(res, 200, { ok: true, install: (startRepair(), installView()) }, nc);
       if (p === "/trainer/install" && req.method === "POST") { const b = await readJson(req); if (b.confirm !== true) throw err(400, "Confirm the install first."); return send(res, 200, { ok: true, install: (startInstall(), installView()) }, nc); }
       if (p === "/trainer/config" && req.method === "POST") { const b = await readJson(req); const c = conf(); if (b.clear) delete c.trainer; else c.trainer = { dir: String(b.dir || "").trim(), python: String(b.python || "").trim() }; trCache = null; save(); return send(res, 200, { ok: true, trainer: detectTrainer() }, nc); }
+      if (p === "/autocomplete" && req.method === "GET") {
+        const ac = new AbortController(); res.on("close", () => { if (!res.writableEnded) ac.abort(); });
+        return send(res, 200, await autocomplete(url.searchParams.get("q"), url.searchParams.get("site"), ac.signal), { ...cors, "Cache-Control": "private, max-age=60" });
+      }
       if (p === "/jobs" && req.method === "POST") return send(res, 200, { ok: true, job: await create(await readJson(req), sid) }, nc);
       const m = p.match(/^\/jobs\/([a-z0-9]{12})(?:\/(.+))?$/);
       if (m) {
@@ -1155,5 +1239,5 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
       return send(res, 404, { error: "Not found" }, nc);
     } catch (e) { return fail(e); }
   }
-  return { _keyOpens: () => keyOpens, route, boot, panic, busy, refreshBanned, lockedTags, userBanned, setUserBanned, bannedView, detectTrainer, _jobs: jobs, _buildQuery: buildQuery, _parseProgress: parseProgress, _dir: DS };
+  return { _keyOpens: () => keyOpens, route, boot, panic, busy, refreshBanned, lockedTags, userBanned, setUserBanned, bannedView, detectTrainer, _jobs: jobs, _buildQuery: buildQuery, _shownQuery: shownQuery, _autocomplete: autocomplete, _cleanReq: cleanReq, _parseProgress: parseProgress, _dir: DS };
 }

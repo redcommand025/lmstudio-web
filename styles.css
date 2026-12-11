@@ -1852,3 +1852,19 @@ span.gal-lb-full { align-self: center; padding: 0 4px; }
 }
 .lc .lc-chk, .lc-banned .lc-chk { flex-direction: row; width: auto; }
 .lc .lc-chk input[type="checkbox"] { width: 18px; height: 18px; flex: 0 0 auto; margin: 0; }
+
+/* ---------- Create LoRA tag autocomplete + per-site tags (1.7.23) ---------- */
+.lc-ac { position: fixed; z-index: 1000; display: none; overflow-y: auto; overscroll-behavior: contain; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; box-shadow: var(--sh-2); padding: 4px; font-size: 13.5px; }
+.lc-ac-i { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 9px; min-height: 36px; border-radius: 7px; cursor: pointer; touch-action: manipulation; }
+.lc-ac-i.on, .lc-ac-i:hover { background: var(--hover); }
+.lc-ac-t { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lc-ac-t small { font-size: 11px; }
+.lc-ac-ps { display: flex; gap: 4px; flex: none; }
+.lc-ac-p { font-size: 11px; padding: 1px 6px; border-radius: 999px; background: var(--accent-soft); color: var(--accent-2); white-space: nowrap; }
+.lc-ac-p.e { background: #2a6ad322; color: #8fb6ff; }
+.lc-ac-p.r { background: #3ecf8e1f; color: var(--green); }
+.lc-ac-p.none { background: transparent; color: var(--muted); border: 1px dashed var(--border); }
+.lc-ac-n { font-size: 11.5px; padding: 4px 9px; }
+.lc-q { margin: 2px 0; }
+.lc-q summary { cursor: pointer; }
+.lc-q code { word-break: break-word; }

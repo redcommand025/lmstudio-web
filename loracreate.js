@@ -76,7 +76,7 @@ window.__startLoraCreate = (ctx) => {
   const val = (k) => ctx.root()?.querySelector(`[data-lk="lc-${k}"]`);
   function readForm() {
     const f = form();
-    for (const k of ["tags", "trigger", "exclude", "count", "minScore", "order", "ckpt", "size"]) { const el = val(k); if (el) f[k] = el.value; }
+    for (const k of ["tags", "tags-e621", "tags-rule34", "trigger", "exclude", "count", "minScore", "order", "ckpt", "size"]) { const el = val(k); if (el) f[k] = el.value; }
     for (const k of ["e621", "rule34", "review"]) { const el = val(k); if (el) f[k] = el.checked; }
     const adv = {};
     for (const el of ctx.root()?.querySelectorAll("[data-lk^='lc-adv-']") || []) { const k = el.dataset.lk.slice(7); if (el.type === "checkbox") adv[k] = el.checked; else if (el.value !== "") adv[k] = el.tagName === "SELECT" ? el.value : Number(el.value); }
@@ -103,7 +103,11 @@ window.__startLoraCreate = (ctx) => {
   }
   function jobHtml(j) {
     const r = j.req || {};
-    const title = j.locked ? (j.opening ? "⏳ Opening dataset…" : "🔒 Locked dataset") : `${esc((r.tags || []).join(" "))} <span class="muted">→ “${esc(r.trigger || "")}”</span>`;
+    const SN = { e621: "e621", rule34: "Rule34" };
+    const own = r.siteTags && typeof r.siteTags === "object" ? Object.entries(r.siteTags).filter(([, v]) => Array.isArray(v) && v.length) : [];
+    const what = [(r.tags || []).length ? (r.tags || []).join(" ") : "", ...own.map(([k, v]) => `${SN[k] || k}: ${v.join(" ")}`)].filter(Boolean).join(" · ");
+    const title = j.locked ? (j.opening ? "⏳ Opening dataset…" : "🔒 Locked dataset") : `${esc(what)} <span class="muted">→ “${esc(r.trigger || "")}”</span>`;
+    const searched = j.queries && Object.keys(j.queries).length ? `<details class="small lc-q"><summary class="muted">Search used</summary>${Object.entries(j.queries).map(([k, q]) => `<div><b>${esc(SN[k] || k)}</b>: <code>${esc(q)}</code></div>`).join("")}</details>` : "";
     const pr = j.progress;
     const pct = j.state === "gathering" ? Math.min(100, Math.round((j.total / Math.max(1, j.target)) * 100)) : pr && pr.total ? Math.round((pr.step / pr.total) * 100) : 0;
     const eta = pr?.eta == null ? "" : pr.eta < 60 ? " · under a minute left" : ` · about ${pr.eta >= 3600 ? Math.floor(pr.eta / 3600) + " h " : ""}${Math.round((pr.eta % 3600) / 60)} min left`;
@@ -129,7 +133,7 @@ window.__startLoraCreate = (ctx) => {
       ${j.state === "gathering" || j.state === "training" ? `<div class="lc-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"><i style="width:${pct}%"></i></div>` : ""}
       <p class="small lc-line">${line}</p>
       ${scan ? `<p class="muted small lc-scan">${scan}</p>` : ""}
-      ${skipped ? `<p class="muted small">Skipped: ${skipped}</p>` : ""}${siteErr}
+      ${skipped ? `<p class="muted small">Skipped: ${skipped}</p>` : ""}${siteErr}${searched}
       ${j.note && j.state !== "gathering" ? `<p class="muted small">${esc(j.note)}</p>` : ""}
       ${j.error && j.state !== "done" ? `<p class="lp-warn ${j.state === "paused" ? "" : "bad"} small">${esc(j.error)}</p>` : ""}
       ${j.hasLog && j.state !== "done" ? `<p class="small"><button type="button" class="btn sm" data-lc="tlog" data-j="${j.id}">${S.tlog?.[j.id] ? "Hide trainer log" : "Show trainer log"}</button></p>${S.tlog?.[j.id] ? `<pre class="small lc-tlog">${esc(S.tlog[j.id].join("\n"))}</pre>` : ""}` : ""}
@@ -147,9 +151,10 @@ window.__startLoraCreate = (ctx) => {
     const trainOk = D ? D.trainable(base) : true;
     const busy = (st.jobs || []).some((j) => ["gathering", "training"].includes(j.state));
     return `<div class="cf-sec lc-form"><div class="cf-sec-h">New LoRA</div>
-      <label class="lc-f"><span>Tag to learn</span><input type="text" data-lk="lc-tags" placeholder="e.g. character_name or a style tag" value="${esc(f.tags || "")}" autocomplete="off" autocapitalize="off" spellcheck="false"/></label>
+      <label class="lc-f"><span>Tags to learn</span><input type="text" data-lk="lc-tags" placeholder="e.g. character_name or a style tag" value="${esc(f.tags || "")}" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="done" aria-autocomplete="list"/><small class="muted">Searched on every site you tick. Suggestions show how many posts each site has. <code>-tag</code> leaves a tag out, <code>~a ~b</code> means either one.</small></label>
       <label class="lc-f"><span>Trigger word</span><input type="text" data-lk="lc-trigger" placeholder="the word you'll type in prompts" value="${esc(f.trigger || "")}" autocomplete="off" autocapitalize="off" spellcheck="false"/></label>
       <div class="lc-f"><span>Sites</span><div class="lc-row"><label class="lc-chk"><input type="checkbox" data-lk="lc-e621" ${f.e621 !== false ? "checked" : ""}/> e621</label><label class="lc-chk"><input type="checkbox" data-lk="lc-rule34" ${f.rule34 !== false ? "checked" : ""}/> Rule34</label>${st.sites && !st.sites.r34 ? `<a href="#" class="small" data-lc="gosites">Rule34 needs an API key</a>` : ""}</div></div>
+      ${siteTagsHtml()}
       <div class="lc-2">
         <label class="lc-f"><span>How many pictures</span><input type="number" inputmode="numeric" min="10" max="1000" step="10" data-lk="lc-count" value="${esc(f.count || 150)}"/></label>
         <label class="lc-f"><span>Score higher than</span><input type="number" inputmode="numeric" min="0" step="10" data-lk="lc-minScore" value="${esc(f.minScore ?? 0)}"/>${Number(f.minScore) >= 300 ? `<small class="lp-warn">That's a high score: most tags have only a handful of posts above it. 0–100 is typical.</small>` : ""}</label>
@@ -157,7 +162,7 @@ window.__startLoraCreate = (ctx) => {
       <p class="muted small">100–300 pictures is the sweet spot: fewer than about 50 and the LoRA learns poorly, more than 300 mostly adds gathering and training time. A higher score keeps only popular posts (usually better pictures), but finds fewer.</p>
       <label class="lc-f"><span>Grab order</span><select data-lk="lc-order">${orders}</select></label>
       ${(f.order === "favs") ? `<p class="muted small">Rule34 has no favourites count, so its posts come highest score first.</p>` : ""}
-      <label class="lc-f"><span>Leave out tags</span><input type="text" data-lk="lc-exclude" placeholder="space-separated, e.g. comic text" value="${esc(f.exclude || "")}" autocomplete="off" autocapitalize="off" spellcheck="false"/></label>
+      <label class="lc-f"><span>Leave out tags</span><input type="text" data-lk="lc-exclude" placeholder="space-separated, e.g. comic text" value="${esc(f.exclude || "")}" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="done" aria-autocomplete="list"/></label>
       <label class="lc-f"><span>Train for checkpoint</span><select data-lk="lc-ckpt">${ck || `<option value="">${S.ckpts === null || (S.ckpts && !S.ckpts.length) ? "No checkpoints found in models/checkpoints" : ""}</option>`}</select></label>
       ${f.ckpt && !base ? `<p class="lp-warn small">Couldn't tell which base model this checkpoint is (SD 1.5 or SDXL). Training needs one of those.</p>` : ""}
       ${base ? `<p class="muted small">${trainOk ? `Base model: <b>${esc(base)}</b>.` : `<span class="lp-warn bad">${esc(base)} checkpoints can't be trained here yet; pick an SD 1.5 or SDXL / Pony / Illustrious one.</span>`}</p>` : ""}
@@ -167,6 +172,17 @@ window.__startLoraCreate = (ctx) => {
       ${advHtml()}
       <div class="lp-d-row"><button type="button" class="btn primary" data-lc="start" ${busy ? "disabled" : ""}>${f.review !== false ? "Gather pictures" : "Gather and train"}</button>${busy ? `<span class="muted small">One job at a time: wait for the one above, or stop it.</span>` : ""}</div>
     </div>`;
+  }
+  // 1.7.23: the two sites often name the same character differently, so each can get its own tags. Shown when both are ticked.
+  function siteTagsHtml() {
+    const f = form();
+    if (f.e621 === false || f.rule34 === false) return "";
+    const any = !!(String(f["tags-e621"] || "").trim() || String(f["tags-rule34"] || "").trim());
+    const box = (k, name) => `<label class="lc-f"><span>${name} tags</span><input type="text" data-lk="lc-tags-${k}" placeholder="blank = the tags above" value="${esc(f["tags-" + k] || "")}" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="done" aria-autocomplete="list"/></label>`;
+    return `<details class="lc-adv lc-sitetags" ${S.siteOpen ?? any ? "open" : ""}><summary data-lc="sitetags">Different tags per site${any ? " <span class=\"lc-ac-p\">on</span>" : ""}</summary>
+      <p class="muted small">A filled-in box is searched on that site <b>instead of</b> the tags above; a blank one uses them. Suggestions here come from that site only. Leave out tags apply to both.</p>
+      <div class="lc-2">${box("e621", "e621")}${box("rule34", "Rule34")}</div>
+    </details>`;
   }
   function advHtml() {
     const r = recSettings(); if (!r) return "";
@@ -309,20 +325,23 @@ window.__startLoraCreate = (ctx) => {
   function scrollTo(id) { setTimeout(() => ctx.root()?.querySelector("#" + id)?.scrollIntoView({ behavior: "smooth", block: "start" }), 50); }
   async function start() {
     const f = readForm(); save();
-    if (!String(f.tags || "").trim()) return toast("Type a tag to learn first", true);
     const D = await core();
     const base = baseOf();
     if (!f.ckpt) return toast("Pick the checkpoint to train for", true);
     if (base && !D.trainable(base)) return toast(`${base} checkpoints can't be trained here yet`, true);
     const sources = [f.e621 !== false && "e621", f.rule34 !== false && "rule34"].filter(Boolean);
     if (!sources.length) return toast("Pick at least one site", true);
-    const body = { tags: f.tags, trigger: f.trigger, exclude: f.exclude, count: Number(f.count) || 150, minScore: Number(f.minScore) || 0, order: f.order || "score", size: sizeNow(), base, ckpt: f.ckpt, review: f.review !== false, sources, advanced: f.advanced || {}, userBanned: prefs().userBanned || [] };
+    // Per-site boxes count only while both sites are ticked (that's when they're shown).
+    const siteTags = sources.length > 1 ? { e621: String(f["tags-e621"] || "").trim(), rule34: String(f["tags-rule34"] || "").trim() } : {};
+    const has = (s) => D.parseTagField(s).tags.length > 0;
+    if (!has(f.tags) && !(sources.length > 1 && has(siteTags.e621) && has(siteTags.rule34))) return toast(sources.length > 1 && (has(siteTags.e621) || has(siteTags.rule34)) ? "Type tags for the other site too, or in the main tag box" : "Type a tag to learn first", true);
+    const body = { tags: f.tags, siteTags, trigger: f.trigger, exclude: f.exclude, count: Number(f.count) || 150, minScore: Number(f.minScore) || 0, order: f.order || "score", size: sizeNow(), base, ckpt: f.ckpt, review: f.review !== false, sources, advanced: f.advanced || {}, userBanned: prefs().userBanned || [] };
     await act(() => api("/jobs", body), f.review !== false ? "Gathering pictures on the PC. You can close this page; it keeps going." : "Gathering on the PC, then training starts by itself. You can close this page.");
   }
   async function onClick(e) {
     const b = e.target.closest("[data-lc]"); if (!b || b.disabled) return false;
     const a = b.dataset.lc, id = b.dataset.j;
-    if (a !== "adv") e.preventDefault();
+    if (a !== "adv" && a !== "sitetags") e.preventDefault();
     const job = (S.st?.jobs || []).find((x) => x.id === id);
     switch (a) {
       case "start": return start();
@@ -354,6 +373,7 @@ window.__startLoraCreate = (ctx) => {
       case "pyno": return act(() => api("/trainer/python", { choice: "no" }));
       case "pycancel": return act(() => api("/trainer/python", { choice: "cancel" }));
       case "adv": S.adv = !b.closest("details")?.open; return;
+      case "sitetags": S.siteOpen = !b.closest("details")?.open; return;
       case "advreset": form().advanced = {}; save(); for (const el of ctx.root()?.querySelectorAll("[data-lk^='lc-adv-']") || []) { if (el.type === "checkbox") el.checked = !!recSettings()?.[el.dataset.lk.slice(7)]; else if (el.tagName === "SELECT") el.value = recSettings()?.[el.dataset.lk.slice(7)]; else el.value = ""; } return toast("Back to the recommended values");
       case "gosites": S.review = null; ctx.repaint(); return scrollTo("lc-sites");
       case "gotrainer": S.review = null; ctx.repaint(); return scrollTo("lc-trainer");
@@ -373,6 +393,8 @@ window.__startLoraCreate = (ctx) => {
   async function onInput(e) {
     const t = e.target;
     if (!t.dataset?.lk?.startsWith("lc-")) return false;
+    if (e.type === "input" && t.dataset.lk in AC_FIELDS) acInput(t);
+    if ((t.dataset.lk === "lc-e621" || t.dataset.lk === "lc-rule34") && e.type === "change") { readForm(); save(); acClose(); ctx.repaint(); return true; }
     if (t.dataset.lk === "lc-ckpt" || t.dataset.lk === "lc-size" || t.dataset.lk === "lc-order" || t.dataset.lk === "lc-count" || t.dataset.lk === "lc-review" || t.dataset.lk.startsWith("lc-adv-")) {
       if (e.type === "change") {
         readForm();
@@ -413,13 +435,115 @@ window.__startLoraCreate = (ctx) => {
     </div>`;
   }
 
+  // ---------- tag autocomplete (1.7.23) ----------
+  // Works on the tag at the caret (space-separated, a leading "-" / "~" is kept). One request at a time: typing waits 250 ms, a newer
+  // word aborts the older request, answers are kept for the session (100 words), and an older helper without the route (404) just
+  // turns it off. The helper leaves out banned tags. The list is a small fixed box under the field, so a repaint doesn't close it.
+  const AC_FIELDS = { "lc-tags": "sel", "lc-exclude": "sel", "lc-tags-e621": "e621", "lc-tags-rule34": "r34" };
+  const AC = { el: null, lk: "", items: [], i: -1, tok: null, t: 0, ctl: null, off: false, seq: 0, cache: new Map(), note: "" };
+  const acInputEl = () => (AC.lk ? ctx.root()?.querySelector(`[data-lk="${AC.lk}"]`) : null);
+  function acSiteOf(lk) {
+    const w = AC_FIELDS[lk]; if (w !== "sel") return w;
+    const f = form(); const e = val("e621") ? val("e621").checked : f.e621 !== false, r = val("rule34") ? val("rule34").checked : f.rule34 !== false;
+    return e && r ? "both" : r ? "r34" : "e621";
+  }
+  function acInput(t) {
+    clearTimeout(AC.t);
+    if (AC.off || !DC()) return;
+    const tok = DC().tagTokenAt(t.value, t.selectionStart);
+    if (tok.word.replace(/\*/g, "").length < 2) { AC.ctl?.abort(); return acClose(); }
+    const lk = t.dataset.lk;
+    AC.t = setTimeout(() => acFetch(lk, tok.word.toLowerCase()), 250);
+  }
+  async function acFetch(lk, q) {
+    const site = acSiteOf(lk), key = site + "|" + q;
+    AC.ctl?.abort(); AC.ctl = null;
+    let r = AC.cache.get(key);
+    if (!r) {
+      const ctl = new AbortController(), seq = ++AC.seq; AC.ctl = ctl;
+      const tm = setTimeout(() => ctl.abort(), 12000);
+      try {
+        const res = await fetch(`${ctx.base()}/api/loras/create/autocomplete?q=${encodeURIComponent(q)}&site=${site}`, { headers: hdr(), signal: ctl.signal });
+        if (res.status === 404) { AC.off = true; return acClose(); }
+        if (!res.ok) return;
+        r = await res.json();
+      } catch { return; } finally { clearTimeout(tm); }
+      if (seq !== AC.seq || !r || !Array.isArray(r.suggestions)) return;
+      AC.cache.set(key, r); if (AC.cache.size > 100) AC.cache.delete(AC.cache.keys().next().value);
+    }
+    const inp = ctx.root()?.querySelector(`[data-lk="${lk}"]`);
+    if (!inp || document.activeElement !== inp) return;
+    const tok = DC().tagTokenAt(inp.value, inp.selectionStart);
+    if (tok.word.toLowerCase() !== q) return;   // the word changed meanwhile: its own request is on the way
+    const SN = { e621: "e621", rule34: "Rule34" };
+    AC.lk = lk; AC.tok = tok; AC.items = r.suggestions; AC.i = AC.items.length ? 0 : -1;
+    AC.note = Object.entries(r.sites || {}).filter(([, v]) => v !== "ok").map(([k]) => `${SN[k] || k} didn't answer`).join(" · ");
+    if (!AC.items.length && !AC.note) return acClose();
+    acPaint();
+  }
+  function acPaint() {
+    if (!AC.el) {
+      const el = AC.el = document.createElement("div");
+      el.className = "lc-ac"; el.setAttribute("role", "listbox"); el.id = "lc-ac";
+      // pointerdown + preventDefault keeps the keyboard up and the caret in the field on phones.
+      el.addEventListener("pointerdown", (e) => { e.preventDefault(); const it = e.target.closest("[data-aci]"); if (it) acPick(Number(it.dataset.aci)); });
+      document.body.appendChild(el);
+      window.addEventListener("scroll", acPlace, true); window.addEventListener("resize", acPlace);
+      document.addEventListener("focusout", acBlur, true);
+    }
+    const both = AC_FIELDS[AC.lk] === "sel" && acSiteOf(AC.lk) === "both";
+    AC.el.innerHTML = AC.items.map((s, i) => `<div class="lc-ac-i${i === AC.i ? " on" : ""}" role="option" id="lc-ac-${i}" aria-selected="${i === AC.i}" data-aci="${i}"><span class="lc-ac-t">${esc(s.tag)}${s.alias ? ` <small class="muted">← ${esc(s.alias)}</small>` : ""}${s.category ? ` <small class="muted">${esc(s.category)}</small>` : ""}</span><span class="lc-ac-ps">${["e621", "rule34"].filter((k) => s.counts?.[k] != null || (s.sites || []).includes(k)).map((k) => `<span class="lc-ac-p ${k === "e621" ? "e" : "r"}">${k === "e621" ? "e621" : "R34"} ${nfmt(s.counts?.[k] ?? s.count)}</span>`).join("")}${both && (s.sites || []).length === 1 ? `<span class="lc-ac-p none">not on ${s.sites[0] === "e621" ? "R34" : "e621"}</span>` : ""}</span></div>`).join("") + (AC.note ? `<div class="lc-ac-n muted">${esc(AC.note)}</div>` : "");
+    const inp = acInputEl(); if (inp) { inp.setAttribute("aria-controls", "lc-ac"); inp.setAttribute("aria-expanded", "true"); if (AC.i >= 0) inp.setAttribute("aria-activedescendant", "lc-ac-" + AC.i); }
+    acPlace();
+    AC.el.querySelector(".lc-ac-i.on")?.scrollIntoView?.({ block: "nearest" });
+  }
+  function acPlace() {
+    if (!AC.el || !AC.lk) return;
+    const inp = acInputEl();
+    if (!inp || !inp.isConnected || !inp.offsetParent) return acClose();
+    const r = inp.getBoundingClientRect(), vh = window.visualViewport?.height || window.innerHeight;
+    const below = vh - r.bottom, up = below < 180 && r.top > below;
+    const st = AC.el.style;
+    st.left = Math.max(4, r.left) + "px"; st.width = Math.max(220, r.width) + "px";
+    st.maxHeight = Math.max(120, Math.min(320, (up ? r.top : below) - 8)) + "px";
+    if (up) { st.top = ""; st.bottom = (window.innerHeight - r.top + 2) + "px"; } else { st.bottom = ""; st.top = (r.bottom + 2) + "px"; }
+    st.display = "block";
+  }
+  function acBlur(e) {
+    if (!AC.lk || e.target?.dataset?.lk !== AC.lk) return;
+    setTimeout(() => { if (document.activeElement?.dataset?.lk !== AC.lk) acClose(); }, 150);
+  }
+  function acClose() {
+    clearTimeout(AC.t);
+    const inp = acInputEl(); if (inp) { inp.setAttribute("aria-expanded", "false"); inp.removeAttribute("aria-activedescendant"); }
+    AC.lk = ""; AC.items = []; AC.i = -1; AC.tok = null;
+    if (AC.el) { AC.el.remove(); AC.el = null; window.removeEventListener("scroll", acPlace, true); window.removeEventListener("resize", acPlace); document.removeEventListener("focusout", acBlur, true); }
+  }
+  function acPick(i) {
+    const s = AC.items[i], inp = acInputEl(); if (!s || !inp || !AC.tok) return acClose();
+    const tok = DC().tagTokenAt(inp.value, inp.selectionStart);
+    const r = DC().insertTag(inp.value, tok.word ? tok : AC.tok, s.tag);
+    inp.value = r.value;
+    try { inp.focus({ preventScroll: true }); inp.setSelectionRange(r.caret, r.caret); } catch {}
+    acClose(); readForm();
+  }
+  function acKey(e) {
+    if (!AC.el || !AC.lk || e.target?.dataset?.lk !== AC.lk) return false;
+    const n = AC.items.length;
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") { if (!n) return false; e.preventDefault(); AC.i = (AC.i + (e.key === "ArrowDown" ? 1 : -1) + n) % n; acPaint(); return true; }
+    if ((e.key === "Enter" || e.key === "Tab") && AC.i >= 0 && n) { e.preventDefault(); acPick(AC.i); return true; }
+    if (e.key === "Escape") { e.preventDefault(); acClose(); return true; }
+    if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) acClose();
+    return false;
+  }
+
   window.LMWLoraCreate = {
     html, bannedHtml, onClick, onInput,
-    mounted(root) { if (root) fillImgs(root); },
+    mounted(root) { if (root) fillImgs(root); if (AC.lk) acPlace(); },
     opened() { refresh(); },
-    closed() { stopPoll(); dropImgs(); S.review = null; S.ask = null; },
+    closed() { stopPoll(); dropImgs(); acClose(); S.review = null; S.ask = null; },
     onLocked() { dropImgs(); },
-    onKey(e) { if (e.key === "Escape" && S.ask) { S.ask = null; ctx.repaint(); return true; } if (e.key === "Escape" && S.review) { S.review = null; dropImgs(); ctx.repaint(); return true; } if (e.key === "Enter" && e.target?.dataset?.lk === "lc-bannew") { e.preventDefault(); addBanned(); return true; } return false; },
+    onKey(e) { if (acKey(e)) return true; if (e.key === "Escape" && S.ask) { S.ask = null; ctx.repaint(); return true; } if (e.key === "Escape" && S.review) { S.review = null; dropImgs(); ctx.repaint(); return true; } if (e.key === "Enter" && e.target?.dataset?.lk === "lc-bannew") { e.preventDefault(); addBanned(); return true; } return false; },
     get state() { return S; },
   };
 };

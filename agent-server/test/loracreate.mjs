@@ -660,6 +660,87 @@ srv.close();
   const many = Array.from({ length: 30 }, (_, i) => ({ tags: { general: ["solo", ...Array.from({ length: 40 }, (_, k) => "t" + ((i + k) % 50))] } }));
   ok(D.buildCaptions(many, { trigger: "x", maxTags: 20 }).every((c) => c.split(", ").length <= 21), "captions capped at the max tag count");
 }
+// ===================================================================================== per-site search + autocomplete (1.7.23)
+{
+  // Pure parts: tag boxes, per-site fallback, each site's syntax.
+  const f = D.parseTagField("Jett_Fillmore ~a ~b -comic ( x ~ y ) jett_(valorant) score:>5 night~ ( )");
+  ok(JSON.stringify(f.tags) === JSON.stringify(["jett_fillmore", "~a", "~b", "~x", "~y", "jett_(valorant)", "night"]) && JSON.stringify(f.exclude) === JSON.stringify(["comic"]), "parseTagField: '-tag' → left out, '~a ~b' / '( x ~ y )' → any-of, operators and stray '~' dropped, '(…)' in a tag name kept: " + JSON.stringify(f));
+  const req = { tags: ["shared"], siteTags: { rule34: ["r34_name"] }, exclude: ["comic"], siteExclude: { e621: ["sketch"] }, minScore: 0, order: "score" };
+  ok(D.tagsFor(req, "e621")[0] === "shared" && D.tagsFor(req, "rule34")[0] === "r34_name" && D.tagsFor({ tags: ["old"] }, "rule34")[0] === "old", "tagsFor: a site's own tags win, a blank site falls back to the shared tags, old jobs (tags only) work");
+  ok(JSON.stringify(D.excludeFor(req, "e621")) === JSON.stringify(["comic", "sketch"]) && JSON.stringify(D.excludeFor(req, "rule34")) === JSON.stringify(["comic"]), "excludeFor: shared leave-out tags + that site's own");
+  ok(JSON.stringify(D.siteTagQuery("e621", ["c", "~a", "~b"])) === JSON.stringify(["c", "~a", "~b"]) && JSON.stringify(D.siteTagQuery("rule34", ["c", "~a", "~b"])) === JSON.stringify(["c", "( a ~ b )"]) && JSON.stringify(D.siteTagQuery("rule34", ["~a"])) === JSON.stringify(["a"]), "any-of: '~a ~b' on e621, '( a ~ b )' on Rule34, a lone '~a' is just 'a'");
+  const R = rig();
+  const qe = R.lc._buildQuery("e621", req), qr = R.lc._buildQuery("rule34", req);
+  ok(qe.startsWith("shared ") && /-comic/.test(qe) && /-sketch/.test(qe) && /-loli\b/.test(qe), "buildQuery e621: shared tags, shared + e621 leave-outs, banned tags: " + qe.slice(0, 70));
+  ok(qr.startsWith("r34_name ") && !/\bshared\b/.test(qr) && /-comic/.test(qr) && !/-sketch/.test(qr) && /-shota\b/.test(qr), "buildQuery Rule34: its own tags instead of the shared ones, no e621-only leave-out, banned tags: " + qr.slice(0, 70));
+  ok(/^shared order:score -animated -comic -sketch \(\+\d+ banned tags left out\)$/.test(R.lc._shownQuery("e621", req)), "the shown query is the real one with the banned tags summed up: " + R.lc._shownQuery("e621", req));
+  ok(R.lc._buildQuery("e621", { tags: ["testchar"], minScore: 200, order: "score", exclude: ["excludeme"] }) === R.lc._buildQuery("e621", { tags: ["testchar"], siteTags: {}, minScore: 200, order: "score", exclude: ["excludeme"] }), "a job without site tags builds exactly the old query");
+  const c1 = R.lc._cleanReq({ tags: "testchar -comic", siteTags: { e621: "", rule34: "testchar_(r34_name) -sketch" }, sources: ["e621", "rule34"] });
+  ok(c1.tags[0] === "testchar" && c1.exclude.includes("comic") && c1.siteTags.rule34[0] === "testchar_(r34_name)" && !c1.siteTags.e621 && c1.siteExclude.rule34[0] === "sketch" && c1.trigger === "testchar", "cleanReq: '-tag' in the tag box is left out, a blank site box isn't stored, site leave-outs kept per site");
+  const c2 = R.lc._cleanReq({ tags: "", siteTags: { e621: "testchar", rule34: "testchar_(r34_name)" }, sources: ["e621", "rule34"] });
+  ok(!c2.tags.length && c2.siteTags.e621[0] === "testchar" && c2.trigger === "testchar", "cleanReq: the main box may be blank when every site has its own tags");
+  let e1 = null; try { R.lc._cleanReq({ tags: "", siteTags: { e621: "testchar" }, sources: ["e621", "rule34"] }); } catch (e) { e1 = e; }
+  ok(e1?.status === 400 && /Rule34/.test(e1.message), "cleanReq: a site with no tags at all is refused with which one: " + e1?.message);
+  let e2 = null; try { R.lc._cleanReq({ tags: "testchar", siteTags: { rule34: "~ok ~loli" }, sources: ["e621", "rule34"] }); } catch (e) { e2 = e; }
+  ok(e2?.status === 400 && e2.banned, "cleanReq: a banned tag in a site box (even as '~loli') is refused");
+  ok(R.lc._cleanReq({ tags: "testchar", siteTags: { rule34: "other" }, sources: ["e621"] }).siteTags === undefined, "site tags for an unticked site are ignored");
+
+  // Autocomplete parsing (live shapes), merging, banned filtering.
+  const pe = D.parseE621Tags([{ id: 1535129, name: "jett_fillmore", post_count: 326, category: 4, antecedent_name: null }, { id: 77, name: "wolf", post_count: 432402, category: 5, antecedent_name: "wolfess" }]);
+  ok(pe[0].tag === "jett_fillmore" && pe[0].count === 326 && pe[0].category === "character" && !pe[0].alias && pe[1].alias === "wolfess" && pe[1].category === "species", "parseE621Tags: name, post_count, category name, alias");
+  const pr = D.parseR34Autocomplete([{ label: "jett_fillmore (235)", value: "jett_fillmore" }, { label: "jett_(valorant) (1795)", value: "jett_(valorant)", type: "character" }, { label: "pok&eacute;mon_(species) (184872)", value: "pok&eacute;mon_(species)" }, "junk", null]);
+  ok(pr.length === 3 && pr[0].count === 235 && pr[1].tag === "jett_(valorant)" && pr[1].count === 1795 && pr[1].category === "character" && pr[2].tag === "pokémon_(species)", "parseR34Autocomplete: count out of the label (also for names with '(…)'), type, HTML entities, junk skipped");
+  const lockM = D.banMatcher(R.lc.lockedTags());
+  const mg = D.mergeSuggestions({ e621: [...pe, { tag: "loli", count: 5 }, { tag: "tess", count: 3, alias: "tes_loli" }, { tag: "young_x", count: 2 }], rule34: [...pr, { tag: "shota", count: 9 }, { tag: "photorealistic", count: 9 }] }, { banned: lockM });
+  const jf = mg.find((x) => x.tag === "jett_fillmore");
+  ok(jf && jf.sites.length === 2 && jf.counts.e621 === 326 && jf.counts.rule34 === 235, "mergeSuggestions: one row per tag with both sites' post counts");
+  ok(!mg.some((x) => ["loli", "shota", "photorealistic", "tess", "young_x"].includes(x.tag)), "mergeSuggestions: locked banned tags (minors, real people) and tags whose alias is banned are never suggested");
+  ok(mg[0].tag === "wolf", "mergeSuggestions: biggest first");
+  const tk = D.tagTokenAt("foo -jet bar", 7);
+  ok(tk.start === 4 && tk.end === 8 && tk.op === "-" && tk.word === "jet", "tagTokenAt: the word at the caret, with its '-'");
+  const ins = D.insertTag("foo -jet bar", tk, "jett_fillmore");
+  ok(ins.value === "foo -jett_fillmore bar" && ins.caret === 19, "insertTag: keeps '-', one space after: " + JSON.stringify(ins));
+  ok(D.insertTag("~te", D.tagTokenAt("~te", 3), "testchar").value === "~testchar ", "insertTag at the end adds a trailing space and keeps '~'");
+
+  // The route, over HTTP, against the mock sites.
+  const { api, srv } = await serve(R.lc);
+  mb.st.acFail = null; mb.st.acHits = 0;
+  const a1 = await api("/autocomplete?q=testc&site=both");
+  const t1 = a1.j.suggestions.find((x) => x.tag === "testchar");
+  ok(a1.status === 200 && t1 && t1.counts.e621 === 326 && t1.counts.rule34 === 235 && a1.j.suggestions.some((x) => x.tag === "testchar_(e621_name)" && x.sites.join() === "e621") && a1.j.suggestions.some((x) => x.tag === "testchar_(r34_name)" && x.sites.join() === "rule34"), "GET /autocomplete?site=both: per-site counts, and tags only one site has");
+  ok(!a1.j.suggestions.some((x) => /shota|loli/.test(x.tag)), "GET /autocomplete leaves out banned suggestions from both sites");
+  const hits = mb.st.acHits; await api("/autocomplete?q=testc&site=both");
+  ok(mb.st.acHits === hits, "a repeated lookup is answered from the 60 s cache (no site request)");
+  const a2 = await api("/autocomplete?q=te&site=e621");
+  ok(a2.status === 200 && a2.j.sites.e621 === "ok" && a2.j.suggestions.some((x) => x.tag === "testchar") && !a2.j.suggestions.some((x) => x.sites.includes("rule34")), "2 letters on e621 use /tags.json (autocomplete.json needs 3); site=e621 asks e621 only");
+  const a3 = await api("/autocomplete?q=testchar_alias&site=e621");
+  ok(a3.j.suggestions[0]?.tag === "test_tag" && a3.j.suggestions[0]?.alias === "testchar_alias", "an e621 alias match suggests the real tag and says which alias matched");
+  ok(!(await api("/autocomplete?q=tes_lol&site=e621")).j.suggestions.some((x) => x.tag === "tess"), "a tag reached through a banned alias is left out");
+  mb.st.acFail = "rule34";
+  const a4 = await api("/autocomplete?q=testcha&site=both");
+  ok(a4.status === 200 && a4.j.sites.e621 === "ok" && a4.j.sites.rule34 !== "ok" && a4.j.suggestions.some((x) => x.tag === "testchar"), "one site failing still returns the other site's suggestions: " + JSON.stringify(a4.j.sites));
+  mb.st.acFail = "e621";
+  const a5 = await api("/autocomplete?q=testchar_&site=both");
+  ok(a5.status === 200 && a5.j.sites.e621 !== "ok" && a5.j.suggestions.some((x) => x.tag === "testchar_(r34_name)"), "…and the other way round");
+  mb.st.acFail = null;
+  ok((await api("/autocomplete?q=-pok%C3%A9&site=r34")).j.suggestions[0]?.tag === "pokémon_test", "a leading '-' is ignored and Rule34 entities are decoded");
+  ok((await api("/autocomplete?q=t&site=both")).j.suggestions.length === 0, "one letter: no lookup");
+
+  // A real gather with different tags per site: each site gets its own query, the job shows both.
+  await api("/sites", { r34: { key: "K".repeat(128), user: "1234567" } });
+  await fetch(mb.base + "/__reset");
+  const c = await api("/jobs", { tags: "nothing_here", siteTags: { e621: "testchar", rule34: "~testchar ~nobody" }, minScore: 0, order: "score", count: 80, size: 512, base: "SD 1.5", ckpt: "sd15Test.safetensors", review: true, sources: ["e621", "rule34"] });
+  ok(c.status === 200, "a job with per-site tags starts: " + (c.j.error || ""));
+  const id = c.j.job?.id;
+  await until(async () => ["review", "error", "paused"].includes((await jobOf(api, id))?.state));
+  const jv = await jobOf(api, id);
+  const qs = (await (await fetch(mb.base + "/__stats")).json()).queries;
+  ok(qs.some((x) => x.site === "e621" && x.q.startsWith("testchar ")) && qs.some((x) => x.site === "rule34" && x.q.startsWith("( testchar ~ nobody ) ")) && !qs.some((x) => /nothing_here/.test(x.q)), "each site searched its own tags (Rule34 any-of as '( a ~ b )'), not the shared ones: " + JSON.stringify(qs.map((x) => x.site + ":" + x.q.slice(0, 40))));
+  ok(jv.state === "review" && jv.total > 0, `the job gathered from both sites (${jv.state}, ${jv.total} pictures)`);
+  ok(jv.queries?.e621?.startsWith("testchar ") && jv.queries?.rule34?.startsWith("( testchar ~ nobody ) ") && jv.req.siteTags.rule34.join(" ") === "~testchar ~nobody", "the job shows the search used on each site: " + JSON.stringify(jv.queries));
+  srv.close();
+}
+
 mb.close(); ghSrv.close();
 console.log(fails ? `\n${fails} FAILED` : "\nall passed");
 process.exit(fails ? 1 : 0);

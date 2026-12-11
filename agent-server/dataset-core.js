@@ -187,3 +187,88 @@ export function cleanAdvanced(a = {}, rec) {
   return o;
 }
 export function totalSteps(n, s) { return Math.ceil((Math.max(1, n) * s.repeats) / s.batch) * s.epochs; }
+
+// ---------- per-site search + tag autocomplete (1.7.23) ----------
+// e621 and Rule34 name things differently, so a job can carry its own tags per site. Search operators, checked live:
+//   e621:   "tag" (all of), "-tag" (none of), "~a ~b" (any of), "*" wildcard.
+//   Rule34: "tag", "-tag", "( a ~ b )" (any of; the spaces matter, a trailing "~" would be a fuzzy search), "*" wildcard.
+// The page always writes the e621 style ("~a ~b"); the helper turns it into "( a ~ b )" for Rule34.
+export const SITES = ["e621", "rule34"];
+const OP_RE = /^(order|sort|score|rating|limit|id|md5|width|height|user|pool|status|fav|parent|date|source|type|filetype):/;
+// One tag box's text → { tags (with "~" for any-of), exclude (without "-") }. Bare "(", ")", "~" tokens and site operators are dropped.
+export function parseTagField(s) {
+  const tags = [], exclude = [];
+  // A Rule34-style group "( a ~ b )" (or "(a~b)") typed by hand becomes "~a ~b"; parentheses inside a tag name (jett_(valorant)) stay.
+  const txt = String(s || "").replace(/(^|[\s,])\(([^()]*~[^()]*)\)(?=[\s,]|$)/g, (_, pre, inner) => pre + inner.split("~").map((x) => x.trim()).filter(Boolean).map((x) => "~" + x).join(" "));
+  for (let t of txt.split(/[\s,]+/)) {
+    t = normTag(t); if (!t || /^[~()-]+$/.test(t)) continue;
+    let neg = false, or = false;
+    while (/^[-~]/.test(t)) { if (t[0] === "-") neg = true; else or = true; t = t.slice(1); }
+    t = t.replace(/~+$/, "");
+    if (!t || t.replace(/\*/g, "").length < 1 || OP_RE.test(t)) continue;
+    if (neg) { if (!exclude.includes(t)) exclude.push(t); }
+    else { const v = (or ? "~" : "") + t; if (!tags.includes(v)) tags.push(v); }
+  }
+  return { tags, exclude };
+}
+export const bareTag = (t) => String(t || "").replace(/^[~-]+/, "");
+// The tags a site searches for: its own list when it has one, else the shared list.
+export function tagsFor(req, src) { const own = req?.siteTags?.[src]; return Array.isArray(own) && own.length ? own : req?.tags || []; }
+export function excludeFor(req, src) { return mergeBanned(req?.exclude || [], req?.siteExclude?.[src] || []); }
+// The positive part of a site's query, in that site's syntax.
+export function siteTagQuery(src, tags) {
+  const and = tags.filter((t) => !t.startsWith("~")), or = tags.filter((t) => t.startsWith("~")).map(bareTag);
+  if (or.length < 2) return [...and, ...or];
+  return src === "e621" ? [...and, ...or.map((t) => "~" + t)] : [...and, `( ${or.join(" ~ ")} )`];
+}
+// Every tag a job searched for or left out on any site (bare names): banned checks and caption clean-up use these.
+export function allReqTags(req) { return mergeBanned((req?.tags || []).map(bareTag), ...SITES.map((s) => (req?.siteTags?.[s] || []).map(bareTag))); }
+export function allReqExclude(req) { return mergeBanned(req?.exclude || [], ...SITES.map((s) => req?.siteExclude?.[s] || [])); }
+
+// Autocomplete answers. e621 /tags/autocomplete.json (3+ letters) and /tags.json (fallback) give
+//   [{ name, post_count, category, antecedent_name }]; Rule34 autocomplete.php gives [{ label: "name (count)", value, type? }].
+export const E621_CATS = { 0: "general", 1: "artist", 2: "contributor", 3: "copyright", 4: "character", 5: "species", 6: "invalid", 7: "meta", 8: "lore" };
+const ENT = { quot: '"', apos: "'", lt: "<", gt: ">", eacute: "é", egrave: "è", ecirc: "ê", aacute: "á", agrave: "à", acirc: "â", auml: "ä", ouml: "ö", uuml: "ü", oacute: "ó", uacute: "ú", iacute: "í", ntilde: "ñ", ccedil: "ç" };
+const unent = (s) => String(s ?? "").replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n))).replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCodePoint(parseInt(n, 16))).replace(/&([a-z]+);/gi, (m, n) => ENT[n.toLowerCase()] ?? m).replace(/&amp;/g, "&");
+export function parseE621Tags(j) {
+  const arr = Array.isArray(j) ? j : Array.isArray(j?.tags) ? j.tags : [];
+  return arr.filter((x) => x && typeof x === "object" && x.name).map((x) => ({ tag: normTag(unent(x.name)), count: Number(x.post_count) || 0, category: E621_CATS[x.category] || "", ...(x.antecedent_name ? { alias: normTag(unent(x.antecedent_name)) } : {}) }));
+}
+export function parseR34Autocomplete(j) {
+  const arr = Array.isArray(j) ? j : [];
+  return arr.filter((x) => x && typeof x === "object" && (x.value || x.label)).map((x) => {
+    const label = unent(x.label || "");
+    const m = /\((\d+)\)\s*$/.exec(label);
+    const tag = normTag(unent(x.value || label.replace(/\s*\(\d+\)\s*$/, "")));
+    return { tag, count: m ? Number(m[1]) : Number(x.count) || 0, category: typeof x.type === "string" ? x.type : R34_TYPES[x.type] || "" };
+  }).filter((x) => x.tag);
+}
+// Both sites' suggestions → one list: per-site counts, banned tags (and aliases of them) removed, biggest first.
+export function mergeSuggestions(bySite, { banned = () => false, limit = 12 } = {}) {
+  const m = new Map();
+  for (const src of SITES) for (const s of bySite?.[src] || []) {
+    if (!s?.tag || banned(s.tag) || (s.alias && banned(s.alias))) continue;
+    const o = m.get(s.tag) || { tag: s.tag, count: 0, category: "", sites: [], counts: {} };
+    if (!o.sites.includes(src)) o.sites.push(src);
+    o.counts[src] = Math.max(o.counts[src] || 0, s.count || 0);
+    o.count = Math.max(o.count, s.count || 0);
+    if (!o.category && s.category) o.category = s.category;
+    if (s.alias && !o.alias) o.alias = s.alias;
+    m.set(s.tag, o);
+  }
+  return [...m.values()].sort((a, b) => b.count - a.count || b.sites.length - a.sites.length || a.tag.localeCompare(b.tag)).slice(0, limit);
+}
+// The tag being typed at the caret of a space-separated box: { start, end, op ("-" / "~" / ""), word }.
+export function tagTokenAt(value, caret) {
+  const v = String(value || ""); const c = Math.max(0, Math.min(v.length, caret ?? v.length));
+  let s = c; while (s > 0 && !/[\s,]/.test(v[s - 1])) s--;
+  let e = c; while (e < v.length && !/[\s,]/.test(v[e])) e++;
+  const raw = v.slice(s, e); const op = (/^[-~]+/.exec(raw) || [""])[0];
+  return { start: s, end: e, op, word: raw.slice(op.length) };
+}
+// Put a picked tag in place of that token (keeping its "-" / "~"), with one space after it.
+export function insertTag(value, tok, tag) {
+  const v = String(value || ""); const after = v.slice(tok.end).replace(/^[ \t]+/, "");
+  const ins = tok.op + tag + " ";
+  return { value: v.slice(0, tok.start) + ins + after, caret: tok.start + ins.length };
+}
