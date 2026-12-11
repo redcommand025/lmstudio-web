@@ -319,7 +319,7 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
   let ver = 0; const waiters = new Set();
   function bump() { ver++; for (const w of [...waiters]) { waiters.delete(w); w(); } }
   function persistJob(j) {
-    const keep = { id: j.id, v: 1, kind: j.kind, state: j.state, phase: j.phase, createdAt: j.createdAt, updatedAt: Date.now(), sealedReq: j.sealedReq, sealedSeen: j.sealedSeen, items: j.items, counts: j.counts, error: j.error, fix: j.fix, review: j.review, base: j.base, size: j.size, settings: j.settings, progress: j.progress, result: j.result, target: j.target };
+    const keep = { id: j.id, v: 1, kind: j.kind, state: j.state, phase: j.phase, createdAt: j.createdAt, updatedAt: Date.now(), sealedReq: j.sealedReq, sealedSeen: j.sealedSeen, items: j.items, counts: j.counts, error: j.error, fix: j.fix, review: j.review, base: j.base, size: j.size, settings: j.settings, progress: j.progress, result: j.result, target: j.target, gatherNote: j.gatherNote || "" };
     try { fs.mkdirSync(jdir(j.id), { recursive: true, mode: 0o700 }); const f = path.join(jdir(j.id), "job.json"); fs.writeFileSync(f + ".tmp", JSON.stringify(keep), { mode: 0o600 }); fs.renameSync(f + ".tmp", f); } catch (e) { log.warn?.("[create-lora] couldn't save a job: " + e.message); }
   }
   function view(j, full = false) {
@@ -470,7 +470,7 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
           if (!posts.length) { endSite(src, `${NAMES[src]} ran out of posts`); bump(); continue; }
           let fresh = 0;
           for (const p of posts) { const k = String(p.id); if (!ids[src].has(k)) { ids[src].add(k); fresh++; } }
-          if (src === "e621") { const lo = Math.min(...posts.map((p) => Number(p.id)).filter((n) => n > 0)); if (lo > 0 && (!cursor[src] || lo < cursor[src])) cursor[src] = String(lo); }
+          if (src === "e621") { const lo = Math.min(...posts.map((p) => Number(p.id)).filter((n) => n > 0)); if (Number.isFinite(lo) && lo > 0 && (!cursor[src] || lo < cursor[src])) cursor[src] = String(lo); }
           if (!fresh) {
             if (++stale[src] >= STALE_PAGES) endSite(src, `${NAMES[src]} kept returning the same posts`);
             bump(); continue;

@@ -547,6 +547,14 @@ srv.close();
   ok(pagesOf("e621").length >= 15, `…it read ${pagesOf("e621").length} pages`);
   ok(noBanned(), "…and no banned post was ever downloaded");
 
+  // 1b. more than the old 40-page limit of fully skipped pages
+  reset(); mb.st.e621Limit = 4; mb.st.r34Limit = 4;
+  for (let pg = 0; pg < 45; pg++) for (let i = 0; i < 4; i++) { mb.posts.push(mk("e621", 90000 - pg * 10 - i, ["banned", "animated", "excluded", "tiny"][i], 5000 - pg * 10)); mb.posts.push(mk("rule34", 80000 - pg * 10 - i, ["banned", "animated", "excluded", "tiny"][i], 5000 - pg * 10)); }
+  for (let i = 0; i < 6; i++) { mb.posts.push(mk("e621", 1000 - i, "good", 100 - i)); mb.posts.push(mk("rule34", 900 - i, "good", 90 - i)); }
+  job = await run(rig(), { tags: "pagetag", sources: ["e621", "rule34"], exclude: "skipme", count: 12 }, 60000);
+  ok(job.state === "review" && job.total === 12 && pagesOf("e621").length > 40, `past the old 40-page limit: ${pagesOf("e621").length} e621 pages and ${pagesOf("rule34").length} Rule34 pages of skipped posts, still reaches the 12 asked for (${job.state}, ${job.total})`);
+  ok(noBanned(), "…and no banned post was downloaded");
+
   // 2. short pages (deleted / hidden posts) don't end the site
   reset(); mb.st.e621Limit = 4; mb.st.e621Drop = (page, i) => page <= 3 && i === 1;
   for (let pg = 0; pg < 6; pg++) for (let i = 0; i < 4; i++) mb.posts.push(mk("e621", 90000 - pg * 10 - i, pg < 4 ? "banned" : "good", 5000 - pg * 10 - i));
