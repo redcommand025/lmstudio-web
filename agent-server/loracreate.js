@@ -122,6 +122,13 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
     lastHit.set(key, Math.max(Date.now(), prev + gap));
     if (wait > 0) await sleep(wait, signal);
   }
+  // The human text out of a site's error body: {"message":…} / {"reason":…} / "plain string" / <error>…</error> / html title.
+  function siteMsg(t) {
+    const s = String(t || "").trim(); if (!s) return "";
+    try { const j = JSON.parse(s); const m = typeof j === "string" ? j : j?.message || j?.reason || j?.error || ""; return String(m).replace(/\s+/g, " ").slice(0, 200); } catch {}
+    const x = /<error[^>]*>([^<]*)<\/error>/i.exec(s) || /<title[^>]*>([^<]*)<\/title>/i.exec(s);
+    return x ? x[1].trim().slice(0, 200) : "";
+  }
   async function getJson(url, { key, gap, headers = {}, signal, text = false }) {
     for (let i = 0; ; i++) {
       await throttle(key, gap, signal);
@@ -132,11 +139,12 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
       if (r.status === 429 || r.status === 503) { if (i >= 4) throw err(429, `${new URL(url).host} is rate limiting the helper; try again in a few minutes.`); await sleep(3000 * (i + 1), signal); continue; }
       const t = await r.text();
       if (/Missing authentication/i.test(t)) throw err(401, "Rule34 needs your API key and user ID (rule34.xxx → My Account → Options → API Access Credentials). Paste them in Create LoRA → Sites.", { fix: "r34" });
-      if (r.status === 401 || r.status === 403) throw err(r.status, `${new URL(url).host} refused the request (HTTP ${r.status}). Check the API key in Create LoRA → Sites.`, { fix: new URL(url).host.includes("e621") ? "e621" : "r34" });
-      if (!r.ok) throw err(502, `${new URL(url).host} answered HTTP ${r.status}`);
+      const host = new URL(url).host;
+      if (r.status === 401 || r.status === 403) throw err(r.status, `${host} refused the request (HTTP ${r.status})${siteMsg(t) ? ": " + siteMsg(t) : ""}. ${host.includes("e621") ? "Check the e621 login and API key in Create LoRA → Sites." : "Check the API key and user ID in Create LoRA → Sites."}`, { fix: host.includes("e621") ? "e621" : "r34" });
+      if (!r.ok) throw err(r.status === 422 || r.status === 400 ? r.status : 502, `${host} answered HTTP ${r.status}${siteMsg(t) ? ": " + siteMsg(t) : ""}`);
       if (text) return t;
       if (!t.trim()) return null;
-      try { return JSON.parse(t); } catch { throw err(502, `${new URL(url).host} sent something that isn't JSON`); }
+      try { return JSON.parse(t); } catch { throw err(502, `${host} sent something that isn't JSON${/^\s*</.test(t) ? " (" + (siteMsg(t) || "a web page, probably a bot check") + ")" : ""}`); }
     }
   }
   function imgHostOk(u, src) {
@@ -162,32 +170,57 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
     e621: { score: "order:score", favs: "order:favcount", newest: "order:id_desc", random: "order:random" },
     rule34: { score: "sort:score:desc", favs: "sort:score:desc", newest: "sort:id:desc", random: "sort:random" },
   };
-  const TAG_BUDGET = { e621: 40, rule34: 30 };
-  function buildQuery(src, req) {
+  // e621 allows 40 tags per search (checked live: 41 → HTTP 422 "You cannot search for more than 40 tags at a time"). Rule34's limit
+  // isn't published, so it gets a smaller budget; if a search comes back empty or is refused, it is repeated without the extras.
+  const TAG_BUDGET = { e621: 40, rule34: 20 };
+  function buildQuery(src, req, core = false) {
     const base = [...req.tags, ...(req.minScore > 0 ? [`score:>${req.minScore}`] : []), ORDER[src][req.order] || ORDER[src].score];
     const anim = src === "e621" ? ["-animated"] : ["-video", "-animated"];
-    const excl = req.exclude.filter((t) => !t.includes("*"));
+    const excl = req.exclude.filter((t) => !t.includes("*")).slice(0, Math.max(0, TAG_BUDGET[src] - base.length - anim.length - 2));
+    if (core) return [...base, ...anim].join(" ");
     const budget = TAG_BUDGET[src] - base.length - anim.length - excl.length;
     // Most important banned tags go into the search; every post is checked against the whole list anyway.
     const ban = D.queryExclusions([...lockedTags(), ...userBanned()].filter((t) => !req.tags.includes(t)), Math.max(0, budget));
     return [...base, ...anim, ...excl.map((t) => "-" + t), ...ban.map((t) => "-" + t)].join(" ");
   }
+  // e621 answers in two layouts. Since Nov 2026 the default is "v2": a bare ARRAY of posts with files{meta,original,preview,sample},
+  // stats{score,fav_count} and (with mode=extended) tags as an object by category. The old "v1" ({posts:[…]} with file/preview/sample/score)
+  // is still understood, so a site that hasn't switched (e926, mirrors) works too.
   function e621Post(p) {
-    const tags = {};
-    for (const [k, v] of Object.entries(p.tags || {})) if (Array.isArray(v)) tags[k] = v.map(D.normTag);
+    let tags = {};
+    if (Array.isArray(p.tags)) tags = { "": p.tags.map(D.normTag) };
+    else for (const [k, v] of Object.entries(p.tags || {})) if (Array.isArray(v)) tags[k] = v.map(D.normTag);
     const variants = [];
-    const f = p.file || {};
     const add = (w, h, url, kind) => { if (url && w && h) variants.push({ w: Number(w), h: Number(h), url: String(url), kind }); };
-    add(p.preview?.width, p.preview?.height, p.preview?.url, "preview");
-    if (p.sample?.has !== false) add(p.sample?.width, p.sample?.height, p.sample?.url, "sample");
-    const alts = p.sample?.alternates;
-    if (alts && typeof alts === "object") for (const [k, a] of Object.entries(alts)) {
-      if (!a || typeof a !== "object") continue;
-      const url = a.url || (Array.isArray(a.urls) ? a.urls.find((u) => u && /\.(jpe?g|png|webp)(\?|$)/i.test(u)) : null);
-      if (url && /\.(jpe?g|png|webp)(\?|$)/i.test(url) && a.type !== "video") add(a.width, a.height, url, "alt:" + k);
+    let md5, ext, score, favs;
+    if (p.files) {
+      const f = p.files, m = f.meta || {};
+      md5 = m.md5; ext = m.ext; score = p.stats?.score?.total; favs = p.stats?.fav_count;
+      const jpg = (o) => o?.jpg || o?.url || null;
+      add(f.preview?.width, f.preview?.height, jpg(f.preview), "preview");
+      if (m.has_sample !== false && p.has?.sample !== false) add(f.sample?.width, f.sample?.height, jpg(f.sample), "sample");
+      add(f.original?.width, f.original?.height, f.original?.url, "original");
+    } else {
+      const f = p.file || {};
+      md5 = f.md5; ext = f.ext; score = p.score?.total; favs = p.fav_count;
+      add(p.preview?.width, p.preview?.height, p.preview?.url, "preview");
+      if (p.sample?.has !== false) add(p.sample?.width, p.sample?.height, p.sample?.url, "sample");
+      const alts = p.sample?.alternates;
+      if (alts && typeof alts === "object") for (const [k, a] of Object.entries(alts)) {
+        if (!a || typeof a !== "object") continue;
+        const url = a.url || (Array.isArray(a.urls) ? a.urls.find((u) => u && /\.(jpe?g|png|webp)(\?|$)/i.test(u)) : null);
+        if (url && /\.(jpe?g|png|webp)(\?|$)/i.test(url) && a.type !== "video") add(a.width, a.height, url, "alt:" + k);
+      }
+      add(f.width, f.height, f.url, "original");
     }
-    add(f.width, f.height, f.url, "original");
-    return { src: "e621", id: String(p.id), md5: String(f.md5 || "").toLowerCase(), ext: String(f.ext || ""), score: Number(p.score?.total ?? 0), favs: Number(p.fav_count || 0), deleted: !!p.flags?.deleted, tags, flat: Object.values(tags).flat(), variants };
+    return { src: "e621", id: String(p.id), md5: String(md5 || "").toLowerCase(), ext: String(ext || ""), score: Number(score ?? 0), favs: Number(favs || 0), deleted: !!p.flags?.deleted, tags, flat: Object.values(tags).flat(), variants };
+  }
+  // Posts out of an e621 response, whichever layout; anything else is an error, never "no posts".
+  function e621List(j) {
+    if (Array.isArray(j)) return j;
+    if (j && Array.isArray(j.posts)) return j.posts;
+    if (j && typeof j === "object" && j.success === false) throw err(502, `e621 said: ${j.message || j.reason || "request failed"}`);
+    throw err(502, "e621 answered in a layout this helper doesn't know. Update the helper (npx …) and try again.");
   }
   function r34Post(p) {
     const flat = D.splitTags(p.tags);
@@ -199,18 +232,34 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
     if (p.file_url && w && h) variants.push({ w, h, url: p.file_url, kind: "original" });
     return { src: "rule34", id: String(p.id), md5: String(p.hash || p.md5 || "").toLowerCase(), ext, score: Number(p.score || 0), favs: 0, deleted: p.status === "deleted", tags: { "": flat }, flat, variants };
   }
-  async function fetchPage(src, req, page, signal) {
-    const q = buildQuery(src, req);
+  // Rule34 answers errors with 200 and a JSON string / object / XML, and "no posts" with an empty body or []. Only those two mean "none".
+  function r34List(j) {
+    if (j == null || j === "") return [];
+    if (Array.isArray(j)) return j;
+    if (typeof j === "string") throw err(/auth|key|user/i.test(j) ? 401 : 502, `Rule34 said: ${j.slice(0, 200)}`, /auth|key|user/i.test(j) ? { fix: "r34" } : {});
+    if (typeof j === "object") {
+      if (Array.isArray(j.post)) return j.post;
+      if (j.post && typeof j.post === "object") return [j.post];
+      if (j.id != null && (j.file_url || j.tags)) return [j];
+      const m = j.message || j.error || j.reason;
+      if (m) throw err(502, `Rule34 said: ${String(m).slice(0, 200)}`);
+    }
+    throw err(502, "Rule34 answered in a layout this helper doesn't know. Update the helper (npx …) and try again.");
+  }
+  // core = the plain query (tags, score, order, no animation): used to retry when the long one with all the "-tags" is refused or empty.
+  async function fetchPage(src, req, page, signal, core = false) {
+    const q = buildQuery(src, req, core);
     if (src === "e621") {
       const c = conf().e621 || {};
       const headers = c.user && c.key ? { Authorization: "Basic " + Buffer.from(`${c.user}:${c.key}`).toString("base64") } : {};
-      const j = await getJson(`${E621}/posts.json?limit=320&page=${page + 1}&tags=${encodeURIComponent(q)}`, { key: "e621", gap: 1000, headers, signal });
-      return (j?.posts || []).map(e621Post);
+      // mode=extended: tags by category (artist, species, character …) in the new layout; the old layout ignores it.
+      const j = await getJson(`${E621}/posts.json?limit=320&page=${page + 1}&mode=extended&tags=${encodeURIComponent(q)}`, { key: "e621", gap: 1000, headers, signal });
+      return e621List(j).map(e621Post);
     }
     const c = conf().r34 || {};
     if (!c.key || !c.user) throw err(401, "Rule34 needs your API key and user ID (rule34.xxx → My Account → Options → API Access Credentials). Paste them in Create LoRA → Sites.", { fix: "r34" });
     const j = await getJson(`${R34}/index.php?page=dapi&s=post&q=index&json=1&limit=1000&pid=${page}&tags=${encodeURIComponent(q)}&api_key=${encodeURIComponent(c.key)}&user_id=${encodeURIComponent(c.user)}`, { key: "rule34", gap: 1100, signal });
-    return (Array.isArray(j) ? j : j?.post || []).map(r34Post);
+    return r34List(j).map(r34Post);
   }
   // Rule34 posts carry only a flat tag list: ask its tag API for the types (artist / copyright / meta …), memory only.
   const r34Types = new Map();
@@ -334,6 +383,7 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
     const pages = Object.fromEntries(req.sources.map((x) => [x, 0]));
     const done = Object.fromEntries(req.sources.map((x) => [x, false]));
     const kept = () => j.items.length;
+    const core = {}, siteErr = {}, fetched = Object.fromEntries(req.sources.map((x) => [x, 0]));
     let lastSave = Date.now();
     const saveSeen = () => { j.sealedSeen = (j.kind === "vault" ? V.sealText(Buffer.from(vault.pubKey(), "base64"), JSON.stringify([...j.seen])) : s.pubText(JSON.stringify([...j.seen]))); persistJob(j); };
     try {
@@ -343,14 +393,23 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
           if (pages[src] >= 40) { done[src] = true; continue; }
           j.phase = "searching"; bump();
           let posts;
-          try { posts = await fetchPage(src, req, pages[src]++, signal); }
-          catch (e) {
+          try {
+            const pg = pages[src]++;
+            try { posts = await fetchPage(src, req, pg, signal, !!core[src]); }
+            catch (e) {
+              // A refused long query (HTTP 400/422, e.g. too many tags) is retried plain; the local checks still apply every banned tag.
+              if (signal.aborted || core[src] || ![400, 422].includes(e.status) || buildQuery(src, req) === buildQuery(src, req, true)) throw e;
+              core[src] = true; posts = await fetchPage(src, req, pg, signal, true);
+            }
+            // An empty FIRST page is repeated plain once, in case the extra "-tags" made the search come back empty.
+            if (!posts.length && pg === 0 && !core[src] && buildQuery(src, req) !== buildQuery(src, req, true)) { core[src] = true; posts = await fetchPage(src, req, pg, signal, true); }
+          } catch (e) {
             if (signal.aborted) throw e;
-            // One site failing (no key, rate limit, down) doesn't stop the other; the page shows why.
-            j.counts[src + "Error"] = e.message; done[src] = true; log.warn?.(`[create-lora] ${src}: ${e.message}`);
-            if (req.sources.every((x) => done[x]) && !kept()) throw e;
+            // One site failing (no key, rate limit, down, refused) doesn't stop the other; the page shows why.
+            j.counts[src + "Error"] = e.message; siteErr[src] = e; done[src] = true; log.warn?.(`[create-lora] ${src}: ${e.message}`);
             continue;
           }
+          fetched[src] += posts.length;
           if (!posts.length) { done[src] = true; continue; }
           j.phase = "downloading";
           for (const p of posts) {
@@ -389,7 +448,14 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
         }
       }
       saveSeen();
-      if (!kept()) throw err(404, j.counts.checked ? `None of the ${j.counts.checked} posts found could be used (banned ${j.counts.banned}, excluded ${j.counts.excluded}, too small ${j.counts.small}, animated ${j.counts.animated}, score too low ${j.counts.lowScore}).` : "The sites found no posts for that search. Check the tag spelling, or lower the minimum score.");
+      if (!kept()) {
+        const names = { e621: "e621", rule34: "Rule34" };
+        const errs = req.sources.filter((x) => siteErr[x]).map((x) => `${names[x]}: ${siteErr[x].message}`);
+        const fix = req.sources.map((x) => siteErr[x]?.fix).find(Boolean);
+        const why = j.counts.checked ? `None of the ${j.counts.checked} posts found could be used (banned ${j.counts.banned}, excluded ${j.counts.excluded}, too small ${j.counts.small}, animated ${j.counts.animated}, score too low ${j.counts.lowScore}).` : "";
+        if (errs.length) throw err(siteErr[req.sources.find((x) => siteErr[x])].status || 502, (why ? why + " " : "") + (errs.length === req.sources.length || !why ? "The search failed. " : "") + errs.join(" · ") + (!why && errs.length < req.sources.length ? ` · ${req.sources.filter((x) => !siteErr[x]).map((x) => names[x]).join(", ")} found no posts for that search.` : ""), fix ? { fix } : {});
+        throw err(404, why || `The sites answered, but found no posts for that search (${req.sources.map((x) => `${names[x]} ${fetched[x]}`).join(", ")}). Check the tag spelling, or lower the minimum score.`);
+      }
       j.phase = "captioning"; bump();
       await caption(j, signal);
       j.ac = null;

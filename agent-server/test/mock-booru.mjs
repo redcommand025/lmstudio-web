@@ -60,7 +60,7 @@ export function makePosts() {
 
 export async function startMockBooru(port = 0) {
   const posts = makePosts();
-  const st = { hits: [], queries: [], imgHits: [], uas: [], requireR34Auth: true, delayImgMs: Number(process.env.MOCK_IMG_DELAY || 0) };
+  const st = { hits: [], queries: [], imgHits: [], uas: [], e621Layout: "v2", e621Fail: null, e621MaxTags: 40, r34Fail: null, requireR34Auth: true, delayImgMs: Number(process.env.MOCK_IMG_DELAY || 0) };
   let base = "";
   const dims = (p, kind) => p.tiny ? { w: kind === "preview" ? 100 : 300, h: kind === "preview" ? 100 : 300 } : kind === "preview" ? { w: 150, h: 200 } : kind === "sample" ? { w: 480, h: 640 } : { w: 1200, h: 1600 };
   const imgUrl = (p, kind) => `${base}/img/${p.site}/${p.md5}-${kind}.${kind === "original" ? p.ext : "jpg"}`;
@@ -81,14 +81,27 @@ export async function startMockBooru(port = 0) {
     if (u.pathname === "/posts.json") {
       const q = u.searchParams.get("tags") || ""; st.queries.push({ site: "e621", q });
       if (!/lmstudio-web-lora\//.test(req.headers["user-agent"] || "")) return json({ success: false, reason: "no UA" }, 403);
+      if (st.e621Fail) return json(st.e621Fail.body ?? { success: false, message: "failed" }, st.e621Fail.status || 500);
+      if (q.split(/\s+/).filter(Boolean).length > (st.e621MaxTags || 40)) return json({ success: false, message: `You cannot search for more than ${st.e621MaxTags || 40} tags at a time`, code: null }, 422);
       const pos = q.split(/\s+/).filter((t) => t && !t.startsWith("-") && !/:/.test(t));
       const page = Number(u.searchParams.get("page") || 1), limit = Number(u.searchParams.get("limit") || 75);
       const list = order(posts.filter((p) => p.site === "e621" && pos.every((t) => Object.values(p.tags).flat().includes(t))), q).slice((page - 1) * limit, page * limit);
-      return json({ posts: list.map((p) => { const pv = dims(p, "preview"), sm = dims(p, "sample"), og = dims(p, "original"); return { id: p.id, score: { up: p.score, down: 0, total: p.score }, fav_count: p.favs, tags: p.tags, rating: "e", flags: { deleted: false }, file: { width: og.w, height: og.h, ext: p.ext, md5: p.md5, url: imgUrl(p, "original"), size: 1000 }, preview: { width: pv.w, height: pv.h, url: imgUrl(p, "preview") }, sample: { has: !p.tiny, width: sm.w, height: sm.h, url: imgUrl(p, "sample"), alternates: {} } }; }) });
+      // Real e621 since Nov 2026 ("v2"): a bare ARRAY of posts, files{meta,original,preview,sample}, stats{score,fav_count}, tags as a flat list
+      // unless mode=extended (then an object by category). v1=true gives the old {posts:[…]} layout. st.e621Layout = "v1" forces the old one.
+      const v1 = st.e621Layout === "v1" || u.searchParams.get("v1") === "true";
+      const ext = u.searchParams.get("mode") === "extended";
+      const one = (p) => {
+        const pv = dims(p, "preview"), sm = dims(p, "sample"), og = dims(p, "original");
+        if (v1) return { id: p.id, score: { up: p.score, down: 0, total: p.score }, fav_count: p.favs, tags: p.tags, rating: "e", flags: { deleted: false }, file: { width: og.w, height: og.h, ext: p.ext, md5: p.md5, url: imgUrl(p, "original"), size: 1000 }, preview: { width: pv.w, height: pv.h, url: imgUrl(p, "preview") }, sample: { has: !p.tiny, width: sm.w, height: sm.h, url: imgUrl(p, "sample"), alternates: {} } };
+        return { id: p.id, files: { meta: { md5: p.md5, ext: p.ext, size: 1000, duration: null, has_sample: !p.tiny }, original: { width: og.w, height: og.h, url: p.nullUrl ? null : imgUrl(p, "original") }, preview: { width: pv.w, height: pv.h, jpg: imgUrl(p, "preview"), webp: null }, sample: { width: sm.w, height: sm.h, jpg: p.tiny ? null : imgUrl(p, "sample"), webp: null } }, stats: { score: { up: p.score, down: 0, total: p.score }, fav_count: p.favs, is_favorited: false, vote: 0, comment_count: 0 }, flags: { deleted: false }, has: { sample: !p.tiny }, rating: "e", tags: ext ? { ...p.tags } : Object.values(p.tags).flat() };
+      };
+      const out = list.map(one);
+      return json(v1 ? { posts: out } : out);
     }
     if (u.pathname === "/tag_implications.json") return json([{ antecedent_name: "wolf", consequent_name: "canine" }, { antecedent_name: "canine", consequent_name: "mammal" }]);
     if (u.pathname === "/index.php") {
       if (st.requireR34Auth && !(u.searchParams.get("api_key") && u.searchParams.get("user_id"))) { res.writeHead(200, { "Content-Type": "text/plain" }); return res.end('"Missing authentication. Go to api.rule34.xxx for more information"'); }
+      if (st.r34Fail && u.searchParams.get("s") !== "tag") { res.writeHead(st.r34Fail.status || 200, { "Content-Type": st.r34Fail.type || "application/json" }); return res.end(st.r34Fail.body ?? ""); }
       if (u.searchParams.get("s") === "tag") {
         const names = (u.searchParams.get("names") || "").split(/\s+/).filter(Boolean);
         const type = (n) => (n === "artist_x" ? 1 : n === "series_y" ? 3 : n === "testchar" ? 4 : n === "absurdres" ? 5 : 0);
