@@ -557,7 +557,7 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
       }
       saveSeen();
       const failTxt = Object.entries(j.counts.failWhy || {}).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([k, n]) => `${k} ×${n}`).join(", ");
-      j.gatherNote = kept() < req.count ? `Found ${kept()} of ${req.count} pictures: ${req.sources.map((x) => ended[x] || `${NAMES[x]} stopped`).join("; ")}. Checked ${j.counts.checked} posts.${failTxt ? ` Couldn't download: ${failTxt}.` : ""}` : "";
+      j.gatherNote = kept() < req.count ? `Found ${kept()} of ${req.count} pictures: ${req.sources.map((x) => ended[x] || `${NAMES[x]} stopped`).join("; ")}. Checked ${j.counts.checked} posts (${req.sources.map((x) => `${NAMES[x]} returned ${fetched[x]}`).join(", ")}).${req.minScore > 0 ? ` Only posts scoring higher than ${req.minScore} were searched; lower "Score higher than" to find more.` : ""}${failTxt ? ` Couldn't download: ${failTxt}.` : ""}` : "";
       if (!kept()) {
         const names = { e621: "e621", rule34: "Rule34" };
         const errs = req.sources.filter((x) => siteErr[x]).map((x) => `${names[x]}: ${siteErr[x].message}`);

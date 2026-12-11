@@ -480,6 +480,10 @@ While the helper has real work (LoRA training or image gathering in Create LoRA,
 - **Errors you can read:** Python prints chained errors ("The above exception was the direct cause of the following exception"); the message now shows the root cause and the last error, and a **Show trainer log** button on the job shows the last 60 trainer lines (kept in memory only, fetched on demand).
 - Tests: `node agent-server/test/trainerenv.mjs` and `node agent-server/test/loracreate.mjs` (fake venv python with pip that reproduces the bug).
 
+### 🔢 Create LoRA says when the score filter is why you got few pictures (helper v1.7.22)
+
+"Found 1 of 1000 pictures … Checked 2 posts" on a tag with 300+ posts was the **Score higher than** box, not a bug: e621 only has 2 `jett_fillmore` posts scoring above 900–1010 (top score 1447), so both sites ran out after 2 posts. The "found fewer than asked" note now says how many posts each site returned and that the score filter limited the search, and the form warns when the score is 300 or more. The number of pictures is the separate **count** box.
+
 ### 🖼 Create LoRA waits for a busy picture server (helper v1.7.21)
 
 A search that found hundreds of posts could still end with only one picture when the picture server (e621 / Rule34) answered "slow down" (HTTP 429), timed out or dropped the connection: every such picture was counted as lost on the first try. Now each picture is retried up to 4 times with a growing pause (Retry-After is honoured) and the pace slows for the rest of the job; after 6 failures in a row the helper waits 20 s and carries on, and gives up with the real reason after 4 such waits. A picture that can't be saved (e.g. antivirus holding the file) no longer stops the job. The job now shows WHY pictures failed, for example "156 failed (HTTP 429 ×150)", and the "found fewer than asked" note lists how many posts were checked and why downloads failed.

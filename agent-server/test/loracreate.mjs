@@ -570,6 +570,12 @@ srv.close();
   ok(job.state === "review" && job.total === 5, `sites run out before the count: stops cleanly with the 5 usable pictures (${job.state}, ${job.total}, ${Date.now() - t0} ms)`);
   ok(/Found 5 of 50/.test(job.note || "") && /ran out of posts/.test(job.note || ""), `…and says why: “${job.note}”`);
   ok(pagesOf("e621").length <= 4 && pagesOf("rule34").length <= 4, `…without looping (e621 ${pagesOf("e621").length} pages, Rule34 ${pagesOf("rule34").length})`);
+  // 3b. a high "Score higher than" leaves a couple of posts: the note says how many each site returned and that the score filter did it
+  reset(); mb.st.e621Limit = 4; mb.st.r34Limit = 4;
+  for (let i = 0; i < 40; i++) mb.posts.push(mk("e621", 90000 - i, "good", 100 + i));
+  for (let i = 0; i < 40; i++) mb.posts.push(mk("rule34", 80000 - i, "good", 100 + i));
+  job = await run(rig(), { tags: "pagetag", sources: ["e621", "rule34"], count: 100, minScore: 138 }, 30000);
+  ok(job.total === 2 && /Found 2 of 100/.test(job.note || "") && /e621 returned \d+/.test(job.note || "") && /higher than 138/.test(job.note || ""), `high score filter explained: “${job.note}”`);
 
   // 4. random order that keeps returning the same posts
   reset(); mb.st.e621Limit = 4;

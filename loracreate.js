@@ -152,7 +152,7 @@ window.__startLoraCreate = (ctx) => {
       <div class="lc-f"><span>Sites</span><div class="lc-row"><label class="lc-chk"><input type="checkbox" data-lk="lc-e621" ${f.e621 !== false ? "checked" : ""}/> e621</label><label class="lc-chk"><input type="checkbox" data-lk="lc-rule34" ${f.rule34 !== false ? "checked" : ""}/> Rule34</label>${st.sites && !st.sites.r34 ? `<a href="#" class="small" data-lc="gosites">Rule34 needs an API key</a>` : ""}</div></div>
       <div class="lc-2">
         <label class="lc-f"><span>How many pictures</span><input type="number" inputmode="numeric" min="10" max="1000" step="10" data-lk="lc-count" value="${esc(f.count || 150)}"/></label>
-        <label class="lc-f"><span>Score higher than</span><input type="number" inputmode="numeric" min="0" step="10" data-lk="lc-minScore" value="${esc(f.minScore ?? 0)}"/></label>
+        <label class="lc-f"><span>Score higher than</span><input type="number" inputmode="numeric" min="0" step="10" data-lk="lc-minScore" value="${esc(f.minScore ?? 0)}"/>${Number(f.minScore) >= 300 ? `<small class="lp-warn">That's a high score: most tags have only a handful of posts above it. 0–100 is typical.</small>` : ""}</label>
       </div>
       <p class="muted small">100–300 pictures is the sweet spot: fewer than about 50 and the LoRA learns poorly, more than 300 mostly adds gathering and training time. A higher score keeps only popular posts (usually better pictures), but finds fewer.</p>
       <label class="lc-f"><span>Grab order</span><select data-lk="lc-order">${orders}</select></label>
