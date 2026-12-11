@@ -210,6 +210,104 @@ srv.close();
   ok(R5._jobs.get(c.j.job.id)?.state === "review", "jobs survive a helper restart");
   s4.close();
 }
+// ===================================================================================== 1.7.17: real site layouts + errors, never "no posts" for a failure
+{
+  const run = async (R, body, ms = 15000) => {
+    const { api, srv } = await serve(R.lc);
+    await api("/sites", { r34: { key: "K".repeat(128), user: "1234567" } });
+    const c = await api("/jobs", { count: 10, size: 512, base: "SD 1.5", ckpt: "sd15Test.safetensors", review: true, ...body });
+    await until(async () => !["gathering", "starting"].includes((await jobOf(api, c.j.job.id)).state), ms);
+    const job = await jobOf(api, c.j.job.id); srv.close(); return job;
+  };
+  // real e621 layout (v2: a bare array, files{}, stats{}, tags by category only with mode=extended)
+  mb.st.queries.length = 0; mb.st.hits.length = 0;
+  let job = await run(rig(), { tags: "testchar", sources: ["e621"] });
+  ok(job.state === "review" && job.total >= 8, `e621's current (v2) layout: posts are read (${job.state}, ${job.total} pictures)`);
+  ok(mb.st.hits.some((h) => /\/posts\.json/.test(h) && /mode=extended/.test(h)), "the e621 search asks for mode=extended (tags by category)");
+  mb.st.e621Layout = "v1";
+  job = await run(rig(), { tags: "testchar", sources: ["e621"] });
+  ok(job.state === "review" && job.total >= 8, `e621's old (v1) layout still works (${job.state}, ${job.total})`);
+  mb.st.e621Layout = "v2";
+  // errors are reported, not "no posts"
+  for (const [name, fail, re] of [
+    ["422 tag limit", { status: 422, body: { success: false, message: "You cannot search for more than 40 tags at a time", code: null } }, /e621.*422.*40 tags/s],
+    ["403 blocked", { status: 403, body: { success: false, reason: "Requests with this User-Agent are blocked" } }, /e621.*refused.*403/s],
+    ["500", { status: 500, body: "oops" }, /answered HTTP 500/],
+    ["unknown layout", { status: 200, body: { hello: "world" } }, /layout this helper doesn't know/],
+    ["an HTML page", { status: 200, raw: "<html><title>Just a moment...</title></html>" }, /isn't JSON.*Just a moment/s],
+  ]) {
+    mb.st.e621Fail = fail;
+    job = await run(rig(), { tags: "testchar", sources: ["e621"] });
+    ok(job.state === "error" && re.test(job.error) && !/found no posts/.test(job.error), `e621 ${name}: shown as the real error (“${job.error.slice(0, 90)}”)`);
+  }
+  mb.st.e621Fail = null;
+  mb.st.r34Fail = { status: 200, body: '"Invalid API key or user id"', type: "application/json" };
+  job = await run(rig(), { tags: "testchar", sources: ["rule34"] });
+  ok(job.state === "error" && /Rule34/.test(job.error) && /Invalid API key/.test(job.error) && job.fix === "r34", `Rule34 credential error text is shown, with the key shortcut (“${job.error.slice(0, 80)}”)`);
+  mb.st.r34Fail = { status: 200, body: "<?xml version=\"1.0\"?><error>Something broke</error>", type: "text/xml" };
+  job = await run(rig(), { tags: "testchar", sources: ["rule34"] });
+  ok(job.state === "error" && /Rule34/.test(job.error) && !/found no posts/.test(job.error), `Rule34 XML error is shown (“${job.error.slice(0, 80)}”)`);
+  mb.st.r34Fail = { status: 200, body: "", type: "application/json" };
+  job = await run(rig(), { tags: "testchar", sources: ["rule34"] });
+  ok(job.state === "error" && /found no posts/.test(job.error) && /Rule34 0/.test(job.error), `Rule34's empty answer = genuinely no posts, and says what each site returned (“${job.error.slice(0, 120)}”)`);
+  mb.st.r34Fail = null;
+  // one site failing doesn't stop the other, and the page is told why
+  mb.st.e621Fail = { status: 403, body: { success: false, reason: "blocked" } };
+  job = await run(rig(), { tags: "testchar", sources: ["e621", "rule34"], minScore: 0 });
+  ok(job.state === "review" && job.total >= 5 && /403/.test(job.counts.e621Error || ""), `e621 down, Rule34 still gathers (${job.total} pictures; e621: ${(job.counts.e621Error || "").slice(0, 50)})`);
+  mb.st.e621Fail = null;
+  // a genuinely empty search: both sites asked (long + plain query), clear message
+  mb.st.queries.length = 0;
+  job = await run(rig(), { tags: "zzznothing", sources: ["e621", "rule34"] });
+  ok(job.state === "error" && /found no posts/.test(job.error) && /e621 0/.test(job.error) && /Rule34 0/.test(job.error), `a real empty search: ${job.error.slice(0, 110)}`);
+  ok(mb.st.queries.filter((q) => q.site === "e621").length === 2, "an empty first page is repeated once with the plain query");
+  // the 40-tag limit: never over it, even with 40 excluded tags and a long banned list
+  mb.st.queries.length = 0;
+  const ex = Array.from({ length: 40 }, (_, i) => "ex" + i).join(" ");
+  job = await run(rig(), { tags: "testchar solo", exclude: ex, minScore: 100, sources: ["e621", "rule34"] });
+  const e6 = mb.st.queries.filter((q) => q.site === "e621").map((q) => q.q.split(/\s+/).filter(Boolean).length);
+  ok(job.state === "review" && e6.length && Math.max(...e6) <= 40, `e621 searches stay within 40 tags (max ${Math.max(...e6)}) and succeed`);
+  ok(Math.max(...mb.st.queries.filter((q) => q.site === "rule34").map((q) => q.q.split(/\s+/).filter(Boolean).length)) <= 20, "Rule34 searches stay within the smaller 20-tag budget");
+  // a site with a lower tag limit refuses the long search (422): retried plain, banned posts still dropped locally
+  mb.st.e621MaxTags = 12; mb.st.queries.length = 0; mb.st.imgHits.length = 0;
+  job = await run(rig(), { tags: "testchar", sources: ["e621"] });
+  const badE = mb.posts.filter((p) => p.site === "e621" && (p.banned || p.fileBanned));
+  ok(job.state === "review" && mb.st.queries.length >= 2 && !mb.st.imgHits.some((h) => badE.some((p) => p.md5 === h.md5)), `a 422 (tag limit 12) is retried with the plain search and banned posts are still never downloaded (${mb.st.queries.length} searches)`);
+  mb.st.e621MaxTags = 40;
+}
+// ===================================================================================== 1.7.17: GET /api/loras/create/ never blocks on a slow key
+{
+  const R = rig(); const { api: a, srv: s } = await serve(R.lc);
+  const c = await a("/jobs", { tags: "testchar", count: 8, size: 512, base: "SD 1.5", ckpt: "sd15Test.safetensors", review: true, sources: ["e621"] });
+  await until(async () => (await jobOf(a, c.j.job.id)).state === "review", 15000);
+  s.close();
+  const again = async (env) => makeLoraCreate({ cfg: R.cfg, save() {}, dir: R.home, vault: null, loras: R.loras, log: nolog, env: { LMW_BANNED_TAGS_FILE: bannedFile, LMW_BANNED_TAGS_URL: "", LMW_HOME: R.home, ...env } });
+  // The Windows case: opening the key takes 4 s (PowerShell DPAPI on a cold PC).
+  const slow = await again({ LMW_TEST_KEY_DELAY_MS: "4000" }); slow.boot();
+  const { api: a2, srv: s2 } = await serve(slow);
+  const t0 = Date.now(); const g1 = await a2("/"); const ms1 = Date.now() - t0;
+  ok(g1.status === 200 && ms1 < 2500, `GET / answers fast while the key is still opening (${ms1} ms, not 4 s+)`);
+  ok(g1.j.jobs[0]?.locked === true && g1.j.jobs[0]?.opening === true, "…and tells the page the dataset is opening (not 'locked')");
+  const burst = await Promise.all([a2("/"), a2("/"), a2("/"), a2("/")]);
+  ok(burst.every((x) => x.status === 200) && slow._keyOpens() === 1, `many polls share ONE key opening (${slow._keyOpens()})`);
+  ok(await until(async () => { const g = await a2("/"); return g.j.jobs[0]?.req?.tags?.[0] === "testchar"; }, 8000), "once the key is open, the job's details arrive");
+  const g3 = await a2("/?since=0&wait=5000"); ok(g3.status === 200 && slow._keyOpens() === 1, "the key was opened only once in total");
+  s2.close();
+  // The key can't be opened at all (PowerShell blocked / broken): polls stay fast, no new PowerShell per poll, the cause is shown.
+  const bad = await again({ LMW_TEST_KEY_FAIL: "1" }); bad.boot();
+  const { api: a3, srv: s3 } = await serve(bad);
+  await sleep(100);
+  const times = []; let last;
+  for (let i = 0; i < 6; i++) { const t = Date.now(); last = await a3("/"); times.push(Date.now() - t); }
+  ok(times.every((x) => x < 1500) && bad._keyOpens() === 1, `a failing key: polls stay fast (${Math.max(...times)} ms max) and PowerShell isn't started again for each poll (${bad._keyOpens()} attempt)`);
+  ok(/powershell failed/i.test(last.j.jobs[0]?.openErr || ""), "…and the page is told why the dataset can't be opened");
+  s3.close();
+  // A long poll with nothing changing answers when asked (wait), well inside the page's 50 s limit.
+  const { api: a4, srv: s4 } = await serve(slow);
+  const v = (await a4("/")).j.ver; const t1 = Date.now(); await a4(`/?since=${v}&wait=700`); const w = Date.now() - t1;
+  ok(w >= 600 && w < 2500, `long poll with nothing new returns at its wait (${w} ms)`);
+  s4.close();
+}
 // ===================================================================================== pure parts
 {
   ok(D.pickVariant([{ w: 150, h: 200, url: "p" }, { w: 480, h: 640, url: "s" }, { w: 1800, h: 2400, url: "o" }], 512).url === "s", "pickVariant: 480×640 is enough for 512 (the user's example)");

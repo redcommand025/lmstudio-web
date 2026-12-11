@@ -101,11 +101,25 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
     const k = await localKey(); const pub = Buffer.from(k.pub, "base64");
     return { kind: "local", seal: (buf) => V.seal(pub, buf), pubText: (t) => V.sealText(pub, t) };
   }
-  let localPriv = null;
+  let localPriv = null, privP = null, privErr = null, privErrAt = 0, keyOpens = 0;
+  // The dataset key is opened ONCE (on Windows that is a PowerShell DPAPI call, 1–30 s on a cold or antivirus-scanned PC): concurrent
+  // callers share the one attempt, and a failure is remembered for 30 s, so a poll can never start a new PowerShell every time.
+  function localPrivate() {
+    if (localPriv) return Promise.resolve(localPriv);
+    if (privErr && Date.now() - privErrAt < 30_000) return Promise.reject(privErr);
+    if (!privP) privP = (async () => {
+      keyOpens++;
+      if (env.LMW_TEST_KEY_DELAY_MS) await sleep(Number(env.LMW_TEST_KEY_DELAY_MS)); // tests only: a slow Windows DPAPI call
+      if (env.LMW_TEST_KEY_FAIL) throw new Error("powershell failed (test)");
+      const k = await localKey(); const raw = await unprotectLocalKey(k.local, path.join(DS, "dataset.key"));
+      localPriv = V.privateKeyObject(raw); raw.fill(0); privErr = null; return localPriv;
+    })().catch((e) => { privErr = e; privErrAt = Date.now(); throw e; }).finally(() => { privP = null; });
+    return privP;
+  }
   async function opener(kind, sid) {
     if (kind === "vault") return { open: (buf) => vault.openBuffer(buf, sid) };
-    if (!localPriv) { const k = await localKey(); const raw = await unprotectLocalKey(k.local, path.join(DS, "dataset.key")); localPriv = V.privateKeyObject(raw); raw.fill(0); }
-    return { open: async (buf) => V.open(localPriv, buf) };
+    const priv = await localPrivate();
+    return { open: async (buf) => V.open(priv, buf) };
   }
   const openText = async (kind, sid, s) => (await opener(kind, sid)).open(Buffer.from(String(s).slice(6), "base64url")).then((b) => b.toString("utf8"));
 
@@ -303,7 +317,7 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
   function view(j, full = false) {
     const o = { id: j.id, state: j.state, phase: j.phase || "", createdAt: j.createdAt, counts: j.counts, target: j.target, error: j.error || "", fix: j.fix || "", review: !!j.review, base: j.base || "", size: j.size, kept: j.items.filter((x) => !x.rej).length, total: j.items.length, progress: j.progress || null, result: j.result || null, hasSample: !!j.sample, needsUnlock: !!j.needsUnlock };
     if (j.req) o.req = { tags: j.req.tags, trigger: j.req.trigger, exclude: j.req.exclude, minScore: j.req.minScore, order: j.req.order, sources: j.req.sources, count: j.req.count, ckpt: j.req.ckpt };
-    else o.locked = true;
+    else { o.locked = true; if (unsealing.has(j.id)) o.opening = true; else if (j.unsealErr) o.openErr = j.unsealErr; }
     if (full) o.settings = j.settings || null;
     return o;
   }
@@ -321,6 +335,22 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
       } catch {}
     }
     refreshBanned().catch(() => {});
+    // Warm up in the background so the first poll already finds everything open (Windows DPAPI is slow the first time).
+    for (const j of jobs.values()) if (j.kind === "local" && j.sealedReq) unsealBg(j, "");
+    trainerCached();
+  }
+  // Opening a job's sealed request (needs the key) is never done inside a poll: it runs in the background (one at a time per job), the
+  // poll waits at most ~1 s for it, and the page gets {opening:true} until it's done (a bump then wakes the next poll).
+  const unsealing = new Map();
+  function unsealBg(j, sid) {
+    if (j.req || !j.sealedReq) return null;
+    if (j.unsealFailAt && Date.now() - j.unsealFailAt < 30_000) return null;
+    let p = unsealing.get(j.id);
+    if (!p) {
+      p = unsealReq(j, sid).then(() => { j.unsealErr = ""; bump(); }, (e) => { if (!(e.locked || e.status === 423)) { j.unsealFailAt = Date.now(); j.unsealErr = e.message; bump(); } }).finally(() => unsealing.delete(j.id));
+      unsealing.set(j.id, p);
+    }
+    return p;
   }
   async function unsealReq(j, sid) {
     if (j.req) return j.req;
@@ -542,7 +572,7 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
   const home = () => env.LMW_HOME || os.homedir();
   const TRAINER_HOME = () => path.join(dir, "trainer");
   const pyIn = (venv) => (platform === "win32" ? path.join(venv, "Scripts", "python.exe") : path.join(venv, "bin", "python"));
-  function detectTrainer() {
+  function trainerCands() {
     const c = conf().trainer || {};
     const cands = [];
     if (env.LMW_LORA_TRAINER_DIR) cands.push({ dir: env.LMW_LORA_TRAINER_DIR, python: env.LMW_LORA_TRAINER_PYTHON || "", how: "test" });
@@ -551,14 +581,42 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
     const roots = [[path.join(TRAINER_HOME(), "sd-scripts"), path.join(TRAINER_HOME(), "venv"), "installed by the helper"], [path.join(h, "kohya_ss", "sd-scripts"), path.join(h, "kohya_ss", "venv"), "kohya_ss"], [path.join(h, "sd-scripts"), path.join(h, "sd-scripts", "venv"), "sd-scripts"]];
     if (platform === "win32") for (const d of ["C:\\kohya_ss", "D:\\kohya_ss", "C:\\AI\\kohya_ss"]) roots.push([path.join(d, "sd-scripts"), path.join(d, "venv"), "kohya_ss"]);
     for (const [d, venv, how] of roots) cands.push({ dir: d, python: pyIn(venv), how });
+    return { cands, aitk: [path.join(h, "ai-toolkit"), "C:\\ai-toolkit"] };
+  }
+  function detectTrainer() {
+    const { cands, aitk: ak } = trainerCands();
     for (const x of cands) {
       if (!x.dir || !fs.existsSync(path.join(x.dir, "train_network.py"))) continue;
       const py = x.python || (platform === "win32" ? "python" : "python3");
       if (x.python && !fs.existsSync(x.python) && path.isAbsolute(x.python)) continue;
       return { found: true, kind: "kohya", dir: x.dir, python: py, how: x.how, sdxl: fs.existsSync(path.join(x.dir, "sdxl_train_network.py")) };
     }
-    const aitk = [path.join(h, "ai-toolkit"), "C:\\ai-toolkit"].find((d) => fs.existsSync(path.join(d, "run.py")));
+    const aitk = ak.find((d) => fs.existsSync(path.join(d, "run.py")));
     return { found: false, aiToolkit: aitk || "", install: installPlan() };
+  }
+  // Same look, without blocking the event loop: a missing / sleeping / network drive (D:\\, a mapped share) can stall a sync check for
+  // many seconds, which froze every request, the poll included.
+  async function detectTrainerAsync() {
+    const { cands, aitk: ak } = trainerCands();
+    const ex = (f) => fsp.access(f).then(() => true, () => false);
+    for (const x of cands) {
+      if (!x.dir || !(await ex(path.join(x.dir, "train_network.py")))) continue;
+      const py = x.python || (platform === "win32" ? "python" : "python3");
+      if (x.python && path.isAbsolute(x.python) && !(await ex(x.python))) continue;
+      return { found: true, kind: "kohya", dir: x.dir, python: py, how: x.how, sdxl: await ex(path.join(x.dir, "sdxl_train_network.py")) };
+    }
+    let aitk = ""; for (const d of ak) if (await ex(path.join(d, "run.py"))) { aitk = d; break; }
+    return { found: false, aiToolkit: aitk, install: installPlan() };
+  }
+  // What the polls and the Trainer box read: the last answer, refreshed in the background every 8 s. (The very first look is sync.)
+  let trCache = null, trAt = 0, trBusy = false;
+  function trainerCached() {
+    if (!trCache) { trCache = detectTrainer(); trAt = Date.now(); return trCache; }
+    if (!trBusy && Date.now() - trAt > 8000) {
+      trBusy = true;
+      detectTrainerAsync().then((v) => { if (JSON.stringify(v) !== JSON.stringify(trCache)) { trCache = v; bump(); } }).catch(() => {}).finally(() => { trAt = Date.now(); trBusy = false; });
+    }
+    return trCache;
   }
   function installPlan() {
     return {
@@ -634,14 +692,14 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
       me.step = 3; await run(vp, ["-m", "pip", "install", "torch==2.4.1", "torchvision==0.19.1", "--index-url", "https://download.pytorch.org/whl/cu124"], T);
       me.step = 4; await run(vp, ["-m", "pip", "install", "-r", "requirements.txt"], sd);
       me.step = 5; await run(vp, ["-m", "pip", "install", "bitsandbytes>=0.44.0"], sd);
-      me.state = "done"; me.proc = null; logl("Trainer installed."); bump();
+      me.state = "done"; me.proc = null; trCache = null; logl("Trainer installed."); bump();
     })().catch((e) => { me.state = "error"; me.error = e.message; me.proc = null; logl(e.message); bump(); }).finally(() => { me.waiter = null; me.pyAc = null; awake?.(); });
     return me;
   }
   // A short Python summary for the Trainer section (cached ~1 min; the first look runs in the background and wakes the page's poll).
   let pyKick = 0;
   function pyInfo() {
-    if (detectTrainer().found) return null; // only matters until a trainer exists
+    if (trainerCached().found) return null; // only matters until a trainer exists
     if (!pyKick || Date.now() - pyKick > (simFile ? 500 : 60_000)) {
       pyKick = Date.now();
       if (simFile && !["running", "needs-python"].includes(install?.state)) { try { pys = newPys(); } catch {} } // tests: the pretend PC may have changed
@@ -849,11 +907,17 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
     try {
       if (p === "/" && req.method === "GET") {
         // Long poll: ?since=<ver>&wait=25000 answers as soon as something changes (light on a slow link).
-        const since = Number(url.searchParams.get("since")); const wait = Math.min(28000, Number(url.searchParams.get("wait")) || 0);
-        if (wait && since === ver) await new Promise((r) => { const w = () => r(); waiters.add(w); const t = setTimeout(() => { waiters.delete(w); r(); }, wait); req.on("close", () => { clearTimeout(t); waiters.delete(w); r(); }); });
-        for (const j of jobs.values()) if (!j.req && j.sealedReq) await unsealReq(j, sid).catch(() => {});
+        // Never blocks on anything slow: key opening runs in the background (≤1.2 s wait), the trainer check is cached, Python is cached.
+        const since = Number(url.searchParams.get("since")); const wait = Math.min(25000, Number(url.searchParams.get("wait")) || 0);
+        if (wait && since === ver) {
+          let woke = false;
+          await new Promise((r) => { const w = () => { woke = true; r(); }; waiters.add(w); const t = setTimeout(() => { waiters.delete(w); r(); }, wait); req.on("close", () => { clearTimeout(t); waiters.delete(w); r(); }); });
+          if (woke && !req.destroyed) await sleep(450); // a burst of changes (one per picture) becomes one answer
+        }
+        const opening = [...jobs.values()].map((j) => unsealBg(j, sid)).filter(Boolean);
+        if (opening.length) await Promise.race([Promise.allSettled(opening), sleep(1200)]);
         const c = conf();
-        return send(res, 200, { ok: true, ver, jobs: [...jobs.values()].sort((a, b) => b.createdAt - a.createdAt).slice(0, 20).map((j) => view(j)), sites: { r34: !!(c.r34.key && c.r34.user), r34User: c.r34.user ? String(c.r34.user).replace(/\d(?=\d{2})/g, "•") : "", e621: !!(c.e621.user && c.e621.key), e621User: c.e621.user || "" }, banned: { locked: lockedTags().length, user: userBanned().length, source: BANNED_PAGE }, trainer: detectTrainer(), install: installView(), python: pyInfo(), vault: { active: !!vault?.active?.(), needsSession: !!vault?.needsSession?.() } }, nc);
+        return send(res, 200, { ok: true, ver, jobs: [...jobs.values()].sort((a, b) => b.createdAt - a.createdAt).slice(0, 20).map((j) => view(j)), sites: { r34: !!(c.r34.key && c.r34.user), r34User: c.r34.user ? String(c.r34.user).replace(/\d(?=\d{2})/g, "•") : "", e621: !!(c.e621.user && c.e621.key), e621User: c.e621.user || "" }, banned: { locked: lockedTags().length, user: userBanned().length, source: BANNED_PAGE }, trainer: trainerCached(), install: installView(), python: pyInfo(), vault: { active: !!vault?.active?.(), needsSession: !!vault?.needsSession?.() } }, nc);
       }
       if (p === "/banned" && req.method === "GET") return send(res, 200, { ok: true, ...bannedView() }, nc);
       if (p === "/banned" && req.method === "POST") { const b = await readJson(req); return send(res, 200, { ok: true, ...((setUserBanned(b.user), bannedView())) }, nc); }
@@ -865,10 +929,10 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
       }
       if (p === "/ckpts" && req.method === "GET") { const list = await loras.ckptFiles(); const out = []; for (const f of list.slice(0, 200)) { const b = await loras.ckptBase(f.name).catch(() => ({ base: "" })); out.push({ name: f.name, size: f.size, base: b.base || "" }); } return send(res, 200, { ok: true, ckpts: out }, nc); }
       if (p === "/recommend" && req.method === "GET") { const base = url.searchParams.get("base") || ""; const n = Number(url.searchParams.get("n")) || D.DEFAULT_COUNT; const size = Number(url.searchParams.get("size")) || D.recommendedSize(base); return send(res, 200, { ok: true, recommendedSize: D.recommendedSize(base), settings: D.recommendSettings(base, n, size) }, nc); }
-      if (p === "/trainer" && req.method === "GET") return send(res, 200, { ok: true, trainer: detectTrainer(), install: installView(), python: pyInfo() }, nc);
+      if (p === "/trainer" && req.method === "GET") return send(res, 200, { ok: true, trainer: trainerCached(), install: installView(), python: pyInfo() }, nc);
       if (p === "/trainer/python" && req.method === "POST") { const b = await readJson(req); return send(res, 200, { ok: true, install: (answerPython(String(b.choice || "")), installView()) }, nc); }
       if (p === "/trainer/install" && req.method === "POST") { const b = await readJson(req); if (b.confirm !== true) throw err(400, "Confirm the install first."); return send(res, 200, { ok: true, install: (startInstall(), installView()) }, nc); }
-      if (p === "/trainer/config" && req.method === "POST") { const b = await readJson(req); const c = conf(); if (b.clear) delete c.trainer; else c.trainer = { dir: String(b.dir || "").trim(), python: String(b.python || "").trim() }; save(); return send(res, 200, { ok: true, trainer: detectTrainer() }, nc); }
+      if (p === "/trainer/config" && req.method === "POST") { const b = await readJson(req); const c = conf(); if (b.clear) delete c.trainer; else c.trainer = { dir: String(b.dir || "").trim(), python: String(b.python || "").trim() }; trCache = null; save(); return send(res, 200, { ok: true, trainer: detectTrainer() }, nc); }
       if (p === "/jobs" && req.method === "POST") return send(res, 200, { ok: true, job: await create(await readJson(req), sid) }, nc);
       const m = p.match(/^\/jobs\/([a-z0-9]{12})(?:\/(.+))?$/);
       if (m) {
@@ -897,5 +961,5 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
       return send(res, 404, { error: "Not found" }, nc);
     } catch (e) { return fail(e); }
   }
-  return { route, boot, panic, busy, refreshBanned, lockedTags, userBanned, setUserBanned, bannedView, detectTrainer, _jobs: jobs, _buildQuery: buildQuery, _parseProgress: parseProgress, _dir: DS };
+  return { _keyOpens: () => keyOpens, route, boot, panic, busy, refreshBanned, lockedTags, userBanned, setUserBanned, bannedView, detectTrainer, _jobs: jobs, _buildQuery: buildQuery, _parseProgress: parseProgress, _dir: DS };
 }

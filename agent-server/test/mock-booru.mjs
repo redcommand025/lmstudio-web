@@ -81,6 +81,7 @@ export async function startMockBooru(port = 0) {
     if (u.pathname === "/posts.json") {
       const q = u.searchParams.get("tags") || ""; st.queries.push({ site: "e621", q });
       if (!/lmstudio-web-lora\//.test(req.headers["user-agent"] || "")) return json({ success: false, reason: "no UA" }, 403);
+      if (st.e621Fail?.raw) { res.writeHead(st.e621Fail.status || 200, { "Content-Type": "text/html" }); return res.end(st.e621Fail.raw); }
       if (st.e621Fail) return json(st.e621Fail.body ?? { success: false, message: "failed" }, st.e621Fail.status || 500);
       if (q.split(/\s+/).filter(Boolean).length > (st.e621MaxTags || 40)) return json({ success: false, message: `You cannot search for more than ${st.e621MaxTags || 40} tags at a time`, code: null }, 422);
       const pos = q.split(/\s+/).filter((t) => t && !t.startsWith("-") && !/:/.test(t));

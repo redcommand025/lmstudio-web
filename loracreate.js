@@ -38,7 +38,7 @@ window.__startLoraCreate = (ctx) => {
     try {
       while (gen === S.pollGen && ctx.isOpen() && (ctx.tab() === "create")) {
         try {
-          const r = await api(`/?since=${S.ver}&wait=25000`, null, { timeout: 40000 });
+          const r = await api(`/?since=${S.ver}&wait=20000`, null, { timeout: 50000 });
           if (gen !== S.pollGen) break;
           const changed = r.ver !== S.ver; S.st = r; S.ver = r.ver; S.err = "";
           if (changed) { if (S.review && !S.review.loading) syncReviewJob(); paintSoft(); }
@@ -103,7 +103,7 @@ window.__startLoraCreate = (ctx) => {
   }
   function jobHtml(j) {
     const r = j.req || {};
-    const title = j.locked ? "🔒 Locked dataset" : `${esc((r.tags || []).join(" "))} <span class="muted">→ “${esc(r.trigger || "")}”</span>`;
+    const title = j.locked ? (j.opening ? "⏳ Opening dataset…" : "🔒 Locked dataset") : `${esc((r.tags || []).join(" "))} <span class="muted">→ “${esc(r.trigger || "")}”</span>`;
     const pr = j.progress;
     const pct = j.state === "gathering" ? Math.min(100, Math.round((j.total / Math.max(1, j.target)) * 100)) : pr && pr.total ? Math.round((pr.step / pr.total) * 100) : 0;
     const eta = pr?.eta == null ? "" : pr.eta < 60 ? " · under a minute left" : ` · about ${pr.eta >= 3600 ? Math.floor(pr.eta / 3600) + " h " : ""}${Math.round((pr.eta % 3600) / 60)} min left`;

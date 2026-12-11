@@ -464,6 +464,11 @@ While the helper has real work (LoRA training or image gathering in Create LoRA,
 - **Check it on Windows:** while a job runs, in an **admin** terminal `powercfg /requests` should list `powershell.exe` under SYSTEM; when idle it does not.
 - **Limits:** only idle sleep is blocked. Start → Sleep, closing a laptop lid, a power button set to sleep, or a low-battery sleep can still sleep the PC. Tests: `node agent-server/test/keepawake.mjs`, `node tests/e2e/keepawake.cjs desktop|mobile|nostorage` (`tests/e2e/keepawake-harness/start.sh`).
 
+### 🧲 Create LoRA gathering and polling fixes (helper v1.7.17)
+
+- **"The sites found no posts" for every tag:** e621 switched its API on 18 Nov 2026 to a new layout (a bare array of posts, `files{}` / `stats{}` instead of `file` / `score`, tags by category only with `mode=extended`). The helper read `{posts:[…]}`, so every e621 search looked empty. It now reads both layouts, asks for `mode=extended`, and treats an unknown layout as an error. Rule34 / e621 failures (bad key, 403 block page, 422 tag limit, 5xx, error strings) are shown per site instead of "no posts". e621 searches stay within its 40-tag limit (checked live), Rule34 within 20; a refused or empty long search is repeated once with the plain query (every banned tag is still checked on every post locally).
+- **"The helper didn't answer within 40s for /api/loras/create/":** the status poll opened each job's key (a PowerShell DPAPI call on Windows) *inside* the request, again on every poll when it failed, and probed trainer folders (including `D:\`) synchronously. The key is now opened once in the background (shared, failures remembered for 30 s), the poll waits at most ~1.2 s for it (jobs show "Opening dataset…" or the reason), trainer detection is cached and refreshed without blocking, bursts of changes become one answer, and the page's long poll is 20 s with a 50 s limit. Tests: `node agent-server/test/loracreate.mjs`.
+
 ### 🐍 Python missing or not on PATH: the helper offers to fix it (helper v1.7.16+, Windows)
 
 The kohya trainer needs a 64-bit **Python 3.10 or 3.11**. When you press **Install trainer**, the helper checks first (`agent-server/pysetup.js`). "Usable" means the right version, found through `where python`, and *not* the Windows Store `python.exe` shortcut (`...\WindowsApps\python.exe`).
