@@ -115,6 +115,7 @@ window.__startLoraCreate = (ctx) => {
     else if (j.state === "training") line = j.phase === "training" || (pr && pr.step) ? `Step ${nfmt(pr.step)} of ${nfmt(pr.total)}${pr.loss != null ? ` · loss ${Number(pr.loss).toFixed(3)}` : ""}${eta}` : esc(PHASE[j.phase] || "starting…");
     else if (j.state === "done") line = `Added to your library as <b>${esc(j.result?.file || "")}</b>. Trigger word: <code>${esc(j.result?.trigger || r.trigger || "")}</code>`;
     else line = `${nfmt(j.kept)} pictures kept${j.total !== j.kept ? ` (${nfmt(j.total - j.kept)} rejected)` : ""}`;
+    const scan = j.state === "gathering" && j.scan ? Object.entries(j.scan).map(([k, v]) => `${k === "e621" ? "e621" : "Rule34"} page ${nfmt(v.pages || 0)}${v.done ? " (done)" : ""}`).join(" · ") + ` · ${nfmt(c.checked || 0)} posts checked` : "";
     const b = [];
     if (j.state === "gathering" || j.state === "training") b.push(`<button type="button" class="btn sm danger" data-lc="stop" data-j="${j.id}">Stop</button>`);
     if (j.state === "paused") b.push(`<button type="button" class="btn sm primary" data-lc="resume" data-j="${j.id}">Resume</button>`);
@@ -127,7 +128,9 @@ window.__startLoraCreate = (ctx) => {
       <div class="lc-job-h"><span class="lc-badge s-${esc(j.state)}">${esc(STATE[j.state] || j.state)}</span><span class="lc-job-t">${title}</span></div>
       ${j.state === "gathering" || j.state === "training" ? `<div class="lc-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"><i style="width:${pct}%"></i></div>` : ""}
       <p class="small lc-line">${line}</p>
+      ${scan ? `<p class="muted small lc-scan">${scan}</p>` : ""}
       ${skipped ? `<p class="muted small">Skipped: ${skipped}</p>` : ""}${siteErr}
+      ${j.note && j.state !== "gathering" ? `<p class="muted small">${esc(j.note)}</p>` : ""}
       ${j.error && j.state !== "done" ? `<p class="lp-warn ${j.state === "paused" ? "" : "bad"} small">${esc(j.error)}</p>` : ""}
       ${j.hasLog && j.state !== "done" ? `<p class="small"><button type="button" class="btn sm" data-lc="tlog" data-j="${j.id}">${S.tlog?.[j.id] ? "Hide trainer log" : "Show trainer log"}</button></p>${S.tlog?.[j.id] ? `<pre class="small lc-tlog">${esc(S.tlog[j.id].join("\n"))}</pre>` : ""}` : ""}
       ${j.hasSample && (j.state === "training" || j.state === "done") ? `<div class="lc-sample">${imgBox(j.id, "sample", 320, "Sample from training")}</div>` : ""}

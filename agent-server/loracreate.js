@@ -181,6 +181,12 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
   }
 
   // ---------- the two sites ----------
+  // How far each site lets a search page (numbered pages). e621: pages 1..750. Rule34 (Gelbooru API): pid × limit below 200000.
+  // Hard safety stop only (a site that never ends and never repeats). e621 numbered pages end at 750 (HTTP 410 "You cannot go beyond
+  // page 750", checked live); newest-first switches to "b<id>" cursor paging there, which has no such limit.
+  const PAGE_CEILING = { e621: 750, rule34: 5000 };
+  // Consecutive pages that brought no post this site hadn't shown before (random order re-shuffles, or a site repeating its last page).
+  const STALE_PAGES = 3;
   const ORDER = {
     e621: { score: "order:score", favs: "order:favcount", newest: "order:id_desc", random: "order:random" },
     rule34: { score: "sort:score:desc", favs: "sort:score:desc", newest: "sort:id:desc", random: "sort:random" },
@@ -262,13 +268,14 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
     throw err(502, "Rule34 answered in a layout this helper doesn't know. Update the helper (npx …) and try again.");
   }
   // core = the plain query (tags, score, order, no animation): used to retry when the long one with all the "-tags" is refused or empty.
-  async function fetchPage(src, req, page, signal, core = false) {
+  // before = e621 cursor ("b<id>"): the posts just before that id, for newest-first searches past the numbered-page limit.
+  async function fetchPage(src, req, page, signal, core = false, before = "") {
     const q = buildQuery(src, req, core);
     if (src === "e621") {
       const c = conf().e621 || {};
       const headers = c.user && c.key ? { Authorization: "Basic " + Buffer.from(`${c.user}:${c.key}`).toString("base64") } : {};
       // mode=extended: tags by category (artist, species, character …) in the new layout; the old layout ignores it.
-      const j = await getJson(`${E621}/posts.json?limit=320&page=${page + 1}&mode=extended&tags=${encodeURIComponent(q)}`, { key: "e621", gap: 1000, headers, signal });
+      const j = await getJson(`${E621}/posts.json?limit=320&page=${before ? "b" + before : page + 1}&mode=extended&tags=${encodeURIComponent(q)}`, { key: "e621", gap: 1000, headers, signal });
       return e621List(j).map(e621Post);
     }
     const c = conf().r34 || {};
@@ -319,6 +326,8 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
     const o = { id: j.id, state: j.state, phase: j.phase || "", createdAt: j.createdAt, counts: j.counts, target: j.target, error: j.error || "", fix: j.fix || "", review: !!j.review, base: j.base || "", size: j.size, kept: j.items.filter((x) => !x.rej).length, total: j.items.length, progress: j.progress || null, result: j.result || null, hasSample: !!j.sample, needsUnlock: !!j.needsUnlock, hasLog: !!j.trainLog?.length };
     if (j.req) o.req = { tags: j.req.tags, trigger: j.req.trigger, exclude: j.req.exclude, minScore: j.req.minScore, order: j.req.order, sources: j.req.sources, count: j.req.count, ckpt: j.req.ckpt };
     else { o.locked = true; if (unsealing.has(j.id)) o.opening = true; else if (j.unsealErr) o.openErr = j.unsealErr; }
+    if (j.scan) o.scan = j.scan;
+    if (j.gatherNote) o.note = j.gatherNote;
     if (full) { o.settings = j.settings || null; if (j.trainLog?.length) o.trainLog = j.trainLog.slice(-60); }
     return o;
   }
@@ -415,34 +424,59 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
     const done = Object.fromEntries(req.sources.map((x) => [x, false]));
     const kept = () => j.items.length;
     const core = {}, siteErr = {}, fetched = Object.fromEntries(req.sources.map((x) => [x, 0]));
+    // 1.7.20: paging keeps going until req.count usable pictures, or every site has really run out. A site is "out" only when it
+    // returns an empty page, its numbered-page ceiling is reached, it answers with a pagination-limit error, or STALE_PAGES pages in a
+    // row bring no post it hadn't already shown. Pages whose posts were ALL skipped (banned, excluded, animated, duplicates, too
+    // small, low score) or that came back a little short (deleted / hidden posts) never end a site.
+    const ids = Object.fromEntries(req.sources.map((x) => [x, new Set()]));
+    const stale = Object.fromEntries(req.sources.map((x) => [x, 0]));
+    const cursor = {}; // e621 newest-first: lowest id seen, for "b<id>" paging past page 750
+    const ended = {};  // why each site stopped (shown when fewer than req.count were found)
+    const NAMES = { e621: "e621", rule34: "Rule34" };
+    j.scan = Object.fromEntries(req.sources.map((x) => [x, { pages: 0, posts: 0, done: false }]));
+    const endSite = (src, why) => { done[src] = true; ended[src] = why; j.scan[src].done = true; };
     let lastSave = Date.now();
     const saveSeen = () => { j.sealedSeen = (j.kind === "vault" ? V.sealText(Buffer.from(vault.pubKey(), "base64"), JSON.stringify([...j.seen])) : s.pubText(JSON.stringify([...j.seen]))); persistJob(j); };
     try {
       while (kept() < req.count && req.sources.some((x) => !done[x])) {
         for (const src of req.sources) {
           if (done[src] || kept() >= req.count) continue;
-          if (pages[src] >= 40) { done[src] = true; continue; }
+          if (signal.aborted) throw err(499, "cancelled");
+          const pg = pages[src];
+          const useCursor = src === "e621" && req.order === "newest" && pg >= PAGE_CEILING.e621 && cursor[src];
+          if (pg >= PAGE_CEILING[src] && !useCursor) { endSite(src, `${NAMES[src]} reached its last search page (${PAGE_CEILING[src]})`); continue; }
           j.phase = "searching"; bump();
           let posts;
           try {
-            const pg = pages[src]++;
-            try { posts = await fetchPage(src, req, pg, signal, !!core[src]); }
+            pages[src]++;
+            try { posts = await fetchPage(src, req, pg, signal, !!core[src], useCursor ? cursor[src] : ""); }
             catch (e) {
               // A refused long query (HTTP 400/422, e.g. too many tags) is retried plain; the local checks still apply every banned tag.
               if (signal.aborted || core[src] || ![400, 422].includes(e.status) || buildQuery(src, req) === buildQuery(src, req, true)) throw e;
-              core[src] = true; posts = await fetchPage(src, req, pg, signal, true);
+              core[src] = true; posts = await fetchPage(src, req, pg, signal, true, useCursor ? cursor[src] : "");
             }
             // An empty FIRST page is repeated plain once, in case the extra "-tags" made the search come back empty.
             if (!posts.length && pg === 0 && !core[src] && buildQuery(src, req) !== buildQuery(src, req, true)) { core[src] = true; posts = await fetchPage(src, req, pg, signal, true); }
           } catch (e) {
             if (signal.aborted) throw e;
+            // Past the first page, a "can't go further" answer (e.g. e621 410 "beyond page 750", which getJson reports as 502) means the site ran out, not a failure.
+            if (pg > 0 && [400, 404, 410, 422, 502].includes(e.status) && /page|beyond|further|offset|pid|range|limit/i.test(e.message) && !/Couldn't reach|isn't JSON/i.test(e.message) && !/tags?\b/i.test(e.message.replace(/page/gi, ""))) { endSite(src, `${NAMES[src]} has no more search pages`); continue; }
             // One site failing (no key, rate limit, down, refused) doesn't stop the other; the page shows why.
-            j.counts[src + "Error"] = e.message; siteErr[src] = e; done[src] = true; log.warn?.(`[create-lora] ${src}: ${e.message}`);
+            j.counts[src + "Error"] = e.message; siteErr[src] = e; endSite(src, `${NAMES[src]} failed`); log.warn?.(`[create-lora] ${src}: ${e.message}`);
             continue;
           }
           fetched[src] += posts.length;
-          if (!posts.length) { done[src] = true; continue; }
-          j.phase = "downloading";
+          j.scan[src].pages = pages[src]; j.scan[src].posts += posts.length;
+          if (!posts.length) { endSite(src, `${NAMES[src]} ran out of posts`); bump(); continue; }
+          let fresh = 0;
+          for (const p of posts) { const k = String(p.id); if (!ids[src].has(k)) { ids[src].add(k); fresh++; } }
+          if (src === "e621") { const lo = Math.min(...posts.map((p) => Number(p.id)).filter((n) => n > 0)); if (lo > 0 && (!cursor[src] || lo < cursor[src])) cursor[src] = String(lo); }
+          if (!fresh) {
+            if (++stale[src] >= STALE_PAGES) endSite(src, `${NAMES[src]} kept returning the same posts`);
+            bump(); continue;
+          }
+          stale[src] = 0;
+          j.phase = "downloading"; bump();
           for (const p of posts) {
             if (signal.aborted) throw err(499, "cancelled");
             if (kept() >= req.count) break;
@@ -479,6 +513,7 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
         }
       }
       saveSeen();
+      j.gatherNote = kept() < req.count ? `Found ${kept()} of ${req.count} pictures: ${req.sources.map((x) => ended[x] || `${NAMES[x]} stopped`).join("; ")}.` : "";
       if (!kept()) {
         const names = { e621: "e621", rule34: "Rule34" };
         const errs = req.sources.filter((x) => siteErr[x]).map((x) => `${names[x]}: ${siteErr[x].message}`);

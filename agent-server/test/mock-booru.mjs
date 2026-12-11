@@ -85,8 +85,14 @@ export async function startMockBooru(port = 0) {
       if (st.e621Fail) return json(st.e621Fail.body ?? { success: false, message: "failed" }, st.e621Fail.status || 500);
       if (q.split(/\s+/).filter(Boolean).length > (st.e621MaxTags || 40)) return json({ success: false, message: `You cannot search for more than ${st.e621MaxTags || 40} tags at a time`, code: null }, 422);
       const pos = q.split(/\s+/).filter((t) => t && !t.startsWith("-") && !/:/.test(t));
-      const page = Number(u.searchParams.get("page") || 1), limit = Number(u.searchParams.get("limit") || 75);
-      const list = order(posts.filter((p) => p.site === "e621" && pos.every((t) => Object.values(p.tags).flat().includes(t))), q).slice((page - 1) * limit, page * limit);
+      let praw = u.searchParams.get("page") || "1", limit = st.e621Limit || Number(u.searchParams.get("limit") || 75);
+      st.pages ||= []; st.pages.push({ site: "e621", page: praw });
+      if (st.e621PageHook) { const h = st.e621PageHook(praw, q); if (h) { if (h.body === "__PAGE1__") praw = "1"; else return json(h.body, h.status || 200); } }
+      let page = Number(praw) || 1;
+      const all0 = order(posts.filter((p) => p.site === "e621" && pos.every((t) => Object.values(p.tags).flat().includes(t))), q);
+      if (/^b\d+$/.test(praw)) { const bid = Number(praw.slice(1)); const i = all0.findIndex((p) => p.id < bid); page = -1; var cursorList = i < 0 ? [] : all0.slice(i, i + limit); }
+      let list = page === -1 ? cursorList : all0.slice((page - 1) * limit, page * limit);
+      if (st.e621Drop && page !== -1) list = list.filter((p, i) => !st.e621Drop(page, i));
       // Real e621 since Nov 2026 ("v2"): a bare ARRAY of posts, files{meta,original,preview,sample}, stats{score,fav_count}, tags as a flat list
       // unless mode=extended (then an object by category). v1=true gives the old {posts:[…]} layout. st.e621Layout = "v1" forces the old one.
       const v1 = st.e621Layout === "v1" || u.searchParams.get("v1") === "true";
@@ -110,7 +116,8 @@ export async function startMockBooru(port = 0) {
       }
       const q = u.searchParams.get("tags") || ""; st.queries.push({ site: "rule34", q });
       const pos = q.split(/\s+/).filter((t) => t && !t.startsWith("-") && !/:/.test(t));
-      const pid = Number(u.searchParams.get("pid") || 0), limit = Number(u.searchParams.get("limit") || 100);
+      const pid = Number(u.searchParams.get("pid") || 0), limit = st.r34Limit || Number(u.searchParams.get("limit") || 100);
+      st.pages ||= []; st.pages.push({ site: "rule34", page: pid });
       const list = order(posts.filter((p) => p.site === "rule34" && pos.every((t) => p.tags[""].includes(t))), q).slice(pid * limit, (pid + 1) * limit);
       return json(list.map((p) => { const og = dims(p, "original"), sm = dims(p, "sample"); return { id: p.id, hash: p.md5, width: og.w, height: og.h, image: p.md5 + "." + p.ext, sample: true, sample_width: sm.w, sample_height: sm.h, preview_url: imgUrl(p, "preview"), sample_url: imgUrl(p, "sample"), file_url: imgUrl(p, "original"), score: p.score, tags: " " + p.tags[""].join(" ") + " ", rating: "explicit", status: "active" }; }));
     }
@@ -127,7 +134,7 @@ export async function startMockBooru(port = 0) {
   });
   await new Promise((r) => srv.listen(port, "127.0.0.1", r));
   const p = srv.address().port; base = `http://127.0.0.1:${p}`;
-  return { port: p, base, st, posts, close: () => new Promise((r) => { srv.closeAllConnections?.(); srv.close(r); }) };
+  return { port: p, base, st, posts, md5, close: () => new Promise((r) => { srv.closeAllConnections?.(); srv.close(r); }) };
 }
 
 // node agent-server/test/mock-booru.mjs <port>

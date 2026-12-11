@@ -512,6 +512,108 @@ srv.close();
   clear(); sG.close();
   for (const k of ["FAKE_PY_STATE", "FAKE_PY_LOG", "FAKE_PY_ENVLOG", "FAKE_TRAINER_LOG"]) delete process.env[k];
 }
+// ===================================================================================== 1.7.20: gathering keeps paging until the count or the sites run out
+{
+  const md5 = mb.md5;
+  const run = async (R, body, ms = 15000) => {
+    const { api, srv } = await serve(R.lc);
+    await api("/sites", { r34: { key: "K".repeat(128), user: "1234567" } });
+    const c = await api("/jobs", { count: 10, size: 512, base: "SD 1.5", ckpt: "sd15Test.safetensors", review: true, ...body });
+    if (c.status !== 200) { srv.close(); return { state: "http" + c.status, error: c.j?.error || "", total: 0, counts: {} }; }
+    await until(async () => !["gathering", "starting"].includes((await jobOf(api, c.j.job.id)).state), ms);
+    const job = await jobOf(api, c.j.job.id); srv.close(); return job;
+  };
+  const base = mb.posts.slice();
+  const mk = (site, id, kind, score) => {
+    const p = { site, id, score, favs: score, ext: "png" };
+    if (site === "e621") p.tags = { general: ["solo", "pagetag", ...(kind === "banned" ? ["loli"] : kind === "excluded" ? ["skipme"] : [])], species: ["wolf"], character: [] };
+    else p.tags = { "": ["pagetag", "solo", ...(kind === "banned" ? ["realistic"] : kind === "excluded" ? ["skipme"] : [])] };
+    if (kind === "animated") p.ext = site === "e621" ? "gif" : "mp4";
+    if (kind === "tiny") p.tiny = true;
+    p.md5 = md5(`page-${site}-${id}`);
+    return p;
+  };
+  const reset = () => { mb.posts.length = 0; mb.posts.push(...base); for (const k of ["e621Limit", "r34Limit", "e621Drop", "e621PageHook", "r34PageHook"]) delete mb.st[k]; mb.st.pages = []; mb.st.imgHits.length = 0; mb.st.queries.length = 0; };
+  const pagesOf = (site) => mb.st.pages.filter((x) => x.site === site).map((x) => x.page);
+  const badMd5 = () => new Set(mb.posts.filter((p) => p.tags && JSON.stringify(p.tags).match(/loli|realistic/)).map((p) => p.md5));
+  const noBanned = () => { const b = badMd5(); return !mb.st.imgHits.some((h) => b.has(h.md5)); };
+
+  // 1. 12+ pages that are 100% banned / animated / excluded / tiny, then usable posts: e621 only
+  reset(); mb.st.e621Limit = 4;
+  for (let pg = 0; pg < 14; pg++) for (let i = 0; i < 4; i++) mb.posts.push(mk("e621", 90000 - pg * 10 - i, ["banned", "animated", "excluded", "tiny"][i], 5000 - pg * 10));
+  for (let i = 0; i < 12; i++) mb.posts.push(mk("e621", 1000 - i, "good", 100 - i));
+  let job = await run(rig(), { tags: "pagetag", sources: ["e621"], exclude: "skipme", count: 10 });
+  ok(job.state === "review" && job.total === 10, `e621: 14 pages of only banned/animated/excluded/tiny posts are skipped and paging continues to the 10 asked for (${job.state}, ${job.total})`);
+  ok(pagesOf("e621").length >= 15, `…it read ${pagesOf("e621").length} pages`);
+  ok(noBanned(), "…and no banned post was ever downloaded");
+
+  // 2. short pages (deleted / hidden posts) don't end the site
+  reset(); mb.st.e621Limit = 4; mb.st.e621Drop = (page, i) => page <= 3 && i === 1;
+  for (let pg = 0; pg < 6; pg++) for (let i = 0; i < 4; i++) mb.posts.push(mk("e621", 90000 - pg * 10 - i, pg < 4 ? "banned" : "good", 5000 - pg * 10 - i));
+  job = await run(rig(), { tags: "pagetag", sources: ["e621"], count: 8 });
+  ok(job.state === "review" && job.total === 8 && pagesOf("e621").includes("5"), `a page that comes back short (deleted posts) doesn't stop paging (pages ${pagesOf("e621").join(",")}, ${job.total} pictures)`);
+
+  // 3. site genuinely runs out before the count
+  reset(); mb.st.e621Limit = 4; mb.st.r34Limit = 4;
+  for (let i = 0; i < 6; i++) mb.posts.push(mk("e621", 90000 - i, i < 2 ? "good" : "banned", 5000 - i));
+  for (let i = 0; i < 5; i++) mb.posts.push(mk("rule34", 80000 - i, i < 3 ? "good" : "animated", 5000 - i));
+  let t0 = Date.now();
+  job = await run(rig(), { tags: "pagetag", sources: ["e621", "rule34"], count: 50 }, 30000);
+  ok(job.state === "review" && job.total === 5, `sites run out before the count: stops cleanly with the 5 usable pictures (${job.state}, ${job.total}, ${Date.now() - t0} ms)`);
+  ok(/Found 5 of 50/.test(job.note || "") && /ran out of posts/.test(job.note || ""), `…and says why: “${job.note}”`);
+  ok(pagesOf("e621").length <= 4 && pagesOf("rule34").length <= 4, `…without looping (e621 ${pagesOf("e621").length} pages, Rule34 ${pagesOf("rule34").length})`);
+
+  // 4. random order that keeps returning the same posts
+  reset(); mb.st.e621Limit = 4;
+  const same = [];
+  for (let i = 0; i < 4; i++) same.push(mk("e621", 70000 - i, i < 2 ? "good" : "banned", 100));
+  mb.posts.push(...same);
+  // Every e621 page answers with the same 4 posts (like a random order that never moves on).
+  const realHook = null; void realHook;
+  mb.st.e621Limit = 1000; // one page holds them all; later pages would be empty normally → make them repeat instead
+  // emulate by giving later pages the same posts: hook returns raw JSON built from page 1
+  mb.st.e621PageHook = (praw) => (praw !== "1" ? { body: "__PAGE1__" } : null);
+  t0 = Date.now();
+  job = await run(rig(), { tags: "pagetag", sources: ["e621"], order: "random", count: 50 }, 30000);
+  ok(["review"].includes(job.state) && job.total === 2, `random order repeating the same posts stops cleanly (${job.state}, ${job.total}, ${Date.now() - t0} ms)`);
+  ok(pagesOf("e621").length <= 6 && /same posts/.test(job.note || ""), `…after a few repeated pages (${pagesOf("e621").length} requests): “${job.note}”`);
+
+  // 5. one site runs out early, the other fills the count
+  reset(); mb.st.e621Limit = 4; mb.st.r34Limit = 4;
+  for (let i = 0; i < 3; i++) mb.posts.push(mk("e621", 90000 - i, "good", 5000 - i));
+  for (let pg = 0; pg < 12; pg++) for (let i = 0; i < 4; i++) mb.posts.push(mk("rule34", 80000 - pg * 10 - i, pg < 11 ? "banned" : "good", 5000 - pg * 10 - i));
+  job = await run(rig(), { tags: "pagetag", sources: ["e621", "rule34"], count: 7 });
+  ok(job.state === "review" && job.total === 7, `e621 runs out after 3; Rule34 keeps paging through 11 banned pages and fills the 7 (${job.state}, ${job.total})`);
+  ok(noBanned(), "…no banned Rule34 post downloaded");
+
+  // 6. cancel while paging through skipped pages
+  reset(); mb.st.e621Limit = 4;
+  for (let pg = 0; pg < 400; pg++) for (let i = 0; i < 4; i++) mb.posts.push(mk("e621", 90000 - pg * 10 - i, "banned", 5000 - pg));
+  {
+    const R = rig({ env: { LMW_BOORU_GAP_MS: "40" } });
+    const { api, srv } = await serve(R.lc);
+    const c = await api("/jobs", { tags: "pagetag", sources: ["e621"], count: 10, size: 512, review: true });
+    await until(async () => pagesOf("e621").length >= 5);
+    const mid = await jobOf(api, c.j.job.id);
+    t0 = Date.now();
+    await api(`/jobs/${c.j.job.id}/stop`, {});
+    await until(async () => !["gathering"].includes((await jobOf(api, c.j.job.id)).state), 5000);
+    const end = await jobOf(api, c.j.job.id);
+    ok(mid.state === "gathering" && mid.scan?.e621?.pages >= 4, `while paging skipped pages the job reports progress (page ${mid.scan?.e621?.pages}, state ${mid.state})`);
+    ok(["cancelled", "paused"].includes(end.state) && Date.now() - t0 < 3000, `Stop works mid-pagination across skipped pages (${end.state}, ${Date.now() - t0} ms)`);
+    srv.close();
+  }
+
+  // 7. e621 newest-first past page 750 uses "b<id>" cursor paging
+  reset(); mb.st.e621Limit = 2;
+  for (let i = 0; i < 750 * 2 + 5; i++) mb.posts.push(mk("e621", 5_000_000 - i, i < 750 * 2 ? "banned" : "good", 10));
+  mb.st.e621PageHook = (praw) => (Number(praw) > 750 ? { status: 410, body: { success: false, message: "You cannot go beyond page 750. Please narrow your search terms.", code: null } } : null);
+  job = await run(rig(), { tags: "pagetag", sources: ["e621"], order: "newest", count: 5 }, 120000);
+  ok(job.state === "review" && job.total === 5 && pagesOf("e621").some((p) => /^b\d+$/.test(p)), `e621 newest-first goes past page 750 with cursor paging (${job.state}, ${job.total}, cursor requests ${pagesOf("e621").filter((p) => /^b/.test(p)).length})`);
+  ok(!job.counts.e621Error, "…and the page-750 answer isn't reported as a site error");
+  reset();
+}
+
 // ===================================================================================== pure parts
 {
   ok(D.pickVariant([{ w: 150, h: 200, url: "p" }, { w: 480, h: 640, url: "s" }, { w: 1800, h: 2400, url: "o" }], 512).url === "s", "pickVariant: 480×640 is enough for 512 (the user's example)");
