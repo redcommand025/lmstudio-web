@@ -123,6 +123,7 @@ export async function startMockBooru(port = 0) {
     }
     const im = u.pathname.match(/^\/img\/(e621|rule34)\/([0-9a-f]{32})-(preview|sample|original)\./);
     if (im) {
+      if (st.imgFail && st.imgFail.n > 0) { st.imgFail.n--; st.imgFail.served = (st.imgFail.served || 0) + 1; res.writeHead(st.imgFail.status || 429, { "Retry-After": "0" }); return res.end("slow down"); }
       st.imgHits.push({ site: im[1], md5: im[2], kind: im[3], at: Date.now() });
       if (st.delayImgMs) await new Promise((r) => setTimeout(r, st.delayImgMs));
       const p = posts.find((x) => x.md5 === im[2]) || {};

@@ -1,6 +1,6 @@
 {
   "name": "lmstudio-web-agent",
-  "version": "1.7.20",
+  "version": "1.7.21",
   "description": "Rig helper for LM Studio Web agent mode: sandboxed file/terminal/web/browser tools, MCP client, and optional LM Studio proxy.",
   "type": "module",
   "bin": { "lmstudio-web-agent": "server.js" },

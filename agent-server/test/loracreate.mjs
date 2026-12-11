@@ -622,6 +622,27 @@ srv.close();
   reset();
 }
 
+// ===================================================================================== 1.7.21: a busy picture server is waited for, not counted as lost pictures
+{
+  const run = async (R, body, ms = 30000) => {
+    const { api, srv } = await serve(R.lc);
+    const c = await api("/jobs", { count: 10, size: 512, base: "SD 1.5", ckpt: "sd15Test.safetensors", review: true, sources: ["e621"], tags: "testchar", ...body });
+    await until(async () => !["gathering", "starting"].includes((await jobOf(api, c.j.job.id)).state), ms);
+    const job = await jobOf(api, c.j.job.id); srv.close(); return job;
+  };
+  // 3 answers of 429 (Retry-After: 0) in a row on the first picture: it is retried, none is lost
+  mb.st.imgFail = { n: 3, status: 429 };
+  let job = await run(rig(), {});
+  ok(job.state === "review" && job.total === 10 && !job.counts.failed, `429 on the first pictures is retried: ${job.total} of 10 kept, failures: ${JSON.stringify(job.counts.failWhy || {})} (${job.state})`);
+  ok(mb.st.imgFail.served === 3, "…the server really did answer 429 three times");
+  // a picture that keeps failing is counted WITH its reason
+  mb.st.imgFail = { n: 100000, status: 404 };
+  job = await run(rig(), { count: 3 }, 15000);
+  ok(job.state === "error" && job.counts.failed > 0 && job.counts.failWhy && job.counts.failWhy["HTTP 404"] === job.counts.failed, `a picture that can't be fetched is counted with the reason: ${JSON.stringify(job.counts.failWhy)}`);
+  ok(/couldn't download \d+ \(HTTP 404/.test(job.error), "…and the job's message says so: " + String(job.error).slice(0, 160));
+  delete mb.st.imgFail;
+}
+
 // ===================================================================================== pure parts
 {
   ok(D.pickVariant([{ w: 150, h: 200, url: "p" }, { w: 480, h: 640, url: "s" }, { w: 1800, h: 2400, url: "o" }], 512).url === "s", "pickVariant: 480×640 is enough for 512 (the user's example)");

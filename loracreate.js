@@ -19,7 +19,7 @@ window.__startLoraCreate = (ctx) => {
   const fmtMB = (mb) => (mb >= 1000 ? (mb / 1000).toFixed(1) + " GB" : mb + " MB");
   const nfmt = (n) => Number(n || 0).toLocaleString();
   const STATE = { gathering: "Gathering images", review: "Ready to review", ready: "Ready to train", training: "Training", done: "Done", paused: "Paused", error: "Didn't finish", cancelled: "Cancelled" };
-  const PHASE = { searching: "searching the sites…", downloading: "downloading pictures…", captioning: "writing captions…", freeing: "freeing the GPU (unloading LM Studio and ComfyUI)…", decrypting: "unlocking the pictures into a temporary folder…", checking: "checking the trainer's Python packages…", repairing: "repairing the trainer's Python packages (not re-downloading PyTorch unless it is broken)…", starting: "starting the trainer…", training: "", saving: "adding it to your library…", wiping: "wiping the temporary folder…" };
+  const PHASE = { waiting: "the site is slow or limiting downloads, waiting a moment…", searching: "searching the sites…", downloading: "downloading pictures…", captioning: "writing captions…", freeing: "freeing the GPU (unloading LM Studio and ComfyUI)…", decrypting: "unlocking the pictures into a temporary folder…", checking: "checking the trainer's Python packages…", repairing: "repairing the trainer's Python packages (not re-downloading PyTorch unless it is broken)…", starting: "starting the trainer…", training: "", saving: "adding it to your library…", wiping: "wiping the temporary folder…" };
 
   // ---------- data ----------
   async function core() {
@@ -108,7 +108,7 @@ window.__startLoraCreate = (ctx) => {
     const pct = j.state === "gathering" ? Math.min(100, Math.round((j.total / Math.max(1, j.target)) * 100)) : pr && pr.total ? Math.round((pr.step / pr.total) * 100) : 0;
     const eta = pr?.eta == null ? "" : pr.eta < 60 ? " · under a minute left" : ` · about ${pr.eta >= 3600 ? Math.floor(pr.eta / 3600) + " h " : ""}${Math.round((pr.eta % 3600) / 60)} min left`;
     const c = j.counts || {};
-    const skipped = [c.banned ? `${nfmt(c.banned)} banned` : "", c.excluded ? `${nfmt(c.excluded)} excluded` : "", c.dup ? `${nfmt(c.dup)} duplicates` : "", c.lowScore ? `${nfmt(c.lowScore)} score too low` : "", c.small ? `${nfmt(c.small)} too small` : "", c.animated ? `${nfmt(c.animated)} animated` : "", c.failed ? `${nfmt(c.failed)} failed` : ""].filter(Boolean).join(" · ");
+    const skipped = [c.banned ? `${nfmt(c.banned)} banned` : "", c.excluded ? `${nfmt(c.excluded)} excluded` : "", c.dup ? `${nfmt(c.dup)} duplicates` : "", c.lowScore ? `${nfmt(c.lowScore)} score too low` : "", c.small ? `${nfmt(c.small)} too small` : "", c.animated ? `${nfmt(c.animated)} animated` : "", c.failed ? `${nfmt(c.failed)} failed${c.failWhy ? " (" + Object.entries(c.failWhy).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([k, n]) => `${esc(k)} ×${nfmt(n)}`).join(", ") + ")" : ""}` : ""].filter(Boolean).join(" · ");
     const siteErr = ["e621Error", "rule34Error"].filter((k) => c[k]).map((k) => `<p class="lp-warn small">${k === "e621Error" ? "e621" : "Rule34"}: ${esc(c[k])}</p>`).join("");
     let line = "";
     if (j.state === "gathering") line = `${nfmt(j.total)} of ${nfmt(j.target)} pictures · ${esc(PHASE[j.phase] || "")}`;

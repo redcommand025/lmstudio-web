@@ -168,16 +168,35 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
     if (url.protocol !== "https:") return false;
     return src === "e621" ? /(^|\.)e621\.net$|(^|\.)e926\.net$/i.test(url.hostname) : /(^|\.)rule34\.xxx$/i.test(url.hostname);
   }
+  // Pictures are fetched politely and patiently (1.7.21): a busy CDN answering 429 / 5xx, a timeout on a slow link or a dropped
+  // connection is retried with a growing pause (Retry-After honoured) and the pace for that site slows down for the rest of the job,
+  // instead of being counted as a lost picture on the first try. 403/404/410 are final for that picture.
+  const imgSlow = { e621: 0, rule34: 0 }; // extra ms between pictures, grows after a 429 / timeout, reset by a new job
+  const retryAfterMs = (r) => { const h = r.headers?.get?.("retry-after"); const v = Number(h); return h != null && h !== "" && Number.isFinite(v) && v >= 0 ? Math.min(60_000, v * 1000) : -1; };
   async function getImage(u, src, signal) {
     if (!imgHostOk(u, src)) throw err(400, "image host not allowed");
-    await throttle("img:" + src, src === "e621" ? 500 : 400, signal);
-    const r = await fetchImpl(u, { headers: { "User-Agent": ua() }, signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(60000)]) : AbortSignal.timeout(60000) });
-    if (!r.ok) throw err(502, "image HTTP " + r.status);
-    const len = Number(r.headers.get("content-length") || 0);
-    if (len > MAX_IMG) throw err(413, "image too big");
-    const buf = Buffer.from(await r.arrayBuffer());
-    if (buf.length > MAX_IMG) throw err(413, "image too big");
-    return buf;
+    let last;
+    for (let i = 0; i < 4; i++) {
+      await throttle("img:" + src, (src === "e621" ? 500 : 400) + imgSlow[src], signal);
+      if (signal?.aborted) throw err(499, "cancelled");
+      let r;
+      try { r = await fetchImpl(u, { headers: { "User-Agent": ua() }, signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(60000)]) : AbortSignal.timeout(60000) }); }
+      catch (e) { if (signal?.aborted) throw err(499, "cancelled"); last = err(502, /timeout|abort/i.test(e?.name + " " + e?.message) ? "timed out" : "connection failed", { transient: true }); imgSlow[src] = Math.min(4000, imgSlow[src] + 500); await sleep(2000 * (i + 1), signal); continue; }
+      if (r.status === 429 || r.status === 503 || r.status === 502 || r.status === 504 || r.status === 500) {
+        last = err(502, "HTTP " + r.status, { transient: true }); imgSlow[src] = Math.min(4000, imgSlow[src] + 500);
+        try { await r.arrayBuffer(); } catch {}
+        { const ra = retryAfterMs(r); await sleep(ra >= 0 ? ra : 3000 * (i + 1), signal); } continue;
+      }
+      if (!r.ok) throw err(502, "HTTP " + r.status);
+      const len = Number(r.headers.get("content-length") || 0);
+      if (len > MAX_IMG) throw err(413, "too big");
+      let buf;
+      try { buf = Buffer.from(await r.arrayBuffer()); }
+      catch (e) { if (signal?.aborted) throw err(499, "cancelled"); last = err(502, "download interrupted", { transient: true }); await sleep(2000 * (i + 1), signal); continue; }
+      if (buf.length > MAX_IMG) throw err(413, "too big");
+      return buf;
+    }
+    throw last || err(502, "download failed", { transient: true });
   }
 
   // ---------- the two sites ----------
@@ -436,6 +455,9 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
     j.scan = Object.fromEntries(req.sources.map((x) => [x, { pages: 0, posts: 0, done: false }]));
     const endSite = (src, why) => { done[src] = true; ended[src] = why; j.scan[src].done = true; };
     let lastSave = Date.now();
+    let consecFail = 0, stalls = 0;
+    const failed = (why) => { j.counts.failed++; const w = String(why || "failed").slice(0, 60); const m = (j.counts.failWhy ||= {}); m[w] = (m[w] || 0) + 1; };
+    imgSlow.e621 = 0; imgSlow.rule34 = 0;
     const saveSeen = () => { j.sealedSeen = (j.kind === "vault" ? V.sealText(Buffer.from(vault.pubKey(), "base64"), JSON.stringify([...j.seen])) : s.pubText(JSON.stringify([...j.seen]))); persistJob(j); };
     try {
       while (kept() < req.count && req.sources.some((x) => !done[x])) {
@@ -483,17 +505,29 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
             j.counts.checked++;
             // 1. Banned tags: the WHOLE tag list of the post, whatever the search did.
             if (D.bannedHit(p.flat, match)) { j.counts.banned++; continue; }
-            if (p.deleted) { j.counts.failed++; continue; }
+            if (p.deleted) { failed("deleted post"); continue; }
             if (p.md5 && j.seen.has(p.md5)) { j.counts.dup++; continue; }
             if (D.bannedHit(p.flat, excl)) { j.counts.excluded++; continue; }
             if (D.isAnimated(p.ext, p.flat) || !D.isStillImage(p.ext)) { j.counts.animated++; continue; }
             if (req.minScore > 0 && !(p.score > req.minScore)) { j.counts.lowScore++; continue; }
             const v = D.pickVariant(p.variants, req.size);
             if (!v) { j.counts.small++; continue; }
-            if (!imgHostOk(v.url, src)) { j.counts.failed++; continue; }
+            if (!imgHostOk(v.url, src)) { failed("picture address not allowed"); continue; }
             let buf;
-            try { buf = await getImage(v.url, src, signal); }
-            catch (e) { if (signal.aborted) throw err(499, "cancelled"); j.counts.failed++; continue; }
+            try { buf = await getImage(v.url, src, signal); consecFail = 0; }
+            catch (e) {
+              if (signal.aborted) throw err(499, "cancelled");
+              failed(e.message);
+              // Several pictures in a row failing for a transient reason (rate limit, timeouts): wait, then go on, rather than burning
+              // through every post. After 4 such waits with no picture in between, stop with the real reason.
+              if (e.transient && ++consecFail >= 6) {
+                consecFail = 0;
+                if (++stalls > 4) throw err(502, `Pictures keep failing to download (${Object.entries(j.counts.failWhy || {}).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([k, n]) => `${k} ×${n}`).join(", ")}). Try again in a few minutes.`);
+                j.phase = "waiting"; bump(); await sleep(20000, signal); j.phase = "downloading";
+              }
+              continue;
+            }
+            stalls = 0;
             const mime = V.sniffMime(buf);
             if (!/^image\/(jpeg|png|webp)$/.test(mime)) { j.counts.animated++; buf.fill(0); continue; }
             const dim = V.imageSize(buf) || { w: v.w, h: v.h };
@@ -502,23 +536,33 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
             if (p.md5) j.seen.add(p.md5); j.seen.add(md5);
             const n = j.items.length ? j.items[j.items.length - 1].n + 1 : 1;
             const meta = { v: 1, mime, src, post: p.id, tags: p.tags, w: dim.w, h: dim.h, variant: v.kind, caption: "" };
-            const plain = V.packItem(meta, buf, null);
-            const sealed = sealFn(plain); plain.fill(0); buf.fill(0);
-            const f = path.join(jdir(j.id), n + ".bin");
-            await fsp.writeFile(f + ".tmp", sealed, { mode: 0o600 }); await fsp.rename(f + ".tmp", f);
-            j.items.push({ n, w: dim.w, h: dim.h, src: src === "e621" ? "e" : "r", rej: false, bytes: sealed.length, vk: v.kind });
+            // Saving can fail briefly on Windows (antivirus holding the file): try 3 times, then count this one as failed, don't stop the job.
+            let saved = false, bytes = 0;
+            for (let t = 0; t < 3 && !saved; t++) {
+              try {
+                const plain = V.packItem(meta, buf, null);
+                const sealed = sealFn(plain); plain.fill(0);
+                const f = path.join(jdir(j.id), n + ".bin");
+                await fsp.writeFile(f + ".tmp", sealed, { mode: 0o600 }); await fsp.rename(f + ".tmp", f);
+                bytes = sealed.length; saved = true;
+              } catch (e) { if (signal.aborted) throw err(499, "cancelled"); if (t === 2) { failed("couldn't save: " + (e.code || e.message)); } else await sleep(300 * (t + 1), signal); }
+            }
+            buf.fill(0);
+            if (!saved) { j.seen.delete(md5); if (p.md5) j.seen.delete(p.md5); continue; }
+            j.items.push({ n, w: dim.w, h: dim.h, src: src === "e621" ? "e" : "r", rej: false, bytes, vk: v.kind });
             bump();
             if (Date.now() - lastSave > 3000) { saveSeen(); lastSave = Date.now(); }
           }
         }
       }
       saveSeen();
-      j.gatherNote = kept() < req.count ? `Found ${kept()} of ${req.count} pictures: ${req.sources.map((x) => ended[x] || `${NAMES[x]} stopped`).join("; ")}.` : "";
+      const failTxt = Object.entries(j.counts.failWhy || {}).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([k, n]) => `${k} ×${n}`).join(", ");
+      j.gatherNote = kept() < req.count ? `Found ${kept()} of ${req.count} pictures: ${req.sources.map((x) => ended[x] || `${NAMES[x]} stopped`).join("; ")}. Checked ${j.counts.checked} posts.${failTxt ? ` Couldn't download: ${failTxt}.` : ""}` : "";
       if (!kept()) {
         const names = { e621: "e621", rule34: "Rule34" };
         const errs = req.sources.filter((x) => siteErr[x]).map((x) => `${names[x]}: ${siteErr[x].message}`);
         const fix = req.sources.map((x) => siteErr[x]?.fix).find(Boolean);
-        const why = j.counts.checked ? `None of the ${j.counts.checked} posts found could be used (banned ${j.counts.banned}, excluded ${j.counts.excluded}, too small ${j.counts.small}, animated ${j.counts.animated}, score too low ${j.counts.lowScore}).` : "";
+        const why = j.counts.checked ? `None of the ${j.counts.checked} posts found could be used (banned ${j.counts.banned}, excluded ${j.counts.excluded}, too small ${j.counts.small}, animated ${j.counts.animated}, score too low ${j.counts.lowScore}, duplicates ${j.counts.dup}, couldn't download ${j.counts.failed}${j.counts.failWhy ? " (" + Object.entries(j.counts.failWhy).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([k, n]) => `${k} ×${n}`).join(", ") + ")" : ""}).` : "";
         if (errs.length) throw err(siteErr[req.sources.find((x) => siteErr[x])].status || 502, (why ? why + " " : "") + (errs.length === req.sources.length || !why ? "The search failed. " : "") + errs.join(" · ") + (!why && errs.length < req.sources.length ? ` · ${req.sources.filter((x) => !siteErr[x]).map((x) => names[x]).join(", ")} found no posts for that search.` : ""), fix ? { fix } : {});
         throw err(404, why || `The sites answered, but found no posts for that search (${req.sources.map((x) => `${names[x]} ${fetched[x]}`).join(", ")}). Check the tag spelling, or lower the minimum score.`);
       }
