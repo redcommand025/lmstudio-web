@@ -7,6 +7,8 @@
 // "operator torchvision::nms does not exist", and transformers hides that behind
 // "ModuleNotFoundError: Could not import module 'CLIPTextModel'. Are this object's requirements defined correctly?".
 
+import path from "node:path";
+
 export const PROBE_PREFIX = "LMWPROBE:";
 export const MIN_TORCH = [2, 6];
 export const PYPI_TORCH_PLAN = { torch: "2.6.0", tv: "0.21.0", cu: "cu124", cuda: "12.4" };
@@ -17,7 +19,8 @@ export const torchIndex = (cu) => `https://download.pytorch.org/whl/${cu}`;
 // is kept, so "Could not import module 'CLIPTextModel'" shows up as what it really is.
 export const PROBE_PY = String.raw`
 import json, sys, os
-out = {"py": sys.version.split()[0], "errors": {}}
+sys.path.insert(0, os.getcwd())
+out = {"py": sys.version.split()[0], "exe": sys.executable, "prefix": sys.prefix, "errors": {}}
 def root(e):
     n = 0
     while n < 30 and (e.__cause__ or e.__context__) is not None:
@@ -32,6 +35,11 @@ def _torch():
     import torch
     out["torch"] = torch.__version__
     out["cuda"] = torch.version.cuda
+    out["torch_file"] = getattr(torch, "__file__", "") or ""
+    try:
+        out["torch_mtime"] = int(os.path.getmtime(os.path.join(os.path.dirname(torch.__file__), "version.py")))
+    except Exception:
+        pass
 def _tv():
     import torchvision
     out["tv"] = torchvision.__version__
@@ -85,38 +93,90 @@ export function diagnose(p) {
 }
 export const constraintsText = (torch, tv) => `# written by LMStudio-Web: keeps pip from swapping the CUDA PyTorch for the CPU one\ntorch==${baseVer(torch)}\n${tv ? `torchvision==${baseVer(tv)}\n` : ""}`;
 
-export class EnvError extends Error { constructor(msg, why = []) { super(msg); this.why = why; this.fix = "repair"; } }
+export class EnvError extends Error { constructor(msg, why = [], extra = {}) { super(msg); this.why = why; this.fix = "repair"; Object.assign(this, extra); } }
 
-// exec(args, {cwd}) -> { code, out } runs the trainer's own python. Everything big goes through here so tests can watch it.
-export async function ensureEnv({ exec, sd, T, log = () => {}, repair = true, gpuCC = async () => "", writeConstraints, signal }) {
-  const probe = async () => parseProbe((await exec(["-c", PROBE_PY], { cwd: sd, quiet: true })).out);
-  const note = (m) => log(m);
+// ---- paths (Windows: case-insensitive, either slash) -----------------------------------------------------------------------
+export function normPath(p, win = path.sep === "\\") {
+  let s = String(p || "").trim().replace(/^"(.*)"$/, "$1");
+  if (!s) return "";
+  if (win) { s = path.win32.normalize(s.replace(/\//g, "\\")).replace(/\\+$/, ""); return s.toLowerCase(); }
+  s = path.resolve(s); return s.length > 1 ? s.replace(/\/+$/, "") : s;
+}
+export const samePath = (a, b, win) => !!a && !!b && normPath(a, win) === normPath(b, win);
+export const insidePath = (child, parent, win) => { const c = normPath(child, win), p = normPath(parent, win), sep = win ? "\\" : "/"; return !!c && !!p && (c === p || c.startsWith(p + sep)); };
+// A venv next to a trainer folder that has no python of its own: <dir>/venv, <dir>/.venv, <dir>/../venv, <dir>/../.venv (kohya_ss keeps it beside sd-scripts).
+export function guessPython(dir, { exists = () => false, win = path.sep === "\\" } = {}) {
+  const P = win ? path.win32 : path.posix, exe = (v) => (win ? P.join(v, "Scripts", "python.exe") : P.join(v, "bin", "python"));
+  for (const base of [dir, P.dirname(dir)]) for (const v of ["venv", ".venv"]) { const c = exe(P.join(base, v)); if (exists(c)) return c; }
+  return "";
+}
+// ONE environment for the check, pip and the training run, so they can never disagree about which Python they are talking to:
+// the venv's Scripts folder first on PATH (a child that runs plain `python` still gets the venv's), no PYTHONHOME / PYTHONPATH from
+// the user's shell (they redirect a venv to some other Python's packages), no user-site packages.
+export function pythonEnv(base, python, { win = path.sep === "\\", strip = true } = {}) {
+  const P = win ? path.win32 : path.posix, e = { ...base };
+  if (strip) { delete e.PYTHONHOME; delete e.PYTHONPATH; }
+  e.PYTHONNOUSERSITE = "1";
+  if (python && P.isAbsolute(python)) {
+    const bin = P.dirname(python), key = win ? Object.keys(e).find((k) => k.toLowerCase() === "path") || "Path" : "PATH";
+    e[key] = bin + (win ? ";" : ":") + (e[key] || "");
+    const root = P.dirname(bin); if (/^(scripts|bin)$/i.test(P.basename(bin))) e.VIRTUAL_ENV = root;
+  }
+  return e;
+}
+const tail = (t, n = 3) => String(t || "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean).slice(-n).join(" | ").slice(0, 400);
+
+// exec(args, {cwd}) -> { code, out } runs the trainer's own python. Everything goes through here so tests can watch it.
+// python: its path (only for messages). writeProbe(src) -> a file path: the probe runs as a file, not as `-c "<multi-line program>"`,
+// because Windows command-line quoting of a long program with quotes in it is exactly what must not matter.
+export async function ensureEnv({ exec, sd, T, python = "", log = () => {}, repair = true, gpuCC = async () => "", writeConstraints, writeProbe, signal }) {
+  const where = python ? ` [Python: ${python}]` : "";
+  const run1 = async (args) => (await exec(args, { cwd: sd, quiet: true }));
+  const probe = async () => {
+    const args = writeProbe ? [await writeProbe(PROBE_PY)] : ["-c", PROBE_PY];
+    const r = await run1(args), p = parseProbe(r.out);
+    if (p) return p;
+    // No answer at all: is it Python that won't start, or a PyTorch import that kills the process (a missing/corrupt DLL)?
+    const mini = await run1(["-c", "import sys;print('LMWPY:'+sys.executable)"]);
+    if (!/LMWPY:/.test(mini.out || "") || mini.code !== 0) throw new EnvError(`The trainer's Python doesn't run (exit ${mini.code}): ${tail(mini.out) || "no output"}.${where}`, ["python doesn't run"], { fix: "", python });
+    return { errors: { torch: `the import check crashed (exit ${r.code}): ${tail(r.out) || "no output"}` }, exe: (mini.out.match(/LMWPY:(.*)/) || [])[1]?.trim() };
+  };
   let p = await probe(), d = diagnose(p);
+  if (p?.exe) log(`Python in use: ${p.exe}${p.torch ? ` · PyTorch ${p.torch}` : ""}`);
   if (d.ok) return { ok: true, repaired: false, probe: p, did: [] };
-  if (!repair) throw new EnvError("The trainer's Python packages don't import: " + d.why.join("; "), d.why);
-  note("Trainer check found a problem: " + d.why.join("; "));
+  if (!repair) throw new EnvError(`The trainer's Python packages don't import: ${d.why.join("; ")}.${where}`, d.why);
+  log("Trainer check found a problem: " + d.why.join("; "));
   const did = [];
-  const pip = async (args, cwd = T) => { const r = await exec(["-m", "pip", "install", ...args], { cwd }); if (r.code !== 0) throw new EnvError(`pip failed (exit ${r.code}): pip install ${args.slice(0, 3).join(" ")}`, d.why); };
+  const pip = async (args, cwd = T) => {
+    const r = await exec(["-m", "pip", "install", ...args], { cwd });
+    if (r.code !== 0) {
+      const t = tail(r.out), longPath = /long path|MAX_PATH|filename or extension is too long|Errno 2\] No such file or directory: '.{200}/i.test(r.out || "");
+      throw new EnvError(`pip failed (exit ${r.code}): pip install ${args.slice(0, 3).join(" ")}. ${t}${longPath ? " (Windows long paths look disabled: enable them in Windows, or install the trainer into a shorter folder.)" : ""}${where}`, d.why);
+    }
+  };
   let torch = p?.torch, tv = p?.tv;
   if (d.torchBad) {
     const plan = planTorch({ cc: await gpuCC().catch(() => "") });
-    note(`Installing PyTorch ${plan.torch} (CUDA ${plan.cuda}) – the one big download. Your other packages are kept.`);
-    await pip([`torch==${plan.torch}`, `torchvision==${plan.tv}`, "--index-url", torchIndex(plan.cu)]);
+    log(`Installing PyTorch ${plan.torch} (CUDA ${plan.cuda}) – the one big download. Your other packages are kept.`);
+    // "+cu124" on purpose: a CPU build of the same number ("2.6.0") must not count as already installed.
+    await pip([`torch==${plan.torch}+${plan.cu}`, `torchvision==${plan.tv}+${plan.cu}`, "--index-url", torchIndex(plan.cu)]);
     torch = plan.torch; tv = plan.tv; did.push("torch");
   } else if (d.tvBad) {
     // No version arithmetic: with torch pinned by a constraint, pip's resolver picks the newest torchvision built for exactly this torch.
-    note(`Fixing torchvision for PyTorch ${p.torch} (a few MB; PyTorch stays as it is).`);
+    log(`Fixing torchvision for PyTorch ${p.torch} (a few MB; PyTorch stays as it is).`);
     const c1 = writeConstraints ? await writeConstraints(p.torch, "") : null;
     await pip(["torchvision", "--index-url", torchIndex(cuTag(p.cuda)), ...(c1 ? ["-c", c1] : [])]);
     did.push("torchvision"); tv = "";
   }
   if (did.length) { p = await probe(); d = diagnose(p); if (d.ok) return { ok: true, repaired: true, probe: p, did }; if (p?.torch) { torch = p.torch; tv = p.tv || tv; } }
+  // The requirements step needs a real torch to pin. Never write "torch==" (an invalid constraint) and never go on without PyTorch.
+  if (!torch) throw new EnvError(`PyTorch is still missing after the repair: ${d.why.join("; ")}.${where}`, d.why);
   const cons = writeConstraints ? await writeConstraints(torch, tv) : null;
-  note("Re-checking the trainer's Python packages against requirements.txt (torch is pinned and won't be touched)…");
+  log("Re-checking the trainer's Python packages against requirements.txt (torch is pinned and won't be touched)…");
   await pip(["-r", "requirements.txt", ...(cons ? ["-c", cons] : [])], sd); did.push("packages");
   p = await probe(); d = diagnose(p);
   if (d.ok) return { ok: true, repaired: true, probe: p, did };
-  throw new EnvError("The trainer still can't start after the repair: " + d.why.join("; "), d.why);
+  throw new EnvError(`The trainer still can't start after the repair: ${d.why.join("; ")}.${where}`, d.why);
 }
 
 // ---- Python's chained tracebacks ---------------------------------------------------------------------------------------
@@ -137,7 +197,7 @@ export function chainedError(lines) {
 }
 const ENVISH = /torchvision::\w+ does not exist|Could not import module|ModuleNotFoundError|ImportError|DLL load failed|dynamic link library|WinError 126|WinError 1114|undefined symbol|cannot import name|No module named|requirements defined correctly|version.*(incompatible|mismatch)|numpy\.core|_ARRAY_API/i;
 // The text for the page, and whether the "Repair trainer" button helps.
-export function explainTrainerFailure(code, logs) {
+export function explainTrainerFailure(code, logs, ctx = {}) {
   const lines = logs.filter((l) => l != null).map(String);
   const ce = chainedError(lines);
   const all = lines.join("\n");
@@ -146,5 +206,6 @@ export function explainTrainerFailure(code, logs) {
   const text = ce ? (ce.chained ? `${ce.root} → ${ce.final}` : ce.final) : fallback;
   const envish = ENVISH.test(text) || ENVISH.test(ce?.root || "");
   const hint = envish ? " The trainer's Python packages don't match each other. Press “Repair trainer” – it fixes this without re-downloading PyTorch unless that is what's broken." : "";
-  return { msg: `The trainer stopped (exit ${code}). ${text}${hint}`.slice(0, 900), fix: envish ? "repair" : "", ce };
+  const whr = ctx.python ? ` [Python: ${ctx.python}${ctx.check ? "; " + ctx.check : ""}]` : "";
+  return { msg: `The trainer stopped (exit ${code}). ${text}${hint}`.slice(0, 760 - whr.length) + whr, fix: envish ? "repair" : "", ce };
 }

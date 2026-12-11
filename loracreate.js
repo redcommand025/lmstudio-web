@@ -202,13 +202,13 @@ window.__startLoraCreate = (ctx) => {
     const t = S.st?.trainer || {}, ins = S.st?.install;
     if (t.found) {
       const mine = t.how === "installed by the helper", busy = ins?.state === "running";
-      return `<div class="cf-sec lc-trainer" id="lc-trainer"><div class="cf-sec-h">Trainer</div><p class="small">✓ kohya sd-scripts found <span class="muted">(${esc(t.how || "")}): <code>${esc(t.dir)}</code></span></p>
+      return `<div class="cf-sec lc-trainer" id="lc-trainer"><div class="cf-sec-h">Trainer</div><p class="small">✓ kohya sd-scripts found <span class="muted">(${esc(t.how || "")}): <code>${esc(t.dir)}</code>${t.python ? ` · Python: <code>${esc(t.python)}</code>${t.pythonFrom === "PATH" ? " (from PATH – no venv found beside it)" : ""}` : ""}${S.st?.helper ? ` · helper ${esc(S.st.helper)}` : ""}</span></p>
       ${ins && ins.kind === "repair" ? installHtml(ins) : ""}
       ${mine ? `<div class="lp-d-row"><button type="button" class="btn sm" data-lc="repair" ${busy ? "disabled" : ""}>${busy && ins.kind === "repair" ? "Repairing…" : "Repair trainer"}</button><span class="muted small">Fixes “Could not import module…” style crashes in place; it only re-downloads PyTorch if that is what's broken.</span></div>` : ""}</div>`;
     }
     const p = t.install || {};
     const running = ins?.state === "running" || ins?.state === "needs-python";
-    return `<div class="cf-sec lc-trainer" id="lc-trainer"><div class="cf-sec-h">Trainer</div>
+    return `<div class="cf-sec lc-trainer" id="lc-trainer"><div class="cf-sec-h">Trainer${S.st?.helper ? ` <span class="muted small">(helper ${esc(S.st.helper)})</span>` : ""}</div>
       <p class="small">${t.found === false ? `<span class="lp-warn">No LoRA trainer found on the PC.</span>` : ""} Create LoRA trains with <b>kohya sd-scripts</b>. If you already use kohya_ss, set its folder below; otherwise the helper can install it once into <code>${esc(p.dir || "~/.lmstudio-agent/trainer")}</code>.${t.aiToolkit ? ` (ai-toolkit was found at <code>${esc(t.aiToolkit)}</code>, but Create LoRA uses sd-scripts.)` : ""}</p>
       ${pyLineHtml()}
       ${p.steps ? `<details class="lc-plan" open><summary>What the install downloads (about ${fmtMB(p.downloadMB)}, ${fmtMB(p.diskMB)} on disk)</summary><ol class="small">${p.steps.map((s) => `<li>${esc(s.what)}${s.mb ? ` <span class="muted">· ${fmtMB(s.mb)}</span>` : ""}</li>`).join("")}</ol><p class="muted small">Needs: ${(p.needs || []).map(esc).join("; ")}.</p></details>` : ""}

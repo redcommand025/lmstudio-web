@@ -44,7 +44,7 @@ function rig({ vault = null, env = {}, trainer = true } = {}) {
   const cfg = { loras: { dir: ldir } };
   const loras = makeLoras({ cfg, save() {}, dir: home, log: nolog, comfyBase: () => "http://127.0.0.1:1" });
   const freed = { n: 0 };
-  const E = { LMW_E621_BASE: mb.base, LMW_RULE34_BASE: mb.base, LMW_BOORU_TEST_HOSTS: `127.0.0.1:${mb.port}`, LMW_BOORU_GAP_MS: "0", LMW_BANNED_TAGS_FILE: bannedFile, LMW_BANNED_TAGS_URL: GH, LMW_HOME: home, ...(trainer ? { LMW_LORA_TRAINER_DIR: tdir, LMW_LORA_TRAINER_PYTHON: path.join(here, "fake-trainer.mjs") } : {}), ...env };
+  const E = { LMW_E621_BASE: mb.base, LMW_RULE34_BASE: mb.base, LMW_BOORU_TEST_HOSTS: `127.0.0.1:${mb.port}`, LMW_BOORU_GAP_MS: "0", LMW_BANNED_TAGS_FILE: bannedFile, LMW_BANNED_TAGS_URL: GH, LMW_HOME: home, ...(trainer ? { LMW_LORA_TRAINER_DIR: tdir, LMW_LORA_TRAINER_PYTHON: path.join(here, "fake-trainer.mjs") } : {}), LMW_TRAINER_NO_CHECK: "1", ...env };
   const lc = makeLoraCreate({ cfg, save() {}, dir: home, vault, loras, log: nolog, env: E, version: "test", freeGpu: async () => { freed.n++; } });
   return { home, ldir, cfg, loras, lc, freed };
 }
@@ -312,7 +312,7 @@ srv.close();
 {
   // A trainer "installed by the helper" (home/trainer/sd-scripts + venv) with a pretend venv python (fake-python.mjs, state in a JSON file).
   const mine = (state, extraEnv = {}) => {
-    const R = rig({ trainer: false, env: { LMW_GPU_CC: "8.9", ...extraEnv } });
+    const R = rig({ trainer: false, env: { LMW_GPU_CC: "8.9", LMW_TRAINER_NO_CHECK: "", ...extraEnv } });
     const T = path.join(R.home, "trainer"), sd = path.join(T, "sd-scripts"), vb = path.join(T, "venv", "bin");
     fs.mkdirSync(sd, { recursive: true }); fs.mkdirSync(vb, { recursive: true });
     for (const f of ["train_network.py", "sdxl_train_network.py"]) fs.writeFileSync(path.join(sd, f), "# fake");
@@ -341,7 +341,7 @@ srv.close();
   const jA = await jobOf(aA, idA);
   ok(jA.state === "done" && !jA.error, "broken trainer (CPU torch + stale torchvision): Train repairs it in place and then trains: " + (jA.error || "done"));
   const pipA = A.pip();
-  ok(pipA.length === 1 && pipA[0].includes("torch==2.6.0") && pipA[0].includes("https://download.pytorch.org/whl/cu124"), "…ONE pip call: CUDA PyTorch 2.6.0 (the CPU-only build can't train) – no reinstall of the other packages: " + JSON.stringify(pipA.map((x) => x.slice(1, 4))));
+  ok(pipA.length === 1 && pipA[0].includes("torch==2.6.0+cu124") && pipA[0].includes("https://download.pytorch.org/whl/cu124"), "…ONE pip call: CUDA PyTorch 2.6.0 (the CPU-only build can't train) – no reinstall of the other packages: " + JSON.stringify(pipA.map((x) => x.slice(1, 4))));
   ok(A.st().torch === "2.6.0" && A.st().cuda === "12.4", "…and it's now a CUDA torch ≥ 2.6");
   ok(R_free(A) >= 1, "the GPU was freed only AFTER the check passed");
   function R_free(R) { return R.freed.n; }
@@ -404,7 +404,7 @@ srv.close();
   ok(await until(async () => ["done", "error"].includes((await aI("/")).j.install?.state), 15000), "dry-run install finishes");
   const il = (await aI("/")).j.install;
   const L = il.log.join("\n");
-  ok(il.state === "done" && /torch==2\.6\.0 torchvision==0\.21\.0 --index-url https:\/\/download\.pytorch\.org\/whl\/cu124/.test(L), "installer: torch==2.6.0 + torchvision==0.21.0 from the CUDA 12.4 index (was 2.4.1, too old for diffusers 0.40)");
+  ok(il.state === "done" && /torch==2\.6\.0\+cu124 torchvision==0\.21\.0\+cu124 --index-url https:\/\/download\.pytorch\.org\/whl\/cu124/.test(L), "installer: torch==2.6.0 + torchvision==0.21.0 from the CUDA 12.4 index (was 2.4.1, too old for diffusers 0.40)");
   ok(/install -r requirements\.txt -c \S*constraints\.txt/.test(L) && /bitsandbytes>=0\.44\.0 -c \S*constraints\.txt/.test(L), "installer: requirements.txt and bitsandbytes are installed WITH the torch constraint, so pip can't swap PyTorch");
   ok(/Checking that the trainer starts/.test(L) && il.step === 6 && L.indexOf("torch==2.6.0") < L.indexOf("-r requirements.txt"), "installer: PyTorch first, then packages, then the import check (step 6)");
   const plan = (await aI("/")).j.trainer.install;
@@ -414,9 +414,103 @@ srv.close();
   const { api: aI2, srv: sI2 } = await serve(I2.lc);
   await aI2("/trainer/install", { confirm: true });
   await until(async () => ["done", "error"].includes((await aI2("/")).j.install?.state), 15000);
-  ok(/torch==2\.8\.0 torchvision==0\.23\.0 --index-url https:\/\/download\.pytorch\.org\/whl\/cu128/.test((await aI2("/")).j.install.log.join("\n")), "installer on an RTX 50 card: CUDA 12.8 build (PyTorch 2.8.0)");
+  ok(/torch==2\.8\.0\+cu128 torchvision==0\.23\.0\+cu128 --index-url https:\/\/download\.pytorch\.org\/whl\/cu128/.test((await aI2("/")).j.install.log.join("\n")), "installer on an RTX 50 card: CUDA 12.8 build (PyTorch 2.8.0)");
   sI2.close();
   delete process.env.FAKE_PY_STATE; delete process.env.FAKE_PY_LOG;
+}
+// ===================================================================================== 1.7.19: "No module named 'torch'" – the check can only let training start by PASSING
+{
+  const mk = (state, extraEnv = {}, how = "ours") => { // how: "ours" = helper's own folder; "custom" = a trainer set by the user elsewhere; "ours-typed" = typed path into the helper's folder
+    const home = tmp("lmw-lc19-");
+    const ldir = path.join(home, "models", "loras"), cdir = path.join(home, "models", "checkpoints"); fs.mkdirSync(ldir, { recursive: true }); fs.mkdirSync(cdir, { recursive: true });
+    const hdr = Buffer.from(JSON.stringify({ "model.diffusion_model.x": { dtype: "F16", shape: [1], data_offsets: [0, 2] }, __metadata__: {} })); const len = Buffer.alloc(8); len.writeBigUInt64LE(BigInt(hdr.length));
+    fs.writeFileSync(path.join(cdir, "sd15Test.safetensors"), Buffer.concat([len, hdr, Buffer.alloc(2)]));
+    const root = how === "custom" ? path.join(home, "mykohya") : path.join(home, "trainer");
+    const sd = path.join(root, "sd-scripts"), vb = path.join(root, "venv", "bin");
+    fs.mkdirSync(sd, { recursive: true }); fs.mkdirSync(vb, { recursive: true });
+    for (const f of ["train_network.py", "sdxl_train_network.py"]) fs.writeFileSync(path.join(sd, f), "# fake");
+    fs.writeFileSync(path.join(sd, "requirements.txt"), "diffusers[torch]==0.40.0\n");
+    const py = path.join(vb, "python"); fs.symlinkSync(path.join(here, "fake-python.mjs"), py);
+    const sf = path.join(home, "py-state.json"), lf = path.join(home, "pip-log.jsonl"), ef = path.join(home, "env-log.jsonl"), tl = path.join(home, "trainer-report.json");
+    fs.writeFileSync(sf, JSON.stringify(state));
+    Object.assign(process.env, { FAKE_PY_STATE: sf, FAKE_PY_LOG: lf, FAKE_PY_ENVLOG: ef, FAKE_TRAINER_LOG: tl, FAKE_TRAINER_MS: "300" });
+    const cfg = { loras: { dir: ldir } }; const loras = makeLoras({ cfg, save() {}, dir: home, log: nolog, comfyBase: () => "http://127.0.0.1:1" });
+    const freed = { n: 0 };
+    const E = { LMW_E621_BASE: mb.base, LMW_BOORU_TEST_HOSTS: `127.0.0.1:${mb.port}`, LMW_BOORU_GAP_MS: "0", LMW_BANNED_TAGS_FILE: bannedFile, LMW_BANNED_TAGS_URL: GH, LMW_HOME: home, LMW_GPU_CC: "8.9", LMW_TRAINER_NO_CHECK: "", ...(how === "custom" ? { LMW_LORA_TRAINER_DIR: sd, LMW_LORA_TRAINER_PYTHON: py } : how === "ours-typed" ? { LMW_LORA_TRAINER_DIR: sd.toUpperCase().replace(/^\/TMP/, "/tmp") && sd, LMW_LORA_TRAINER_PYTHON: py } : {}), ...extraEnv };
+    const lc = makeLoraCreate({ cfg, save() {}, dir: home, vault: null, loras, log: nolog, env: E, version: "test", freeGpu: async () => { freed.n++; } });
+    return { home, lc, freed, py, sf, lf, ef, tl, st: () => JSON.parse(fs.readFileSync(sf, "utf8")), pip: () => (fs.existsSync(lf) ? fs.readFileSync(lf, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []), envs: () => (fs.existsSync(ef) ? fs.readFileSync(ef, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []) };
+  };
+  const ready = async (api) => { const c = await api("/jobs", { tags: "testchar", trigger: "tchar", minScore: 0, order: "score", count: 12, size: 512, base: "SD 1.5", ckpt: "sd15Test.safetensors", review: true, sources: ["e621"] }); await until(async () => (await jobOf(api, c.j.job.id)).state === "review", 20000); return c.j.job.id; };
+  const trainIt = async (api, id) => { await api(`/jobs/${id}/train`, {}); await until(async () => { const j = await jobOf(api, id); return j.state === "done" || (j.state !== "training" && j.error); }, 30000); return jobOf(api, id); };
+  const clear = () => { for (const k of ["FAKE_PY_DEAD", "FAKE_PY_NOANSWER", "FAKE_PY_PIP_NOFIX", "FAKE_PY_PIP_FAIL", "FAKE_PY_TRAIN_ERR", "PYTHONPATH", "PYTHONHOME"]) delete process.env[k]; };
+  clear(); mb.st.imgHits.length = 0;
+
+  // (a) A trainer the helper did NOT install, its venv has no torch. 1.7.18 skipped the check for it and ran train_network.py anyway.
+  const A = mk({ torch: null, cuda: null, tvFor: null, libs: true }, {}, "custom");
+  const { api: aA, srv: sA } = await serve(A.lc);
+  const idA = await ready(aA);
+  const jA = await trainIt(aA, idA);
+  ok(!fs.existsSync(A.tl), "NOT the helper's trainer + no torch: train_network.py is never started");
+  ok(jA.state !== "training" && /No module named 'torch'/.test(jA.error) && jA.error.includes(A.py), "…the error says what the check found AND which python was used: " + jA.error.slice(0, 200));
+  ok(A.pip().length === 0 && A.freed.n === 0, "…nothing was installed into somebody else's environment, and LM Studio / ComfyUI were not unloaded");
+  ok(jA.hasLog && (await aA("/jobs/" + idA)).j.job.trainLog[0].includes(A.py) && /FAILED/.test((await aA("/jobs/" + idA)).j.job.trainLog[1]), "…the trainer log starts with the python path and 'pre-train check: FAILED'");
+  sA.close();
+
+  // (b) A typed trainer folder that points INTO the helper's own folder is the helper's trainer: it is repaired, not skipped.
+  const B = mk({ torch: null, cuda: null, tvFor: null, libs: true }, {}, "ours-typed");
+  const { api: aB, srv: sB } = await serve(B.lc);
+  const tB = (await aB("/")).j.trainer;
+  ok(tB.found && tB.how === "test", "(the trainer is found through the folder you typed, not the helper's own label)");
+  const idB = await ready(aB);
+  const jB = await trainIt(aB, idB);
+  ok(jB.state === "done" && B.pip().length === 1 && B.pip()[0].includes("torch==2.6.0+cu124") && B.st().torch === "2.6.0", "a folder inside the helper's trainer folder counts as ours: torch missing → repaired, then trains: " + (jB.error || "done"));
+  sB.close();
+
+  // (c) Every python we start (check, pip, training) gets the SAME environment: venv first on PATH, no PYTHONPATH / PYTHONHOME.
+  process.env.PYTHONPATH = "/some/other/python/site-packages"; process.env.PYTHONHOME = "/some/other/python";
+  const C = mk({ torch: "2.15.0", cuda: null, tvFor: "2.4.1", libs: true });
+  const { api: aC, srv: sC } = await serve(C.lc);
+  const idC = await ready(aC); const jC = await trainIt(aC, idC);
+  const envs = C.envs();
+  ok(jC.state === "done" && envs.length >= 3 && envs.some((e) => e.kind === "probe") && envs.some((e) => e.kind === "pip") && envs.some((e) => e.kind === "train"), "check, pip and the training run all went through the venv python");
+  ok(envs.every((e) => !e.PYTHONPATH && !e.PYTHONHOME && e.PATH0 === path.dirname(C.py) && e.VIRTUAL_ENV === path.dirname(path.dirname(C.py))), "…each with the venv's bin/Scripts FIRST on PATH, VIRTUAL_ENV set, and no PYTHONPATH / PYTHONHOME from the shell");
+  ok(envs.every((e) => e.NOUSER === "1"), "…and no user-site packages");
+  clear(); sC.close();
+
+  // (d) The check gives no answer (a crash importing PyTorch): that is a broken PyTorch, never "fine".
+  const D3 = mk({ torch: "2.6.0", cuda: "12.4", tvFor: "2.6.0", libs: true });
+  process.env.FAKE_PY_NOANSWER = "1";
+  const { api: aD, srv: sD } = await serve(D3.lc);
+  const idD = await ready(aD); const jD = await trainIt(aD, idD);
+  ok(!fs.existsSync(D3.tl) && /crashed/.test(jD.error) && jD.error.includes(D3.py) && jD.fix === "repair" && D3.freed.n === 0, "a check that crashes (no output): PyTorch is treated as broken, repaired, still broken → training is NOT started: " + jD.error.slice(0, 160));
+  ok(D3.pip().some((a) => a.includes("torch==2.6.0+cu124")), "…and the repair tried to replace PyTorch");
+  clear(); sD.close();
+
+  // (e) The venv's python doesn't even run: say so, no pip, no training; the fix is a fresh install.
+  const E3 = mk({ torch: "2.6.0", cuda: "12.4", tvFor: "2.6.0", libs: true });
+  process.env.FAKE_PY_DEAD = "1";
+  const { api: aE, srv: sE } = await serve(E3.lc);
+  const idE = await ready(aE); const jE = await trainIt(aE, idE);
+  ok(!fs.existsSync(E3.tl) && /doesn't run/.test(jE.error) && jE.error.includes(E3.py) && jE.fix === "trainer" && E3.pip().length === 0, "python that won't run: clear message with its path, “Install trainer” offered, no pip, no training: " + jE.error.slice(0, 140));
+  clear(); sE.close();
+
+  // (f) pip says "done" but PyTorch is still missing: the repair fails loudly instead of launching.
+  const F3 = mk({ torch: null, cuda: null, tvFor: null, libs: true });
+  process.env.FAKE_PY_PIP_NOFIX = "1";
+  const { api: aF, srv: sF } = await serve(F3.lc);
+  const idF = await ready(aF); const jF = await trainIt(aF, idF);
+  ok(!fs.existsSync(F3.tl) && /PyTorch is (still )?missing|No module named 'torch'/.test(jF.error) && jF.error.includes(F3.py), "pip 'succeeds' but torch is still missing → no training, the message shows the python and what's missing: " + jF.error.slice(0, 160));
+  clear(); sF.close();
+
+  // (g) If the trainer itself still dies with "No module named 'torch'", the message says which python ran and what the check did.
+  const G3 = mk({ torch: "2.6.0", cuda: "12.4", tvFor: "2.6.0", libs: true });
+  process.env.FAKE_PY_TRAIN_ERR = "torch";
+  const { api: aG, srv: sG } = await serve(G3.lc);
+  const idG = await ready(aG); const jG = await trainIt(aG, idG);
+  ok(/No module named 'torch'/.test(jG.error) && jG.error.includes(`[Python: ${G3.py}`) && /pre-train check: passed/.test(jG.error), "a training crash names the python that ran and that the pre-train check ran: " + jG.error.slice(-190));
+  ok((await aG("/jobs/" + idG)).j.job.trainLog[0].includes(G3.py), "…and the trainer log's first line is the python path");
+  clear(); sG.close();
+  for (const k of ["FAKE_PY_STATE", "FAKE_PY_LOG", "FAKE_PY_ENVLOG", "FAKE_TRAINER_LOG"]) delete process.env[k];
 }
 // ===================================================================================== pure parts
 {
