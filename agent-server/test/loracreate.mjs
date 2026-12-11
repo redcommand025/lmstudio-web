@@ -308,6 +308,116 @@ srv.close();
   ok(w >= 600 && w < 2500, `long poll with nothing new returns at its wait (${w} ms)`);
   s4.close();
 }
+// ===================================================================================== 1.7.18: the trainer's Python environment (CLIPTextModel crash)
+{
+  // A trainer "installed by the helper" (home/trainer/sd-scripts + venv) with a pretend venv python (fake-python.mjs, state in a JSON file).
+  const mine = (state, extraEnv = {}) => {
+    const R = rig({ trainer: false, env: { LMW_GPU_CC: "8.9", ...extraEnv } });
+    const T = path.join(R.home, "trainer"), sd = path.join(T, "sd-scripts"), vb = path.join(T, "venv", "bin");
+    fs.mkdirSync(sd, { recursive: true }); fs.mkdirSync(vb, { recursive: true });
+    for (const f of ["train_network.py", "sdxl_train_network.py"]) fs.writeFileSync(path.join(sd, f), "# fake");
+    fs.writeFileSync(path.join(sd, "requirements.txt"), "diffusers[torch]==0.40.0\n");
+    fs.symlinkSync(path.join(here, "fake-python.mjs"), path.join(vb, "python"));
+    const sf = path.join(R.home, "py-state.json"), lf = path.join(R.home, "pip-log.jsonl");
+    fs.writeFileSync(sf, JSON.stringify(state)); process.env.FAKE_PY_STATE = sf; process.env.FAKE_PY_LOG = lf;
+    return { ...R, sf, lf, st: () => JSON.parse(fs.readFileSync(sf, "utf8")), pip: () => (fs.existsSync(lf) ? fs.readFileSync(lf, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []) };
+  };
+  const readyJob = async (api) => {
+    const c = await api("/jobs", { tags: "testchar", trigger: "tchar", minScore: 0, order: "score", count: 12, size: 512, base: "SD 1.5", ckpt: "sd15Test.safetensors", review: true, sources: ["e621"] });
+    await until(async () => (await jobOf(api, c.j.job.id)).state === "review", 20000);
+    return c.j.job.id;
+  };
+  const finish = (api, id) => until(async () => { const j = await jobOf(api, id); return j.state === "done" || (j.state !== "training" && j.error); }, 30000);
+  process.env.FAKE_TRAINER_MS = "300"; delete process.env.FAKE_TRAINER_FAIL; delete process.env.FAKE_PY_TRAIN_ERR; delete process.env.FAKE_PY_PIP_FAIL;
+  mb.st.imgHits.length = 0;
+
+  // (1) The user's install: pip swapped torch for the newest CPU-only one and left a stale torchvision. Pressing Train repairs it by itself.
+  const A = mine({ torch: "2.15.0", cuda: null, tvFor: "2.4.1", libs: true });
+  const { api: aA, srv: sA } = await serve(A.lc);
+  const idA = await readyJob(aA);
+  await aA(`/jobs/${idA}/train`, {});
+  const phases = new Set();
+  await until(async () => { const j = await jobOf(aA, idA); if (j.phase) phases.add(j.phase); return j.state === "done" || (j.state !== "training" && j.error); }, 30000);
+  const jA = await jobOf(aA, idA);
+  ok(jA.state === "done" && !jA.error, "broken trainer (CPU torch + stale torchvision): Train repairs it in place and then trains: " + (jA.error || "done"));
+  const pipA = A.pip();
+  ok(pipA.length === 1 && pipA[0].includes("torch==2.6.0") && pipA[0].includes("https://download.pytorch.org/whl/cu124"), "…ONE pip call: CUDA PyTorch 2.6.0 (the CPU-only build can't train) – no reinstall of the other packages: " + JSON.stringify(pipA.map((x) => x.slice(1, 4))));
+  ok(A.st().torch === "2.6.0" && A.st().cuda === "12.4", "…and it's now a CUDA torch ≥ 2.6");
+  ok(R_free(A) >= 1, "the GPU was freed only AFTER the check passed");
+  function R_free(R) { return R.freed.n; }
+  const inst = (await aA("/")).j.install;
+  ok(inst?.kind === "repair" && inst.state === "done", "the page can see the repair (kind: repair, done)");
+  // a second run straight after: nothing to check, pip isn't started
+  mb.st.imgHits.length = 0; A.freed.n = 0;
+  await aA(`/jobs/${idA}/train`, {}); await finish(aA, idA);
+  ok(A.pip().length === 1, "a second run right after doesn't start pip again");
+  sA.close();
+
+  // (2) Good CUDA torch, only torchvision stale: a few-MB fix, torch untouched.
+  const B = mine({ torch: "2.7.1", cuda: "12.6", tvFor: "2.4.1", libs: true });
+  const { api: aB, srv: sB } = await serve(B.lc);
+  const rp = await aB("/trainer/repair", {});
+  ok(rp.status === 200, "POST /trainer/repair starts the repair button's job");
+  ok(await until(async () => ["done", "error"].includes((await aB("/")).j.install?.state), 15000), "repair finishes");
+  const pipB = B.pip();
+  ok(pipB.length === 1 && pipB[0][1] === "torchvision" && !pipB.flat().some((x) => /^torch==/.test(x)) && pipB[0].includes("-c") && B.st().torch === "2.7.1", "Repair trainer with a good CUDA torch: only `pip install torchvision` (constrained to the installed torch) – PyTorch is NOT re-downloaded: " + JSON.stringify(pipB[0]));
+  ok(/torch==2\.7\.1/.test(fs.readFileSync(path.join(B.home, "trainer", "constraints.txt"), "utf8")), "constraints.txt pins the torch that is installed");
+  sB.close();
+
+  // (3) The crash as the user saw it, from the real trainer: the message keeps the ROOT cause, the log is available, Repair is offered.
+  const C = mine({ torch: "2.6.0", cuda: "12.4", tvFor: "2.6.0", libs: true });
+  const { api: aC, srv: sC } = await serve(C.lc);
+  const idC = await readyJob(aC);
+  process.env.FAKE_PY_TRAIN_ERR = "1";
+  await aC(`/jobs/${idC}/train`, {}); await finish(aC, idC);
+  const jC = await jobOf(aC, idC);
+  ok(/torchvision::nms does not exist/.test(jC.error) && /Could not import module 'CLIPTextModel'/.test(jC.error), "chained Python error: the job's error shows the real cause AND the final line: " + jC.error.slice(0, 140));
+  ok(jC.fix === "repair" && jC.hasLog, "…offers “Repair trainer” and says a trainer log is available");
+  const full = (await aC("/jobs/" + idC)).j.job;
+  ok(Array.isArray(full.trainLog) && full.trainLog.some((l) => /The above exception was the direct cause/.test(l)) && full.trainLog.length <= 60, "GET /jobs/:id returns the last ≤ 60 trainer output lines (incl. the chained traceback)");
+  ok(!JSON.stringify((await aC("/")).j).includes("direct cause"), "…but the status poll doesn't carry the log (light on a slow connection)");
+  delete process.env.FAKE_PY_TRAIN_ERR;
+  sC.close();
+
+  // (4) A repair that can't finish says so (fix: repair) and doesn't unload anything.
+  const D2 = mine({ torch: "2.15.0", cuda: null, tvFor: "2.4.1", libs: true }, {});
+  const { api: aD, srv: sD } = await serve(D2.lc);
+  const idD = await readyJob(aD);
+  process.env.FAKE_PY_PIP_FAIL = "1"; D2.freed.n = 0;
+  await aD(`/jobs/${idD}/train`, {}); await finish(aD, idD);
+  const jD = await jobOf(aD, idD);
+  ok(jD.state === "ready" || jD.state === "review", "failed repair: the job is back to ready (images untouched)");
+  ok(/can't start/i.test(jD.error) && jD.fix === "repair" && D2.freed.n === 0 && jD.hasLog, "…with a message, a Repair button and the log, and LM Studio / ComfyUI were NOT unloaded: " + jD.error.slice(0, 100));
+  delete process.env.FAKE_PY_PIP_FAIL;
+  sD.close();
+
+  // (5) A trainer the helper didn't install is never changed (no check, no pip).
+  const U = rig(); const { api: aU, srv: sU } = await serve(U.lc);
+  const rU = await aU("/trainer/repair", {});
+  ok(rU.status === 409 && /Only the trainer the helper installed/.test(rU.j.error || rU.j.message || JSON.stringify(rU.j)), "Repair trainer refuses a trainer you set yourself");
+  sU.close();
+
+  // (6) The installer's commands: PyTorch 2.6 first, then every later pip call is constrained to it, then the import check.
+  const I = rig({ trainer: false, env: { LMW_TRAINER_INSTALL_DRY: "1", LMW_TRAINER_SYSTEM_PYTHON: "python3", LMW_GPU_CC: "8.9" } });
+  const { api: aI, srv: sI } = await serve(I.lc);
+  await aI("/trainer/install", { confirm: true });
+  ok(await until(async () => ["done", "error"].includes((await aI("/")).j.install?.state), 15000), "dry-run install finishes");
+  const il = (await aI("/")).j.install;
+  const L = il.log.join("\n");
+  ok(il.state === "done" && /torch==2\.6\.0 torchvision==0\.21\.0 --index-url https:\/\/download\.pytorch\.org\/whl\/cu124/.test(L), "installer: torch==2.6.0 + torchvision==0.21.0 from the CUDA 12.4 index (was 2.4.1, too old for diffusers 0.40)");
+  ok(/install -r requirements\.txt -c \S*constraints\.txt/.test(L) && /bitsandbytes>=0\.44\.0 -c \S*constraints\.txt/.test(L), "installer: requirements.txt and bitsandbytes are installed WITH the torch constraint, so pip can't swap PyTorch");
+  ok(/Checking that the trainer starts/.test(L) && il.step === 6 && L.indexOf("torch==2.6.0") < L.indexOf("-r requirements.txt"), "installer: PyTorch first, then packages, then the import check (step 6)");
+  const plan = (await aI("/")).j.trainer.install;
+  ok(plan.steps.length === 6 && /PyTorch 2\.6/.test(plan.steps[2].what) && plan.downloadMB === plan.steps.reduce((a, x) => a + x.mb, 0), "install plan text: PyTorch 2.6, six steps, download total adds up");
+  sI.close();
+  const I2 = rig({ trainer: false, env: { LMW_TRAINER_INSTALL_DRY: "1", LMW_TRAINER_SYSTEM_PYTHON: "python3", LMW_GPU_CC: "12.0" } });
+  const { api: aI2, srv: sI2 } = await serve(I2.lc);
+  await aI2("/trainer/install", { confirm: true });
+  await until(async () => ["done", "error"].includes((await aI2("/")).j.install?.state), 15000);
+  ok(/torch==2\.8\.0 torchvision==0\.23\.0 --index-url https:\/\/download\.pytorch\.org\/whl\/cu128/.test((await aI2("/")).j.install.log.join("\n")), "installer on an RTX 50 card: CUDA 12.8 build (PyTorch 2.8.0)");
+  sI2.close();
+  delete process.env.FAKE_PY_STATE; delete process.env.FAKE_PY_LOG;
+}
 // ===================================================================================== pure parts
 {
   ok(D.pickVariant([{ w: 150, h: 200, url: "p" }, { w: 480, h: 640, url: "s" }, { w: 1800, h: 2400, url: "o" }], 512).url === "s", "pickVariant: 480×640 is enough for 512 (the user's example)");

@@ -121,7 +121,7 @@ export async function ensureEnv({ exec, sd, T, log = () => {}, repair = true, gp
 
 // ---- Python's chained tracebacks ---------------------------------------------------------------------------------------
 const MARK = /^\s*(The above exception was the direct cause of the following exception|During handling of the above exception, another exception occurred)/;
-const EXC = /^(?:[A-Za-z_][\w]*\.)*[A-Za-z_]\w*(?:Error|Exception|Exit|Interrupt|Failure)(?::|\s*$)/;
+const EXC = /^(?:[A-Za-z_]\w*\.)*\w*(?:Error|Exception|Exit|Interrupt|Failure)(?::|\s*$)/;
 // lines: the trainer's output lines. Returns the root cause and the final error of the LAST traceback (they differ when chained).
 export function chainedError(lines) {
   const ev = [];
@@ -135,7 +135,7 @@ export function chainedError(lines) {
   }
   return { root: chain[0].e, final: chain[chain.length - 1].e, chain: chain.map((x) => x.e), chained: chain.length > 1 };
 }
-const ENVISH = /torchvision::\w+ does not exist|Could not import module|ModuleNotFoundError|ImportError|DLL load failed|undefined symbol|cannot import name|No module named|requirements defined correctly|version.*(incompatible|mismatch)|numpy\.core|_ARRAY_API/i;
+const ENVISH = /torchvision::\w+ does not exist|Could not import module|ModuleNotFoundError|ImportError|DLL load failed|dynamic link library|WinError 126|WinError 1114|undefined symbol|cannot import name|No module named|requirements defined correctly|version.*(incompatible|mismatch)|numpy\.core|_ARRAY_API/i;
 // The text for the page, and whether the "Repair trainer" button helps.
 export function explainTrainerFailure(code, logs) {
   const lines = logs.filter((l) => l != null).map(String);

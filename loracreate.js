@@ -19,7 +19,7 @@ window.__startLoraCreate = (ctx) => {
   const fmtMB = (mb) => (mb >= 1000 ? (mb / 1000).toFixed(1) + " GB" : mb + " MB");
   const nfmt = (n) => Number(n || 0).toLocaleString();
   const STATE = { gathering: "Gathering images", review: "Ready to review", ready: "Ready to train", training: "Training", done: "Done", paused: "Paused", error: "Didn't finish", cancelled: "Cancelled" };
-  const PHASE = { searching: "searching the sites…", downloading: "downloading pictures…", captioning: "writing captions…", freeing: "freeing the GPU (unloading LM Studio and ComfyUI)…", decrypting: "unlocking the pictures into a temporary folder…", starting: "starting the trainer…", training: "", saving: "adding it to your library…", wiping: "wiping the temporary folder…" };
+  const PHASE = { searching: "searching the sites…", downloading: "downloading pictures…", captioning: "writing captions…", freeing: "freeing the GPU (unloading LM Studio and ComfyUI)…", decrypting: "unlocking the pictures into a temporary folder…", checking: "checking the trainer's Python packages…", repairing: "repairing the trainer's Python packages (not re-downloading PyTorch unless it is broken)…", starting: "starting the trainer…", training: "", saving: "adding it to your library…", wiping: "wiping the temporary folder…" };
 
   // ---------- data ----------
   async function core() {
@@ -122,13 +122,14 @@ window.__startLoraCreate = (ctx) => {
     if (["review", "ready", "error"].includes(j.state) && j.kept) b.push(`<button type="button" class="btn sm primary" data-lc="train" data-j="${j.id}">${j.error ? "Train again" : "Train"}</button>`);
     if (j.state === "done") b.push(`<button type="button" class="btn sm primary" data-lc="showlib" data-f="${esc(j.result?.file || "")}">Show in library</button>`, `<button type="button" class="btn sm" data-lc="train" data-j="${j.id}">Train again</button>`);
     if (!["gathering", "training"].includes(j.state)) b.push(`<button type="button" class="btn sm danger" data-lc="del" data-j="${j.id}">Delete</button>`);
-    const fix = j.fix === "r34" || j.fix === "e621" ? `<button type="button" class="btn sm" data-lc="gosites">Add the API key</button>` : j.fix === "trainer" ? `<button type="button" class="btn sm" data-lc="gotrainer">Install trainer</button>` : j.fix === "dir" ? `<button type="button" class="btn sm" data-l="tab" data-t="settings">Set the loras folder</button>` : "";
+    const fix = j.fix === "r34" || j.fix === "e621" ? `<button type="button" class="btn sm" data-lc="gosites">Add the API key</button>` : j.fix === "trainer" ? `<button type="button" class="btn sm" data-lc="gotrainer">Install trainer</button>` : j.fix === "repair" ? `<button type="button" class="btn sm primary" data-lc="repair">Repair trainer</button>` : j.fix === "dir" ? `<button type="button" class="btn sm" data-l="tab" data-t="settings">Set the loras folder</button>` : "";
     return `<div class="lc-job" data-state="${esc(j.state)}" data-j="${j.id}">
       <div class="lc-job-h"><span class="lc-badge s-${esc(j.state)}">${esc(STATE[j.state] || j.state)}</span><span class="lc-job-t">${title}</span></div>
       ${j.state === "gathering" || j.state === "training" ? `<div class="lc-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"><i style="width:${pct}%"></i></div>` : ""}
       <p class="small lc-line">${line}</p>
       ${skipped ? `<p class="muted small">Skipped: ${skipped}</p>` : ""}${siteErr}
       ${j.error && j.state !== "done" ? `<p class="lp-warn ${j.state === "paused" ? "" : "bad"} small">${esc(j.error)}</p>` : ""}
+      ${j.hasLog && j.state !== "done" ? `<p class="small"><button type="button" class="btn sm" data-lc="tlog" data-j="${j.id}">${S.tlog?.[j.id] ? "Hide trainer log" : "Show trainer log"}</button></p>${S.tlog?.[j.id] ? `<pre class="small lc-tlog">${esc(S.tlog[j.id].join("\n"))}</pre>` : ""}` : ""}
       ${j.hasSample && (j.state === "training" || j.state === "done") ? `<div class="lc-sample">${imgBox(j.id, "sample", 320, "Sample from training")}</div>` : ""}
       <div class="lp-d-row">${fix}${b.join("")}</div>
     </div>`;
@@ -199,7 +200,12 @@ window.__startLoraCreate = (ctx) => {
   }
   function trainerHtml() {
     const t = S.st?.trainer || {}, ins = S.st?.install;
-    if (t.found) return `<div class="cf-sec lc-trainer" id="lc-trainer"><div class="cf-sec-h">Trainer</div><p class="small">✓ kohya sd-scripts found <span class="muted">(${esc(t.how || "")}): <code>${esc(t.dir)}</code></span></p></div>`;
+    if (t.found) {
+      const mine = t.how === "installed by the helper", busy = ins?.state === "running";
+      return `<div class="cf-sec lc-trainer" id="lc-trainer"><div class="cf-sec-h">Trainer</div><p class="small">✓ kohya sd-scripts found <span class="muted">(${esc(t.how || "")}): <code>${esc(t.dir)}</code></span></p>
+      ${ins && ins.kind === "repair" ? installHtml(ins) : ""}
+      ${mine ? `<div class="lp-d-row"><button type="button" class="btn sm" data-lc="repair" ${busy ? "disabled" : ""}>${busy && ins.kind === "repair" ? "Repairing…" : "Repair trainer"}</button><span class="muted small">Fixes “Could not import module…” style crashes in place; it only re-downloads PyTorch if that is what's broken.</span></div>` : ""}</div>`;
+    }
     const p = t.install || {};
     const running = ins?.state === "running" || ins?.state === "needs-python";
     return `<div class="cf-sec lc-trainer" id="lc-trainer"><div class="cf-sec-h">Trainer</div>
@@ -225,8 +231,8 @@ window.__startLoraCreate = (ctx) => {
     let head = "";
     if (ins.state === "needs-python") head = `<span class="lp-warn">Waiting for your answer: Python is needed (see the question above).</span>`;
     else if (ins.state === "running" && ins.phase === "python") { const pr = ins.progress || {}; head = `Setting up Python… ${esc(pr.label || "checking")}${pr.stage === "download" ? `<span class="lc-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pr.pct || 0}"><i style="width:${pr.pct || 0}%"></i></span>` : ""}${ins.canCancel ? ` <button type="button" class="btn sm" data-lc="pycancel">Cancel</button>` : ""}`; }
-    else if (ins.state === "running") head = `Installing… step ${ins.step} of 5`;
-    else if (ins.state === "done") head = `✓ Installed${ins.python ? ` <span class="muted">(Python ${esc(ins.python.version)}: <code>${esc(ins.python.path)}</code>)</span>` : ""}`;
+    else if (ins.state === "running") head = ins.kind === "repair" ? `Checking / repairing the trainer…` : `Installing… step ${ins.step} of 6`;
+    else if (ins.state === "done") head = ins.kind === "repair" ? "✓ Trainer checked: its Python packages import fine." : `✓ Installed${ins.python ? ` <span class="muted">(Python ${esc(ins.python.version)}: <code>${esc(ins.python.path)}</code>)</span>` : ""}`;
     else if (ins.state === "declined" || ins.state === "cancelled") head = `<b>${ins.state === "cancelled" ? "Cancelled." : "OK, nothing was installed."}</b> ${pl ? esc(pl.message) : ""}${pl?.manual?.length ? `<ol class="small lc-manual">${pl.manual.map((m) => `<li>${esc(m)}</li>`).join("")}</ol>` : ""}`;
     else head = `<span class="lp-warn bad">${esc(ins.error || "The install failed.")}</span>`;
     return `<div class="lc-log"><p class="small">${head}</p>${log}</div>`;
@@ -296,7 +302,7 @@ window.__startLoraCreate = (ctx) => {
 
   // ---------- actions ----------
   function ask(o) { S.ask = o; ctx.repaint(); ctx.root()?.querySelector(".lc-ask button")?.focus(); }
-  async function act(fn, okMsg) { try { const r = await fn(); if (okMsg) toast(okMsg); await refresh(); return r; } catch (e) { toast(e.message, true); if (e.fix === "r34" || e.fix === "e621") scrollTo("lc-sites"); if (e.fix === "trainer") scrollTo("lc-trainer"); return null; } }
+  async function act(fn, okMsg) { try { const r = await fn(); if (okMsg) toast(okMsg); await refresh(); return r; } catch (e) { toast(e.message, true); if (e.fix === "r34" || e.fix === "e621") scrollTo("lc-sites"); if (e.fix === "trainer" || e.fix === "repair") scrollTo("lc-trainer"); return null; } }
   function scrollTo(id) { setTimeout(() => ctx.root()?.querySelector("#" + id)?.scrollIntoView({ behavior: "smooth", block: "start" }), 50); }
   async function start() {
     const f = readForm(); save();
@@ -353,6 +359,8 @@ window.__startLoraCreate = (ctx) => {
       case "savee6": { const u = val("e6user")?.value.trim(), k = val("e6key")?.value.trim(); return act(() => api("/sites", { e621: { user: u || "", ...(k ? { key: k } : {}) } }), "e621 details saved on the PC"); }
       case "cleare6": return act(() => api("/sites", { e621: { clear: true } }), "e621 details removed");
       case "install": { const p = S.st?.trainer?.install || {}; return ask({ title: "Install kohya sd-scripts on the PC?", body: `It downloads about <b>${fmtMB(p.downloadMB || 3450)}</b> (${fmtMB(p.diskMB || 7500)} on disk) into <code>${esc(p.dir || "")}</code>: sd-scripts from GitHub, then PyTorch with CUDA and its packages from the Python package index. It needs Python 3.10 or 3.11 (if that's missing or not on PATH I'll ask whether to set it up for you) and Git, which must already be on the PC.`, yes: "Install", run: () => act(() => api("/trainer/install", { confirm: true }), "Installing on the PC… this takes a while") }); }
+      case "repair": return act(() => api("/trainer/repair", {}), "Checking the trainer on the PC…");
+      case "tlog": { S.tlog ||= {}; if (S.tlog[id]) { delete S.tlog[id]; return ctx.repaint(); } try { const r = await api(`/jobs/${id}`); S.tlog[id] = (r.job?.trainLog || []).length ? r.job.trainLog : ["(no trainer output was kept for this job)"]; } catch (e) { toast(e.message, true); } return ctx.repaint(); }
       case "settrainer": { const d = val("tdir")?.value.trim(); if (!d) return toast("Type the sd-scripts folder", true); return act(() => api("/trainer/config", { dir: d, python: val("tpy")?.value.trim() || "" }).then((r) => { if (!r.trainer?.found) throw new Error("train_network.py isn't in that folder"); return r; }), "Trainer folder saved"); }
       case "bunadd": return addBanned();
       case "bundel": { const t = b.dataset.t; prefs().userBanned = (prefs().userBanned || []).filter((x) => x !== t); save(); pushBanned(); return ctx.repaint(); }

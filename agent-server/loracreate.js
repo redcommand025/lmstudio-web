@@ -20,6 +20,7 @@ import * as V from "./vault-crypto.js";
 import * as D from "./dataset-core.js";
 import { wipeFile, protectLocalKey, unprotectLocalKey } from "./vault.js";
 import { previewWidth } from "./previews.js";
+import * as TE from "./trainerenv.js";
 import { makePySetup, realSystem, simSystem, PyDeclined, PyError } from "./pysetup.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -315,10 +316,10 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
     try { fs.mkdirSync(jdir(j.id), { recursive: true, mode: 0o700 }); const f = path.join(jdir(j.id), "job.json"); fs.writeFileSync(f + ".tmp", JSON.stringify(keep), { mode: 0o600 }); fs.renameSync(f + ".tmp", f); } catch (e) { log.warn?.("[create-lora] couldn't save a job: " + e.message); }
   }
   function view(j, full = false) {
-    const o = { id: j.id, state: j.state, phase: j.phase || "", createdAt: j.createdAt, counts: j.counts, target: j.target, error: j.error || "", fix: j.fix || "", review: !!j.review, base: j.base || "", size: j.size, kept: j.items.filter((x) => !x.rej).length, total: j.items.length, progress: j.progress || null, result: j.result || null, hasSample: !!j.sample, needsUnlock: !!j.needsUnlock };
+    const o = { id: j.id, state: j.state, phase: j.phase || "", createdAt: j.createdAt, counts: j.counts, target: j.target, error: j.error || "", fix: j.fix || "", review: !!j.review, base: j.base || "", size: j.size, kept: j.items.filter((x) => !x.rej).length, total: j.items.length, progress: j.progress || null, result: j.result || null, hasSample: !!j.sample, needsUnlock: !!j.needsUnlock, hasLog: !!j.trainLog?.length };
     if (j.req) o.req = { tags: j.req.tags, trigger: j.req.trigger, exclude: j.req.exclude, minScore: j.req.minScore, order: j.req.order, sources: j.req.sources, count: j.req.count, ckpt: j.req.ckpt };
     else { o.locked = true; if (unsealing.has(j.id)) o.opening = true; else if (j.unsealErr) o.openErr = j.unsealErr; }
-    if (full) o.settings = j.settings || null;
+    if (full) { o.settings = j.settings || null; if (j.trainLog?.length) o.trainLog = j.trainLog.slice(-60); }
     return o;
   }
   function boot() {
@@ -625,14 +626,79 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
       steps: [
         { what: "Download kohya sd-scripts (git clone)", mb: 30 },
         { what: "Create a Python environment in " + path.join(TRAINER_HOME(), "venv"), mb: 0 },
-        { what: "Download PyTorch 2.4 with CUDA 12.4", mb: 2600 },
+        { what: "Download PyTorch 2.6 with CUDA 12.4 (CUDA 12.8 + PyTorch 2.8 on RTX 50 cards)", mb: 2500 },
         { what: "Download sd-scripts' packages (diffusers, transformers, accelerate, safetensors …)", mb: 700 },
         { what: "Download bitsandbytes (8-bit optimizer)", mb: 120 },
+        { what: "Check that the trainer really starts (a few seconds; repairs itself if not, without re-downloading PyTorch)", mb: 0 },
       ],
-      downloadMB: 3450, diskMB: 7500,
+      downloadMB: 3350, diskMB: 7500,
     };
   }
   let install = null;
+  // The install's / repair's log line writer and command runner (shared by Install trainer and Repair trainer).
+  function mkRun(me) {
+    const logl = (s) => { for (const l of String(s).split(/[\r\n]+/)) if (l.trim()) { me.log.push(l.slice(0, 300)); if (me.log.length > 60) me.log.shift(); } bump(); };
+    const run = (cmd, args, cwd) => new Promise((res, rej) => {
+      if (env.LMW_TRAINER_INSTALL_DRY) { logl("$ " + [cmd, ...args].join(" ")); return res(); }
+      logl("$ " + [path.basename(cmd), ...args].join(" "));
+      const p = spawn(cmd, args, { cwd, windowsHide: true, env: { ...process.env, PYTHONUNBUFFERED: "1", PIP_DISABLE_PIP_VERSION_CHECK: "1" } });
+      me.proc = p;
+      p.stdout.on("data", logl); p.stderr.on("data", logl);
+      p.on("error", rej); p.on("close", (c) => (c === 0 ? res() : rej(new Error(`${path.basename(cmd)} ${args[0] || ""} failed (exit ${c})`))));
+    });
+    return { logl, run };
+  }
+  // The graphics card's compute capability ("8.9", "12.0"…): RTX 50 cards need the CUDA 12.8 build of PyTorch.
+  async function gpuCC() {
+    if (env.LMW_GPU_CC != null) return env.LMW_GPU_CC;
+    return new Promise((res) => { try { const p = spawn("nvidia-smi", ["--query-gpu=compute_cap", "--format=csv,noheader"], { windowsHide: true }); let o = ""; const t = setTimeout(() => { try { p.kill(); } catch {} res(""); }, 6000); p.stdout.on("data", (d) => (o += d)); p.on("error", () => { clearTimeout(t); res(""); }); p.on("close", () => { clearTimeout(t); res(o.split(/\r?\n/).map((x) => x.trim()).filter(Boolean).sort().pop() || ""); }); } catch { res(""); } });
+  }
+  // The trainer's python, run to completion with its output captured (probe / pip). `quiet` keeps the probe's long program out of the log.
+  function mkExec(me, python, signal) {
+    const { logl } = mkRun(me);
+    return (args, { cwd, quiet } = {}) => new Promise((res) => {
+      if (env.LMW_TRAINER_INSTALL_DRY) { if (!quiet) logl("$ python " + args.join(" ")); return res({ code: 0, out: TE.PROBE_PREFIX + JSON.stringify({ errors: {}, torch: "2.6.0+cu124", cuda: "12.4", tv: "0.21.0+cu124" }) }); }
+      if (!quiet) logl("$ " + [path.basename(python), ...args].join(" "));
+      let out = "", p;
+      try { p = spawn(python, args, { cwd, windowsHide: true, env: { ...process.env, PYTHONUNBUFFERED: "1", PYTHONIOENCODING: "utf-8", PIP_DISABLE_PIP_VERSION_CHECK: "1" } }); } catch (e) { return res({ code: 1, out: String(e.message) }); }
+      me.proc = p;
+      const onAbort = () => killTree(p); signal?.addEventListener?.("abort", onAbort, { once: true });
+      const feed = (d) => { out += d; if (out.length > 400000) out = out.slice(-200000); if (!quiet) logl(d); };
+      p.stdout.on("data", feed); p.stderr.on("data", feed);
+      p.on("error", (e) => { feed(String(e.message)); res({ code: 1, out }); });
+      p.on("close", (c) => { signal?.removeEventListener?.("abort", onAbort); me.proc = null; res({ code: c ?? 1, out }); });
+    });
+  }
+  const consFile = () => path.join(TRAINER_HOME(), "constraints.txt");
+  const writeCons = async (torch, tv) => { await fsp.mkdir(TRAINER_HOME(), { recursive: true }); await fsp.writeFile(consFile(), TE.constraintsText(torch, tv)); return consFile(); };
+  const envOk = new Map(); // python -> when it last passed the import check (skipped for 30 min)
+  // Check (and, for the trainer the helper installed, repair in place) the trainer's Python packages.
+  async function checkEnv(t, me, { repair = true, signal } = {}) {
+    const sdDir = t.dir, T = TRAINER_HOME();
+    const exec = mkExec(me, t.python, signal);
+    const { logl } = mkRun(me);
+    const r = await TE.ensureEnv({ exec, sd: sdDir, T, log: logl, repair, gpuCC, writeConstraints: writeCons, signal });
+    envOk.set(t.python, Date.now());
+    return r;
+  }
+  const isMine = (t) => t.how === "installed by the helper";
+  // Repair trainer: the same check + in-place fix, on its own (the page's button; also what a failed start tells you to press).
+  function startRepair() {
+    if (install && (install.state === "running" || install.state === "needs-python")) return install;
+    if ([...jobs.values()].some((x) => ["training", "starting"].includes(x.state))) throw err(409, "A LoRA is training right now. Repair the trainer when it has finished.", { busy: true });
+    const t = detectTrainer();
+    if (!t.found) throw err(409, "No trainer is installed yet. Press “Install trainer” first.", { fix: "trainer" });
+    if (!isMine(t)) throw err(409, "Only the trainer the helper installed can be repaired from here. Yours is at " + t.dir + ": fix its Python environment yourself, or install the helper's own trainer.");
+    const me = install = { state: "running", kind: "repair", step: 0, phase: "packages", log: [], startedAt: Date.now(), plan: null, prog: null, pyUsed: null, waiter: null, pyAc: null, ctl: { installing: false } };
+    const awake = keepAwake?.acquire("repairing the LoRA trainer") || (() => {});
+    (async () => {
+      envOk.delete(t.python);
+      const r = await checkEnv(t, me, { repair: true });
+      me.state = "done"; me.proc = null; trCache = null;
+      mkRun(me).logl(r.repaired ? `Trainer repaired (${r.did.join(", ")}). PyTorch ${r.probe.torch}.` : `Nothing to repair: the trainer's packages all import (PyTorch ${r.probe.torch}).`);
+    })().catch((e) => { me.state = "error"; me.error = (e.message || "The repair failed.").slice(0, 500); me.proc = null; mkRun(me).logl(me.error); }).finally(() => { awake(); bump(); });
+    return me;
+  }
   // Python for the install (1.7.16): pysetup.js finds a real 64-bit 3.10 / 3.11, or (after the user says yes in the page) adds
   // one that is already on the PC to the user PATH, or installs python.org's 3.11 and does the same. The venv is made with
   // that interpreter's ABSOLUTE path, so it never depends on PATH order.
@@ -647,15 +713,7 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
     if (simFile) { try { pys = newPys(); } catch {} }
     const me = install = { state: "running", step: 0, phase: "python", log: [], startedAt: Date.now(), plan: null, prog: null, pyUsed: null, waiter: null, pyAc: null, ctl: { installing: false } };
     let awake = null; const hold = () => { awake ||= keepAwake?.acquire("installing the LoRA trainer") || (() => {}); };
-    const logl = (s) => { for (const l of String(s).split(/[\r\n]+/)) if (l.trim()) { me.log.push(l.slice(0, 300)); if (me.log.length > 60) me.log.shift(); } bump(); };
-    const run = (cmd, args, cwd) => new Promise((res, rej) => {
-      if (env.LMW_TRAINER_INSTALL_DRY) { logl("$ " + [cmd, ...args].join(" ")); return res(); }
-      logl("$ " + [path.basename(cmd), ...args].join(" "));
-      const p = spawn(cmd, args, { cwd, windowsHide: true, env: { ...process.env, PYTHONUNBUFFERED: "1", PIP_DISABLE_PIP_VERSION_CHECK: "1" } });
-      me.proc = p;
-      p.stdout.on("data", logl); p.stderr.on("data", logl);
-      p.on("error", rej); p.on("close", (c) => (c === 0 ? res() : rej(new Error(`${path.basename(cmd)} ${args[0] || ""} failed (exit ${c})`))));
-    });
+    const { logl, run } = mkRun(me);
     (async () => {
       fs.mkdirSync(T, { recursive: true });
       let py;
@@ -689,9 +747,15 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
       me.step = 1; if (!fs.existsSync(path.join(sd, "train_network.py"))) await run("git", ["clone", "--depth", "1", "https://github.com/kohya-ss/sd-scripts.git", sd], T);
       me.step = 2; await run(py[0], [...py[1], "-m", "venv", venv], T);
       const vp = env.LMW_TRAINER_INSTALL_DRY ? "python" : pyIn(venv);
-      me.step = 3; await run(vp, ["-m", "pip", "install", "torch==2.4.1", "torchvision==0.19.1", "--index-url", "https://download.pytorch.org/whl/cu124"], T);
-      me.step = 4; await run(vp, ["-m", "pip", "install", "-r", "requirements.txt"], sd);
-      me.step = 5; await run(vp, ["-m", "pip", "install", "bitsandbytes>=0.44.0"], sd);
+      // PyTorch FIRST and then PINNED for every later pip call: sd-scripts' requirements.txt (diffusers[torch] 0.40) wants torch>=2.6, and
+      // with an older torch pip quietly swaps in PyPI's newest (CPU-only on Windows) and breaks torchvision (1.7.17's CLIPTextModel crash).
+      const plan = TE.planTorch({ cc: env.LMW_TRAINER_INSTALL_DRY ? (env.LMW_GPU_CC || "") : await gpuCC() });
+      me.step = 3; await run(vp, ["-m", "pip", "install", `torch==${plan.torch}`, `torchvision==${plan.tv}`, "--index-url", TE.torchIndex(plan.cu)], T);
+      const cons = await writeCons(plan.torch, plan.tv);
+      me.step = 4; await run(vp, ["-m", "pip", "install", "-r", "requirements.txt", "-c", cons], sd);
+      me.step = 5; await run(vp, ["-m", "pip", "install", "bitsandbytes>=0.44.0", "-c", cons], sd);
+      me.step = 6; me.phase = "checking"; logl("Checking that the trainer starts…"); bump();
+      await checkEnv({ dir: sd, python: vp, how: "installed by the helper" }, me, { repair: true });
       me.state = "done"; me.proc = null; trCache = null; logl("Trainer installed."); bump();
     })().catch((e) => { me.state = "error"; me.error = e.message; me.proc = null; logl(e.message); bump(); }).finally(() => { me.waiter = null; me.pyAc = null; awake?.(); });
     return me;
@@ -720,7 +784,7 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
     install.waiter(choice); return installView();
   }
   const planView = (p) => (p ? { problem: p.problem, action: p.action, mode: p.mode, canAuto: p.canAuto, message: p.message, offer: p.offer, found: p.found, existing: p.existing, stub: p.stub, version: p.version, sizeMB: p.sizeMB, manual: p.manual } : null);
-  const installView = () => (install ? { state: install.state, step: install.step, phase: install.phase || "", error: install.error || "", log: install.log.slice(-20), plan: ["needs-python", "declined", "cancelled"].includes(install.state) ? planView(install.plan) : null, progress: install.state === "running" && install.phase === "python" ? install.prog : null, python: install.pyUsed ? { path: install.pyUsed.path, version: install.pyUsed.version, how: install.pyUsed.how } : null, canCancel: !!(install.pyAc && !install.ctl?.installing) } : null);
+  const installView = () => (install ? { state: install.state, kind: install.kind || "install", step: install.step, phase: install.phase || "", error: install.error || "", log: install.log.slice(-20), plan: ["needs-python", "declined", "cancelled"].includes(install.state) ? planView(install.plan) : null, progress: install.state === "running" && install.phase === "python" ? install.prog : null, python: install.pyUsed ? { path: install.pyUsed.path, version: install.pyUsed.version, how: install.pyUsed.how } : null, canCancel: !!(install.pyAc && !install.ctl?.installing) } : null);
 
   function argsFor(t, j, st, p) {
     const xl = st.family === "sdxl";
@@ -787,6 +851,23 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
     const ac = new AbortController(); j.ac = ac;
     let proc = null, outcome = null;
     try {
+      // 1.7.18: before anything is unloaded or decrypted, make sure the trainer's Python can import its packages; the helper's own
+      // trainer is repaired in place (never re-downloading PyTorch unless it's missing / CPU-only / too old).
+      if (isMine(t) && !env.LMW_TRAINER_NO_CHECK && !(Date.now() - (envOk.get(t.python) || 0) < 30 * 60_000)) {
+        j.phase = "checking"; bump();
+        const me = install = { state: "running", kind: "repair", step: 0, phase: "packages", log: [], startedAt: Date.now(), plan: null, prog: null, pyUsed: null, waiter: null, pyAc: null, ctl: { installing: false } };
+        const off = keepAwake?.acquire("checking the LoRA trainer") || (() => {});
+        const watch = setInterval(() => { if (me.log.length && j.phase === "checking" && /Installing PyTorch|Fixing torchvision|Re-checking/.test(me.log.join("\n"))) { j.phase = "repairing"; bump(); } }, 700);
+        try {
+          const r = await checkEnv(t, me, { repair: true, signal: ac.signal });
+          me.state = "done"; if (r.repaired) mkRun(me).logl(`Trainer repaired (${r.did.join(", ")}).`);
+        } catch (e) {
+          me.state = "error"; me.error = (e.message || "").slice(0, 500); j.trainLog = me.log.slice(-60);
+          if (ac.signal.aborted) throw err(499, "cancelled");
+          throw err(500, `The trainer can't start: ${e.message}`.slice(0, 700) + " Press “Repair trainer” to try again.", { fix: "repair" });
+        } finally { clearInterval(watch); off(); me.proc = null; bump(); }
+        if (ac.signal.aborted) throw err(499, "cancelled");
+      }
       await freeGpu().catch((e) => log.warn?.("[create-lora] couldn't free the GPU fully: " + e.message));
       if (ac.signal.aborted) throw err(499, "cancelled");
       j.phase = "decrypting"; bump();
@@ -818,7 +899,7 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
         const onData = (d) => {
           for (const line of String(d).split(/[\r\n]+/)) {
             if (!line.trim()) continue;
-            if (!/\d+\/\d+\s*\[/.test(line)) { logs.push(line.slice(0, 300)); if (logs.length > 40) logs.shift(); }
+            if (!/\d+\/\d+\s*\[/.test(line)) { logs.push(line.slice(0, 300)); if (logs.length > 120) logs.shift(); }
             parseProgress(line, j.progress);
             if (/\d+\/\d+\s*\[/.test(line)) j.phase = "training";
           }
@@ -832,8 +913,10 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
       if (ac.signal.aborted) throw err(499, "cancelled");
       const outFile = path.join(out, name + ".safetensors");
       if (code !== 0 || !fs.existsSync(outFile)) {
-        const tail = logs.filter((l) => /error|exception|out of memory|cuda/i.test(l)).slice(-3).join(" | ") || logs.slice(-2).join(" | ");
-        throw err(500, /out of memory/i.test(tail) ? "The GPU ran out of memory. In Advanced, lower the batch size or rank, or train at a smaller size." : `The trainer stopped (exit ${code}). ${tail}`.slice(0, 600));
+        // Python prints chained errors ("The above exception was the direct cause…"): keep the ROOT cause as well as the last line, and the log.
+        j.trainLog = logs.slice(-60); envOk.delete(t.python);
+        const ex = TE.explainTrainerFailure(code, logs);
+        throw err(500, ex.msg, ex.fix === "repair" && isMine(t) ? { fix: "repair" } : {});
       }
       j.phase = "saving"; bump();
       await pickSample(j, out).catch(() => {});
@@ -931,6 +1014,7 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
       if (p === "/recommend" && req.method === "GET") { const base = url.searchParams.get("base") || ""; const n = Number(url.searchParams.get("n")) || D.DEFAULT_COUNT; const size = Number(url.searchParams.get("size")) || D.recommendedSize(base); return send(res, 200, { ok: true, recommendedSize: D.recommendedSize(base), settings: D.recommendSettings(base, n, size) }, nc); }
       if (p === "/trainer" && req.method === "GET") return send(res, 200, { ok: true, trainer: trainerCached(), install: installView(), python: pyInfo() }, nc);
       if (p === "/trainer/python" && req.method === "POST") { const b = await readJson(req); return send(res, 200, { ok: true, install: (answerPython(String(b.choice || "")), installView()) }, nc); }
+      if (p === "/trainer/repair" && req.method === "POST") return send(res, 200, { ok: true, install: (startRepair(), installView()) }, nc);
       if (p === "/trainer/install" && req.method === "POST") { const b = await readJson(req); if (b.confirm !== true) throw err(400, "Confirm the install first."); return send(res, 200, { ok: true, install: (startInstall(), installView()) }, nc); }
       if (p === "/trainer/config" && req.method === "POST") { const b = await readJson(req); const c = conf(); if (b.clear) delete c.trainer; else c.trainer = { dir: String(b.dir || "").trim(), python: String(b.python || "").trim() }; trCache = null; save(); return send(res, 200, { ok: true, trainer: detectTrainer() }, nc); }
       if (p === "/jobs" && req.method === "POST") return send(res, 200, { ok: true, job: await create(await readJson(req), sid) }, nc);
