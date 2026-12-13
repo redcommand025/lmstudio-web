@@ -57,7 +57,7 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
   try { bundled = D.parseBannedText(fs.readFileSync(bundledFile, "utf8")); } catch (e) { log.warn?.("[create-lora] banned-tags.txt is missing from the helper: " + e.message); }
   let remote = { groups: [], tags: [] }, remoteAt = 0, remoteErr = "";
   try { remote = D.parseBannedText(fs.readFileSync(CACHE, "utf8")); remoteAt = fs.statSync(CACHE).mtimeMs; } catch {}
-  const lockedTags = () => D.mergeBanned(bundled.tags, remote.tags);
+  const lockedTags = () => []; // permanent list removed: only the user's own banned tags apply now (was D.mergeBanned(bundled.tags, remote.tags))
   const lockedGroups = () => {
     const m = new Map();
     for (const g of [...bundled.groups, ...remote.groups]) { const x = m.get(g.name) || []; m.set(g.name, D.mergeBanned(x, g.tags)); }
