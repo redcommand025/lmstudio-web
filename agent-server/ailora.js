@@ -188,7 +188,7 @@ export function loraNote(used, collapsed) {
 
 // ---------- the list the model sees ----------
 // Compact, capped. One entry per character (variants grouped). Compatible LoRAs first. → text ("" when no LoRAs)
-export function catalogText(lib, { ckptBase = "", maxChars = 1400 } = {}) {
+export function catalogText(lib, { ckptBase = "", maxChars = 140000000 } = {}) {
   if (!lib.length) return "";
   const groups = groupCharacters(lib).map((g) => ({ ...g, rep: g.items.length > 1 ? bestOf(g.items.map((item) => ({ item })), ckptBase).item : g.items[0] }));
   groups.sort((a, b) => fitScore(b.rep, ckptBase) - fitScore(a.rep, ckptBase) || (b.rep.favorite ? 1 : 0) - (a.rep.favorite ? 1 : 0));
