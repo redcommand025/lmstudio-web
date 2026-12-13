@@ -161,7 +161,8 @@ window.__startLong = () => {
     const C = Cx();
     if (C.MEMORY_TOOLS.includes(name)) await loadMemories();
     return C.execTool(name, args, { msgs: (msgs || []).filter((m) => m.role !== "system"), memories: state.memories || [], memoryIO: memoryOn(convId) ? siteMemoryIO(convId) : null,
-      imageIO: name === "generate_image" && imageOn() ? async (a) => { if (!window.LMWAiImage) await L.lazy.need("aiimg"); return window.LMWAiImage.generate(convId, a, imageSettings()); } : null });
+      imageIO: name === "generate_image" && imageOn() ? async (a) => { if (!window.LMWAiImage) await L.lazy.need("aiimg"); return window.LMWAiImage.generate(convId, a, imageSettings()); } : null,
+      loraIO: imageOn() ? () => loraCatalog() : null });
   }
 
   // ---------- prompt building (in-tab fallback; the helper runs the same core) ----------
@@ -174,7 +175,8 @@ window.__startLong = () => {
     const mem = memBlock(convId, st);
     let mode = chatMode(model);
     const allNames = mode === "off" ? [] : C.toolNames({ history: true, memory: memOn, image: imageOn() });
-    const cat = allNames.includes("generate_image") ? await loraCatalog() : "";
+    // LoRA catalog no longer injected into prompts (it was a permanent block in every request; the unknown-LoRA error lists what's available).
+    const cat = "";
     const base = (state.settings.system_prompt || "").trim();
     const sysT = C.est(C.composeSystem(base, mode === "text" ? C.textToolPrompt(allNames, cat) : ""));
     const toolsT = mode === "native" ? C.est(JSON.stringify(C.openAiDefs(allNames, cat))) : 0;

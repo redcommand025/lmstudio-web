@@ -340,8 +340,14 @@ TOOL_DEFS.generate_image = {
   }, required: ["prompt"] },
   readOnly: false,
 };
+// On-demand LoRA lookup: replaces the permanent catalog block that used to sit in every prompt. The model calls it only when it needs a specific character/style and isn't sure which LoRA exists; the full list is fetched then, not always.
+TOOL_DEFS.list_loras = {
+  description: "List the LoRAs in the user's library with their trigger words and base-model compatibility. Call it before generate_image when you need a specific character or style but aren't sure which LoRA exists.",
+  parameters: { type: "object", properties: {} },
+  readOnly: true,
+};
 export const HISTORY_TOOLS = ["search_history", "read_history"];
-export const IMAGE_TOOLS = ["generate_image"];
+export const IMAGE_TOOLS = ["generate_image", "list_loras"]; // list_loras rides along with image mode: it's only useful when generate_image is on.
 export const MEMORY_TOOLS = ["remember", "forget"];
 export const isContextTool = (name) => Object.prototype.hasOwnProperty.call(TOOL_DEFS, name);
 export function toolNames({ history = true, memory = true, image = false } = {}) { return [...(history ? HISTORY_TOOLS : []), ...(memory ? MEMORY_TOOLS : []), ...(image ? IMAGE_TOOLS : [])]; }
@@ -372,6 +378,7 @@ export function toolLabel(name, args = {}) {
   if (name === "read_history") return a.id ? `Read earlier message #${short(a.id) || a.id}` : `Read earlier messages ${a.from || "?"}–${a.to || a.from || "?"}`;
   if (name === "remember") return `Remembered: ${String(a.fact || "").slice(0, 80)}`;
   if (name === "forget") return `Forgot memory ${a.id || ""}`;
+  if (name === "list_loras") return "Listed available LoRAs";
   if (name === "generate_image") return `Image: ${String(a.prompt || "").replace(/\s+/g, " ").slice(0, 70)}`;
   return name;
 }
@@ -416,8 +423,8 @@ export function readHistory(msgs, args = {}) {
   for (let i = from - 1; i < to; i++) out.push(fmt(msgs[i], i));
   return cap(out.join("\n\n"));
 }
-// Run a context tool. memoryIO: { add(fact) → row, remove(id) }. Returns { ok, content, label, memory? }.
-export async function execTool(name, args, { msgs = [], memories = [], memoryIO = null, imageIO = null } = {}) {
+// Run a context tool. memoryIO: { add(fact) → row, remove(id) }. imageIO: (args) → { ok, content, image? }. loraIO: () → catalog text. Returns { ok, content, label, memory? }.
+export async function execTool(name, args, { msgs = [], memories = [], memoryIO = null, imageIO = null, loraIO = null } = {}) {
   const a = args && typeof args === "object" ? args : {};
   const label = toolLabel(name, a);
   try {
@@ -442,6 +449,11 @@ export async function execTool(name, args, { msgs = [], memories = [], memoryIO 
       await memoryIO.remove(item.id);
       memories.splice(k, 1);
       return { ok: true, content: `Deleted memory [m:${short(item.id)}].`, label, memory: { op: "remove", item } };
+    }
+    if (name === "list_loras") {
+      if (!loraIO) return { ok: false, content: "Error: image making is turned off or isn't available here.", label };
+      const text = String((await loraIO()) || "").trim();
+      return { ok: true, content: text || "The library has no LoRAs.", label };
     }
     if (name === "generate_image") {
       if (!imageIO) return { ok: false, content: "Error: image making is turned off or isn't available here.", label };

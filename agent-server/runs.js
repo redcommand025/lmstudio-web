@@ -712,7 +712,7 @@ export class RunEngine {
       await this._ctxLoad(r);
       const x = r.ctx, thread = r.thread || [];
       mode = x.chatMode;
-      cat = x.imageOn ? await this._loraCatalog(r) : "";
+      // cat stays "": the LoRA catalog is no longer injected into prompts (was a permanent block in every request).
       const textP = mode === "text" ? C.textToolPrompt(C.toolNames({ history: true, memory: x.memoryOn, image: x.imageOn }), cat) : "";
       const base = C.composeSystem(String(o.system || ""), textP);
       const b = await this._prepareCtx(r, thread, base, mode === "native" ? C.est(JSON.stringify(C.openAiDefs(C.toolNames({ history: true, memory: x.memoryOn, image: x.imageOn }), cat))) : 0, false);
@@ -934,7 +934,7 @@ export class RunEngine {
   async _ctxTool(r, name, args) {
     const msgs = r.kind === "agent" ? (r.history || []) : (r.thread || []);
     { const t = toolPhase(name, args); this._phase(r, t.kind, t.label, { detail: t.detail, tool: name }); }
-    return C.execTool(name, args, { msgs, memories: r.ctx?.memories || [], memoryIO: this._memoryIO(r), imageIO: r.ctx?.imageOn ? (a) => this._image(r, a) : null });
+    return C.execTool(name, args, { msgs, memories: r.ctx?.memories || [], memoryIO: this._memoryIO(r), imageIO: r.ctx?.imageOn ? (a) => this._image(r, a) : null, loraIO: r.ctx?.imageOn ? () => this._loraCatalog(r) : null });
   }
   // generate_image (helper 1.6.5): make the image on ComfyUI with the user's settings, save it as a gallery row under this
   // conversation (so it shows in the ComfyUI gallery and vault), and hand the model a short text. Stopping the run
@@ -1122,15 +1122,7 @@ export class RunEngine {
   async _runAgent(r) {
     await this._gpuReady(r);
     const o = r.opts;
-    if (r.ctx?.imageOn && !r.loraCatDone) {
-      r.loraCatDone = true;
-      const cat = await this._loraCatalog(r);
-      if (cat) {
-        o.tools = C.withImageCatalog(o.tools, cat);
-        if (typeof o.systemXml === "string" && o.systemXml.includes("## generate_image") && !o.systemXml.includes("LoRAs in the user's library")) o.systemXml = o.systemXml.replace("## generate_image\n", "## generate_image\n" + cat + "\n");
-        if (o.protocol === "xml" && typeof o.system === "string" && o.system.includes("## generate_image") && !o.system.includes("LoRAs in the user's library")) o.system = o.system.replace("## generate_image\n", "## generate_image\n" + cat + "\n");
-      }
-    }
+    // LoRA catalog no longer injected into agent prompts (was a permanent block in every request).
     r.history = (o.history || []).map((m) => ({ id: m.id || null, created_at: m.created_at || null, role: m.role, content: m.content || "", tool_calls: m.tool_calls || null, tool_call_id: m.tool_call_id || null, name: m.name || null, meta: m.meta || null }));
     const allowed = new Set(Array.isArray(o.allowed) ? o.allowed : (o.tools || []).map((t) => t.function?.name).filter(Boolean));
     const maxSteps = Math.max(1, Math.min(200, Number(o.maxSteps) || 25));

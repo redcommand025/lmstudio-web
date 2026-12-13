@@ -130,7 +130,7 @@ window.__startAgent = () => {
   function contextTools(ctx = A.cur) {
     const LC = window.LMWLong, C = window.LMWContext;
     if (!LC || !C || ctx?._noCtxTools) return [];
-    return C.helperStyleDefs(LC.agentToolNames(ctx), LC.loraCatalogSync?.() || "");
+    return C.helperStyleDefs(LC.agentToolNames(ctx)); // LoRA catalog no longer injected into tool descriptions
   }
   function toolsForMode(ctx = A.cur) {
     const t = [...activeTools(), ...contextTools(ctx)];
@@ -413,7 +413,6 @@ window.__startAgent = () => {
     }
   }
   async function callModelOnce(ctx, onUpdate, att = {}) {
-    if (window.LMWLong?.loraCatalog) await window.LMWLong.loraCatalog().catch(() => "");
     const p = prefs(), R = window.LMWRecover;
     const protocol = textModeFor(ctx) || att.text ? "xml" : "native";
     const body = {
@@ -1051,8 +1050,6 @@ window.__startAgent = () => {
   // event stream and sends Approve/Reject. Closing the tab doesn't stop it; approvals wait until you come back.
   async function runRemote(ctx) {
     const p = prefs();
-    // 1.6.6: LoRA list for generate_image. Helper 1.7.4+ adds it itself, so a slow link skips this round trip.
-    if (window.LMWLong?.loraCatalog && !L.serverLoops) await window.LMWLong.loraCatalog().catch(() => "");
     const session = await L.sessionPayload().catch(() => null);
     const LC = window.LMWLong, longRig = !!(LC && L.rigLongchat);
     ctx._noCtxTools = !longRig;
