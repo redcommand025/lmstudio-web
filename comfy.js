@@ -319,13 +319,38 @@ window.__startComfy = () => {
       C.executing = d.prompt_id;
       if (g.status !== "running") setGenStatus(g, "running");
       const pct = d.max ? Math.round((d.value / d.max) * 100) : null;
-      const label = g.live.kind === "sampling" ? g.live.label : "Sampling";
+      // Progress from a non-sampler node (a detailer, an upscaler…) keeps that node's name: "Running FaceDetailer step 3/8".
+      const pn = d.node != null ? g.workflow?.[d.node] : null;
+      const pph = pn ? K().phaseForNode(pn.class_type, pn._meta?.title) : null;
+      const label = pph && pph.kind !== "sampling" ? pph.label : g.live.kind === "sampling" ? g.live.label : "Sampling";
+      if (pph && pph.kind !== "sampling") g.live.label = pph.label;
       g.live.kind = "sampling"; g.live.pct = pct; g.live.step = d.value; g.live.max = d.max;
       phase(g, { kind: "sampling", label, detail: `step ${d.value}/${d.max}`, pct });
-    } else if (m.type === "executed") { const ims = d.output?.images || []; g.live.images = [...(g.live.images || []), ...ims]; }
+    } else if (m.type === "executed") {
+      // An output node finished (e.g. a PreviewImage before a detailer). That is NOT the end of the prompt: show its image
+      // as an in-progress preview on the card and keep waiting for execution_success / executing node null (1.7.30).
+      const ims = (d.output?.images || []).filter((i) => i && i.filename).map((i) => ({ ...i, node: d.node }));
+      if (ims.length) {
+        g.live.images = [...(g.live.images || []), ...ims];
+        showStepPreview(g, ims[ims.length - 1]);
+      }
+    }
     else if (m.type === "execution_success") finish(g);
     else if (m.type === "execution_error") finish(g, { status: "error", error: [d.exception_type, d.exception_message].filter(Boolean).join(": ") || "ComfyUI reported an error" });
     else if (m.type === "execution_interrupted") finish(g, { status: "interrupted" });
+  }
+  // Intermediate image → the card's live preview (memory only: a blob: URL that is revoked when replaced or when the job ends).
+  async function showStepPreview(g, im) {
+    if (ldOn() || vLocked()) return;
+    try {
+      const r = await cfetch("/view?" + new URLSearchParams({ filename: im.filename, subfolder: im.subfolder || "", type: im.type || "output" }), { timeout: 30000 });
+      if (!r.ok || !PENDING.includes(g.status) || g.finishing) return;
+      const blob = await r.blob();
+      if (!PENDING.includes(g.status) || g.finishing || vLocked()) return;
+      const old = g.live.preview; g.live.preview = URL.createObjectURL(blob); g.live.stepPreview = true;
+      if (old) setTimeout(() => URL.revokeObjectURL(old), 2000);
+      paintLive(g);
+    } catch {}
   }
   let qT = null;
   function refreshQueueSoon() { clearTimeout(qT); qT = setTimeout(refreshQueue, 250); }
@@ -367,7 +392,8 @@ window.__startComfy = () => {
     }
     try {
       const h = await cjson("/history/" + encodeURIComponent(g.prompt_id), { timeout: 10000 });
-      if (h && h[g.prompt_id]) return finish(g);
+      if (h && h[g.prompt_id] && K().historyFinished(h[g.prompt_id])) return finish(g);
+      if (h && h[g.prompt_id]) return; // an entry that isn't finished yet: keep waiting
       const q = await cjson("/queue", { timeout: 10000 });
       const all = [...(q.queue_running || []), ...(q.queue_pending || [])].map((x) => x[1]);
       if (!all.includes(g.prompt_id)) finish(g, { status: "error", error: "ComfyUI no longer has this job (was it restarted, or the queue cleared?)" , force: true });
@@ -416,11 +442,11 @@ window.__startComfy = () => {
     }
     if (!hint?.force && !res) {
       for (let i = 0; i < 6 && !res; i++) {
-        try { const h = await cjson("/history/" + encodeURIComponent(g.prompt_id), { timeout: 10000 }); if (h && h[g.prompt_id]) res = K().parseHistoryEntry(h[g.prompt_id]); } catch {}
+        try { const h = await cjson("/history/" + encodeURIComponent(g.prompt_id), { timeout: 10000 }); if (h && h[g.prompt_id]) { const e = K().parseHistoryEntry(h[g.prompt_id]); if (e.status !== "pending") res = e; } } catch {}
         if (!res) await new Promise((r) => setTimeout(r, 600));
       }
     }
-    if (!res) res = { status: hint?.status || (g.live.images?.length ? "done" : "error"), images: (g.live.images || []).filter((i) => i.type !== "temp"), error: hint?.error };
+    if (!res) res = { status: hint?.status || (g.live.images?.length ? "done" : "error"), images: K().finalImages(g.live.images || []), error: hint?.error };
     if (hint?.status === "error" && hint.error) res.error = hint.error;
     if (hint?.status === "interrupted") res.status = "interrupted";
     if (res.status === "done" && !(res.images || []).length && !g.live.images?.length && !hint?.force) { res.status = "error"; res.error = "ComfyUI finished without making a new image. It skips a job it has already run with the same prompt, seed and settings. Change the seed (🎲 Random) or the prompt and try again."; }
@@ -597,7 +623,7 @@ window.__startComfy = () => {
     const P = prefs();
     if (P.useAdvanced && P.advanced?.workflow) {
       const adv = P.advanced, vals = { ...(adv.values || {}) };
-      const fields = adv.fields || K().detectFields(adv.workflow);
+      const fields = K().detectFields(adv.workflow);
       const pos = fields.find((f) => f.role === "positive") || fields.find((f) => f.kind === "text");
       // LoRAs from the library / Simple tab chained into the imported workflow, with their trigger words.
       const extra = adv.applyLoras ? P.params.loras.filter((l) => l.name && l.on !== false) : [];
@@ -1276,7 +1302,7 @@ window.__startComfy = () => {
       </div>`;
     else if (tab === "advanced") {
       const adv = P.advanced;
-      const fields = adv?.workflow ? (adv.fields || K().detectFields(adv.workflow)) : [];
+      const fields = adv?.workflow ? K().detectFields(adv.workflow) : [];
       const pos = fields.find((f) => f.role === "positive") || fields.find((f) => f.kind === "text");
       const vals = adv?.values || {};
       const fieldHtml = (f) => {
@@ -1378,7 +1404,7 @@ window.__startComfy = () => {
     else if (t.dataset.p === "useadv") { P.useAdvanced = t.checked; savePrefs(); paintPanel(); }
     else if (t.dataset.p === "advseed") { P.advanced.seedMode = t.value; savePrefs(); paintPanel(); }
     else if (t.dataset.p === "helpertoggle") { P.helper = t.checked; savePrefs(); }
-    else if (t.classList.contains("cf-wf-saved") && t.value) { const w = (C.workflows || []).find((x) => x.id === t.value); if (w) { P.advanced = { name: w.name, workflow: w.workflow, fields: K().detectFields(w.workflow), values: {}, seedMode: "random", savedId: w.id }; P.useAdvanced = true; savePrefs(); paintPanel(); toast(`Workflow “${w.name}” loaded`); } }
+    else if (t.classList.contains("cf-wf-saved") && t.value) { const w = (C.workflows || []).find((x) => x.id === t.value); if (w) { P.advanced = { name: w.name, workflow: w.workflow, fields: K().detectFields(w.workflow), values: {}, seedMode: K().seedModeFromFields?.(K().detectFields(w.workflow)) || "random", savedId: w.id }; P.useAdvanced = true; savePrefs(); paintPanel(); toast(`Workflow “${w.name}” loaded`); } }
   }
   function importWorkflow(text, name) {
     let wf;
@@ -1387,7 +1413,7 @@ window.__startComfy = () => {
     try {
       const fields = K().detectFields(wf);
       const P = prefs();
-      P.advanced = { name: name || "Imported workflow", workflow: wf, fields, values: {}, seedMode: "random" };
+      P.advanced = { name: name || "Imported workflow", workflow: wf, fields, values: {}, seedMode: K().seedModeFromFields?.(fields) || "random" };
       P.useAdvanced = true;
       savePrefs(); paintPanel();
       toast(`Workflow imported: ${fields.length} editable input${fields.length === 1 ? "" : "s"}`);

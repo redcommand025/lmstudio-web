@@ -145,6 +145,16 @@ export function detectFields(wf) {
       fields.push({ key: `${id}.${k}`, node: id, input: k, kind: "text", role: r, label: r === "positive" ? "Positive prompt" : r === "negative" ? "Negative prompt" : `${t} · ${k}`, value: inp[k] });
     }
     for (const k of ["seed", "noise_seed"]) if (typeof inp[k] === "number") fields.push({ key: `${id}.${k}`, node: id, input: k, kind: "seed", label: `Seed (${t})`, value: inp[k] });
+    // A seed/noise_seed wired from a separate integer/seed node (Int, PrimitiveInt, Seed (rgthree), CR Seed, easy seed, …):
+    // one Seed control bound to that node's own value, shared by every sampler/detailer it feeds (1.7.30).
+    for (const k of ["seed", "noise_seed"]) if (isLink(inp[k])) {
+      const src = seedSource(wf, inp[k]);
+      if (!src) continue;
+      const key = `${src.node}.${src.input}`;
+      let f = fields.find((x) => x.key === key && x.kind === "seed");
+      if (!f) { const sn = wf[src.node]; f = { key, node: src.node, input: src.input, kind: "seed", shared: true, users: [], label: "", value: sn.inputs[src.input], ...(src.after ? { after: src.after } : {}) }; fields.push(f); }
+      if (!f.users.includes(id)) f.users.push(id);
+    }
     if (SAMPLERS.test(n.class_type) || n.class_type === "BasicScheduler") {
       if (typeof inp.steps === "number") fields.push({ key: `${id}.steps`, node: id, input: "steps", kind: "steps", label: `Steps (${t})`, value: inp.steps });
       if (typeof inp.cfg === "number") fields.push({ key: `${id}.cfg`, node: id, input: "cfg", kind: "cfg", label: `CFG (${t})`, value: inp.cfg });
@@ -160,7 +170,34 @@ export function detectFields(wf) {
     if (typeof inp.ckpt_name === "string") fields.push({ key: `${id}.ckpt_name`, node: id, input: "ckpt_name", kind: "ckpt", label: `Checkpoint (${t})`, value: inp.ckpt_name });
     if (typeof inp.lora_name === "string") fields.push({ key: `${id}.lora_name`, node: id, input: "lora_name", kind: "lora", label: `LoRA (${t})`, value: inp.lora_name });
   }
+  for (const f of fields) if (f.shared) {
+    const samplers = f.users.filter((u) => /sampler/i.test(wf[u]?.class_type || "")).length;
+    const n = f.users.length;
+    f.label = samplers > 1 ? `Seed (shared by ${samplers} samplers)` : n > 1 ? `Seed (shared by ${n} nodes)` : `Seed (${title(f.node, wf[f.node])})`;
+  }
   return fields;
+}
+const INT_KEYS = ["value", "seed", "int", "number", "integer", "noise_seed"];
+const INT_NODE = /(int|integer|seed)/i;
+// Follow a linked seed back to the node that holds the number. Reroute nodes are passed through. Returns null for a
+// source that isn't an editable integer/seed node (the workflow is then left exactly as imported).
+export function seedSource(wf, link, depth = 0) {
+  if (!isLink(link) || depth > 8) return null;
+  const n = wf[link[0]]; if (!n) return null;
+  const ct = String(n.class_type || ""), inp = n.inputs || {};
+  const links = Object.values(inp).filter(isLink);
+  if (/reroute/i.test(ct) || ct === "PrimitiveNode") return links.length === 1 ? seedSource(wf, links[0], depth + 1) : null;
+  const key = INT_KEYS.find((k) => typeof inp[k] === "number" || (typeof inp[k] === "string" && inp[k].trim() !== "" && Number.isFinite(Number(inp[k]))));
+  if (key == null) return null;
+  if (!(INT_NODE.test(ct) || INT_NODE.test(n._meta?.title || ""))) return null;
+  const after = [inp.control_after_generate, n.control_after_generate].find((x) => typeof x === "string");
+  return { node: String(link[0]), input: key, ...(after ? { after } : {}) };
+}
+// Default seed mode from the source node's control_after_generate (randomize/increment/decrement → random, fixed → fixed).
+export function seedModeFromFields(fields) {
+  const f = (fields || []).find((x) => x.kind === "seed" && x.after);
+  if (!f) return null;
+  return f.after === "fixed" ? "fixed" : "random";
 }
 // values: { key: value }. Seeds with seedMode random get a new seed each run (returned in usedSeeds).
 export function applyFields(wf, values = {}, { randomizeSeeds = false, rng = Math.random } = {}) {
@@ -175,6 +212,13 @@ export function applyFields(wf, values = {}, { randomizeSeeds = false, rng = Mat
   for (const [id, n] of Object.entries(out)) for (const k of ["seed", "noise_seed"]) if (typeof n.inputs[k] === "number") {
     if (randomizeSeeds) n.inputs[k] = randomSeed(rng);
     usedSeeds[`${id}.${k}`] = n.inputs[k];
+  }
+  // Shared seed nodes: randomize the source once so every sampler/detailer it feeds gets the same new seed.
+  for (const f of (() => { try { return detectFields(out); } catch { return []; } })()) if (f.shared) {
+    const inp = out[f.node].inputs;
+    if (randomizeSeeds) inp[f.input] = randomSeed(rng);
+    else inp[f.input] = Math.floor(Number(inp[f.input]));
+    usedSeeds[f.key] = inp[f.input];
   }
   return { workflow: out, usedSeeds };
 }
@@ -198,16 +242,39 @@ export function phaseForNode(classType, title = "") {
   if (/Upscale/.test(c)) return { kind: "sampling", label: "Upscaling", detail: "" };
   return { kind: "tool", label: "Running " + (title || c || "node"), detail: "" };
 }
+// Has ComfyUI finished this prompt? A history entry alone isn't proof: only a finished prompt has one in real ComfyUI,
+// but an entry that says completed: false without an error/interrupt message is treated as still running (1.7.30).
+export function historyFinished(h) {
+  if (!h) return false;
+  const st = h.status;
+  if (!st || typeof st !== "object") return true; // very old ComfyUI without status: the entry itself means finished
+  const msgs = st.messages || [];
+  if (msgs.some((m) => ["execution_success", "execution_error", "execution_interrupted"].includes(m[0]))) return true;
+  if (st.completed === true || st.status_str === "success" || st.status_str === "error") return true;
+  if (st.completed === false) return false;
+  return true;
+}
+// Final results: SaveImage-type outputs (type "output") when there are any; otherwise the temp images of the LAST
+// output node that ran (a workflow that ends in PreviewImage), not earlier previews shown before a detailer.
+export function finalImages(images) {
+  const list = (images || []).filter((i) => i && i.filename);
+  const outs = list.filter((i) => (i.type || "output") === "output");
+  if (outs.length) return outs;
+  if (!list.length) return [];
+  const last = list[list.length - 1].node;
+  return last == null ? list : list.filter((i) => i.node === last);
+}
 export function parseHistoryEntry(h) {
   if (!h) return { status: "pending", images: [] };
   const images = [];
   for (const [node, o] of Object.entries(h.outputs || {})) for (const im of o.images || o.gifs || []) if (im && im.filename) images.push({ filename: im.filename, subfolder: im.subfolder || "", type: im.type || "output", node });
+  if (!historyFinished(h)) return { status: "pending", images: [] };
   const st = h.status || {};
   const msgs = st.messages || [];
   const err = msgs.find((m) => m[0] === "execution_error");
   if (err) return { status: "error", images, error: err[1]?.exception_message || "ComfyUI reported an error" };
   if (msgs.some((m) => m[0] === "execution_interrupted")) return { status: "interrupted", images };
-  if (st.completed || st.status_str === "success" || images.length) return { status: "done", images: images.filter((i) => i.type === "output").length ? images.filter((i) => i.type === "output") : images };
+  if (st.completed || st.status_str === "success" || images.length) return { status: "done", images: finalImages(images) };
   return { status: "error", images, error: st.status_str || "ComfyUI finished without images" };
 }
 // Binary websocket frame: 4-byte event (1 = preview image, 4 = preview image with metadata), then format / metadata, then image.

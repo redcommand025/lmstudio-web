@@ -40,6 +40,8 @@ export function startMockComfy(port = 0, opts = {}) {
     LoadImage: { input: { required: { image: [["example.png"], { image_upload: true }] } } },
     SaveImage: { input: { required: { images: ["IMAGE"], filename_prefix: ["STRING", { default: "ComfyUI" }] } } },
     PreviewImage: { input: { required: { images: ["IMAGE"] } } },
+    FaceDetailer: { input: { required: { image: ["IMAGE"], seed: ["INT", { default: 0 }] } }, output: ["IMAGE"] },
+    PrimitiveInt: { input: { required: { value: ["INT", { default: 0 }] } }, output: ["INT"] },
     RepeatLatentBatch: { input: { required: { samples: ["LATENT"], amount: ["INT", { default: 1 }] } } },
   };
   // Like ComfyUI's validate_prompt: every required input present, links point at real nodes, dropdown values in their list (LoadImage: or an
@@ -83,7 +85,59 @@ export function startMockComfy(port = 0, opts = {}) {
   const status = () => toAll({ type: "status", data: { status: { exec_info: { queue_remaining: queueRemaining() } } } });
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+  // Two-stage workflow (preview before a detailer): KSampler → VAEDecode → PreviewImage (temp output, "executed"),
+  // then FaceDetailer with progress for opts.detailMs (or MOCK_DETAIL_MS), then the final SaveImage, then execution_success.
+  // History is only written at the end, like real ComfyUI. MOCK_EARLY_HISTORY=1 makes the mock expose a partial history
+  // entry (preview outputs, completed: false) while the detailer runs, to test clients that must not trust "has outputs".
+  async function executeTwoStage(job) {
+    st.running = job; status();
+    const { id, prompt, client_id: cid } = job;
+    const nodes = Object.entries(prompt);
+    const find = (ct) => nodes.filter(([, n]) => n.class_type === ct).map(([k]) => k);
+    const ks = nodes.find(([, n]) => ["KSampler", "KSamplerAdvanced"].includes(n.class_type));
+    const seedOf = (n) => { const v = n?.inputs.seed ?? n?.inputs.noise_seed; return Array.isArray(v) ? prompt[String(v[0])]?.inputs.value ?? prompt[String(v[0])]?.inputs.seed : v; };
+    const steps = Math.max(1, Math.min(200, Number(ks?.[1].inputs.steps) || 20));
+    const t0 = Date.now(), outputs = {}, order = [];
+    const hist = (done) => { st.history[id] = { prompt: [job.number, id, prompt, { client_id: cid }, order.slice()], outputs: JSON.parse(JSON.stringify(outputs)), status: { status_str: done ? "success" : "", completed: !!done, messages: [["execution_start", { prompt_id: id, timestamp: t0 }], ...(done ? [["execution_success", { prompt_id: id, timestamp: Date.now() }]] : [])] } }; };
+    toClient(cid, { type: "execution_start", data: { prompt_id: id, timestamp: t0 } });
+    const exec = async (node) => { toClient(cid, { type: "executing", data: { node, display_node: node, prompt_id: id } }); await sleep(40); };
+    const emit = (k, temp, seed, color) => {
+      st.n++;
+      const filename = temp ? `ComfyUI_temp_${crypto.randomBytes(3).toString("hex")}_${String(st.n).padStart(5, "0")}_.png` : `${prompt[k].inputs.filename_prefix || "ComfyUI"}_${String(st.n).padStart(5, "0")}_.png`;
+      fput((temp ? "temp/" : "output/") + filename, solidPng(64, 64, color || colorOf(String(seed))));
+      outputs[k] = { images: [{ filename, subfolder: "", type: temp ? "temp" : "output" }] }; order.push(k);
+      toClient(cid, { type: "executed", data: { node: k, display_node: k, output: outputs[k], prompt_id: id } });
+      return filename;
+    };
+    try {
+      for (const k of [...find("CheckpointLoaderSimple"), ...find("PrimitiveInt"), ...find("CLIPTextEncode"), ...find("EmptyLatentImage"), ...find("KSampler"), ...find("KSamplerAdvanced")]) { if (job.interrupted) throw new Error("interrupted"); await exec(k); }
+      for (let i = 1; i <= steps; i++) { if (job.interrupted) throw new Error("interrupted"); await sleep(20); toClient(cid, { type: "progress", data: { value: i, max: steps, prompt_id: id, node: ks?.[0] } }); }
+      for (const k of find("VAEDecode")) { if (job.interrupted) throw new Error("interrupted"); await exec(k); }
+      for (const k of find("PreviewImage").slice(0, 1)) { if (job.interrupted) throw new Error("interrupted"); await exec(k); emit(k, true, seedOf(ks?.[1]), [200, 40, 40]); }
+      st.stage = { id, stage: "preview" };
+      if (process.env.MOCK_EARLY_HISTORY === "1" || opts.earlyHistory) hist(false);
+      const fd = find("FaceDetailer")[0];
+      if (fd) {
+        await exec(fd);
+        const dm = Number(process.env.MOCK_DETAIL_MS || opts.detailMs || 4000), n = 8;
+        for (let i = 1; i <= n; i++) { if (job.interrupted) throw new Error("interrupted"); await sleep(dm / n); toClient(cid, { type: "progress", data: { value: i, max: n, prompt_id: id, node: fd } }); }
+      }
+      st.stage = { id, stage: "detailer-done" };
+      for (const k of find("SaveImage")) { if (job.interrupted) throw new Error("interrupted"); await exec(k); emit(k, false, seedOf(ks?.[1]), [40, 200, 40]); }
+      for (const k of find("PreviewImage").slice(1)) { await exec(k); emit(k, true, seedOf(ks?.[1]), [40, 40, 200]); }
+      hist(true);
+      st.stage = { id, stage: "done" };
+      toClient(cid, { type: "executing", data: { node: null, prompt_id: id } });
+      toClient(cid, { type: "execution_success", data: { prompt_id: id, timestamp: Date.now() } });
+    } catch (e) {
+      st.history[id] = { prompt: [job.number, id, prompt, { client_id: cid }, []], outputs: {}, status: { status_str: "error", completed: false, messages: [[job.interrupted ? "execution_interrupted" : "execution_error", { prompt_id: id, exception_message: "mock error" }]] } };
+      toClient(cid, { type: job.interrupted ? "execution_interrupted" : "execution_error", data: { prompt_id: id, exception_message: "mock error" } });
+      toClient(cid, { type: "executing", data: { node: null, prompt_id: id } });
+    }
+    st.running = null; status();
+  }
   async function execute(job) {
+    if (Object.values(job.prompt || {}).some((n) => n && n.class_type === "FaceDetailer")) return executeTwoStage(job);
     st.running = job; status();
     const { id, prompt, client_id: cid } = job;
     const nodes = Object.entries(prompt);
@@ -154,7 +208,7 @@ export function startMockComfy(port = 0, opts = {}) {
     const url = new URL(req.url, "http://x");
     const p = url.pathname;
     if (p === "/__reset") { reset(); return json(res, 200, { ok: true }); }
-    if (p === "/__state") return json(res, 200, { prompts: st.prompts, uploads: st.uploads, interrupts: st.interrupts, loaded: st.loaded, loads: st.loads, frees: st.frees, originRejects: st.originRejects, queue: st.queue.length, running: !!st.running, history: Object.keys(st.history) });
+    if (p === "/__state") return json(res, 200, { prompts: st.prompts, uploads: st.uploads, interrupts: st.interrupts, loaded: st.loaded, loads: st.loads, frees: st.frees, originRejects: st.originRejects, queue: st.queue.length, running: !!st.running, history: Object.keys(st.history), stage: st.stage || null });
     // ComfyUI rejects requests whose Origin doesn't match Host (CSRF protection); the helper must not forward the site's Origin.
     if (req.headers.origin) { try { if (new URL(req.headers.origin).host !== req.headers.host) { st.originRejects++; res.writeHead(403); return res.end("Forbidden"); } } catch {} }
     const body = await readBody(req);

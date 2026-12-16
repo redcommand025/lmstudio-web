@@ -406,6 +406,14 @@ export function makeVault({ cfg, save, dir, comfyBase, log = console }) {
     await wipeFile(file);
     return r;
   }
+  function historyFinished(h) {
+    const st = h?.status;
+    if (!st || typeof st !== "object") return true;
+    const msgs = st.messages || [];
+    if (msgs.some((m) => ["execution_success", "execution_error", "execution_interrupted"].includes(m[0]))) return true;
+    if (st.completed === true || st.status_str === "success" || st.status_str === "error") return true;
+    return st.completed !== false;
+  }
   function parseEntry(e) {
     const msgs = e?.status?.messages || [];
     const er = msgs.find((m) => m[0] === "execution_error");
@@ -430,6 +438,14 @@ export function makeVault({ cfg, save, dir, comfyBase, log = console }) {
     let h;
     try { h = await cj("/history/" + encodeURIComponent(pid), { timeout: 10000 }); } catch (e) { return { state: "pending", offline: true }; }
     const e = h?.[pid];
+    // A job is done only when ComfyUI says the whole prompt finished. If a history entry shows up before that (completed:
+    // false, no success/error/interrupt message) while the prompt is still running, e.g. a preview saved before a detailer,
+    // keep waiting instead of vaulting the preview and dropping the prompt from history (1.7.30).
+    if (e && !historyFinished(e)) {
+      let inQ = true;
+      try { const q = await cj("/queue", { timeout: 8000 }); inQ = [...(q.queue_running || []), ...(q.queue_pending || [])].some((x) => x[1] === pid); } catch {}
+      if (inQ) return { state: "pending" };
+    }
     if (!e) {
       let inQ = false;
       try { const q = await cj("/queue", { timeout: 8000 }); inQ = [...(q.queue_running || []), ...(q.queue_pending || [])].some((x) => x[1] === pid); } catch { return { state: "pending", offline: true }; }
@@ -448,11 +464,15 @@ export function makeVault({ cfg, save, dir, comfyBase, log = console }) {
     if (!ours) { await deleteHistory([pid]); return { state: "plain", old: true }; }
     if (!d.output) { lastError = "Set ComfyUI's output folder in Privacy so the helper can protect new images."; return { state: "plain", reason: "no-output-dir" }; }
     const subs = new Set(tracked?.sub || []);
+    const isOut = (im) => (im.type || "output") === "output" || subs.has(String(im.node));
+    const anyOut = images.some(isOut);
+    const lastNode = images.length ? String(images[images.length - 1].node) : null;
+    const finalIm = (im) => isOut(im) || (!anyOut && String(im.node) === lastNode);
     const out = [], missing = [];
     for (const im of images) {
       const f = fileOf(im, d);
       if (!f || !fs.existsSync(f)) { missing.push(im); continue; }
-      try { out.push(await vaultFile(f, { filename: im.filename, subfolder: im.subfolder || "", type: im.type || "output", node: im.node, promptId: pid, out: (im.type || "output") === "output" || subs.has(String(im.node)) })); }
+      try { out.push(await vaultFile(f, { filename: im.filename, subfolder: im.subfolder || "", type: im.type || "output", node: im.node, promptId: pid, out: finalIm(im) })); }
       catch (x) { lastError = "Couldn't protect an image (" + (x.code || x.message) + ")."; missing.push(im); }
     }
     if (images.length && !out.length && foreign) {

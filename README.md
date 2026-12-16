@@ -480,6 +480,15 @@ While the helper has real work (LoRA training or image gathering in Create LoRA,
 - **Errors you can read:** Python prints chained errors ("The above exception was the direct cause of the following exception"); the message now shows the root cause and the last error, and a **Show trainer log** button on the job shows the last 60 trainer lines (kept in memory only, fetched on demand).
 - Tests: `node agent-server/test/trainerenv.mjs` and `node agent-server/test/loracreate.mjs` (fake venv python with pip that reproduces the bug).
 
+### 🧩 ComfyUI Advanced: waits for the whole workflow, and shared Int seeds (v1.7.30)
+
+- **Preview before a detailer:** an Advanced workflow that shows a PreviewImage before a detailer (e.g. FaceDetailer) and saves the finished image afterwards no longer ends at the preview. A job is done only when ComfyUI says the whole prompt finished (`execution_success`, `executing` with `node: null`, or a history entry whose status is completed/success). `execution_error` and `execution_interrupted` are failures and show the reason. If a history entry shows up early with `completed: false`, the page and the helper vault keep waiting while the prompt is still in ComfyUI's queue.
+- **Live preview:** images that arrive before the end (PreviewImage outputs) show on the job card as an in-progress preview, kept in memory only (a blob: URL), and the status keeps following later nodes ("Running FaceDetailer step 3/8").
+- **Final image:** the result is the SaveImage-type output; if a workflow only has temp outputs, it is the image from the last output node that ran. With image protection on, the helper vaults the final image and removes the plain files as before.
+- **Timeouts:** the AI image tool's wait restarts while ComfyUI is still running the prompt.
+- **Shared seed:** when the samplers' `seed`/`noise_seed` is wired from a separate integer/seed node (Int, PrimitiveInt, Seed (rgthree), CR Seed, easy seed, JWInteger, …, also through a Reroute), Advanced shows one **Seed (shared by N samplers)** control bound to that node. Random each run and Fixed, Reuse settings and the saved seed all use that node, so every sampler gets the same seed. A linked source that isn't an editable integer node is left alone. UI-format workflow saves are still not accepted (use *Workflow → Export (API)*).
+- Tests: `node agent-server/test/comfy-multiout.mjs` (mock two-stage workflow with an early partial history entry, vault + plain, shared Int seed).
+
 ### 📱 Phones: Enter adds a new line instead of sending (site v1.7.29)
 
 On phones and tablets, pressing Enter in the message box (chat, agent and ComfyUI prompt, which share the same box) now adds a new line, and you tap the Send button to send. The keyboard shows a return key (`enterkeyhint="enter"`), the box still grows with each line, and the hint under the box says so. Desktop is unchanged: Enter sends, Shift+Enter adds a new line. Enter while an input method is composing a word (keyCode 229) never sends. Touch devices are detected from the pointer/hover media queries, the mobile flag and the user agent, with no storage. Single-line boxes (search, names) are unchanged.

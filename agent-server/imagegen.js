@@ -150,9 +150,10 @@ export function makeImageGen({ comfyBase, vault = null, gpu = null, loras = null
   }
   // Wait until ComfyUI is done with the prompt. Vault on: the helper's own watcher moves the files; ask it for the ids.
   async function wait(pid, { signal, onPhase }) {
-    const t0 = Date.now(); let lastPos = -2, seenRun = false;
+    let t0 = Date.now(), lastPos = -2, seenRun = false;
     for (;;) {
       if (signal?.aborted) throw Object.assign(new Error("Stopped."), { aborted: true });
+      // The timeout only counts time while ComfyUI isn't working on this prompt: it restarts while the prompt is running (1.7.30).
       if (Date.now() - t0 > maxWaitMs) throw new Error("Timed out waiting for ComfyUI (the image may still finish in ComfyUI's queue).");
       if (vault?.active?.()) {
         const v = await vault.processPrompt(pid).catch(() => ({ state: "pending" }));
@@ -160,18 +161,18 @@ export function makeImageGen({ comfyBase, vault = null, gpu = null, loras = null
         if (v.state === "pending") { await progress(); await sleep(pollMs); continue; }
       }
       const h = await cj("/history/" + encodeURIComponent(pid)).catch(() => null);
-      if (h?.j?.[pid]) { const e = K.parseHistoryEntry(h.j[pid]); return { status: e.status, error: e.error, images: e.images.filter((i) => i.type !== "temp").map((i) => ({ filename: i.filename, subfolder: i.subfolder, type: i.type })) }; }
+      if (h?.j?.[pid] && K.historyFinished(h.j[pid])) { const e = K.parseHistoryEntry(h.j[pid]); return { status: e.status, error: e.error, images: e.images.filter((i) => i.type !== "temp").map((i) => ({ filename: i.filename, subfolder: i.subfolder, type: i.type })) }; }
       const q = await cj("/queue").catch(() => null);
       if (q && !q.ok) { /* keep trying */ }
       else if (q?.j) {
         const run = (q.j.queue_running || []).findIndex((x) => x[1] === pid), pend = (q.j.queue_pending || []).findIndex((x) => x[1] === pid);
         if (run < 0 && pend < 0 && !vault?.active?.()) { await sleep(500); const h2 = await cj("/history/" + encodeURIComponent(pid)).catch(() => null); if (!h2?.j?.[pid]) return { status: "error", error: "ComfyUI no longer has this job (was it restarted, or the queue cleared?)", images: [] }; continue; }
-        if (run >= 0) { if (!seenRun) { seenRun = true; onPhase?.("generating", "Generating image…"); } }
+        if (run >= 0) { t0 = Date.now(); if (!seenRun) { seenRun = true; onPhase?.("generating", "Generating image…"); } }
         else if (pend >= 0 && pend !== lastPos) { lastPos = pend; onPhase?.("queued", pend ? `Waiting in ComfyUI's queue (${pend + 1} ahead)` : "Waiting in ComfyUI's queue"); }
       } else if (!q) { throw Object.assign(new Error("Lost contact with ComfyUI while the image was being made."), { down: true }); }
       await sleep(pollMs);
     }
-    async function progress() { const q = await cj("/queue").catch(() => null); const run = (q?.j?.queue_running || []).some((x) => x[1] === pid); if (run && !seenRun) { seenRun = true; onPhase?.("generating", "Generating image…"); } }
+    async function progress() { const q = await cj("/queue").catch(() => null); const run = (q?.j?.queue_running || []).some((x) => x[1] === pid); if (run) t0 = Date.now(); if (run && !seenRun) { seenRun = true; onPhase?.("generating", "Generating image…"); } }
   }
 
   // args: what the model sent. settings: the site's ComfyUI settings (see normSettings). opts: { signal, onPhase(kind, label, detail?), user }
