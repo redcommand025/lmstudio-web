@@ -95,6 +95,7 @@ window.__startAiImage = () => {
 
   // The vault locked (idle timer or 🔒): protected previews leave the screen and memory, like the gallery's.
   function onLocked() {
+    hideCaps();
     for (const [k, u] of [...cache]) if (k.startsWith("v:")) { URL.revokeObjectURL(u); cache.delete(k); }
     document.querySelectorAll(".ai-img .ai-fig").forEach((b) => {
       if (!b._vault) return;
@@ -103,7 +104,42 @@ window.__startAiImage = () => {
       b.classList.remove("gone", "loading", "ld-held"); b.classList.add("locked"); b.dataset.state = "🔒 Locked"; b.title = "Locked: tap to unlock";
     });
   }
+  // Prompts hidden in the chat record (rec.priv, "hide prompts"): shown again from the gallery row while the vault is
+  // open in this browser, and hidden again as soon as it locks. The decrypted text stays in memory only.
+  const shown = new WeakMap();   // .ai-img element → decrypted prompt
+  const isLocked = () => { const C = window.LMWComfy; return !C?.vaultOpen || !C.vaultOpen(); };
+  function paintCap(el) {
+    const rec = el._rec, cap = el.querySelector(".ai-prompt"); if (!cap) return;
+    const open = shown.get(el);
+    if (rec.priv && open && !isLocked()) {
+      cap.textContent = "🖼 " + short(open, 140); cap.title = open; 
+    } else if (rec.priv) {
+      cap.textContent = "🔒 Prompt hidden"; cap.title = "";
+    }
+  }
+  let capP = null;
+  function refreshCaps() {
+    if (capP) return capP;
+    capP = (async () => {
+      const els = [...document.querySelectorAll(".ai-img")].filter((el) => el._rec?.priv);
+      if (!els.length) return;
+      if (isLocked() && window.LMWComfy?.vaultLocked) { els.forEach(paintCap); return; }
+      if (!window.LMWComfy?.recordPrompt) { try { await L.lazy.need("comfy"); } catch { return; } }
+      const C = window.LMWComfy;
+      if (!C?.recordPrompt || isLocked()) { els.forEach(paintCap); return; }
+      for (const el of els) {
+        if (!shown.has(el) && el._rec.gen) { const o = await C.recordPrompt(el._rec.gen); if (o?.positive) shown.set(el, o.positive); }
+        if (isLocked()) break;
+        paintCap(el);
+      }
+      if (isLocked()) els.forEach(paintCap);
+    })().finally(() => { capP = null; });
+    return capP;
+  }
+  function hideCaps() { document.querySelectorAll(".ai-img").forEach((el) => { if (el._rec?.priv) { shown.delete(el); paintCap(el); } }); }
+
   function onUnlocked() {
+    refreshCaps();
     document.querySelectorAll(".ai-img .ai-fig.locked").forEach((b) => {
       if (saver() && !cache.has(b._key) && !LD.ok.has(b._key)) {   // low data: back to a Load placeholder, no fetch
         b.classList.remove("locked"); delete b.dataset.state; b.title = "";
@@ -127,6 +163,7 @@ window.__startAiImage = () => {
       <div class="ai-acts">${rec.priv ? "" : `<button type="button" class="ma-btn" data-a="regen" title="Make another one with the same prompt">↻ Regenerate</button>`}<button type="button" class="ma-btn" data-a="comfy" title="Load this into ComfyUI mode">🎨 Open in ComfyUI mode</button></div>
       <div class="ai-status muted small" role="status"></div>`;
     el.querySelectorAll(".ai-fig").forEach((b, i) => fill(b, rec.images[i], short(rec.prompt, 80)));
+    if (rec.priv) setTimeout(refreshCaps, 0);
     el.addEventListener("click", (e) => onClick(e, el));
     return el;
   }

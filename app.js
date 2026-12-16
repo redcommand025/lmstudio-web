@@ -1839,7 +1839,7 @@ function startApp() {
       el.className = "conv" + (c.id === state.currentId ? " active" : "");
       el.dataset.id = c.id;
       const mi = MODES[convMode(c)];
-      el.innerHTML = `<span class="conv-ico" title="${mi.name}" aria-label="${mi.name}">${mi.icon}</span><span class="title">${esc(c.title || "Untitled")}</span>
+      el.innerHTML = `<span class="conv-ico" title="${mi.name}" aria-label="${mi.name}">${mi.icon}</span><span class="title">${esc((c.title === "Private image" && window.LMWComfy?.convTitle?.(c)) || c.title || "Untitled")}</span>
         <span class="actions"><button data-act="rename" title="Rename">✎</button><button data-act="delete" title="Delete">🗑</button></span>`;
       el.addEventListener("click", (e) => {
         const act = e.target.closest("button")?.dataset.act;

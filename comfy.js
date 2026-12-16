@@ -68,29 +68,106 @@ window.__startComfy = () => {
   }
   async function loadVault() {
     if (!base()) { C.vault = undefined; return null; }
+    const prevOpen = C.vault === undefined ? null : vaultOpen();
     try { C.vault = await vapi("/", null, { timeout: 9000 }); }
     catch (e) { if (e.status === 404) C.vault = null; else if (C.vault === undefined) C.vault = undefined; }
     if (C.vault && pwMode() && !C.vault.unlocked && C.vsess) setSess("");
     if (C.vault?.unlocked && pwMode() && C.sessIdle == null) C.sessIdle = C.vault.idleMinutes;
+    if (prevOpen !== null && vaultWasOpen === null) vaultWasOpen = prevOpen;
+    vaultStateChanged();
     return C.vault;
   }
   function dropVaultBlobs() {
+    openEpoch++;
+    privTitles.clear(); titlesAt = 0;
     for (const [k, u] of [...C.blobs]) if (k.startsWith("vault:")) { URL.revokeObjectURL(u); C.blobs.delete(k); }
     C.open.clear();
     try { window.LMWAiImage?.onLocked?.(); } catch {} // the AI's images in chats are protected too
   }
   function onLocked() {
     if (!C.vault) return;
-    const was = C.vault.unlocked;
     C.vault.unlocked = false; setSess(""); dropVaultBlobs(); window.LMWLoras?.onLocked?.();
-    if (was || true) repaintAll();
+    repaintAll();
   }
+  // Lock/unlock changes made elsewhere (Lock everywhere in another tab or device, the idle timeout on the helper,
+  // a helper restart, or an unlock that another tab of this browser shares the session with) are noticed by re-reading
+  // the vault status: on the visibility change, on the existing probe, and on a slow poll while the tab is visible.
+  let openEpoch = 0;          // bumped on every lock, so an unseal that was in flight while locking can't refill C.open
+  let vaultWasOpen = null;    // last known "this browser can see the vault" state (null = unknown)
+  const vaultOpen = () => !!C.vault && !vLocked();
+  function vaultStateChanged() {
+    const now = C.vault === undefined ? null : vaultOpen();
+    const was = vaultWasOpen;
+    if (now !== null) vaultWasOpen = now;
+    if (was === null || now === null || was === now) return;
+    if (!now) { setSess(""); dropVaultBlobs(); try { window.LMWLoras?.onLocked?.(); } catch {} repaintAll(); return; }
+    onUnlocked();
+  }
+  // Unlocked (here or noticed by the status check): decrypt the sealed prompts again and repaint every view.
+  function onUnlocked() {
+    if (vLocked()) return;
+    vaultWasOpen = vaultOpen();
+    ensureOpen();
+    repaintAll();
+    loadTitles();
+    try { window.LMWAiImage?.onUnlocked?.(); } catch {}
+  }
+  let vcheckP = null;
+  function checkVault() {
+    if (!base() || vcheckP) return vcheckP;
+    vcheckP = loadVault().then(() => { vaultStateChanged(); if (vaultOpen()) loadTitles(); }).catch(() => {}).finally(() => { vcheckP = null; });
+    return vcheckP;
+  }
+  setInterval(() => { if (!document.hidden && pwMode()) checkVault(); }, 20000);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden && C.vault) checkVault(); });
   function repaintAll() {
+    try { L.renderSidebar(); } catch {}   // sidebar titles: the prompt while open, "Private image" while locked
+    if (C.queuePop) refreshQueue().catch(() => {});
     for (const g of C.gens.values()) if (g.el?.isConnected) paintCard(g);
     if (G.tab === "gallery" && state.mode === "comfy") galRender();
     if (G.lb) G.lb.repaint?.();
     if (C.panel?.tab === "privacy") paintPanel();
   }
+  // Sidebar titles: with "hide prompts" a ComfyUI chat is saved as "Private image". While this browser can see the
+  // vault, show the chat's first prompt instead (decrypted in memory only; the saved title stays "Private image").
+  const privTitles = new Map();   // conversation id → first prompt
+  let titlesP = null, titlesAt = 0;
+  function convTitle(c) {
+    if (!c || c.title !== "Private image" || (c.mode || "") !== "comfy" || !vaultOpen()) return null;
+    return privTitles.get(c.id) || null;
+  }
+  function loadTitles(force = false) {
+    if (!vaultOpen() || !state.conversations.some((c) => c.title === "Private image" && c.mode === "comfy")) return Promise.resolve();
+    if (titlesP) return titlesP;
+    const missing = state.conversations.some((c) => c.title === "Private image" && c.mode === "comfy" && !privTitles.has(c.id));
+    if (!force && (!missing || Date.now() - titlesAt < 60000)) return Promise.resolve();
+    titlesP = (async () => {
+      const ep = openEpoch;
+      try {
+        const { data } = await sb.from("comfy_generations").select("id,conversation_id,params,created_at").order("created_at").limit(2000);
+        if (!data || ep !== openEpoch || !vaultOpen()) return;
+        const first = new Map();
+        for (const r of data) if (r.conversation_id && !first.has(r.conversation_id)) first.set(r.conversation_id, r);
+        const need = [...first.values()].filter((r) => r.params?.sealed);
+        const got = new Map();
+        for (let i = 0; i < need.length; i += 50) {
+          const part = need.slice(i, i + 50);
+          const res = await vapi("/unseal", { items: part.map((r) => r.params.sealed) });
+          if (ep !== openEpoch || vLocked()) return;
+          part.forEach((r, k) => { let o = null; try { o = JSON.parse(res.texts[k]); } catch {} if (o) got.set(r.id, o); });
+        }
+        let changed = false;
+        for (const [cid, r] of first) {
+          const t = String((r.params?.sealed ? got.get(r.id)?.positive : r.params?.positive) || "").replace(/\s+/g, " ").trim().slice(0, 60);
+          if (t && privTitles.get(cid) !== t) { privTitles.set(cid, t); changed = true; }
+        }
+        titlesAt = Date.now();
+        if (changed) L.renderSidebar();
+      } catch {}
+    })().finally(() => { titlesP = null; });
+    return titlesP;
+  }
+
   // Prompt text: generations saved with "hide prompts" keep it sealed in params.sealed; this tab decrypts it on demand.
   function prm(g) {
     const p = g?.params || {};
@@ -104,10 +181,12 @@ window.__startComfy = () => {
     openT = setTimeout(async () => {
       if (vLocked() || !C.vault) return;
       const list = [...(gens || C.gens.values())].filter((g) => g?.params?.sealed && !C.open.has(g.id));
+      const ep = openEpoch;
       for (let i = 0; i < list.length; i += 50) {
         const part = list.slice(i, i + 50);
         try {
           const r = await vapi("/unseal", { items: part.map((g) => g.params.sealed) });
+          if (ep !== openEpoch || vLocked()) return;   // locked while this was in flight: keep the prompts hidden
           part.forEach((g, k) => { let o = null; try { o = JSON.parse(r.texts[k]); } catch {} C.open.set(g.id, o || { positive: "", negative: "" }); if (o?.workflow && !g.workflow) g.workflow = o.workflow; });
         } catch { return; }
       }
@@ -159,7 +238,7 @@ window.__startComfy = () => {
     C.probing = (async () => {
       try { C.info = await L.rigApi("/api/comfyui", { timeout: 9000 }); C.infoKind = ""; C.infoErr = ""; }
       catch (e) { C.info = null; C.infoKind = e.status === 404 ? "old" : e.status === 401 ? "auth" : "down"; C.infoErr = e.message || String(e); }
-      if (!C.infoKind) { await loadVault(); ensureOpen(); }
+      if (!C.infoKind) { await loadVault(); ensureOpen(); if (vaultOpen()) loadTitles(); }
       C.infoAt = Date.now(); C.probing = null;
       menuStatus(); L.renderBar();
       if (C.info?.ok) { connectWs(); loadObjectInfo(); reconcile(); }
@@ -1536,8 +1615,7 @@ window.__startComfy = () => {
           setSess(r.session); C.sessIdle = r.idleMinutes; lastAct = Date.now();
           if (C.vault) C.vault.unlocked = true;
           done(true);
-          await loadVault(); ensureOpen(); repaintAll();
-          try { window.LMWAiImage?.onUnlocked?.(); } catch {}
+          await loadVault(); onUnlocked();
           toast(rec ? "Unlocked with the recovery key. Set a new password in ⚙ → Privacy." : "Unlocked");
         } catch (x) {
           errEl.textContent = x.status === 429 ? `Too many wrong tries. Wait ${x.retryAfter || 60} s and try again.` : x.status === 403 ? (rec ? "That recovery key is wrong." : "Wrong password.") + (x.retryAfter ? ` Wait ${x.retryAfter} s before the next try.` : "") : x.message;
@@ -1705,6 +1783,7 @@ window.__startComfy = () => {
     $("#gallery-list")?.classList.add("hidden");
   }
   function galOnSidebar() {
+    if (vaultWasOpen && vaultOpen()) loadTitles();
     if (state.mode === "comfy") {
       $("#side-tabs")?.classList.remove("hidden");
       if (G.tab === "gallery") {
@@ -2463,7 +2542,27 @@ window.__startComfy = () => {
 
   // ---------- module API ----------
   window.LMWComfy = {
-    imageUrl: (im, mode) => imageUrl(im, mode), vaultLocked: () => vLocked(),
+    imageUrl: (im, mode) => imageUrl(im, mode), vaultLocked: () => vLocked(), convTitle,
+    vaultOpen: () => vaultOpen(),
+    // The sealed prompt of a gallery row (AI image cards whose chat record has no prompt). → { positive, negative } or null.
+    async recordPrompt(genId) {
+      if (!genId || !vaultOpen()) return null;
+      const ep = openEpoch;
+      try {
+        let g = C.gens.get(genId);
+        if (!g?.params?.sealed && !g?.params?.positive) { const { data } = await sb.from("comfy_generations").select("id,params").eq("id", genId).maybeSingle(); if (data) g = addGen(data); }
+        if (!g) return null;
+        if (!g.params?.sealed) return g.params?.positive ? { positive: g.params.positive, negative: g.params.negative || "" } : null;
+        if (!C.open.has(g.id)) {
+          const r = await vapi("/unseal", { items: [g.params.sealed] });
+          if (ep !== openEpoch || vLocked()) return null;
+          let o = null; try { o = JSON.parse(r.texts[0]); } catch {}
+          C.open.set(g.id, o || { positive: "", negative: "" });
+        }
+        const o = C.open.get(g.id);
+        return o?.positive ? { positive: o.positive, negative: o.negative || "" } : null;
+      } catch { return null; }
+    },
     async openRecord(rec, i = 0, convId = null) { const g = await genFromRecord(rec, convId); openLightbox(g, i, { list: (g.images || []).map((im, j) => ({ g, i: j, im })) }); },
     async reuseRecord(rec, convId = null) { const g = await genFromRecord(rec, convId); if (prm(g).hidden) { toast("Unlock first to reuse this prompt", true); openUnlock(); return false; } reuse(g); return true; },
     get current() { const id = state.currentId; const r = id && C.runs.get(id); return r || null; },
