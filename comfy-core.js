@@ -125,7 +125,7 @@ export function isApiWorkflow(obj) {
 const isLink = (v) => Array.isArray(v) && v.length === 2 && typeof v[0] === "string" && Number.isInteger(v[1]);
 const SAMPLERS = /^(KSampler|KSamplerAdvanced|SamplerCustom|SamplerCustomAdvanced)$/;
 // Find the editable inputs. Prompts are labelled Positive/Negative by following the sampler's links.
-export function detectFields(wf) {
+export function detectFields(wf, info = null) {
   if (!isApiWorkflow(wf)) throw new Error("This isn't a ComfyUI API-format workflow. In ComfyUI use Workflow → Export (API) (enable Dev mode options in older versions) and import that file.");
   const fields = [];
   const role = {};
@@ -170,6 +170,7 @@ export function detectFields(wf) {
     if (typeof inp.ckpt_name === "string") fields.push({ key: `${id}.ckpt_name`, node: id, input: "ckpt_name", kind: "ckpt", label: `Checkpoint (${t})`, value: inp.ckpt_name });
     if (typeof inp.lora_name === "string") fields.push({ key: `${id}.lora_name`, node: id, input: "lora_name", kind: "lora", label: `LoRA (${t})`, value: inp.lora_name });
   }
+  addPrimitiveFields(wf, fields, info);
   for (const f of fields) if (f.shared) {
     const samplers = f.users.filter((u) => /sampler/i.test(wf[u]?.class_type || "")).length;
     const n = f.users.length;
@@ -193,6 +194,90 @@ export function seedSource(wf, link, depth = 0) {
   const after = [inp.control_after_generate, n.control_after_generate].find((x) => typeof x === "string");
   return { node: String(link[0]), input: key, ...(after ? { after } : {}) };
 }
+
+// ---------- integer / float primitive nodes (1.7.31) ----------
+// Any Int/Float primitive in an Advanced workflow gets one control, whatever it feeds (steps, width, height, batch,
+// guide_size, denoise…). A primitive that feeds a seed keeps the seed control from 1.7.30.
+const PRIM_INT = /^(primitive\s*int(eger)?|int|integer|intconstant|int constant|seed.*|.*\bseed\b.*|cr (int|integer|seed)|easy (int|integer|seed)|jw\s*integer|jwint.*|df_integer|simplemath.*int.*)$/i;
+const PRIM_FLOAT = /^(primitive\s*float|float|floatconstant|float constant|cr float|easy float|jw\s*float|jwfloat.*|df_float)$/i;
+const FLOAT_KEYS = ["value", "float", "number", "Number"];
+const numericLit = (v) => typeof v === "number" || (typeof v === "string" && v.trim() !== "" && Number.isFinite(Number(v)));
+function primitiveKind(n) {
+  const ct = String(n?.class_type || "").trim(), ti = String(n?._meta?.title || "").trim();
+  const inp = n?.inputs || {};
+  if (Object.values(inp).some(isLink)) return null; // computed from other nodes: not a plain value holder
+  if (PRIM_FLOAT.test(ct) || (/float/i.test(ti) && !/int/i.test(ct))) return FLOAT_KEYS.some((k) => numericLit(inp[k])) ? "float" : null;
+  if (PRIM_INT.test(ct) || INT_NODE.test(ti) || ct === "PrimitiveNode") return INT_KEYS.some((k) => numericLit(inp[k])) ? "int" : null;
+  return null;
+}
+const primKey = (n, kind) => (kind === "float" ? FLOAT_KEYS : INT_KEYS).find((k) => numericLit(n.inputs[k]));
+// Who reads this node's output, looking through Reroute nodes: [{ node, input }]
+function consumersOf(wf, id, depth = 0) {
+  const out = [];
+  if (depth > 8) return out;
+  for (const [nid, n] of Object.entries(wf)) for (const [k, v] of Object.entries(n?.inputs || {})) {
+    if (!isLink(v) || String(v[0]) !== String(id)) continue;
+    if (/reroute/i.test(n.class_type || "")) out.push(...consumersOf(wf, nid, depth + 1));
+    else out.push({ node: nid, input: k });
+  }
+  return out;
+}
+function targetSpec(info, wf, c) {
+  const ct = wf[c.node]?.class_type;
+  const spec = info?.[ct]?.input?.required?.[c.input] || info?.[ct]?.input?.optional?.[c.input];
+  const cfg = Array.isArray(spec) && spec[1] && typeof spec[1] === "object" ? spec[1] : {};
+  return { type: Array.isArray(spec) ? spec[0] : null, min: Number.isFinite(cfg.min) ? cfg.min : null, max: Number.isFinite(cfg.max) ? cfg.max : null, step: Number.isFinite(cfg.step) ? cfg.step : null };
+}
+const niceName = (k) => { const s = String(k).replace(/_/g, " "); return s[0].toUpperCase() + s.slice(1); };
+function addPrimitiveFields(wf, fields, info) {
+  const seedNodes = new Set(fields.filter((f) => f.kind === "seed" && f.shared).map((f) => String(f.node)));
+  const order = (id) => (Number(id) || 0);
+  for (const [id, n] of Object.entries(wf).sort((a, b) => order(a[0]) - order(b[0]))) {
+    const kind = primitiveKind(n);
+    if (!kind || seedNodes.has(String(id))) continue;
+    const input = primKey(n, kind);
+    const key = `${id}.${input}`;
+    if (fields.some((f) => f.key === key)) continue;
+    const users = consumersOf(wf, id);
+    if (users.some((c) => c.input === "seed" || c.input === "noise_seed")) continue;
+    // Tightest range across the inputs it feeds; step from the first target that has one.
+    let min = null, max = null, step = null;
+    for (const c of users) { const t = targetSpec(info, wf, c); if (t.min != null) min = min == null ? t.min : Math.max(min, t.min); if (t.max != null) max = max == null ? t.max : Math.min(max, t.max); if (step == null && t.step != null) step = t.step; }
+    if (kind === "int" && step == null) step = 1;
+    const feedNames = [...new Set(users.map((c) => wf[c.node]?._meta?.title || wf[c.node]?.class_type || c.node))];
+    const feeds = feedNames.join(", ");
+    const inputNames = [...new Set(users.map((c) => niceName(c.input)))];
+    const own = n._meta?.title && n._meta.title !== n.class_type ? n._meta.title : "";
+    const label = own || (inputNames.length ? `${inputNames.join(" / ")}${feeds ? ` (feeds ${feeds})` : ""}` : `${n.class_type} (${id})`);
+    fields.push({ key, node: String(id), input, kind, prim: true, label, feeds, targets: users, value: Number(n.inputs[input]), ...(min != null ? { min } : {}), ...(max != null ? { max } : {}), ...(step != null ? { step } : {}) });
+  }
+}
+// Clamp/round the primitive values in `values` (and the source nodes themselves) to their targets' ranges.
+export function sanitizeWorkflowValues(wf, values = {}, info = null) {
+  const out = { ...(values || {}) }, notes = [];
+  let fields = [];
+  try { fields = detectFields(wf, info); } catch { return { values: out, notes }; }
+  for (const f of fields) if (f.prim) {
+    const raw = out[f.key] !== undefined && out[f.key] !== null && out[f.key] !== "" ? out[f.key] : f.value;
+    let v = Number(raw);
+    if (!Number.isFinite(v)) { delete out[f.key]; continue; }
+    if (f.kind === "int") v = Math.round(v);
+    if (f.min != null && v < f.min) v = f.min;
+    if (f.max != null && v > f.max) v = f.max;
+    if (f.kind === "int") v = Math.round(v);
+    if (out[f.key] !== undefined && Number(raw) !== v) notes.push(`${f.label}: ${raw} → ${v}`);
+    if (out[f.key] !== undefined) out[f.key] = v;
+  }
+  return { values: out, notes };
+}
+// The primitive values a run used, for the saved metadata / Reuse settings.
+export function primitiveValues(wf, info = null) {
+  const out = {};
+  let fields = [];
+  try { fields = detectFields(wf, info); } catch { return out; }
+  for (const f of fields) if (f.prim && wf[f.node] && numericLit(wf[f.node].inputs[f.input])) out[f.key] = Number(wf[f.node].inputs[f.input]);
+  return out;
+}
 // Default seed mode from the source node's control_after_generate (randomize/increment/decrement → random, fixed → fixed).
 export function seedModeFromFields(fields) {
   const f = (fields || []).find((x) => x.kind === "seed" && x.after);
@@ -200,14 +285,14 @@ export function seedModeFromFields(fields) {
   return f.after === "fixed" ? "fixed" : "random";
 }
 // values: { key: value }. Seeds with seedMode random get a new seed each run (returned in usedSeeds).
-export function applyFields(wf, values = {}, { randomizeSeeds = false, rng = Math.random } = {}) {
+export function applyFields(wf, values = {}, { randomizeSeeds = false, rng = Math.random, info = null } = {}) {
   const out = JSON.parse(JSON.stringify(wf));
   const usedSeeds = {};
   for (const [key, v] of Object.entries(values)) {
     const [node, input] = key.split(".");
     if (!out[node] || !(input in out[node].inputs) || v === undefined || v === null || v === "") continue;
     const cur = out[node].inputs[input];
-    out[node].inputs[input] = typeof cur === "number" ? Number(v) : v;
+    out[node].inputs[input] = typeof cur === "number" || (numericLit(cur) && Number.isFinite(Number(v))) ? Number(v) : v;
   }
   for (const [id, n] of Object.entries(out)) for (const k of ["seed", "noise_seed"]) if (typeof n.inputs[k] === "number") {
     if (randomizeSeeds) n.inputs[k] = randomSeed(rng);
@@ -219,6 +304,14 @@ export function applyFields(wf, values = {}, { randomizeSeeds = false, rng = Mat
     if (randomizeSeeds) inp[f.input] = randomSeed(rng);
     else inp[f.input] = Math.floor(Number(inp[f.input]));
     usedSeeds[f.key] = inp[f.input];
+  }
+  for (const f of (() => { try { return detectFields(out, info); } catch { return []; } })()) if (f.prim) {
+    const inp = out[f.node].inputs; let v = Number(inp[f.input]);
+    if (!Number.isFinite(v)) continue;
+    if (f.kind === "int") v = Math.round(v);
+    if (f.min != null && v < f.min) v = f.min;
+    if (f.max != null && v > f.max) v = f.max;
+    inp[f.input] = v;
   }
   return { workflow: out, usedSeeds };
 }

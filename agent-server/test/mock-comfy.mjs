@@ -42,6 +42,7 @@ export function startMockComfy(port = 0, opts = {}) {
     PreviewImage: { input: { required: { images: ["IMAGE"] } } },
     FaceDetailer: { input: { required: { image: ["IMAGE"], seed: ["INT", { default: 0 }] } }, output: ["IMAGE"] },
     PrimitiveInt: { input: { required: { value: ["INT", { default: 0 }] } }, output: ["INT"] },
+    PrimitiveFloat: { input: { required: { value: ["FLOAT", { default: 0 }] } }, output: ["FLOAT"] },
     RepeatLatentBatch: { input: { required: { samples: ["LATENT"], amount: ["INT", { default: 1 }] } } },
   };
   // Like ComfyUI's validate_prompt: every required input present, links point at real nodes, dropdown values in their list (LoadImage: or an

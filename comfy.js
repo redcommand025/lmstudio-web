@@ -253,7 +253,7 @@ window.__startComfy = () => {
     C.objLoading = (async () => {
       try {
         const raw = await cjson("/object_info", { timeout: 30000 });
-        C.obj = K().parseObjectInfo(raw); C.objAt = Date.now();
+        C.obj = K().parseObjectInfo(raw); C.objInfo = raw; C.objAt = Date.now();
         const p = prefs().params;
         if (!p.ckpt || (C.obj.checkpoints.length && !C.obj.checkpoints.includes(p.ckpt))) { p.ckpt = C.obj.checkpoints[0] || ""; }
         if (C.obj.samplers.length && !C.obj.samplers.includes(p.sampler)) p.sampler = C.obj.samplers[0];
@@ -622,18 +622,19 @@ window.__startComfy = () => {
   function build(text) {
     const P = prefs();
     if (P.useAdvanced && P.advanced?.workflow) {
-      const adv = P.advanced, vals = { ...(adv.values || {}) };
-      const fields = K().detectFields(adv.workflow);
+      const adv = P.advanced;
+      const fields = K().detectFields(adv.workflow, C.objInfo);
+      const vals = K().sanitizeWorkflowValues(adv.workflow, adv.values || {}, C.objInfo).values;
       const pos = fields.find((f) => f.role === "positive") || fields.find((f) => f.kind === "text");
       // LoRAs from the library / Simple tab chained into the imported workflow, with their trigger words.
       const extra = adv.applyLoras ? P.params.loras.filter((l) => l.name && l.on !== false) : [];
       if (extra.length) text = LCore().withTriggers(text, window.LMWLoras?.triggers?.() || []);
       if (pos) vals[pos.key] = text;
-      let { workflow, usedSeeds } = K().applyFields(adv.workflow, vals, { randomizeSeeds: adv.seedMode !== "fixed" });
+      let { workflow, usedSeeds } = K().applyFields(adv.workflow, vals, { randomizeSeeds: adv.seedMode !== "fixed", info: C.objInfo });
       if (extra.length) workflow = LCore().chainLoras(workflow, extra).workflow;
       const sm = K().summarizeWorkflow(workflow);
       const seed = Object.values(usedSeeds)[0];
-      return { workflow, params: { mode: "advanced", workflowName: adv.name || "", positive: text, negative: sm.negative, ckpt: sm.ckpt, steps: sm.steps, cfg: sm.cfg, sampler: sm.sampler, scheduler: sm.scheduler, width: sm.width, height: sm.height, seed, seeds: usedSeeds, ...(extra.length ? { loras: extra.map(loraRow) } : {}) } };
+      return { workflow, params: { mode: "advanced", workflowName: adv.name || "", positive: text, negative: sm.negative, ckpt: sm.ckpt, steps: sm.steps, cfg: sm.cfg, sampler: sm.sampler, scheduler: sm.scheduler, width: sm.width, height: sm.height, seed, seeds: usedSeeds, wfValues: K().primitiveValues(workflow, C.objInfo), ...(extra.length ? { loras: extra.map(loraRow) } : {}) } };
     }
     const on = P.params.loras.filter((l) => l.name && l.on !== false);
     if (on.length && LCore()) text = LCore().withTriggers(text, window.LMWLoras?.triggers?.() || []);
@@ -946,6 +947,10 @@ window.__startComfy = () => {
       const keys = new Set(Object.keys(P.advanced.workflow || {}));
       const vals = { ...(P.advanced.values || {}) };
       for (const [k, v] of Object.entries(p.seeds || {})) if (keys.has(String(k).split(".")[0]) && Number.isFinite(Number(v)) && Number(v) >= 0) vals[k] = Number(v);
+      // Integer/float primitive values the image used (1.7.31).
+      const prim = new Set(K().detectFields(P.advanced.workflow, C.objInfo).filter((f) => f.prim).map((f) => f.key));
+      for (const [k, v] of Object.entries(p.wfValues || {})) if (prim.has(k) && Number.isFinite(Number(v))) vals[k] = Number(v);
+      Object.assign(vals, K().sanitizeWorkflowValues(P.advanced.workflow, vals, C.objInfo).values);
       P.advanced.values = vals; P.advanced.seedMode = "fixed"; P.useAdvanced = true;
     } else {
       if (p.mode === "advanced") notes.push(hasAdv ? "It used a different imported workflow, so its settings went into Simple." : "It used an imported workflow that isn't loaded, so its settings went into Simple.");
@@ -1250,6 +1255,7 @@ window.__startComfy = () => {
     C.panel = { pop, scrim, tab: focus === "advanced" || (prefs().useAdvanced && !focus) ? "advanced" : focus === "conn" ? "conn" : focus === "privacy" ? "privacy" : focus === "gpu" ? "gpu" : "simple", focus };
     if (C.panel.tab === "gpu") window.LMWGpu?.refresh?.(true);
     if (C.panel.tab === "privacy") loadVault().then(() => C.panel && paintPanel());
+    pop.addEventListener("toggle", (e) => { if (e.target?.matches?.("details[data-wfvals]")) C.wfValsOpen = e.target.open; }, true); // in memory only
     pop.addEventListener("input", onPanelInput); pop.addEventListener("change", onPanelInput); pop.addEventListener("click", onPanelClick);
     pop.addEventListener("click", (e) => { const g = e.target.closest("[data-gx]"); if (g) window.LMWGpu?.click(g, e); });
     pop.addEventListener("change", (e) => { if (e.target?.dataset?.gxk) window.LMWGpu?.input(e.target); });
@@ -1302,13 +1308,14 @@ window.__startComfy = () => {
       </div>`;
     else if (tab === "advanced") {
       const adv = P.advanced;
-      const fields = adv?.workflow ? K().detectFields(adv.workflow) : [];
+      const fields = adv?.workflow ? K().detectFields(adv.workflow, C.objInfo) : [];
       const pos = fields.find((f) => f.role === "positive") || fields.find((f) => f.kind === "text");
       const vals = adv?.values || {};
       const fieldHtml = (f) => {
         const v = vals[f.key] ?? f.value;
         if (pos && f.key === pos.key) return `<div class="cf-l">${esc(f.label)} <span class="muted small">— uses the message box</span></div>`;
         if (f.kind === "seed") return `<label class="cf-l">${esc(f.label)}<input type="number" data-fk="${esc(f.key)}" value="${esc(v)}" ${adv.seedMode === "fixed" ? "" : "disabled"}/></label>`;
+        if (f.prim) return `<label class="cf-l">${esc(f.label)}<input type="number" data-fk="${esc(f.key)}" value="${esc(v)}"${f.min != null ? ` min="${esc(f.min)}"` : ""}${f.max != null ? ` max="${esc(f.max)}"` : ""} step="${esc(f.step ?? (f.kind === "int" ? 1 : "any"))}"/>${f.feeds ? `<span class="muted small">feeds ${esc(f.feeds)}</span>` : ""}</label>`;
         if (f.kind === "text") return `<label class="cf-l">${esc(f.label)}<textarea rows="2" data-fk="${esc(f.key)}">${esc(v)}</textarea></label>`;
         if (f.kind === "sampler" && C.obj) return `<label class="cf-l">${esc(f.label)}<select data-fk="${esc(f.key)}">${opt(o.samplers, v)}</select></label>`;
         if (f.kind === "scheduler" && C.obj) return `<label class="cf-l">${esc(f.label)}<select data-fk="${esc(f.key)}">${opt(o.schedulers, v)}</select></label>`;
@@ -1324,7 +1331,7 @@ window.__startComfy = () => {
         ${adv?.workflow ? `<div class="cf-sec"><div class="cf-sec-h">${esc(adv.name || "Imported workflow")} <span class="muted small">${Object.keys(adv.workflow).length} nodes</span></div>
           <label class="row-check"><input type="checkbox" data-p="useadv" ${P.useAdvanced ? "checked" : ""}/> Use this workflow for new images</label>
           <label class="cf-l">Seed<select data-p="advseed"><option value="random" ${adv.seedMode !== "fixed" ? "selected" : ""}>Random each run</option><option value="fixed" ${adv.seedMode === "fixed" ? "selected" : ""}>Fixed</option></select></label>
-          ${fields.length ? fields.map(fieldHtml).join("") : `<p class="muted">No editable inputs found; it runs as is.</p>`}
+          ${(() => { const base = fields.filter((f) => !f.prim), extra = fields.filter((f) => f.prim); const main = base.length || !extra.length ? base.map(fieldHtml).join("") : ""; if (extra.length > 4) return `${main}<details class="cf-wfvals" data-wfvals ${C.wfValsOpen ? "open" : ""}><summary>Workflow values (${extra.length})</summary>${extra.map(fieldHtml).join("")}</details>`; return main + extra.map(fieldHtml).join(""); })() || `<p class="muted">No editable inputs found; it runs as is.</p>`}
           ${pos ? "" : `<p class="msg error small">No prompt input found: the message box text won't be used.</p>`}
           <div class="cf-sec"><label class="row-check"><input type="checkbox" data-p="advloras" ${adv.applyLoras ? "checked" : ""}/> Add my LoRAs to this workflow (${p.loras.filter((l) => l.name && l.on !== false).length} on, with their trigger words)</label>
           ${adv.applyLoras ? loraSecHtml(p, o) : `<p class="muted small">LoRA nodes are chained after the workflow's model loader. LoRAs it already loads aren't added twice.</p>`}</div>

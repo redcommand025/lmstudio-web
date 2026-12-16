@@ -480,6 +480,15 @@ While the helper has real work (LoRA training or image gathering in Create LoRA,
 - **Errors you can read:** Python prints chained errors ("The above exception was the direct cause of the following exception"); the message now shows the root cause and the last error, and a **Show trainer log** button on the job shows the last 60 trainer lines (kept in memory only, fetched on demand).
 - Tests: `node agent-server/test/trainerenv.mjs` and `node agent-server/test/loracreate.mjs` (fake venv python with pip that reproduces the bug).
 
+### 🔢 ComfyUI Advanced: controls for every Int and Float node (site v1.7.31)
+
+- Every integer primitive in an imported (API-format) workflow now gets its own number box, whatever it feeds: steps, width, height, batch size, a detailer's guide size and so on. Recognised nodes include Int, PrimitiveInt, Primitive integer, Seed (rgthree), CR Seed, CR Int, easy seed, easy int, JWInteger and INTConstant, also through a Reroute. Float primitives (PrimitiveFloat, Float, easy float, JWFloat, …) get a decimal box.
+- One control per node. It is labelled with the node's title if it has one, otherwise from what it feeds, e.g. "Width (feeds EmptyLatentImage)", and small text lists the nodes it feeds. A primitive that feeds a seed keeps the seed control with Random/Fixed.
+- Min/max/step come from the inputs it feeds (ComfyUI's object_info), using the tightest range across them. Values are written to the source node, so every linked node updates, and are rounded/clamped to that range before sending. The values used are saved with the image, and Reuse settings restores them when the same workflow is loaded.
+- Literal steps/width/height controls stay as they were; linked sources get the new controls. Unknown or computed sources are left alone.
+- With more than 4 of these controls they go in a collapsible **Workflow values** section (open state kept in memory only).
+- Tests: `node agent-server/test/comfy-ints.mjs`.
+
 ### 🧩 ComfyUI Advanced: waits for the whole workflow, and shared Int seeds (v1.7.30)
 
 - **Preview before a detailer:** an Advanced workflow that shows a PreviewImage before a detailer (e.g. FaceDetailer) and saves the finished image afterwards no longer ends at the preview. A job is done only when ComfyUI says the whole prompt finished (`execution_success`, `executing` with `node: null`, or a history entry whose status is completed/success). `execution_error` and `execution_interrupted` are failures and show the reason. If a history entry shows up early with `completed: false`, the page and the helper vault keep waiting while the prompt is still in ComfyUI's queue.
