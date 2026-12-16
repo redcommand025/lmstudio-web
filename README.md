@@ -480,6 +480,10 @@ While the helper has real work (LoRA training or image gathering in Create LoRA,
 - **Errors you can read:** Python prints chained errors ("The above exception was the direct cause of the following exception"); the message now shows the root cause and the last error, and a **Show trainer log** button on the job shows the last 60 trainer lines (kept in memory only, fetched on demand).
 - Tests: `node agent-server/test/trainerenv.mjs` and `node agent-server/test/loracreate.mjs` (fake venv python with pip that reproduces the bug).
 
+### 🔓 SillyTavern: vault unlock moved into User Settings (helper v1.7.28)
+
+The floating **🔒 Vault locked · Unlock** pill that sat over SillyTavern (top-right on phones, bottom-left on desktop) is gone. Unlock and lock are now a normal inline **SillyTavern vault** section at the top of SillyTavern's **User Settings** drawer (the ⚙ user icon): a status line (Locked / Unlocked), the password field with the recovery-key and auto-lock options, an **Unlock vault** button, and a **Lock vault** button when unlocked. It unlocks only this browser, as before, and locking still turns protected images back into lock pictures. No native dialogs. Needs a helper restart.
+
 ### 🔒 Vault: prompts and chat titles come back after unlocking (site v1.7.27)
 With *Hide prompts* on, ComfyUI chats are saved as "Private image" and AI image cards in chats keep no prompt, so the sidebar titles and those captions kept saying "Private image" / "🔒 Prompt hidden" even while the vault was unlocked. While this browser can see the vault, the sidebar now shows each chat's first prompt (decrypted in memory only; the saved title stays "Private image") and AI image cards show their prompt from the gallery row. Unlocking repaints every view without a reload. A lock or unlock done elsewhere (Lock everywhere, the helper's idle timeout, a restart) is picked up by re-reading the vault status every 20 s while the tab is visible and when you come back to it, and locking hides the prompts and titles again straight away. A prompt decryption that was still running when the vault locked is thrown away. Page only: refresh the page, no helper restart needed.
 
