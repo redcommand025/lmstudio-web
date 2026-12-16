@@ -83,6 +83,24 @@ export function pickVariant(variants, size, slack = 0.95) {
   ok.sort((a, b) => a.w * a.h - b.w * b.h);
   return ok[0] || null;
 }
+// Opt-in "too small" pictures (1.7.24). A picture that can't reach the preferred size but whose shortest side is at least SMALL_FLOOR
+// is kept (encrypted, like every picture), marked small and left OUT of training unless the user adds it in Review. 256 px is the
+// trainer's --min_bucket_reso: with --enable_bucket --bucket_no_upscale kohya never upscales it, it just gets its own bucket (each side
+// rounded DOWN to a multiple of 64), so a shortest side >= 256 always lands in a valid bucket >= min_bucket_reso. Smaller ones (e.g.
+// thumbnails) are still skipped: they could round to a tiny or empty bucket and only add blur.
+export const SMALL_FLOOR = 256;
+export const SMALL_CAP = 100;
+// At most this many small extras per job (saves bandwidth): min(100, requested count).
+export const smallCap = (count) => Math.max(0, Math.min(SMALL_CAP, Math.floor(Number(count) || 0)));
+// The same test pickVariant uses, for a picture's real (downloaded) size.
+export const meetsSize = (w, h, size, slack = 0.95) => w > 0 && h > 0 && w * h >= size * size * slack && Math.min(w, h) >= size * 0.5;
+export const aboveFloor = (w, h, floor = SMALL_FLOOR) => w > 0 && h > 0 && Math.min(w, h) >= floor;
+// For a picture already too small: its largest variant (usually the original) whose shortest side is >= the floor, or null.
+export function pickSmallVariant(variants, floor = SMALL_FLOOR) {
+  const ok = (variants || []).filter((v) => v && v.url && aboveFloor(v.w, v.h, floor));
+  ok.sort((a, b) => b.w * b.h - a.w * a.h);
+  return ok[0] || null;
+}
 const ANIM_EXT = /^(gif|webm|mp4|swf|zip|mov|avi|mkv|apng)$/i;
 const ANIM_TAGS = new Set(["animated", "animated_gif", "animated_png", "video", "webm", "gif", "sound", "has_audio", "music", "3d_animation", "2d_animation", "loop", "animated_image", "flash"]);
 export function isAnimated(ext, tags) {

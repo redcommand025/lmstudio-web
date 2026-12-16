@@ -47,13 +47,25 @@ export function makePosts() {
   P.push({ site: "e621", id: 2102, score: 899, favs: 899, tags: { general: ["solo"], character: ["testchar"] }, ext: "gif", animated: true });
   // excluded by the job's own exclude tag
   P.push({ site: "e621", id: 2201, score: 880, favs: 880, tags: { general: ["solo", "excludeme"], character: ["testchar"] }, ext: "png", excluded: true });
-  // too small for 512 (original 300×300)
+  // too small for 512 AND under the 256 px floor (original 200×200): never kept, not even as a small extra
   P.push({ site: "e621", id: 2301, score: 870, favs: 870, tags: { general: ["solo"], character: ["testchar"] }, ext: "png", tiny: true });
   // Rule34: 15 posts; 5 are the same images as e621 posts (same md5) → duplicates
   for (let i = 0; i < 15; i++) P.push({ site: "rule34", id: 5000 + i, score: 210 + i * 20, tags: { "": ["testchar", "solo", "wolf", "smile", "sitting", "absurdres", "artist_x", "series_y", "night"] }, ext: "jpeg", dupOf: i >= 10 ? 1039 - (i - 10) : null });
   P.push({ site: "rule34", id: 6001, score: 990, tags: { "": ["testchar", "solo", "shota"] }, ext: "png", banned: true });
   P.push({ site: "rule34", id: 6002, score: 989, tags: { "": ["testchar", "solo", "realistic"] }, ext: "png", banned: true });
   P.push({ site: "rule34", id: 6003, score: 988, tags: { "": ["testchar", "video", "solo"] }, ext: "mp4", animated: true });
+  // 1.7.24 opt-in "too small" pictures, only found by searching "smallchar" / "smallonly" (so the other jobs never see them):
+  // 6 full-size, 12 small (400×300, no sample: above the 256 floor, under 512), one under the floor, and small ones that are
+  // banned (locked list), user-banned, left out by the job, or a duplicate: those must never be downloaded.
+  const SC = (id, score, gen, x = {}) => P.push({ site: "e621", id, score, favs: score, tags: { general: ["solo", ...gen], character: [x.ch || "smallchar"] }, ext: "jpg", smallTest: true, ...x });
+  for (let i = 0; i < 6; i++) SC(3100 + i, 300 + i, ["standing"]);
+  for (let i = 0; i < 12; i++) SC(3001 + i, 211 - i, ["sitting"], { og: { w: 400, h: 300 } });
+  SC(3020, 250, ["loli"], { og: { w: 400, h: 300 }, smallBad: "banned" });
+  SC(3021, 249, ["sitting"], { og: { w: 240, h: 320 }, smallBad: "underFloor" });
+  SC(3022, 248, ["excludeme"], { og: { w: 400, h: 300 }, smallBad: "excluded" });
+  SC(3024, 246, ["user_banned_tag"], { og: { w: 400, h: 300 }, smallBad: "userBanned" });
+  SC(3023, 150, ["sitting"], { og: { w: 400, h: 300 }, dupOf: 3001, smallDup: true });
+  for (let i = 0; i < 6; i++) SC(3200 + i, 100 + i, ["sitting"], { og: { w: 480, h: 360 }, ch: "smallonly" });
   for (const p of P) p.md5 = p.dupOf ? md5("img-e621-" + p.dupOf) : md5(`img-${p.site}-${p.id}`);
   return P;
 }
@@ -62,7 +74,7 @@ export async function startMockBooru(port = 0) {
   const posts = makePosts();
   const st = { hits: [], queries: [], imgHits: [], uas: [], e621Layout: "v2", e621Fail: null, e621MaxTags: 40, r34Fail: null, requireR34Auth: true, delayImgMs: Number(process.env.MOCK_IMG_DELAY || 0) };
   let base = "";
-  const dims = (p, kind) => p.tiny ? { w: kind === "preview" ? 100 : 300, h: kind === "preview" ? 100 : 300 } : kind === "preview" ? { w: 150, h: 200 } : kind === "sample" ? { w: 480, h: 640 } : { w: 1200, h: 1600 };
+  const dims = (p, kind) => p.og ? (kind === "preview" ? { w: 100, h: 75 } : p.og) : p.tiny ? { w: kind === "preview" ? 100 : 200, h: kind === "preview" ? 100 : 200 } : kind === "preview" ? { w: 150, h: 200 } : kind === "sample" ? { w: 480, h: 640 } : { w: 1200, h: 1600 };
   const imgUrl = (p, kind) => `${base}/img/${p.site}/${p.md5}-${kind}.${kind === "original" ? p.ext : "jpg"}`;
   function order(list, q) {
     const l = list.slice();
@@ -100,8 +112,8 @@ export async function startMockBooru(port = 0) {
       const ext = u.searchParams.get("mode") === "extended";
       const one = (p) => {
         const pv = dims(p, "preview"), sm = dims(p, "sample"), og = dims(p, "original");
-        if (v1) return { id: p.id, score: { up: p.score, down: 0, total: p.score }, fav_count: p.favs, tags: p.tags, rating: "e", flags: { deleted: false }, file: { width: og.w, height: og.h, ext: p.ext, md5: p.md5, url: imgUrl(p, "original"), size: 1000 }, preview: { width: pv.w, height: pv.h, url: imgUrl(p, "preview") }, sample: { has: !p.tiny, width: sm.w, height: sm.h, url: imgUrl(p, "sample"), alternates: {} } };
-        return { id: p.id, files: { meta: { md5: p.md5, ext: p.ext, size: 1000, duration: null, has_sample: !p.tiny }, original: { width: og.w, height: og.h, url: p.nullUrl ? null : imgUrl(p, "original") }, preview: { width: pv.w, height: pv.h, jpg: imgUrl(p, "preview"), webp: null }, sample: { width: sm.w, height: sm.h, jpg: p.tiny ? null : imgUrl(p, "sample"), webp: null } }, stats: { score: { up: p.score, down: 0, total: p.score }, fav_count: p.favs, is_favorited: false, vote: 0, comment_count: 0 }, flags: { deleted: false }, has: { sample: !p.tiny }, rating: "e", tags: ext ? { ...p.tags } : Object.values(p.tags).flat() };
+        if (v1) return { id: p.id, score: { up: p.score, down: 0, total: p.score }, fav_count: p.favs, tags: p.tags, rating: "e", flags: { deleted: false }, file: { width: og.w, height: og.h, ext: p.ext, md5: p.md5, url: imgUrl(p, "original"), size: 1000 }, preview: { width: pv.w, height: pv.h, url: imgUrl(p, "preview") }, sample: { has: !p.tiny && !p.og, width: sm.w, height: sm.h, url: imgUrl(p, "sample"), alternates: {} } };
+        return { id: p.id, files: { meta: { md5: p.md5, ext: p.ext, size: 1000, duration: null, has_sample: !p.tiny && !p.og }, original: { width: og.w, height: og.h, url: p.nullUrl ? null : imgUrl(p, "original") }, preview: { width: pv.w, height: pv.h, jpg: imgUrl(p, "preview"), webp: null }, sample: { width: sm.w, height: sm.h, jpg: p.tiny || p.og ? null : imgUrl(p, "sample"), webp: null } }, stats: { score: { up: p.score, down: 0, total: p.score }, fav_count: p.favs, is_favorited: false, vote: 0, comment_count: 0 }, flags: { deleted: false }, has: { sample: !p.tiny }, rating: "e", tags: ext ? { ...p.tags } : Object.values(p.tags).flat() };
       };
       const out = list.map(one);
       return json(v1 ? { posts: out } : out);

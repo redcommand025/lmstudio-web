@@ -403,7 +403,7 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
     try { fs.mkdirSync(jdir(j.id), { recursive: true, mode: 0o700 }); const f = path.join(jdir(j.id), "job.json"); fs.writeFileSync(f + ".tmp", JSON.stringify(keep), { mode: 0o600 }); fs.renameSync(f + ".tmp", f); } catch (e) { log.warn?.("[create-lora] couldn't save a job: " + e.message); }
   }
   function view(j, full = false) {
-    const o = { id: j.id, state: j.state, phase: j.phase || "", createdAt: j.createdAt, counts: j.counts, target: j.target, error: j.error || "", fix: j.fix || "", review: !!j.review, base: j.base || "", size: j.size, kept: j.items.filter((x) => !x.rej).length, total: j.items.length, progress: j.progress || null, result: j.result || null, hasSample: !!j.sample, needsUnlock: !!j.needsUnlock, hasLog: !!j.trainLog?.length };
+    const o = { id: j.id, state: j.state, phase: j.phase || "", createdAt: j.createdAt, counts: j.counts, target: j.target, error: j.error || "", fix: j.fix || "", review: !!j.review, base: j.base || "", size: j.size, kept: j.items.filter((x) => !x.rej).length, total: j.items.length, small: j.items.filter((x) => x.small).length, smallAdded: j.items.filter((x) => x.small && !x.rej).length, smallFloor: D.SMALL_FLOOR, progress: j.progress || null, result: j.result || null, hasSample: !!j.sample, needsUnlock: !!j.needsUnlock, hasLog: !!j.trainLog?.length };
     if (j.req) {
       o.req = { tags: j.req.tags, trigger: j.req.trigger, exclude: j.req.exclude, minScore: j.req.minScore, order: j.req.order, sources: j.req.sources, count: j.req.count, ckpt: j.req.ckpt };
       if (j.req.siteTags) o.req.siteTags = j.req.siteTags;
@@ -521,7 +521,11 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
     j.coreUsed = {};
     const pages = Object.fromEntries(req.sources.map((x) => [x, 0]));
     const done = Object.fromEntries(req.sources.map((x) => [x, false]));
-    const kept = () => j.items.length;
+    // Only full-size pictures count toward req.count; small extras (opt-in, see dataset-core SMALL_FLOOR) don't, so gathering still
+    // looks for full-size ones. Old jobs have no small items, so nothing changes for them.
+    const kept = () => { let k = 0; for (const x of j.items) if (!x.small) k++; return k; };
+    const smallKept = () => j.items.length - kept();
+    const smallMax = D.smallCap(req.count);
     const core = {}, siteErr = {}, fetched = Object.fromEntries(req.sources.map((x) => [x, 0]));
     // 1.7.20: paging keeps going until req.count usable pictures, or every site has really run out. A site is "out" only when it
     // returns an empty page, its numbered-page ceiling is reached, it answers with a pagination-limit error, or STALE_PAGES pages in a
@@ -590,8 +594,14 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
             if (D.bannedHit(p.flat, exclBy[src])) { j.counts.excluded++; continue; }
             if (D.isAnimated(p.ext, p.flat) || !D.isStillImage(p.ext)) { j.counts.animated++; continue; }
             if (req.minScore > 0 && !(p.score > req.minScore)) { j.counts.lowScore++; continue; }
-            const v = D.pickVariant(p.variants, req.size);
-            if (!v) { j.counts.small++; continue; }
+            let v = D.pickVariant(p.variants, req.size), small = false;
+            if (!v) {
+              // Too small for the chosen size: kept as an opt-in extra if it's above the floor and the cap isn't reached. It has
+              // already passed every check above (permanent + user banned tags, leave-out tags, deleted, duplicate md5, animated, score).
+              v = smallKept() < smallMax ? D.pickSmallVariant(p.variants) : null;
+              if (!v) { j.counts.small++; continue; }
+              small = true;
+            }
             if (!imgHostOk(v.url, src)) { failed("picture address not allowed"); continue; }
             let buf;
             try { buf = await getImage(v.url, src, signal); consecFail = 0; }
@@ -611,11 +621,15 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
             const mime = V.sniffMime(buf);
             if (!/^image\/(jpeg|png|webp)$/.test(mime)) { j.counts.animated++; buf.fill(0); continue; }
             const dim = V.imageSize(buf) || { w: v.w, h: v.h };
+            // The file's real size decides, not what the site said: under the floor is skipped (never saved); under the preferred
+            // size is a small extra (if there's room) instead of a full-size picture.
+            if (!D.aboveFloor(dim.w, dim.h)) { j.counts.small++; buf.fill(0); continue; }
+            if (!small && !D.meetsSize(dim.w, dim.h, req.size)) { if (smallKept() >= smallMax) { j.counts.small++; buf.fill(0); continue; } small = true; }
             const md5 = crypto.createHash("md5").update(buf).digest("hex");
             if (j.seen.has(md5)) { j.counts.dup++; buf.fill(0); continue; }
             if (p.md5) j.seen.add(p.md5); j.seen.add(md5);
             const n = j.items.length ? j.items[j.items.length - 1].n + 1 : 1;
-            const meta = { v: 1, mime, src, post: p.id, tags: p.tags, w: dim.w, h: dim.h, variant: v.kind, caption: "" };
+            const meta = { v: 1, mime, src, post: p.id, tags: p.tags, w: dim.w, h: dim.h, variant: v.kind, caption: "", ...(small ? { small: true } : {}) };
             // Saving can fail briefly on Windows (antivirus holding the file): try 3 times, then count this one as failed, don't stop the job.
             let saved = false, bytes = 0;
             for (let t = 0; t < 3 && !saved; t++) {
@@ -629,7 +643,9 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
             }
             buf.fill(0);
             if (!saved) { j.seen.delete(md5); if (p.md5) j.seen.delete(p.md5); continue; }
-            j.items.push({ n, w: dim.w, h: dim.h, src: src === "e621" ? "e" : "r", rej: false, bytes, vk: v.kind });
+            // Small extras start left out (rej) and are only trained on if the user adds them in Review (the same rej toggle).
+            j.items.push({ n, w: dim.w, h: dim.h, src: src === "e621" ? "e" : "r", rej: small, bytes, vk: v.kind, ...(small ? { small: true } : {}) });
+            if (small) j.counts.smallKept = (j.counts.smallKept || 0) + 1;
             bump();
             if (Date.now() - lastSave > 3000) { saveSeen(); lastSave = Date.now(); }
           }
@@ -637,8 +653,11 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
       }
       saveSeen();
       const failTxt = Object.entries(j.counts.failWhy || {}).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([k, n]) => `${k} ×${n}`).join(", ");
-      j.gatherNote = kept() < req.count ? `Found ${kept()} of ${req.count} pictures: ${req.sources.map((x) => ended[x] || `${NAMES[x]} stopped`).join("; ")}. Checked ${j.counts.checked} posts (${req.sources.map((x) => `${NAMES[x]} returned ${fetched[x]}`).join(", ")}).${req.minScore > 0 ? ` Only posts scoring higher than ${req.minScore} were searched; lower "Score higher than" to find more.` : ""}${failTxt ? ` Couldn't download: ${failTxt}.` : ""}` : "";
-      if (!kept()) {
+      const smallTxt = smallKept() ? ` Also kept ${smallKept()} smaller picture${smallKept() === 1 ? "" : "s"} (under the preferred size) in Review; they aren't trained on unless you add them.` : "";
+      j.gatherNote = kept() < req.count ? `Found ${kept()} of ${req.count} pictures: ${req.sources.map((x) => ended[x] || `${NAMES[x]} stopped`).join("; ")}. Checked ${j.counts.checked} posts (${req.sources.map((x) => `${NAMES[x]} returned ${fetched[x]}`).join(", ")}).${req.minScore > 0 ? ` Only posts scoring higher than ${req.minScore} were searched; lower "Score higher than" to find more.` : ""}${failTxt ? ` Couldn't download: ${failTxt}.` : ""}${smallTxt}` : "";
+      // No full-size picture but some small ones: go to Review (never auto-train) so the user can choose to add them.
+      if (!kept() && smallKept()) j.review = true;
+      if (!j.items.length) {
         const names = { e621: "e621", rule34: "Rule34" };
         const errs = req.sources.filter((x) => siteErr[x]).map((x) => `${names[x]}: ${siteErr[x].message}`);
         const fix = req.sources.map((x) => siteErr[x]?.fix).find(Boolean);
@@ -706,7 +725,7 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
     for (const it of j.items) {
       let caption = "";
       try { const u = V.unpackItem(await op.open(await fsp.readFile(path.join(jdir(j.id), it.n + ".bin")))); caption = u.meta.caption || ""; u.image.fill(0); } catch (e) { if (e.status === 423 || e.locked) throw e; }
-      out.push({ n: it.n, w: it.w, h: it.h, src: it.src, rej: !!it.rej, caption });
+      out.push({ n: it.n, w: it.w, h: it.h, src: it.src, rej: !!it.rej, caption, ...(it.small ? { small: true } : {}) });
     }
     return { ok: true, job: view(j, true), items: out };
   }
@@ -1011,7 +1030,8 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
     if (advanced && typeof advanced === "object") j.req.advanced = { ...j.req.advanced, ...advanced };
     const t = detectTrainer();
     if (!t.found) { j.state = j.review ? "review" : "ready"; j.error = "No LoRA trainer is installed on the PC yet. Press “Install trainer” in Create LoRA."; j.fix = "trainer"; persistJob(j); bump(); throw err(409, j.error, { fix: "trainer" }); }
-    const use = j.items.filter((x) => !x.rej);
+    // Only included pictures train. Belt and braces: anything under the bucket floor (can't happen for new jobs) is never used.
+    const use = j.items.filter((x) => !x.rej && !(x.w > 0 && x.h > 0 && !D.aboveFloor(x.w, x.h)));
     if (use.length < 5) throw err(400, "Keep at least 5 images to train on.");
     const fam = D.familyOfBase(j.base);
     if (!D.trainable(j.base)) throw err(400, j.base ? `Training for ${j.base} checkpoints isn't supported yet; pick an SD 1.5 or SDXL / Pony / Illustrious checkpoint.` : "Pick the checkpoint to train on (SD 1.5 or SDXL / Pony / Illustrious).");
@@ -1219,7 +1239,7 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
         if (!sub && req.method === "GET") { await unsealReq(j, sid).catch(() => {}); return send(res, 200, { ok: true, job: view(j, true), logs: (j.logs || []).slice(-8) }, nc); }
         if (sub === "items" && req.method === "GET") return send(res, 200, await items(j, sid), nc);
         if (sub === "items" && req.method === "POST") return send(res, 200, { ok: true, job: await patchItems(j, await readJson(req), sid) }, nc);
-        if (sub === "train" && req.method === "POST") { const b = await readJson(req); if (j.state === "training") return send(res, 200, { ok: true, job: view(j) }, nc); await unsealReq(j, sid); train(j, { sid, advanced: b.advanced }).catch(() => {}); await sleep(50); return send(res, 200, { ok: true, job: view(j) }, nc); }
+        if (sub === "train" && req.method === "POST") { const b = await readJson(req); if (j.state === "training") return send(res, 200, { ok: true, job: view(j) }, nc); await unsealReq(j, sid); let early = null; const tp = train(j, { sid, advanced: b.advanced }).catch((e) => { early = e; }); await Promise.race([tp, sleep(50)]); if (early && early.status !== 499) throw early; return send(res, 200, { ok: true, job: view(j) }, nc); }
         if (sub === "recaption" && req.method === "POST") { const b = await readJson(req); await unsealReq(j, sid); if (b.advanced) j.req.advanced = { ...j.req.advanced, ...b.advanced }; j.sid = sid; await caption(j, null, sid); persistJob(j); bump(); return send(res, 200, await items(j, sid), nc); }
         if (sub === "stop" && req.method === "POST") return send(res, 200, { ok: true, job: await stop(j, "Stopped.") }, nc);
         if (sub === "resume" && req.method === "POST") return send(res, 200, { ok: true, job: await resume(j, sid) }, nc);

@@ -109,16 +109,17 @@ window.__startLoraCreate = (ctx) => {
     const title = j.locked ? (j.opening ? "⏳ Opening dataset…" : "🔒 Locked dataset") : `${esc(what)} <span class="muted">→ “${esc(r.trigger || "")}”</span>`;
     const searched = j.queries && Object.keys(j.queries).length ? `<details class="small lc-q"><summary class="muted">Search used</summary>${Object.entries(j.queries).map(([k, q]) => `<div><b>${esc(SN[k] || k)}</b>: <code>${esc(q)}</code></div>`).join("")}</details>` : "";
     const pr = j.progress;
-    const pct = j.state === "gathering" ? Math.min(100, Math.round((j.total / Math.max(1, j.target)) * 100)) : pr && pr.total ? Math.round((pr.step / pr.total) * 100) : 0;
+    const full = (j.total || 0) - (j.small || 0), smOut = (j.small || 0) - (j.smallAdded || 0);
+    const pct = j.state === "gathering" ? Math.min(100, Math.round((full / Math.max(1, j.target)) * 100)) : pr && pr.total ? Math.round((pr.step / pr.total) * 100) : 0;
     const eta = pr?.eta == null ? "" : pr.eta < 60 ? " · under a minute left" : ` · about ${pr.eta >= 3600 ? Math.floor(pr.eta / 3600) + " h " : ""}${Math.round((pr.eta % 3600) / 60)} min left`;
     const c = j.counts || {};
     const skipped = [c.banned ? `${nfmt(c.banned)} banned` : "", c.excluded ? `${nfmt(c.excluded)} excluded` : "", c.dup ? `${nfmt(c.dup)} duplicates` : "", c.lowScore ? `${nfmt(c.lowScore)} score too low` : "", c.small ? `${nfmt(c.small)} too small` : "", c.animated ? `${nfmt(c.animated)} animated` : "", c.failed ? `${nfmt(c.failed)} failed${c.failWhy ? " (" + Object.entries(c.failWhy).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([k, n]) => `${esc(k)} ×${nfmt(n)}`).join(", ") + ")" : ""}` : ""].filter(Boolean).join(" · ");
     const siteErr = ["e621Error", "rule34Error"].filter((k) => c[k]).map((k) => `<p class="lp-warn small">${k === "e621Error" ? "e621" : "Rule34"}: ${esc(c[k])}</p>`).join("");
     let line = "";
-    if (j.state === "gathering") line = `${nfmt(j.total)} of ${nfmt(j.target)} pictures · ${esc(PHASE[j.phase] || "")}`;
+    if (j.state === "gathering") line = `${nfmt(full)} of ${nfmt(j.target)} pictures${j.small ? ` (+${nfmt(j.small)} smaller, for Review)` : ""} · ${esc(PHASE[j.phase] || "")}`;
     else if (j.state === "training") line = j.phase === "training" || (pr && pr.step) ? `Step ${nfmt(pr.step)} of ${nfmt(pr.total)}${pr.loss != null ? ` · loss ${Number(pr.loss).toFixed(3)}` : ""}${eta}` : esc(PHASE[j.phase] || "starting…");
     else if (j.state === "done") line = `Added to your library as <b>${esc(j.result?.file || "")}</b>. Trigger word: <code>${esc(j.result?.trigger || r.trigger || "")}</code>`;
-    else line = `${nfmt(j.kept)} pictures kept${j.total !== j.kept ? ` (${nfmt(j.total - j.kept)} rejected)` : ""}`;
+    else line = `${nfmt(j.kept)} pictures to train on${j.total - j.kept - smOut > 0 ? ` (${nfmt(j.total - j.kept - smOut)} left out)` : ""}${j.small ? ` · ${nfmt(j.small)} too small (${nfmt(j.smallAdded || 0)} added)` : ""}`;
     const scan = j.state === "gathering" && j.scan ? Object.entries(j.scan).map(([k, v]) => `${k === "e621" ? "e621" : "Rule34"} page ${nfmt(v.pages || 0)}${v.done ? " (done)" : ""}`).join(" · ") + ` · ${nfmt(c.checked || 0)} posts checked` : "";
     const b = [];
     if (j.state === "gathering" || j.state === "training") b.push(`<button type="button" class="btn sm danger" data-lc="stop" data-j="${j.id}">Stop</button>`);
@@ -305,18 +306,33 @@ window.__startLoraCreate = (ctx) => {
     catch (e) { S.review.err = e.status === 423 ? "The image vault is locked. Unlock the gallery (ComfyUI → 🔒) to review these pictures." : e.message; }
     S.review.loading = false; ctx.repaint();
   }
+  const capBox = (x) => `<textarea rows="3" data-lk="lc-cap-${x.n}" data-lc-cap="${x.n}" spellcheck="false" aria-label="Caption">${esc(x.caption)}</textarea>`;
   function reviewHtml() {
     const R = S.review, j = R.job || {};
     const its = R.items || [];
-    const kept = its.filter((x) => !x.rej).length;
-    const ld = ldOn() && its.some((x) => !LD.ok.has(imgKey(R.id, x.n)));
-    return `<div class="lc lc-review">${askHtml()}<div class="lc-rev-h"><button type="button" class="btn sm" data-lc="revback">← Back</button><b>Review</b><span class="muted small">${nfmt(kept)} of ${nfmt(its.length)} kept</span><span class="spacer"></span>${["review", "ready", "error", "done"].includes(j.state) ? `<button type="button" class="btn sm primary" data-lc="train" data-j="${R.id}">Start training</button>` : ""}</div>
+    // Small extras (1.7.24) live in their own "Too small" section, out of training unless added; old helpers send none.
+    const main = its.filter((x) => !x.small), sm = its.filter((x) => x.small);
+    const train = its.filter((x) => !x.rej).length, smAdded = sm.filter((x) => !x.rej).length;
+    const shown = main.slice(0, R.page).concat(R.smallOpen ? sm : []);
+    const ld = ldOn() && shown.some((x) => !LD.ok.has(imgKey(R.id, x.n)));
+    return `<div class="lc lc-review">${askHtml()}<div class="lc-rev-h"><button type="button" class="btn sm" data-lc="revback">← Back</button><b>Review</b><span class="muted small"><b>${nfmt(train)}</b> will be trained · ${nfmt(main.filter((x) => !x.rej).length)} of ${nfmt(main.length)} kept${sm.length ? ` · ${nfmt(smAdded)} of ${nfmt(sm.length)} small added` : ""}</span><span class="spacer"></span>${["review", "ready", "error", "done"].includes(j.state) ? `<button type="button" class="btn sm primary" data-lc="train" data-j="${R.id}">Start training</button>` : ""}</div>
       ${R.err ? `<p class="lp-warn bad">${esc(R.err)}</p>` : ""}${R.loading ? `<p class="muted">Opening the pictures on the PC…</p>` : ""}
       <p class="muted small">Tap ✕ to leave a picture out. Captions are the post's useful tags (trigger word first); edit any of them. Changes are saved on the PC, encrypted.</p>
-      ${ld ? `<div class="ld-bar"><span class="small muted">Data saver is on: pictures load when you tap them.</span><button type="button" class="btn sm" data-lc="ldall">Load all ${Math.min(its.length, R.page)}</button></div>` : ""}
-      <div class="lc-grid">${its.slice(0, R.page).map((x) => `<div class="lc-tile ${x.rej ? "rej" : ""}" data-n="${x.n}">${imgBox(R.id, x.n, 256)}<button type="button" class="lc-x" data-lc="rej" data-n="${x.n}" aria-pressed="${x.rej}" aria-label="${x.rej ? "Put back" : "Leave out"}">${x.rej ? "↺" : "✕"}</button><span class="lc-src">${x.src === "e" ? "e621" : "R34"} · ${x.w}×${x.h}</span><textarea rows="3" data-lk="lc-cap-${x.n}" data-lc-cap="${x.n}" spellcheck="false" aria-label="Caption">${esc(x.caption)}</textarea></div>`).join("")}</div>
-      ${its.length > R.page ? `<div class="lp-d-row"><button type="button" class="btn sm" data-lc="revmore">Show ${Math.min(60, its.length - R.page)} more</button></div>` : ""}
+      ${ld ? `<div class="ld-bar"><span class="small muted">Data saver is on: pictures load when you tap them.</span><button type="button" class="btn sm" data-lc="ldall">Load all ${shown.length}</button></div>` : ""}
+      <div class="lc-grid">${main.slice(0, R.page).map((x) => `<div class="lc-tile ${x.rej ? "rej" : ""}" data-n="${x.n}">${imgBox(R.id, x.n, 256)}<button type="button" class="lc-x" data-lc="rej" data-n="${x.n}" aria-pressed="${x.rej}" aria-label="${x.rej ? "Put back" : "Leave out"}">${x.rej ? "↺" : "✕"}</button><span class="lc-src">${x.src === "e" ? "e621" : "R34"} · ${x.w}×${x.h}</span>${capBox(x)}</div>`).join("")}</div>
+      ${main.length > R.page ? `<div class="lp-d-row"><button type="button" class="btn sm" data-lc="revmore">Show ${Math.min(60, main.length - R.page)} more</button></div>` : ""}
+      ${sm.length ? smallHtml(R, sm, smAdded) : ""}
     </div>`;
+  }
+  // Collapsed by default, so none of these pictures load until it's opened (light on a slow link).
+  function smallHtml(R, sm, added) {
+    const size = R.job?.size, floor = R.job?.smallFloor || 256, open = !!R.smallOpen;
+    return `<section class="lc-small">
+      <button type="button" class="lc-small-h" data-lc="smallopen" aria-expanded="${open}"><span aria-hidden="true">${open ? "▾" : "▸"}</span> <b>Too small (${nfmt(sm.length)})</b> <span class="muted small">${nfmt(added)} added to training</span></button>
+      ${open ? `<p class="muted small">These are below the preferred size${size ? ` (${size} px)` : ""} and aren't included unless you add them. A few are fine, but many low-res pictures can soften detail. Pictures under ${floor} px on the shortest side are skipped.</p>
+      <div class="lp-d-row"><button type="button" class="btn sm" data-lc="smallall" ${added === sm.length ? "disabled" : ""}>Add all</button><button type="button" class="btn sm" data-lc="smallnone" ${added ? "" : "disabled"}>Remove all</button></div>
+      <div class="lc-grid lc-sgrid">${sm.map((x) => `<div class="lc-tile lc-stile ${x.rej ? "out" : "added"}" data-n="${x.n}">${imgBox(R.id, x.n, 256)}<span class="lc-src">${x.src === "e" ? "e621" : "R34"} · ${x.w}×${x.h}</span><button type="button" class="btn sm ${x.rej ? "" : "primary"}" data-lc="rej" data-n="${x.n}" aria-pressed="${!x.rej}">${x.rej ? "Add to training" : "✓ Added"}</button>${x.rej ? "" : capBox(x)}</div>`).join("")}</div>` : ""}
+    </section>`;
   }
 
   // ---------- actions ----------
@@ -366,7 +382,17 @@ window.__startLoraCreate = (ctx) => {
         return;
       }
       case "ldone": LD.ok.add(b.dataset.k); return ctx.repaint();
-      case "ldall": for (const x of (S.review?.items || []).slice(0, S.review.page)) LD.ok.add(imgKey(S.review.id, x.n)); return ctx.repaint();
+      case "ldall": { const its = S.review?.items || []; for (const x of its.filter((y) => !y.small).slice(0, S.review.page).concat(S.review.smallOpen ? its.filter((y) => y.small) : [])) LD.ok.add(imgKey(S.review.id, x.n)); return ctx.repaint(); }
+      case "smallopen": if (S.review) S.review.smallOpen = !S.review.smallOpen; return ctx.repaint();
+      case "smallall": case "smallnone": {
+        // Add all / Remove all: one request for the lot (the same item toggle as ✕), undone on the page if it fails.
+        const want = a === "smallnone";
+        const ch = (S.review?.items || []).filter((x) => x.small && !!x.rej !== want); if (!ch.length) return;
+        for (const x of ch) x.rej = want; ctx.repaint();
+        try { await api(`/jobs/${S.review.id}/items`, { items: ch.map((x) => ({ n: x.n, rej: want })) }); toast(want ? "Small pictures left out" : `Added ${ch.length} small picture${ch.length === 1 ? "" : "s"} to training`); }
+        catch (er) { for (const x of ch) x.rej = !want; toast(er.message, true); ctx.repaint(); }
+        return;
+      }
       case "askyes": { const x = S.ask; S.ask = null; ctx.repaint(); return x?.run?.(); }
       case "askno": S.ask = null; return ctx.repaint();
       case "pyyes": return act(() => api("/trainer/python", { choice: "yes" }));

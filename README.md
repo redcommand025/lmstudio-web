@@ -480,6 +480,15 @@ While the helper has real work (LoRA training or image gathering in Create LoRA,
 - **Errors you can read:** Python prints chained errors ("The above exception was the direct cause of the following exception"); the message now shows the root cause and the last error, and a **Show trainer log** button on the job shows the last 60 trainer lines (kept in memory only, fetched on demand).
 - Tests: `node agent-server/test/trainerenv.mjs` and `node agent-server/test/loracreate.mjs` (fake venv python with pip that reproduces the bug).
 
+### 🖼 Create LoRA: add "too small" pictures in Review if you want them (helper v1.7.24)
+
+Pictures that can't reach the chosen training size used to be skipped. Now the ones that are only a bit small are kept for you to decide:
+- **Kept, but left out by default:** a picture whose shortest side is at least **256 px** but which is under the preferred size is downloaded, checked exactly like every other picture (the permanent banned list + your own banned tags, *Leave out tags*, no animations, duplicates), saved **encrypted** in the same dataset store, and marked small. It is **not** trained on unless you add it, and it doesn't count toward the number of pictures you asked for, so gathering still looks for full-size ones. At most min(100, count) small extras are kept per job, to save bandwidth.
+- **Still skipped:** anything under 256 px on the shortest side. 256 px is the trainer's `--min_bucket_reso`; training runs with `--enable_bucket --bucket_no_upscale`, so a small picture is never upscaled, it just gets its own bucket (each side rounded down to a multiple of 64 px), which is always a valid bucket at 256 px or more.
+- **Review:** a collapsible **Too small (N)** section under the main grid (its pictures only load once you open it). Each one shows its pixel size (e.g. 640×480) and an **Add to training / ✓ Added** button, plus **Add all** / **Remove all**. A few small pictures are fine; many low-res ones can soften detail. The header shows how many pictures **will be trained**.
+- If a search finds only small pictures, the job stops in Review (it never auto-trains them). Pressing Train with fewer than 5 pictures included now shows the reason instead of doing nothing.
+- Old jobs work as before. Tests: `node agent-server/test/loracreate.mjs`.
+
 ### 🏷 Create LoRA: tag suggestions and different tags per site (helper v1.7.23)
 
 e621 and Rule34 often tag the same character differently, so Create LoRA search now handles each site on its own terms:

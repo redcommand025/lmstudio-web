@@ -741,6 +741,58 @@ srv.close();
   srv.close();
 }
 
+// ===================================================================================== 1.7.24 opt-in "too small" pictures
+{
+  ok(D.SMALL_FLOOR === 256 && D.smallCap(10) === 10 && D.smallCap(500) === 100, "small extras: 256 px floor (= --min_bucket_reso), at most min(100, count)");
+  ok(!D.pickSmallVariant([{ w: 200, h: 300, url: "a" }, { w: 100, h: 150, url: "b" }]) && D.pickSmallVariant([{ w: 100, h: 75, url: "a", kind: "preview" }, { w: 400, h: 300, url: "b", kind: "original" }])?.kind === "original", "pickSmallVariant: the largest variant above the floor, none under it");
+  ok(D.meetsSize(480, 640, 512) && !D.meetsSize(400, 300, 512) && D.aboveFloor(400, 256) && !D.aboveFloor(400, 255), "meetsSize / aboveFloor");
+  const R5 = rig(); const { api, srv } = await serve(R5.lc);
+  delete process.env.FAKE_TRAINER_FAIL;
+  await fetch(mb.base + "/__reset"); mb.st.imgHits.length = 0;
+  const c = await api("/jobs", { tags: "smallchar", trigger: "schar", exclude: "excludeme", minScore: 0, order: "score", count: 10, size: 512, base: "SD 1.5", ckpt: "sd15Test.safetensors", review: true, sources: ["e621"], userBanned: ["user_banned_tag"] });
+  ok(c.status === 200, "a job with small posts starts: " + (c.j.error || ""));
+  const id = c.j.job.id;
+  ok(await until(async () => (await jobOf(api, id)).state === "review", 20000), "it ends in Review");
+  const jv = await jobOf(api, id);
+  const its = (await api(`/jobs/${id}/items`)).j.items;
+  const small = its.filter((x) => x.small), full = its.filter((x) => !x.small);
+  ok(full.length === 6 && small.length === 10, `6 full-size + 10 small extras (12 found, capped at min(100, count) = 10): ${full.length} + ${small.length}`);
+  ok(small.every((x) => x.rej) && full.every((x) => !x.rej) && jv.kept === 6 && jv.small === 10 && jv.smallAdded === 0, "small extras are excluded from training by default");
+  ok(/Found 6 of 10/.test(jv.note || "") && /10 smaller pictures/.test(jv.note || ""), "they don't use up the requested count (gathering still wanted full-size ones): " + jv.note);
+  ok(small.every((x) => x.w === 400 && x.h === 300), "small items carry their pixel size (400×300)");
+  const bad = mb.posts.filter((p) => p.smallBad);
+  ok(!mb.st.imgHits.some((h) => bad.some((p) => p.md5 === h.md5)), "small posts that are banned (locked list), user-banned, left out, or under the 256 px floor are never downloaded");
+  const dupHits = mb.st.imgHits.filter((h) => h.md5 === mb.posts.find((p) => p.smallDup).md5).length;
+  ok(dupHits === 1 && jv.counts.dup >= 1, "a duplicate small picture is fetched once only");
+  ok(jv.counts.banned >= 2 && jv.counts.excluded >= 1 && jv.counts.small >= 3, `skips counted: banned ${jv.counts.banned}, excluded ${jv.counts.excluded}, too small ${jv.counts.small}`);
+  const jd = path.join(R5.lc._dir, id);
+  ok(fs.readdirSync(jd).filter((f) => f.endsWith(".bin")).length === 16 && !walkFiles(R5.home).some((f) => fs.readFileSync(f).includes("PLAINMARK")), "small extras are saved encrypted with the rest (nothing in plain text on disk)");
+  ok(!fs.readFileSync(path.join(jd, "job.json"), "utf8").includes("smallchar"), "job.json doesn't name the tag");
+  const pv = await api(`/jobs/${id}/img/${small[0].n}?w=256`);
+  ok(pv.status === 200 && pv.buf.includes("PLAINMARK") && /no-store/.test(pv.h.get("cache-control")), "a small picture's preview decrypts in memory (no-store)");
+  const addN = [small[0].n, small[1].n];
+  await api(`/jobs/${id}/items`, { items: addN.map((n) => ({ n, rej: false })) });
+  const jv2 = await jobOf(api, id);
+  ok(jv2.kept === 8 && jv2.smallAdded === 2, `opting in 2 small pictures with the item toggle: ${jv2.kept} will be trained`);
+  const tlog = path.join(R5.home, "trainer-report-small.json"); process.env.FAKE_TRAINER_LOG = tlog; process.env.FAKE_TRAINER_MS = "200";
+  ok((await api(`/jobs/${id}/train`, {})).status === 200, "Train pressed");
+  ok(await until(async () => { const j = await jobOf(api, id); return j.state === "done" || (j.state !== "training" && !!j.error); }, 20000) && (await jobOf(api, id)).state === "done", "training finishes");
+  const rep = JSON.parse(fs.readFileSync(tlog, "utf8"));
+  const trained = rep.files.map((f) => Number(f.split(".")[0]));
+  ok(rep.images === 8 && addN.every((n) => trained.includes(n)) && !small.slice(2).some((x) => trained.includes(x.n)) && full.every((x) => trained.includes(x.n)), `the trainer got the 6 full-size + the 2 added small pictures, none of the 8 left out (${trained.join(",")})`);
+  ok(rep.opt.enable_bucket === true && rep.opt.bucket_no_upscale === true && rep.opt.min_bucket_reso === String(D.SMALL_FLOOR), "bucketing on, no upscaling, min_bucket_reso = the small floor");
+  // Only small pictures found: never auto-trains, it stops in Review so they can be added (or not).
+  await fetch(mb.base + "/__reset");
+  const c2 = await api("/jobs", { tags: "smallonly", minScore: 0, count: 10, size: 512, base: "SD 1.5", ckpt: "sd15Test.safetensors", review: false, sources: ["e621"] });
+  const id2 = c2.j.job.id;
+  ok(await until(async () => ["review", "error", "ready", "training", "done", "paused"].includes((await jobOf(api, id2)).state), 20000) && (await jobOf(api, id2)).state === "review", "only small pictures found: the job stops in Review instead of auto-training");
+  const j2 = await jobOf(api, id2);
+  ok(j2.small === 6 && j2.kept === 0, `…with 6 small extras, none included (${j2.small}, ${j2.kept})`);
+  const t2 = await api(`/jobs/${id2}/train`, {});
+  ok(t2.status === 400, "training with none of them added is refused (at least 5 needed): " + t2.status + " " + (t2.j.error || ""));
+  srv.close();
+}
+
 mb.close(); ghSrv.close();
 console.log(fails ? `\n${fails} FAILED` : "\nall passed");
 process.exit(fails ? 1 : 0);

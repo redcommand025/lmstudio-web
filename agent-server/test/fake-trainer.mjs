@@ -11,7 +11,7 @@ const sub = fs.readdirSync(data)[0];
 const files = fs.readdirSync(path.join(data, sub));
 const caps = files.filter((f) => f.endsWith(".txt")).map((f) => fs.readFileSync(path.join(data, sub, f), "utf8"));
 const imgs = files.filter((f) => !f.endsWith(".txt"));
-const report = { script: path.basename(script), opt, sub, images: imgs.length, captions: caps.length, sampleCaption: caps[0] || "", dataDir: data, pid: process.pid };
+const report = { script: path.basename(script), opt, sub, files: imgs, images: imgs.length, captions: caps.length, sampleCaption: caps[0] || "", dataDir: data, pid: process.pid };
 if (process.env.FAKE_TRAINER_LOG) fs.writeFileSync(process.env.FAKE_TRAINER_LOG, JSON.stringify(report));
 const total = 40, ms = Number(process.env.FAKE_TRAINER_MS || 800);
 let step = 0;
