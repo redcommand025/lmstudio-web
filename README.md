@@ -480,6 +480,10 @@ While the helper has real work (LoRA training or image gathering in Create LoRA,
 - **Errors you can read:** Python prints chained errors ("The above exception was the direct cause of the following exception"); the message now shows the root cause and the last error, and a **Show trainer log** button on the job shows the last 60 trainer lines (kept in memory only, fetched on demand).
 - Tests: `node agent-server/test/trainerenv.mjs` and `node agent-server/test/loracreate.mjs` (fake venv python with pip that reproduces the bug).
 
+### 📱 Phones: Enter adds a new line instead of sending (site v1.7.29)
+
+On phones and tablets, pressing Enter in the message box (chat, agent and ComfyUI prompt, which share the same box) now adds a new line, and you tap the Send button to send. The keyboard shows a return key (`enterkeyhint="enter"`), the box still grows with each line, and the hint under the box says so. Desktop is unchanged: Enter sends, Shift+Enter adds a new line. Enter while an input method is composing a word (keyCode 229) never sends. Touch devices are detected from the pointer/hover media queries, the mobile flag and the user agent, with no storage. Single-line boxes (search, names) are unchanged.
+
 ### 🔓 SillyTavern: vault unlock moved into User Settings (helper v1.7.28)
 
 The floating **🔒 Vault locked · Unlock** pill that sat over SillyTavern (top-right on phones, bottom-left on desktop) is gone. Unlock and lock are now a normal inline **SillyTavern vault** section at the top of SillyTavern's **User Settings** drawer (the ⚙ user icon): a status line (Locked / Unlocked), the password field with the recovery-key and auto-lock options, an **Unlock vault** button, and a **Lock vault** button when unlocked. It unlocks only this browser, as before, and locking still turns protected images back into lock pictures. No native dialogs. Needs a helper restart.

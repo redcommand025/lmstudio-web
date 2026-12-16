@@ -2039,8 +2039,28 @@ function startApp() {
   const input = $("#input");
   function autosize() { input.style.height = "auto"; input.style.height = Math.min(input.scrollHeight, 220) + "px"; updateSend(); }
   input.addEventListener("input", autosize);
+  // Phones and tablets (1.7.29): Enter adds a new line; the Send button sends. Desktop keeps Enter to send.
+  // Touch/mobile detection only (no storage): coarse pointer, no hover on a device that has a touch screen, the
+  // UA-Client-Hints mobile flag, a mobile UA, or an iPad pretending to be a Mac (touch points).
+  // "(hover: none)" alone is not enough: a desktop with no pointing device (or headless Chrome) reports it too.
+  const touchMq = ["(pointer: coarse)", "(hover: none)", "(any-pointer: coarse)"].map((q) => { try { return matchMedia(q); } catch { return null; } });
+  function isTouchDevice() {
+    const [coarse, noHover, anyCoarse] = touchMq.map((m) => !!m && m.matches);
+    if (coarse || (noHover && (anyCoarse || navigator.maxTouchPoints > 0))) return true;
+    try { if (navigator.userAgentData?.mobile) return true; } catch {}
+    const ua = navigator.userAgent || "";
+    return /Android|iPhone|iPad|iPod|Mobile|Silk|Kindle/i.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1);
+  }
+  function syncEnterHint() {
+    const touch = isTouchDevice();
+    if (touch) input.setAttribute("enterkeyhint", "enter"); else input.removeAttribute("enterkeyhint");
+    const fine = document.querySelector(".composer-wrap .fine");
+    if (fine) fine.textContent = touch ? "Enter for a new line. Tap the button to send." : "Enter to send, Shift+Enter for a new line.";
+  }
+  syncEnterHint();
+  for (const m of touchMq) m?.addEventListener?.("change", syncEnterHint);
   input.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("#composer").requestSubmit(); }
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229 && !isTouchDevice()) { e.preventDefault(); $("#composer").requestSubmit(); }
     else if (e.key === "ArrowUp" && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey && !e.isComposing && !input.value && window.LMWActions?.editLast()) e.preventDefault();
   });
   function updateSend() {
