@@ -157,7 +157,7 @@ try {
   const st0 = await (await A.g("/__lmw/vault/status")).json();
   ok(st0.protect && st0.unlocked && !(await (await B.g("/__lmw/vault/status")).json()).unlocked, "pill status: A unlocked, B locked");
   const pg = await (await A.g("/", { headers: { Accept: "text/html", "Sec-Fetch-Dest": "document" } })).text();
-  ok(/lmw-vault-pill/.test(pg), "SillyTavern's page gets the vault pill");
+  ok(/lmw-vault-settings/.test(pg) && !/lmw-vault-pill/.test(pg), "SillyTavern's page gets the vault script, and no floating vault pill");
   const site = await fetch(`${H}/api/comfyui/vault/img/${vid}`, { headers: { Authorization: "Bearer " + TOKEN, "X-LMW-Vault": SITE } });
   ok(site.status === 200 && Buffer.from(await site.arrayBuffer()).equals(STIMG), "the site's unlocked session opens SillyTavern images too (one vault)");
 
@@ -217,7 +217,7 @@ try {
   ok(await waitRunning(), "helper + SillyTavern restarted");
   ok((await A.raw(rel)).r.headers.get("x-lmw-vault") === "locked", "helper restart locks every browser");
 
-  // ---- real browser: pill + unlock page ----
+  // ---- real browser: vault section in User Settings (no overlay pill) ----
   if (process.env.LMW_PLAYWRIGHT) {
     const require = createRequire(path.join(process.env.LMW_PLAYWRIGHT, "x.js"));
     const { chromium } = require("playwright");
@@ -229,38 +229,46 @@ try {
       const errs = []; page.on("pageerror", (e) => errs.push(e.message));
       const lk = (await api("/api/sillytavern/link", {})).j;
       await page.goto(G + lk.path, { waitUntil: "domcontentloaded" });
-      await page.waitForSelector("#lmw-vault-pill", { state: "visible", timeout: 60000 });
-      await page.waitForFunction(() => !document.getElementById("preloader") && document.getElementById("send_textarea"), null, { timeout: 90000 }).catch(() => console.log("  (SillyTavern still initializing)"));
-      await sleep(1500);
-      console.log("  pill rect", JSON.stringify(await page.evaluate(() => { const r = document.getElementById("lmw-vault-pill").getBoundingClientRect(); return { x: r.x, y: r.y, w: r.width, h: r.height, vw: innerWidth, vh: innerHeight, top: document.elementFromPoint(r.x + 5, r.y + 5)?.id }; })));
-      await page.waitForFunction(() => /locked/i.test(document.querySelector("#lmw-vault-pill")?.textContent || ""), null, { timeout: 15000 });
-      const show = async () => page.evaluate((src) => { let d = document.getElementById("lmw-test-img"); if (!d) { d = document.createElement("div"); d.id = "lmw-test-img"; d.style.cssText = "position:fixed;right:12px;top:60px;z-index:99999;background:#111;padding:6px;border-radius:8px"; document.body.appendChild(d); } d.innerHTML = '<img style="max-width:240px;display:block" src="' + src + "?t=" + Date.now() + '">'; return new Promise((r) => { const i = d.querySelector("img"); i.onload = () => r([i.naturalWidth, i.naturalHeight]); i.onerror = () => r(null); }); }, rel);
+      const ready = async () => { await page.waitForFunction(() => !document.getElementById("preloader") && document.getElementById("send_textarea"), null, { timeout: 90000 }).catch(() => console.log("  (SillyTavern still initializing)")); await sleep(1500); };
+      await ready();
+      ok(!(await page.$("#lmw-vault-pill")), `${name}` + ": no vault pill element");
+      const fx = await page.evaluate(() => Array.from(document.querySelectorAll("body *, html > *")).filter((e) => getComputedStyle(e).position === "fixed" && /vault/i.test(e.textContent || "") && e.children.length < 3 && !e.closest(".drawer-content, .drawer")).map((e) => e.tagName + "#" + e.id + "." + e.className + " " + (e.textContent||"").slice(0,60)));
+      ok(fx.length === 0, `${name}` + ": no floating vault button / overlay over SillyTavern " + JSON.stringify(fx));
+      const openSettings = async () => {
+        if (!(await page.evaluate(() => { const b = document.getElementById("lmw-vault-settings"); return !!b && b.getClientRects().length > 0 && getComputedStyle(b).display !== "none"; }))) await page.click("#user-settings-button .drawer-toggle");
+        await page.waitForSelector("#lmw-vault-settings", { state: "visible", timeout: 30000 });
+      };
+      const status = () => page.textContent("#lmw-vs-status");
+      await openSettings();
+      await page.waitForFunction(() => /Status: Locked/.test(document.querySelector("#lmw-vs-status")?.textContent || ""), null, { timeout: 15000 });
+      const show = async () => page.evaluate((src) => { let d = document.getElementById("lmw-test-img"); if (!d) { d = document.createElement("div"); d.id = "lmw-test-img"; d.style.cssText = "position:fixed;right:12px;top:60px;z-index:99999;background:#111;padding:6px;border-radius:8px"; document.body.appendChild(d); } d.innerHTML = '<img style="max-width:240px;display:block" src="' + src + "?t=" + Date.now() + '">'; return new Promise((r) => { const i = d.querySelector("img"); i.onload = async () => { let ph = null; try { const b = new Uint8Array(await (await fetch(i.src, { credentials: "same-origin" })).arrayBuffer()); ph = b.length > 40 && new TextDecoder("latin1").decode(b.slice(0, 400)).includes("lmw"); } catch {} r([i.naturalWidth, i.naturalHeight, ph]); }; i.onerror = () => r(null); }); }, rel);
       const lockedSize = await show();
       await sleep(400);
-      await page.screenshot({ path: path.join(SHOTS, `vault-st-locked${name === "mobile" ? "-mobile" : ""}.png`) });
-      ok(!!lockedSize, `${name}: pill says locked; the image shows the lock picture (${lockedSize})`);
-      await page.click("#lmw-vault-pill");
-      await page.waitForSelector("#pw", { timeout: 15000 });
-      await page.fill("#pw", "wrong-password-1");
-      await page.click("#go");
-      await page.waitForFunction(() => /Wrong|Wait/.test(document.getElementById("msg").textContent), null, { timeout: 15000 });
-      await page.screenshot({ path: path.join(SHOTS, `vault-st-unlock${name === "mobile" ? "-mobile" : ""}.png`) });
-      ok(true, `${name}: unlock page rejects a wrong password`);
-      const ra = (await (await fetch(G + "/__lmw/vault/status", { headers: { Cookie: (await ctx.cookies()).map((c) => `${c.name}=${c.value}`).join("; ") } })).json()).retryAfter;
+      await page.screenshot({ path: path.join(SHOTS, "vault-st-locked" + (name === "mobile" ? "-mobile" : "") + ".png") });
+      ok(!!lockedSize && /Unlock vault/.test(await page.textContent("#lmw-vs-unlock")), `${name}` + ": Settings says locked (" + (await status()) + "); the image shows the lock picture (" + lockedSize + ")");
+      await page.fill("#lmw-vs-pw", "wrong-password-1");
+      await page.click("#lmw-vs-unlock");
+      await page.waitForFunction(() => /Wrong|Wait/.test(document.getElementById("lmw-vs-msg").textContent), null, { timeout: 15000 });
+      await page.screenshot({ path: path.join(SHOTS, "vault-st-unlock" + (name === "mobile" ? "-mobile" : "") + ".png") });
+      ok(true, `${name}` + ": Settings unlock rejects a wrong password");
+      const ra = (await (await fetch(G + "/__lmw/vault/status", { headers: { Cookie: (await ctx.cookies()).map((c) => c.name + "=" + c.value).join("; ") } })).json()).retryAfter;
       if (ra) await sleep((ra + 1) * 1000);
-      await page.fill("#pw", PW);
-      await page.click("#go");
-      await page.waitForSelector("#lmw-vault-pill", { state: "visible", timeout: 60000 });
-      await page.waitForFunction(() => !document.getElementById("preloader") && document.getElementById("send_textarea"), null, { timeout: 90000 }).catch(() => {});
-      await sleep(1000);
-      await page.waitForFunction(() => /unlocked/i.test(document.querySelector("#lmw-vault-pill")?.textContent || ""), null, { timeout: 15000 });
+      await page.fill("#lmw-vs-pw", PW);
+      await page.click("#lmw-vs-unlock");
+      await page.waitForFunction(() => /Status: Unlocked/.test(document.querySelector("#lmw-vs-status")?.textContent || ""), null, { timeout: 15000 });
+      ok(await page.isVisible("#lmw-vs-lock"), `${name}` + ": Settings unlock shows Unlocked and the Lock vault button");
+      await page.screenshot({ path: path.join(SHOTS, "vault-st-settings-unlocked" + (name === "mobile" ? "-mobile" : "") + ".png") });
+      await page.click("#user-settings-button .drawer-toggle"); await sleep(800);
       const openSize = await show();
       await sleep(400);
-      await page.screenshot({ path: path.join(SHOTS, `vault-st-unlocked${name === "mobile" ? "-mobile" : ""}.png`) });
-      ok(openSize && openSize[0] === V.pngSize(STIMG).w && openSize[1] === V.pngSize(STIMG).h, `${name}: after unlocking, the real image shows (${openSize})`);
-      await page.click("#lmw-vault-pill");
-      await page.waitForFunction(() => /locked ·/i.test(document.querySelector("#lmw-vault-pill")?.textContent || "") && !/unlocked/i.test(document.querySelector("#lmw-vault-pill")?.textContent || ""), null, { timeout: 15000 });
-      ok(true, `${name}: pill → Lock`);
+      await page.screenshot({ path: path.join(SHOTS, "vault-st-unlocked" + (name === "mobile" ? "-mobile" : "") + ".png") });
+      ok(openSize && openSize[0] === V.pngSize(STIMG).w && openSize[1] === V.pngSize(STIMG).h, `${name}` + ": after unlocking, the real image shows (" + openSize + ")");
+      await openSettings();
+      await page.click("#lmw-vs-lock");
+      await page.waitForFunction(() => /Status: Locked/.test(document.querySelector("#lmw-vs-status")?.textContent || ""), null, { timeout: 15000 });
+      await page.click("#user-settings-button .drawer-toggle"); await sleep(800);
+      const relocked = await show();
+      ok(relocked && relocked[2] === true && openSize[2] === false && lockedSize[2] === true, `${name}` + ": Settings -> Lock vault hides the image again (" + relocked + ")");
       ok(errs.length === 0, `${name}: no page errors ${errs.slice(0, 2).join(" | ")}`);
       await ctx.close();
     }
