@@ -7,7 +7,7 @@ import fs from "node:fs"; import path from "node:path"; import crypto from "node
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const ESBUILD_VERSION = "0.25.12";
 // Classic scripts, ES modules (shared with the helper), the stylesheet and the service worker shell list.
-const CLASSIC = ["config.js", "recover.js", "app.js", "models.js", "actions.js", "longchat.js", "outbox.js", "mcp-catalog.js", "skills-catalog.js", "agent.js", "comfy.js", "comfygpu.js", "lorapage.js", "loracreate.js", "sillytavern.js", "aiimage.js"];
+const CLASSIC = ["config.js", "ui-guard.js", "recover.js", "app.js", "models.js", "actions.js", "longchat.js", "outbox.js", "mcp-catalog.js", "skills-catalog.js", "agent.js", "comfy.js", "comfygpu.js", "lorapage.js", "loracreate.js", "sillytavern.js", "aiimage.js"];
 const MODULES = ["agent-server/context-core.js", "agent-server/phases.js", "agent-server/effort.js", "comfy-core.js", "agent-server/lora-core.js", "agent-server/dataset-core.js"];
 const CSS = ["styles.css"];
 const VENDOR = ["vendor/supabase.slim.min.js", "vendor/marked.umd.min.js", "vendor/purify.min.js"]; // already minified: hashed, not copied
@@ -55,7 +55,7 @@ const assets = Object.fromEntries([...CLASSIC, ...MODULES].map((f) => [f, out[f]
 const bodyHtml = [
   `<script>window.__LMW_V=${JSON.stringify(assets)};window.__LMW_ASSET=function(f){var v=window.__LMW_V[f];return v?"min/"+f+"?v="+v:f};</script>`,
   `<script type="module">import * as C from "./${u("agent-server/context-core.js")}"; window.LMWContext = C; import * as P from "./${u("agent-server/phases.js")}"; window.LMWPhases = P; import * as E from "./${u("agent-server/effort.js")}"; window.LMWEffort = E;</script>`,
-  ...["recover.js", "models.js", "actions.js", "longchat.js", "outbox.js", "app.js"].map((f) => `<script defer src="${u(f)}"></script>`),
+  ...["ui-guard.js", "recover.js", "models.js", "actions.js", "longchat.js", "outbox.js", "app.js"].map((f) => `<script defer src="${u(f)}"></script>`),
 ].join("\n  ");
 const idxPath = path.join(ROOT, "index.html");
 let idx = fs.readFileSync(idxPath, "utf8");
@@ -71,7 +71,7 @@ const swPath = path.join(ROOT, "sw.js");
 if (fs.existsSync(swPath)) {
   let sw = fs.readFileSync(swPath, "utf8");
   sw = sw.replace(/\/\* build:assets \*\/[\s\S]*?\/\* \/build:assets \*\//, `/* build:assets */${JSON.stringify(swList)}/* /build:assets */`);
-  const boot = [u("styles.css"), ...VENDOR.map((f) => `${f}?v=${vend[f]}`), ...["config.js", "recover.js", "app.js", "models.js", "actions.js", "longchat.js", "outbox.js", "agent-server/context-core.js", "agent-server/phases.js", "agent-server/effort.js"].map(u)];
+  const boot = [u("styles.css"), ...VENDOR.map((f) => `${f}?v=${vend[f]}`), ...["config.js", "ui-guard.js", "recover.js", "app.js", "models.js", "actions.js", "longchat.js", "outbox.js", "agent-server/context-core.js", "agent-server/phases.js", "agent-server/effort.js"].map(u)];
   sw = sw.replace(/\/\* build:boot \*\/[\s\S]*?\/\* \/build:boot \*\//, `/* build:boot */${JSON.stringify(boot)}/* /build:boot */`);
   const old = fs.readFileSync(swPath, "utf8");
   if (old !== sw) { stale.push("sw.js"); if (!check) fs.writeFileSync(swPath, sw); }

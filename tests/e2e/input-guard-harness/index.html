@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"/><base href="/"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>input guard harness</title>
+<link rel="stylesheet" href="styles.css"/>
+</head><body>
+<!-- Real lorapage.js + loracreate.js + ui-guard.js against an in-page fake helper (no servers, no account).
+     ?legacy=1 drops ui-guard.js, so the panes fall back to the pre-1.7.26 innerHTML repaints (to reproduce the bug). -->
+<div id="toast" class="toast hidden"></div>
+<script>window.__LEGACY = /[?&]legacy=1/.test(location.search);</script>
+<script src="ui-guard.js"></script>
+<script>
+if (window.__LEGACY) delete window.LMWUI;
+(() => {
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const T = (window.__T = { toasts: [], posts: [], ver: 1, gathered: 0, pollMs: 120, gathering: false, acCalls: 0 });
+  window.LMW = { state: { mode: "comfy", settings: {} }, esc, $: (s) => document.querySelector(s), rigBase: "http://helper.test", helperToken: () => "t",
+    toast: (m) => T.toasts.push(String(m)), isPhoneUi: () => innerWidth < 700, pollDelay: (ms) => ms, dlJobs: [], dlPush() {}, watchLive: false };
+  const prefs = { params: { loras: [] }, loraView: { layout: "grid", sort: "name", cat: "", base: "", fav: false }, loraCreate: { form: { ckpt: "pony.safetensors" }, userBanned: [] } };
+  window.LMWComfy = { prefs: () => prefs, savePrefs() {}, loadObj() {}, state: {}, paint() {}, lorasChanged() {}, loadSpec: () => ({ ckpt: "pony.safetensors" }) };
+  const json = (o, ms = 0) => new Promise((r) => setTimeout(() => r(new Response(JSON.stringify(o), { status: 200, headers: { "Content-Type": "application/json" } })), ms));
+  const job = () => ({ id: "j1", state: "gathering", phase: T.gathered % 3 ? "downloading" : "waiting", createdAt: Date.now(), target: 150, total: T.gathered, kept: T.gathered, counts: { checked: T.gathered * 3 }, scan: { e621: { pages: 1 + (T.gathered >> 3) } }, req: { tags: ["jett_fillmore"], trigger: "jett" } });
+  const state = () => ({ ok: true, ver: T.ver, helper: "1.7.26", jobs: T.gathering ? [job()] : [], sites: { r34: true, e621: false }, trainer: { found: true, how: "found", dir: "C:/kohya" }, python: { ok: true, version: "3.10", path: "py" } });
+  const real = window.fetch.bind(window);
+  window.fetch = async (u, o = {}) => {
+    u = String(u);
+    if (!u.startsWith("http://helper.test")) return real(u, o);
+    const p = new URL(u).pathname, q = new URL(u).searchParams;
+    if (p === "/api/loras") return json({ items: [], jobs: [], categories: [], stacks: [], dir: "C:/loras", helper: { version: "1.7.26" } }, 20);
+    if (p === "/api/loras/jobs") return json({ jobs: [] }, 20);
+    if (p === "/api/loras/create/ckpts") return json({ ckpts: [{ name: "pony.safetensors", base: "SDXL" }] }, 20);
+    if (p === "/api/loras/create/autocomplete") { T.acCalls++; const w = q.get("q"); return json({ suggestions: [{ tag: w + "_fillmore", category: "character", e621: 326, r34: 12 }, { tag: w + "_two", e621: 5 }], sites: { e621: "ok", rule34: "ok" } }, 30); }
+    if (p === "/api/loras/create/jobs" && o.method === "POST") { T.posts.push(JSON.parse(o.body || "{}")); await new Promise((r) => setTimeout(r, 900)); T.gathering = true; T.ver++; return json({ ok: true, job: job() }); }
+    if (p === "/api/loras/create/" || p === "/api/loras/create") {
+      if (q.get("since") != null) { await new Promise((r) => setTimeout(r, T.pollMs)); T.ver++; T.gathered++; }
+      return json(state());
+    }
+    return json({ ok: true }, 10);
+  };
+})();
+</script>
+<script type="module">
+import * as LC from "./agent-server/lora-core.js"; window.LMWLoraCore = LC;
+import * as DC from "./agent-server/dataset-core.js"; window.LMWDatasetCore = DC;
+const s = document.createElement("script"); s.src = "lorapage.js";
+s.onload = () => { window.__startLoras(); window.__ready = true; };
+document.head.appendChild(s);
+</script>
+</body></html>

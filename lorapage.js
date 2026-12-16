@@ -415,6 +415,9 @@ window.__startLoras = () => {
       const el = [...f.root.querySelectorAll(FIELD_SEL)].find((x) => fieldKey(x) === f.key);
       if (!el || el.type !== f.type) continue;
       if (el.type === "checkbox" || el.type === "radio") el.checked = f.checked;
+      // A select keeps the reader's choice only if that option still exists (1.7.26: a list that was still loading,
+      // e.g. "No checkpoints found" → the real checkpoints, used to come back blank).
+      else if (el.tagName === "SELECT" && ![...el.options].some((o) => o.value === f.value)) continue;
       else if (el.value !== f.value) el.value = f.value;
       if (f.focused && document.activeElement !== el) {
         try { el.focus({ preventScroll: true }); } catch { try { el.focus(); } catch {} }
@@ -424,7 +427,14 @@ window.__startLoras = () => {
   }
   // Forget a draft (after it was saved / added) so the next render shows the field empty / from data.
   function dropDraft(key) { for (const root of [S.el, S.detail?.el, S.info?.pop]) { const el = root && [...root.querySelectorAll(FIELD_SEL)].find((x) => fieldKey(x) === key); if (el) el.value = ""; } }
+  // 1.7.26: a background repaint waits while a finger / mouse button is down (LMWUI.defer), and the page is patched in place
+  // (LMWUI.morph) instead of rebuilt, so the tab, button or field under the finger stays the same element.
+  const setHtml = (node, html) => { if (window.LMWUI) window.LMWUI.morph(node, html); else node.innerHTML = html; };
   function paint() {
+    if (window.LMWUI && !window.LMWUI.defer("lorapage", paintNow)) return;
+    paintNow();
+  }
+  function paintNow() {
     const el = S.el; if (!el) return;
     const y = el.querySelector(".lp-body")?.scrollTop || 0;
     const snap = snapFields([el, S.detail?.el, S.info?.pop]);
@@ -436,7 +446,7 @@ window.__startLoras = () => {
     const hv = S.helper?.version || "";
     const older = hv && hv.split(".").map(Number).reduce((a, b, i) => a || (b - ([1, 6, 3][i] || 0)) * Math.pow(1000, 2 - i), 0) < 0;
     const note = older ? `<p class="lp-warn lp-hnotice">Your rig helper is v${esc(hv)}${S.helper.commit ? ` (${esc(S.helper.commit)})` : ""}. This page expects 1.6.3 or newer, which sends a much smaller LoRA list. Restart it on your PC with <code>npx github:redcommand025/lmstudio-web</code>.</p>` : "";
-    el.innerHTML = `<div class="lp-head"><button type="button" class="icon-btn lp-back" data-l="close" aria-label="Close LoRA library">←</button><h2>LoRAs</h2><div class="as-tabs lp-tabs" role="tablist">${tabsHtml()}</div></div>${note}<div class="lp-body">${body}</div>`;
+    setHtml(el, `<div class="lp-head"><button type="button" class="icon-btn lp-back" data-l="close" aria-label="Close LoRA library">←</button><h2>LoRAs</h2><div class="as-tabs lp-tabs" role="tablist">${tabsHtml()}</div></div>${note}<div class="lp-body">${body}</div>`);
     const b = el.querySelector(".lp-body"); if (b) b.scrollTop = y;
     fillPreviews(el);
     ldSyncBars();
@@ -533,7 +543,7 @@ window.__startLoras = () => {
     const srcLabel = { civitai: "Civitai", file: "file", tags: "captions", user: "you" };
     const y = d.el.querySelector(".lp-d-body")?.scrollTop || 0;
     const snap = snapFields([d.el]);
-    d.el.innerHTML = `<div class="lp-d-head"><div class="lp-thumb sm" data-pv="${esc(it.id)}">${phHtml(it)}</div><div class="lp-d-title"><b>${esc(it.name)}</b><span class="muted small">${esc(it.file)}${it.size ? " · " + fmtBytes(it.size) : ""}${it.uses ? ` · used ${it.uses}×` : ""}</span></div><button type="button" class="icon-btn" data-l="dclose" aria-label="Close">✕</button></div>
+    setHtml(d.el, `<div class="lp-d-head"><div class="lp-thumb sm" data-pv="${esc(it.id)}">${phHtml(it)}</div><div class="lp-d-title"><b>${esc(it.name)}</b><span class="muted small">${esc(it.file)}${it.size ? " · " + fmtBytes(it.size) : ""}${it.uses ? ` · used ${it.uses}×` : ""}</span></div><button type="button" class="icon-btn" data-l="dclose" aria-label="Close">✕</button></div>
       <div class="lp-d-body">
         ${ro ? `<p class="muted small">${it.hashing ? "Reading this file… details appear in a moment." : "Restart the helper to 1.6.0 to edit LoRA details."}</p>` : ""}
         <div class="lp-d-row"><button type="button" class="btn sm lp-use ${on ? "on" : ""}" data-l="use" data-id="${esc(it.id)}">${on ? "✓ On for the next image" : "＋ Use in the next image"}</button><button type="button" class="btn sm ${it.favorite ? "on" : ""}" data-l="star" data-id="${esc(it.id)}" ${ro ? "disabled" : ""}>${it.favorite ? "★ Favorite" : "☆ Favorite"}</button></div>
@@ -556,7 +566,7 @@ window.__startLoras = () => {
         ${civ?.found ? `<div class="cf-sec"><div class="cf-sec-h">On Civitai</div><p class="small">${esc(civ.name)}${civ.version ? ` · ${esc(civ.version)}` : ""}${httpsUrl(civ.url) ? ` · <a href="${esc(httpsUrl(civ.url))}" target="_blank" rel="noopener noreferrer">Open page ↗</a>` : ""}</p>${civ.description ? `<p class="lp-desc small">${esc(civ.description)}</p>` : ""}</div>` : ""}
         <div class="cf-sec lp-d-row">${it.hash ? `<button type="button" class="btn sm" data-l="lookup" data-id="${esc(it.id)}" ${ro ? "disabled" : ""}>↻ Read file + look up on Civitai</button>` : ""}<span class="spacer"></span><button type="button" class="btn sm danger" data-l="delete" data-id="${esc(it.id)}" ${it.readonly ? "disabled" : ""}>🗑 Delete file</button></div>
         ${asking("loradel", it.id) ? askHtml(`Delete ${it.file} from the PC? This removes the LoRA file from ComfyUI's loras folder and can't be undone.`, "Delete file") : ""}
-      </div>`;
+      </div>`);
     const nb = d.el.querySelector(".lp-d-body"); if (nb) nb.scrollTop = y;
     fillPreviews(d.el);
     restoreFields(snap);
@@ -783,7 +793,7 @@ window.__startLoras = () => {
       if (!cur) { changed = true; continue; }
       if (before.get(cur.id) !== sig(cur)) changed = true; else patchProgress(cur);
     }
-    if (changed && S.el) { if (["downloads", "browse", "library"].includes(S.tab)) paint(); else { const tb = S.el.querySelector(".lp-tabs"); if (tb) tb.innerHTML = tabsHtml(); } }
+    if (changed && S.el) { if (["downloads", "browse", "library"].includes(S.tab)) paint(); else { const tb = S.el.querySelector(".lp-tabs"); if (tb) setHtml(tb, tabsHtml()); } }
     if (changed && S.info && S.info.src?.kind === "browse") paintInfo();
   }
   window.addEventListener("lmw:dl", (e) => { try { onDl(e.detail || {}); } catch (er) { console.warn("[loras] dl event", er); } });
@@ -870,7 +880,7 @@ window.__startLoras = () => {
         S.jobs = r.jobs;
         if (r.jobs.some((j) => j.state === "done" && !wasDone.has(j.id))) { await load(true); CF().loadObj?.(true); }
         if (S.lib?.loraDl) L.dlPush?.({ type: "dl", full: true, jobs: r.jobs });
-        if (S.el) { if (S.tab === "downloads") paint(); else { const tb = S.el.querySelector(".lp-tabs"); if (tb) tb.innerHTML = tabsHtml(); } }
+        if (S.el) { if (S.tab === "downloads") paint(); else { const tb = S.el.querySelector(".lp-tabs"); if (tb) setHtml(tb, tabsHtml()); } }
       }
       if (gen === S.jobsGen && S.el && (S.jobs || []).some((j) => ["queued", "downloading", "verifying"].includes(j.state))) S.jobsT = setTimeout(tick, every());
     };
@@ -1203,7 +1213,7 @@ window.__startLoras = () => {
       ? (d.authorUrl ? `<a href="${esc(d.authorUrl)}" target="_blank" rel="noopener noreferrer">${esc(d.author)}</a>` : esc(d.author)) + (d.authorSrc && d.authorSrc !== "civitai" && d.authorSrc !== "hf" ? ` <span class="muted small">(from ${esc(srcLabel[d.authorSrc] || d.authorSrc)})</span>` : "")
       : `<span class="muted">Unknown</span>`;
     const snap = snapFields([I.pop]);
-    I.pop.innerHTML = `<div class="lp-pop-h"><div class="lp-pop-t"><b>${esc(d.title || "LoRA")}</b>${d.version && d.version !== d.title ? `<span class="muted small">${esc(d.version)}</span>` : ""}</div><button type="button" class="icon-btn lp-pop-x" data-i="close" aria-label="Close">✕</button></div>
+    setHtml(I.pop, `<div class="lp-pop-h"><div class="lp-pop-t"><b>${esc(d.title || "LoRA")}</b>${d.version && d.version !== d.title ? `<span class="muted small">${esc(d.version)}</span>` : ""}</div><button type="button" class="icon-btn lp-pop-x" data-i="close" aria-label="Close">✕</button></div>
       <div class="lp-pop-b">
         ${d.kind === "lib" && d.loading ? `<p class="muted small lp-pop-loading" aria-live="polite"><span class="spinner sm"></span> Loading description and tags…</p>` : ""}
         ${d.kind === "lib" && d.detailErr ? `<p class="lp-warn bad">${esc(d.detailErr)} <button type="button" class="lp-linkbtn" data-i="dreload">Try again</button></p>` : ""}
@@ -1226,7 +1236,7 @@ window.__startLoras = () => {
           ${d.kind === "lib" ? `<button type="button" class="btn sm lp-use ${inUse(d.it) ? "on" : ""}" data-i="use">${inUse(d.it) ? "✓ On for the next image" : "＋ Use in the next image"}</button>` : ""}
           ${d.kind === "lib" && d.it?.hash && !d.readonly ? `<button type="button" class="btn sm" data-i="lookup">↻ Look up again</button>` : ""}
         </div>
-      </div>`;
+      </div>`);
     const de = I.pop.querySelector("[data-desc]"); if (de) de.appendChild(richNodes(desc));
     restoreFields(snap);
     paintTrain();

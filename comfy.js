@@ -882,7 +882,11 @@ window.__startComfy = () => {
   }
 
   // ---------- strip above the composer ----------
-  function paintStrip() {
+  // 1.7.26: GPU numbers repaint the strip about once a second while an image is made; patch it in place (LMWUI.morph)
+  // and hold the repaint while a finger is down, so a chip tapped mid-tick still opens.
+  const setHtml = (node, html) => { if (window.LMWUI) window.LMWUI.morph(node, html); else node.innerHTML = html; };
+  function paintStrip() { if (window.LMWUI) window.LMWUI.defer("comfy-strip", paintStripNow); else paintStripNow(); }
+  function paintStripNow() {
     const el = $("#comfy-strip");
     if (!el) return;
     if (state.mode !== "comfy") { el.innerHTML = ""; return; }
@@ -912,7 +916,7 @@ window.__startComfy = () => {
       ? `<button type="button" class="cf-chip" disabled aria-busy="true">✨ Writing…</button>`
       : chip("expand", "✨ Expand idea", "Turn a short idea into a detailed prompt with your LM Studio model"));
     parts.push(chip("queue", `Queue${nq ? ` <b>${nq}</b>` : ""}`, "ComfyUI's queue"));
-    el.innerHTML = `${window.LMWGpu?.lineHtml?.() || ""}<div class="cf-strip-in">${parts.concat(trigChips).join("")}</div>`;
+    setHtml(el, `${window.LMWGpu?.lineHtml?.() || ""}<div class="cf-strip-in">${parts.concat(trigChips).join("")}</div>`);
   }
   $("#comfy-strip")?.addEventListener("click", (e) => {
     const b = e.target.closest("[data-a]"); if (!b) return;
@@ -1165,7 +1169,8 @@ window.__startComfy = () => {
       ${o.loras.length ? "" : `<span class="muted small">No LoRAs in ComfyUI/models/loras. Find some in the library's Browse tab.</span>`}
       ${trig.length ? `<div class="small cf-trig-note">Adds to your prompt: ${trig.map((t) => `<span class="lp-tw">${esc(t.w)}</span>`).join(" ")}</div>` : ""}</div>`;
   }
-  function paintPanel() {
+  function paintPanel() { if (window.LMWUI) window.LMWUI.defer("comfy-panel", paintPanelNow); else paintPanelNow(); }
+  function paintPanelNow() {
     const pn = C.panel; if (!pn) return;
     const P = prefs(), p = P.params, o = C.obj || { checkpoints: [], samplers: [], schedulers: [], loras: [], hasLora: false };
     const tab = pn.tab;
@@ -1236,9 +1241,9 @@ window.__startComfy = () => {
         <label class="row-check"><input type="checkbox" data-p="expandneg" ${P.expandNeg ? "checked" : ""}/> Also suggest a negative prompt</label>
         </div>`;
     }
-    pn.pop.innerHTML = `<div class="cf-panel-head"><div class="as-tabs cf-tabs" role="tablist">${[["simple", "Simple"], ["advanced", "Advanced"], ["conn", "Connection"], ["gpu", "GPU"], ["privacy", protOn() ? "🔒 Privacy" : "Privacy"]].map(([k, n]) => `<button type="button" class="as-tab ${tab === k ? "active" : ""}" role="tab" aria-selected="${tab === k}" data-p="tab" data-t="${k}">${n}</button>`).join("")}</div><button type="button" class="icon-btn" data-p="close" aria-label="Close">✕</button></div>
+    setHtml(pn.pop, `<div class="cf-panel-head"><div class="as-tabs cf-tabs" role="tablist">${[["simple", "Simple"], ["advanced", "Advanced"], ["conn", "Connection"], ["gpu", "GPU"], ["privacy", protOn() ? "🔒 Privacy" : "Privacy"]].map(([k, n]) => `<button type="button" class="as-tab ${tab === k ? "active" : ""}" role="tab" aria-selected="${tab === k}" data-p="tab" data-t="${k}">${n}</button>`).join("")}</div><button type="button" class="icon-btn" data-p="close" aria-label="Close">✕</button></div>
       <div class="cf-panel-body">${body}</div>
-      <div class="cf-panel-foot"><span class="muted small">${P.useAdvanced && P.advanced?.workflow ? "Using: " + esc(P.advanced.name || "imported workflow") : "Using: simple mode"}</span><button type="button" class="btn primary sm" data-p="close">Done</button></div>`;
+      <div class="cf-panel-foot"><span class="muted small">${P.useAdvanced && P.advanced?.workflow ? "Using: " + esc(P.advanced.name || "imported workflow") : "Using: simple mode"}</span><button type="button" class="btn primary sm" data-p="close">Done</button></div>`);
     if (!sheet()) placePanel();
     function sheet() { return pn.pop.classList.contains("sheet"); }
   }

@@ -206,19 +206,23 @@ window.__startST = () => {
       </div>` : ""}
       <details class="st-card st-logs" ${st.state === "error" || st.state === "crashed" ? "open" : ""}><summary>Logs</summary><pre class="st-log-pre mono"></pre></details>`;
   }
-  function paint() {
+  // 1.7.26: GPU and status polls repaint this pane; it is patched in place (LMWUI.morph) and waits while a finger is down,
+  // so a button tapped mid-tick still works and the typed port number isn't wiped.
+  function paint() { if (window.LMWUI) window.LMWUI.defer("st", paintNow); else paintNow(); }
+  function paintNow() {
     const pane = S.pane;
     if (!pane || !pane.isConnected || state.mode !== "st") return;
     const keepLogsOpen = pane.querySelector(".st-logs")?.open;
     const scroll = pane.querySelector(".st-log-pre")?.scrollTop;
     const focusSel = document.activeElement?.closest?.(".st-panel") ? (document.activeElement.dataset.a || document.activeElement.className) : null;
     const portVal = pane.querySelector(".st-port")?.value;
-    pane.innerHTML = `<div class="st-panel">
+    const html = `<div class="st-panel">
       <div class="st-hero"><div class="st-logo" aria-hidden="true">🎭</div><div class="st-hero-text"><h2>SillyTavern</h2><p class="muted">The real SillyTavern app, running on your PC and set up to use LM Studio. Characters, chats and extensions all live there.</p></div>${S.st ? stateLine(S.st) : ""}</div>
       ${body()}</div>`;
+    if (window.LMWUI) window.LMWUI.morph(pane, html); else pane.innerHTML = html;
     const logs = pane.querySelector(".st-logs");
     if (logs && keepLogsOpen) logs.open = true;
-    if (logs) logs.addEventListener("toggle", () => { if (logs.open) pullLogs(); });
+    if (logs && !logs._lmwT) { logs._lmwT = true; logs.addEventListener("toggle", () => { if (logs.open) pullLogs(); }); }
     if (portVal && document.activeElement === document.body) {}
     paintLogs();
     if (scroll != null && pane.querySelector(".st-log-pre")) pane.querySelector(".st-log-pre").scrollTop = scroll;

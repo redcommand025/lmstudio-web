@@ -1793,6 +1793,17 @@ span.gal-lb-full { align-self: center; padding: 0 4px; }
 
 /* ---------- Create LoRA (1.7.14) ---------- */
 .lc { display: flex; flex-direction: column; gap: 14px; max-width: 760px; margin: 0 auto; }
+/* 1.7.26: Create LoRA status box: one sticky line saying what the PC is doing. */
+.lc-status { position: sticky; top: 0; z-index: 3; display: flex; align-items: flex-start; gap: 9px; padding: 9px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel); font-size: 13.5px; line-height: 1.4; box-shadow: 0 2px 8px #0003; }
+.lc-st-dot { flex: none; width: 9px; height: 9px; margin-top: 5px; border-radius: 50%; background: var(--muted); }
+.lc-status.k-busy .lc-st-dot { background: var(--accent); animation: run-pulse 1.4s ease-in-out infinite; }
+.lc-status.k-ok .lc-st-dot { background: var(--green); }
+.lc-status.k-warn .lc-st-dot { background: #e3a008; }
+.lc-status.k-error { border-color: color-mix(in srgb, var(--red) 55%, var(--border)); }
+.lc-status.k-error .lc-st-dot { background: var(--red); }
+.lc-st-t { min-width: 0; overflow-wrap: anywhere; }
+.btn.is-off { opacity: .55; cursor: not-allowed; }
+@media (prefers-reduced-motion: reduce) { .lc-status.k-busy .lc-st-dot { animation: none; } }
 .lc .cf-sec:first-child { border-top: 0; padding-top: 0; }
 .lc-f { display: flex; flex-direction: column; gap: 4px; font-size: 13px; min-width: 0; }
 .lc-f > span { color: var(--muted); font-weight: 600; font-size: 12.5px; }

@@ -8,7 +8,7 @@ window.__startLoraCreate = (ctx) => {
   const { esc, toast } = window.LMW;
   const BANNED_PAGE = "https://github.com/redcommand025/lmstudio-web/blob/main/banned-tags.txt";
   const DC = () => window.LMWDatasetCore;
-  const S = { st: null, ver: -1, polling: false, pollGen: 0, err: "", review: null, ask: null, ckpts: null, banned: null, bannedErr: "", imgs: new Map(), loading: false, adv: false };
+  const S = { st: null, ver: -1, polling: false, pollGen: 0, err: "", review: null, ask: null, ckpts: null, banned: null, bannedErr: "", imgs: new Map(), loading: false, adv: false, act: null, starting: false };
   const prefs = () => (ctx.prefs().loraCreate ||= { form: {}, userBanned: [] });
   const form = () => (prefs().form ||= {});
   const save = () => ctx.savePrefs();
@@ -84,16 +84,75 @@ window.__startLoraCreate = (ctx) => {
     return f;
   }
 
+  // ---------- status box (1.7.26) ----------
+  // One line at the top of Create LoRA saying, in plain words, what the PC is doing. Something the user just started (and its
+  // error) wins over what the poll says for a while, so a poll answer can't wipe "Starting gather…" or a fresh error.
+  // It is updated in place (paintStatus), so it shows up at once even while the rest of the page waits to repaint.
+  const ACT_MS = { busy: 120000, error: 45000, ok: 5000 };
+  function setAct(kind, text) { S.act = kind ? { kind, text, at: Date.now() } : null; paintStatus(); }
+  function pctOf(a, b) { return b ? Math.max(0, Math.min(100, Math.round((a / b) * 100))) : 0; }
+  function etaText(s) { return s == null ? "" : s < 60 ? " · under a minute left" : ` · about ${s >= 3600 ? Math.floor(s / 3600) + " h " : ""}${Math.round((s % 3600) / 60)} min left`; }
+  function statusInfo() {
+    const a = S.act;
+    if (a && Date.now() - a.at < (ACT_MS[a.kind] || 5000)) return a;
+    if (a) S.act = null;
+    if (S.err === "old") return { kind: "error", text: "The helper on your PC is too old for Create LoRA. Restart it with the command below." };
+    if (S.err) return { kind: "error", text: `Can't reach the helper on your PC (${S.err}). Trying again…` };
+    if (!S.st) return { kind: "busy", text: "Connecting to the helper on your PC…" };
+    const st = S.st, jobs = st.jobs || [], ins = st.install, t = st.trainer || {};
+    if (ins?.state === "needs-python") return { kind: "warn", text: "Waiting for your answer: the trainer needs Python (see the question below)." };
+    if (ins?.state === "running") {
+      if (ins.phase === "python") { const pr = ins.progress || {}; return { kind: "busy", text: `Setting up Python for the trainer: ${pr.label || "checking"}${pr.stage === "download" && pr.pct != null ? ` (${pr.pct}%)` : ""}…` }; }
+      return { kind: "busy", text: ins.kind === "repair" ? "Repairing the trainer's Python packages…" : `Installing the trainer: step ${ins.step || 1} of 6…` };
+    }
+    const tr = jobs.find((j) => j.state === "training");
+    if (tr) {
+      const pr = tr.progress;
+      if (pr && pr.step && pr.total) return { kind: "busy", text: `Training: step ${nfmt(pr.step)} of ${nfmt(pr.total)} (${pctOf(pr.step, pr.total)}%)${etaText(pr.eta)}${pr.loss != null ? ` · loss ${Number(pr.loss).toFixed(3)}` : ""}` };
+      const pre = { freeing: "Getting ready to train: freeing the GPU…", decrypting: "Getting ready to train: unlocking the pictures…", checking: "Pre-train check: testing the trainer's Python packages…", repairing: "Pre-train check: repairing the trainer's Python packages…", captioning: "Getting ready to train: writing captions…", starting: "Starting the trainer…", saving: "Training finished: adding the LoRA to your library…", wiping: "Training finished: wiping the temporary folder…" };
+      return { kind: "busy", text: pre[tr.phase] || "Training: starting…" };
+    }
+    const g = jobs.find((j) => j.state === "gathering");
+    if (g) {
+      const c = g.counts || {};
+      const pages = g.scan ? Object.entries(g.scan).map(([k, v]) => `${k === "e621" ? "e621" : "Rule34"} page ${nfmt(v.pages || 0)}${v.done ? " (done)" : ""}`).join(", ") : "";
+      const what = g.phase === "waiting" ? "waiting: the site is limiting requests" : g.phase === "searching" ? "searching" : g.phase === "captioning" ? "writing captions" : "downloading";
+      return { kind: "busy", text: `Gathering (${what}): ${nfmt(g.total)} of ${nfmt(g.target)} pictures kept · ${nfmt(c.checked || 0)} posts checked${pages ? " · " + pages : ""}` };
+    }
+    const last = jobs[0];
+    if (last && (last.state === "review" || last.state === "ready")) return { kind: "ok", text: `Ready to review: ${nfmt(last.kept)} pictures. Tap Review on the dataset below, or Train.` };
+    if (last && last.state === "paused") return { kind: "warn", text: `Paused with ${nfmt(last.total)} pictures${last.error ? ": " + last.error : ""}. Press Resume to carry on.` };
+    if (last && last.state === "error") return { kind: "error", text: `Didn't finish: ${last.error || "see the dataset below"}` };
+    if (last && last.state === "done" && Date.now() - (last.createdAt || 0) < 86400000) return { kind: "ok", text: `Done: ${last.result?.file ? "added " + last.result.file + " to your library" : "the LoRA is in your library"}. Ready for a new one.` };
+    if (t.found === false) return { kind: "idle", text: "Ready to gather pictures. The trainer isn't installed yet: install it below before training." };
+    return { kind: "idle", text: t.found ? "Ready. The trainer is installed: fill in the form and press Gather pictures." : "Ready." };
+  }
+  function statusHtml() {
+    const s = statusInfo();
+    return `<div class="lc-status k-${s.kind}" id="lc-status" role="status" aria-live="polite"><span class="lc-st-dot" aria-hidden="true"></span><span class="lc-st-t">${esc(s.text)}</span></div>`;
+  }
+  function paintStatus() {
+    const el = ctx.root()?.querySelector("#lc-status"); if (!el) return;
+    const s = statusInfo(), cls = "lc-status k-" + s.kind;
+    if (el.className !== cls) el.className = cls;
+    const t = el.querySelector(".lc-st-t"); if (t && t.textContent !== s.text) t.textContent = s.text;
+  }
+  function showStatus() {
+    const el = ctx.root()?.querySelector("#lc-status"); if (!el) return;
+    const r = el.getBoundingClientRect(), vh = window.visualViewport?.height || window.innerHeight;
+    if (r.top < 0 || r.bottom > vh) try { el.scrollIntoView({ block: "nearest" }); } catch {}
+  }
+
   // ---------- HTML ----------
   function html() {
     if (!DC()) { core().then(() => ctx.repaint()).catch((e) => { S.err = e.message; ctx.repaint(); }); }
-    if (!S.st && !S.err) { refresh(); return `<div class="lp-empty"><p class="muted">Loading Create LoRA…</p></div>`; }
-    if (S.err === "old") return `<div class="lp-empty"><p>Create LoRA needs helper <b>1.7.14</b> or newer. Restart the helper on your PC with <code>npx --yes github:redcommand025/lmstudio-web --sillytavern</code>.</p></div>`;
+    if (!S.st && !S.err) { refresh(); return `<div class="lc">${statusHtml()}<div class="lp-empty"><p class="muted">Loading Create LoRA…</p></div></div>`; }
+    if (S.err === "old") return `<div class="lc">${statusHtml()}<div class="lp-empty"><p>Create LoRA needs helper <b>1.7.14</b> or newer. Restart the helper on your PC with <code>npx --yes github:redcommand025/lmstudio-web --sillytavern</code>.</p></div></div>`;
     if (!S.polling) setTimeout(poll, 0);
     if (S.ckpts === null) { S.ckpts = []; loadCkpts(); }
     if (S.review) return reviewHtml();
     const st = S.st || {};
-    return `<div class="lc">${S.err ? `<p class="lp-warn bad">${esc(S.err)}</p>` : ""}${pyAskHtml()}${askHtml()}
+    return `<div class="lc">${statusHtml()}${S.err ? `<p class="lp-warn bad">${esc(S.err)}</p>` : ""}${pyAskHtml()}${askHtml()}
       ${(st.jobs || []).length ? `<div class="cf-sec lc-jobs"><div class="cf-sec-h">Your datasets</div>${st.jobs.map(jobHtml).join("")}</div>` : ""}
       ${formHtml()}
       ${sitesHtml()}
@@ -129,7 +188,7 @@ window.__startLoraCreate = (ctx) => {
     if (j.state === "done") b.push(`<button type="button" class="btn sm primary" data-lc="showlib" data-f="${esc(j.result?.file || "")}">Show in library</button>`, `<button type="button" class="btn sm" data-lc="train" data-j="${j.id}">Train again</button>`);
     if (!["gathering", "training"].includes(j.state)) b.push(`<button type="button" class="btn sm danger" data-lc="del" data-j="${j.id}">Delete</button>`);
     const fix = j.fix === "r34" || j.fix === "e621" ? `<button type="button" class="btn sm" data-lc="gosites">Add the API key</button>` : j.fix === "trainer" ? `<button type="button" class="btn sm" data-lc="gotrainer">Install trainer</button>` : j.fix === "repair" ? `<button type="button" class="btn sm primary" data-lc="repair">Repair trainer</button>` : j.fix === "dir" ? `<button type="button" class="btn sm" data-l="tab" data-t="settings">Set the loras folder</button>` : "";
-    return `<div class="lc-job" data-state="${esc(j.state)}" data-j="${j.id}">
+    return `<div class="lc-job" data-state="${esc(j.state)}" data-j="${j.id}" data-key="job-${j.id}">
       <div class="lc-job-h"><span class="lc-badge s-${esc(j.state)}">${esc(STATE[j.state] || j.state)}</span><span class="lc-job-t">${title}</span></div>
       ${j.state === "gathering" || j.state === "training" ? `<div class="lc-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"><i style="width:${pct}%"></i></div>` : ""}
       <p class="small lc-line">${line}</p>
@@ -171,7 +230,7 @@ window.__startLoraCreate = (ctx) => {
       <p class="muted small">The PC downloads the smallest copy of each picture that's still big enough for this size (for 512, a 480×640 copy is used instead of the original), so it saves data. Pictures too small are skipped; videos and GIFs always are.</p>
       <label class="lc-chk"><input type="checkbox" data-lk="lc-review" ${f.review !== false ? "checked" : ""}/> Let me review the pictures and captions before training</label>
       ${advHtml()}
-      <div class="lp-d-row"><button type="button" class="btn primary" data-lc="start" ${busy ? "disabled" : ""}>${f.review !== false ? "Gather pictures" : "Gather and train"}</button>${busy ? `<span class="muted small">One job at a time: wait for the one above, or stop it.</span>` : ""}</div>
+      <div class="lp-d-row"><button type="button" class="btn primary${busy || S.starting ? " is-off" : ""}" data-lc="start" ${busy || S.starting ? 'aria-disabled="true"' : ""} ${S.starting ? 'aria-busy="true"' : ""}>${S.starting ? "Starting…" : f.review !== false ? "Gather pictures" : "Gather and train"}</button>${busy ? `<span class="muted small">One job at a time: wait for the one above, or stop it.</span>` : ""}</div>
     </div>`;
   }
   // 1.7.23: the two sites often name the same character differently, so each can get its own tags. Shown when both are ticked.
@@ -315,7 +374,7 @@ window.__startLoraCreate = (ctx) => {
     const train = its.filter((x) => !x.rej).length, smAdded = sm.filter((x) => !x.rej).length;
     const shown = main.slice(0, R.page).concat(R.smallOpen ? sm : []);
     const ld = ldOn() && shown.some((x) => !LD.ok.has(imgKey(R.id, x.n)));
-    return `<div class="lc lc-review">${askHtml()}<div class="lc-rev-h"><button type="button" class="btn sm" data-lc="revback">← Back</button><b>Review</b><span class="muted small"><b>${nfmt(train)}</b> will be trained · ${nfmt(main.filter((x) => !x.rej).length)} of ${nfmt(main.length)} kept${sm.length ? ` · ${nfmt(smAdded)} of ${nfmt(sm.length)} small added` : ""}</span><span class="spacer"></span>${["review", "ready", "error", "done"].includes(j.state) ? `<button type="button" class="btn sm primary" data-lc="train" data-j="${R.id}">Start training</button>` : ""}</div>
+    return `<div class="lc lc-review">${statusHtml()}${askHtml()}<div class="lc-rev-h"><button type="button" class="btn sm" data-lc="revback">← Back</button><b>Review</b><span class="muted small"><b>${nfmt(train)}</b> will be trained · ${nfmt(main.filter((x) => !x.rej).length)} of ${nfmt(main.length)} kept${sm.length ? ` · ${nfmt(smAdded)} of ${nfmt(sm.length)} small added` : ""}</span><span class="spacer"></span>${["review", "ready", "error", "done"].includes(j.state) ? `<button type="button" class="btn sm primary" data-lc="train" data-j="${R.id}">Start training</button>` : ""}</div>
       ${R.err ? `<p class="lp-warn bad">${esc(R.err)}</p>` : ""}${R.loading ? `<p class="muted">Opening the pictures on the PC…</p>` : ""}
       <p class="muted small">Tap ✕ to leave a picture out. Captions are the post's useful tags (trigger word first); edit any of them. Changes are saved on the PC, encrypted.</p>
       ${ld ? `<div class="ld-bar"><span class="small muted">Data saver is on: pictures load when you tap them.</span><button type="button" class="btn sm" data-lc="ldall">Load all ${shown.length}</button></div>` : ""}
@@ -337,22 +396,45 @@ window.__startLoraCreate = (ctx) => {
 
   // ---------- actions ----------
   function ask(o) { S.ask = o; ctx.repaint(); ctx.root()?.querySelector(".lc-ask button")?.focus(); }
-  async function act(fn, okMsg) { try { const r = await fn(); if (okMsg) toast(okMsg); await refresh(); return r; } catch (e) { toast(e.message, true); if (e.fix === "r34" || e.fix === "e621") scrollTo("lc-sites"); if (e.fix === "trainer" || e.fix === "repair") scrollTo("lc-trainer"); return null; } }
+  async function act(fn, okMsg, busyMsg = "Asking the PC…") { setAct("busy", busyMsg); try { const r = await fn(); if (okMsg) toast(okMsg); setAct(okMsg ? "ok" : null, okMsg || ""); await refresh(); return r; } catch (e) { toast(e.message, true); setAct("error", e.message || String(e)); if (e.fix === "r34" || e.fix === "e621") scrollTo("lc-sites"); if (e.fix === "trainer" || e.fix === "repair") scrollTo("lc-trainer"); return null; } }
   function scrollTo(id) { setTimeout(() => ctx.root()?.querySelector("#" + id)?.scrollIntoView({ behavior: "smooth", block: "start" }), 50); }
+  // 1.7.26: Gather never fails silently. The status box says "Starting gather…" on the tap (before the POST, which can take a
+  // while on a slow link), a second tap while it starts is ignored with a note, and every reason it can't start is shown there
+  // as well as in a toast.
+  function startFail(msg) { toast(msg, true); setAct("error", msg); showStatus(); }
+  function startBtn(on) { const b = ctx.root()?.querySelector('[data-lc="start"]'); if (!b) return; b.classList.toggle("is-off", on); if (on) { b.setAttribute("aria-busy", "true"); b.textContent = "Starting…"; } }
   async function start() {
+    const running = (S.st?.jobs || []).find((j) => ["gathering", "training"].includes(j.state));
+    if (S.starting) { setAct("busy", "Still starting the last gather… one moment."); showStatus(); return; }
+    if (running) return startFail(`One job at a time: the dataset above is still ${running.state === "training" ? "training" : "gathering"}. Wait for it or press Stop.`);
+    S.starting = true; startBtn(true); setAct("busy", "Starting gather… checking the form."); showStatus();
+    try { await start2(); }
+    catch (e) { startFail(`Couldn't start: ${e.message || e}`); }
+    finally { S.starting = false; ctx.repaint(); }
+  }
+  async function start2() {
     const f = readForm(); save();
+    if (!DC()) setAct("busy", "Starting gather… loading the form checks.");
     const D = await core();
     const base = baseOf();
-    if (!f.ckpt) return toast("Pick the checkpoint to train for", true);
-    if (base && !D.trainable(base)) return toast(`${base} checkpoints can't be trained here yet`, true);
+    if (!f.ckpt) return startFail("Pick the checkpoint to train for (Train for checkpoint).");
+    if (base && !D.trainable(base)) return startFail(`${base} checkpoints can't be trained here yet: pick an SD 1.5 or SDXL / Pony / Illustrious one.`);
     const sources = [f.e621 !== false && "e621", f.rule34 !== false && "rule34"].filter(Boolean);
-    if (!sources.length) return toast("Pick at least one site", true);
+    if (!sources.length) return startFail("Pick at least one site.");
     // Per-site boxes count only while both sites are ticked (that's when they're shown).
     const siteTags = sources.length > 1 ? { e621: String(f["tags-e621"] || "").trim(), rule34: String(f["tags-rule34"] || "").trim() } : {};
     const has = (s) => D.parseTagField(s).tags.length > 0;
-    if (!has(f.tags) && !(sources.length > 1 && has(siteTags.e621) && has(siteTags.rule34))) return toast(sources.length > 1 && (has(siteTags.e621) || has(siteTags.rule34)) ? "Type tags for the other site too, or in the main tag box" : "Type a tag to learn first", true);
+    if (!has(f.tags) && !(sources.length > 1 && has(siteTags.e621) && has(siteTags.rule34))) return startFail(sources.length > 1 && (has(siteTags.e621) || has(siteTags.rule34)) ? "Type tags for the other site too, or in the main tag box." : "Type a tag to learn first (Tags to learn).");
     const body = { tags: f.tags, siteTags, trigger: f.trigger, exclude: f.exclude, count: Number(f.count) || 150, minScore: Number(f.minScore) || 0, order: f.order || "score", size: sizeNow(), base, ckpt: f.ckpt, review: f.review !== false, sources, advanced: f.advanced || {}, userBanned: prefs().userBanned || [] };
-    await act(() => api("/jobs", body), f.review !== false ? "Gathering pictures on the PC. You can close this page; it keeps going." : "Gathering on the PC, then training starts by itself. You can close this page.");
+    setAct("busy", `Starting gather… asking the PC to search ${sources.map((s) => (s === "e621" ? "e621" : "Rule34")).join(" and ")}.`);
+    let r;
+    try { r = await api("/jobs", body); }
+    catch (e) { startFail(`Couldn't start gathering: ${e.message || e}`); if (e.fix === "r34" || e.fix === "e621") scrollTo("lc-sites"); if (e.fix === "trainer" || e.fix === "repair") scrollTo("lc-trainer"); return; }
+    toast(f.review !== false ? "Gathering pictures on the PC. You can close this page; it keeps going." : "Gathering on the PC, then training starts by itself. You can close this page.");
+    setAct("ok", "Gather started on the PC: searching the sites…");
+    await refresh();
+    if ((S.st?.jobs || []).some((j) => j.state === "gathering" || j.state === "training")) { S.act = null; paintStatus(); }
+    return r;
   }
   async function onClick(e) {
     const b = e.target.closest("[data-lc]"); if (!b || b.disabled) return false;
