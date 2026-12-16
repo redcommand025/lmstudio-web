@@ -163,7 +163,7 @@ export function detectFields(wf, info = null) {
       if (typeof inp.scheduler === "string") fields.push({ key: `${id}.scheduler`, node: id, input: "scheduler", kind: "scheduler", label: `Scheduler (${t})`, value: inp.scheduler });
     }
     if (n.class_type === "CFGGuider" && typeof inp.cfg === "number") fields.push({ key: `${id}.cfg`, node: id, input: "cfg", kind: "cfg", label: `CFG (${t})`, value: inp.cfg });
-    if (/LoadImage/.test(n.class_type) && typeof inp.image === "string") fields.push({ key: `${id}.image`, node: id, input: "image", kind: "image", label: `Image (${t})`, value: inp.image });
+    if (typeof inp.image === "string" && isImageInputNode(n, info)) fields.push({ key: `${id}.image`, node: id, input: "image", kind: "image", label: `Image (${t})`, value: inp.image });
     if (/EmptyLatentImage|EmptySD3LatentImage|EmptyHunyuanLatent/.test(n.class_type)) {
       for (const k of ["width", "height", "batch_size"]) if (typeof inp[k] === "number") fields.push({ key: `${id}.${k}`, node: id, input: k, kind: k === "batch_size" ? "batch" : k, label: `${k === "batch_size" ? "Batch size" : k[0].toUpperCase() + k.slice(1)} (${t})`, value: inp[k] });
     }
@@ -193,6 +193,28 @@ export function seedSource(wf, link, depth = 0) {
   if (!(INT_NODE.test(ct) || INT_NODE.test(n._meta?.title || ""))) return null;
   const after = [inp.control_after_generate, n.control_after_generate].find((x) => typeof x === "string");
   return { node: String(link[0]), input: key, ...(after ? { after } : {}) };
+}
+
+// ---------- image inputs of an Advanced workflow (1.7.32, img2img) ----------
+// A node that loads a picture from ComfyUI's input folder: LoadImage, LoadImageMask, LoadImageOutput and custom loaders whose
+// `image` input is an upload dropdown (object_info marks it image_upload). A node whose `image` is wired from another node
+// isn't an input. Without object_info only nodes named like LoadImage count.
+export function isImageInputNode(n, info = null) {
+  if (!n || typeof n.inputs?.image !== "string") return false;
+  if (/LoadImage/i.test(String(n.class_type || ""))) return true;
+  const spec = info?.[n.class_type]?.input;
+  const d = spec && (spec.required?.image ?? spec.optional?.image);
+  return !!(Array.isArray(d) && d[1] && typeof d[1] === "object" && d[1].image_upload);
+}
+export function imageInputs(wf, info = null) {
+  if (!isApiWorkflow(wf)) return [];
+  return Object.entries(wf).filter(([, n]) => isImageInputNode(n, info)).sort((a, b) => (Number(a[0]) || 0) - (Number(b[0]) || 0))
+    .map(([id, n]) => ({ key: `${id}.image`, node: id, input: "image", label: n._meta?.title || n.class_type, class_type: n.class_type, value: n.inputs.image }));
+}
+// Denoise inputs of an Advanced workflow that can be edited: a literal denoise on a sampler, or an Int/Float primitive feeding one.
+export function denoiseFields(wf, info = null) {
+  let fields = []; try { fields = detectFields(wf, info); } catch { return []; }
+  return fields.filter((f) => f.kind === "denoise" || (f.prim && (/denoise/i.test(f.feeds || "") || /denoise/i.test(f.label || "")))).map((f) => ({ key: f.key, label: f.label, value: f.value, min: f.min ?? 0, max: f.max ?? 1, step: f.step ?? 0.01 }));
 }
 
 // ---------- integer / float primitive nodes (1.7.31) ----------

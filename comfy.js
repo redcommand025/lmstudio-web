@@ -588,7 +588,75 @@ window.__startComfy = () => {
       return { data: cv.toDataURL("image/jpeg", 0.7), w: img.naturalWidth, h: img.naturalHeight };
     } finally { URL.revokeObjectURL(u); }
   }
+  // ---------- img2img for Advanced workflows (1.7.32) ----------
+  // adv.i2i = { ["<node>.image"]: { name, subfolder, preview, w, h } }: the start image(s) the user picked for the workflow's
+  // image-input nodes. The file name goes into adv.values[key]. Protected: the picture stays in this tab (C.fupBlobs) and is
+  // uploaded fresh for each run; the preview is kept in memory only (C.i2iPv), never saved to the account.
+  C.i2iPv = C.i2iPv || new Map();
+  const advOn = () => { const P = prefs(); return !!(P.useAdvanced && P.advanced?.workflow); };
+  const advInputs = () => { const P = prefs(); return advOn() ? K().imageInputs(P.advanced.workflow, C.objInfo) : []; };
+  const i2iOf = (adv, key) => { const m = adv?.i2i?.[key]; if (!m) return null; const pv = C.i2iPv.get(key); return pv && !m.preview ? { ...m, preview: pv } : m; };
+  const NO_INPUT_MSG = "This workflow has no image input (a Load Image node), so it can't use a start image. Add a Load Image node in ComfyUI, export it again with Workflow → Export (API), and import it here.";
+  async function setAdvInit(blob, name, onlyKey = null) {
+    const P = prefs(), adv = P.advanced;
+    const ins = K().imageInputs(adv.workflow, C.objInfo);
+    if (!ins.length) { adv.i2iMsg = NO_INPUT_MSG; savePrefs(); openPanel("advanced"); paintPanel(); toast(NO_INPUT_MSG, true); return false; }
+    delete adv.i2iMsg;
+    const keys = onlyKey && ins.some((x) => x.key === onlyKey) ? [onlyKey] : ins.length === 1 ? [ins[0].key] : ins.filter((x) => adv.i2iTarget === x.key).map((x) => x.key);
+    if (!keys.length) {
+      // Several image inputs and none chosen yet: hold the picture in this tab and ask which node gets it.
+      C.i2iPending = { blob, name };
+      savePrefs(); openPanel("advanced"); paintPanel();
+      toast("This workflow has several image inputs. Choose which one gets the start image (Advanced tab).");
+      return true;
+    }
+    try {
+      const up = protOn() ? { name: "(start image)", subfolder: "" } : (toast("Uploading image to ComfyUI…"), await uploadImage(blob, name));
+      const pv = await smallPreview(blob).catch(() => null);
+      const path = up.subfolder ? `${up.subfolder}/${up.name}` : up.name;
+      adv.values = { ...(adv.values || {}) }; adv.i2i = { ...(adv.i2i || {}) };
+      for (const k of keys) {
+        adv.values[k] = path;
+        if (protOn()) { C.fupBlobs.set(k, blob); C.i2iPv.set(k, pv?.data || ""); }
+        adv.i2i[k] = { name: up.name, subfolder: up.subfolder || "", preview: protOn() ? "" : pv?.data || "", w: pv?.w, h: pv?.h };
+      }
+      C.i2iPending = null;
+      savePrefs(); if (C.panel) paintPanel();
+      toast(ins.length > 1 ? `Image to image: on (${keys.map((k) => ins.find((x) => x.key === k).label).join(", ")})` : "Image to image: on");
+      return true;
+    } catch (e) { toast(e.message || String(e), true); return false; }
+  }
+  function clearAdvInit(key) {
+    const adv = prefs().advanced; if (!adv) return;
+    const inp = K().imageInputs(adv.workflow, C.objInfo).find((x) => x.key === key);
+    if (adv.i2i) delete adv.i2i[key];
+    if (adv.values) { if (inp) adv.values[key] = inp.value; else delete adv.values[key]; }
+    C.fupBlobs.delete(key); C.i2iPv.delete(key);
+    savePrefs(); if (C.panel) paintPanel();
+  }
+  function advI2iHtml(adv, fields) {
+    const ins = K().imageInputs(adv.workflow, C.objInfo);
+    const pend = C.i2iPending;
+    if (!ins.length) return adv.i2iMsg ? `<div class="cf-sec cf-adv-i2i"><div class="cf-sec-h">🖼 Image to image</div><p class="msg error small cf-i2i-none">${esc(adv.i2iMsg)}</p></div>` : `<div class="cf-sec cf-adv-i2i"><div class="cf-sec-h">🖼 Image to image</div><p class="muted small cf-i2i-none">This workflow has no image input (a Load Image node), so it can't use a start image.</p></div>`;
+    const hide = vLocked();
+    const rows = ins.map((x) => {
+      const m = i2iOf(adv, x.key);
+      const cur = adv.values?.[x.key] ?? x.value;
+      const pick = `<label class="btn sm cf-upload">${m ? "Change…" : "Upload a start image…"}<input type="file" accept="image/*" data-i2i="${esc(x.key)}" hidden/></label>`;
+      const body = m ? `<div class="cf-init-row">${m.preview && !hide ? `<img src="${esc(m.preview)}" alt="Start image"/>` : ""}<div><div class="small">${esc(protOn() ? "Start image (kept in this tab)" : m.name)}${m.w ? ` · ${m.w}×${m.h}` : ""}</div><div class="row-btns">${pick}<button type="button" class="btn sm" data-p="i2iclear" data-k="${esc(x.key)}">Remove</button></div></div></div>`
+        : `<div class="row-btns">${pick}<span class="muted small"> or press ↺ on any result · workflow's own: ${esc(cur || "none")}</span></div>`;
+      return `<div class="cf-i2i-node" data-node="${esc(x.node)}">${ins.length > 1 ? `<div class="cf-l"><b>${esc(x.label)}</b> <span class="muted small">(node ${esc(x.node)})</span></div>` : ""}${body}</div>`;
+    }).join("");
+    const chooser = ins.length > 1 ? `<label class="cf-l">Send a start image (↺ on a result) to<select data-p="i2itarget"><option value="" ${!adv.i2iTarget ? "selected" : ""}>Ask each time…</option>${ins.map((x) => `<option value="${esc(x.key)}" ${adv.i2iTarget === x.key ? "selected" : ""}>${esc(x.label)} (node ${esc(x.node)})</option>`).join("")}</select></label>` : "";
+    const pendHtml = pend ? `<div class="cf-i2i-pending"><p class="small">Which image input should get the start image?</p><div class="row-btns">${ins.map((x) => `<button type="button" class="btn sm" data-p="i2ipick" data-k="${esc(x.key)}">${esc(x.label)} (node ${esc(x.node)})</button>`).join("")}<button type="button" class="btn sm" data-p="i2ipick" data-k="*">All of them</button><button type="button" class="btn sm" data-p="i2icancel">Cancel</button></div></div>` : "";
+    const dn = K().denoiseFields(adv.workflow, C.objInfo);
+    const dnHtml = dn.length ? dn.map((f) => { const v = Number(adv.values?.[f.key] ?? f.value); return `<label class="cf-l">${/^denoise/i.test(f.label) ? "" : "Denoise · "}${esc(f.label)} <b class="cf-dn">${Number.isFinite(v) ? v.toFixed(2) : ""}</b><input class="cf-f-advdn" type="range" min="${esc(Math.max(0.01, f.min))}" max="${esc(f.max)}" step="${esc(f.step)}" data-fk="${esc(f.key)}" value="${esc(v)}"/></label>`; }).join("")
+      : `<p class="muted small">This workflow has no editable denoise (it's fixed in the workflow or set by a node this site can't edit).</p>`;
+    return `<div class="cf-sec cf-adv-i2i"><div class="cf-sec-h">🖼 Image to image</div>${pendHtml}${rows}${chooser}${dnHtml}</div>`;
+  }
+
   async function setInit(blob, name) {
+    if (advOn()) return setAdvInit(blob, name);
     try {
       // Protected: keep the image in this tab only; it's uploaded fresh for each run and wiped after it.
       const up = protOn() ? { name: "(start image)", subfolder: "" } : (toast("Uploading image to ComfyUI…"), await uploadImage(blob, name));
@@ -619,6 +687,21 @@ window.__startComfy = () => {
   }
   const LCore = () => window.LMWLoraCore;
   const loraRow = (l) => ({ name: l.name, strength: Number(l.strength ?? 1), ...(l.clipStrength != null && Number(l.clipStrength) !== Number(l.strength ?? 1) ? { clipStrength: Number(l.clipStrength) } : {}) });
+  // What an Advanced run used for img2img, saved with the image so Reuse settings can restore it.
+  function advI2iParams(adv, workflow) {
+    const out = {};
+    const imgs = {};
+    for (const x of K().imageInputs(adv.workflow, C.objInfo)) {
+      const m = i2iOf(adv, x.key); if (!m) continue;
+      const sent = workflow?.[x.node]?.inputs?.image;
+      imgs[x.key] = { name: typeof sent === "string" && !protOn() ? sent : protOn() ? "" : m.name, subfolder: protOn() ? "" : m.subfolder || "", preview: protOn() ? "" : m.preview || "", ...(m.w ? { w: m.w, h: m.h } : {}) };
+    }
+    if (Object.keys(imgs).length) out.advImages = imgs;
+    const dn = {};
+    for (const f of K().denoiseFields(adv.workflow, C.objInfo)) { const [nd, inp] = f.key.split("."); const v = workflow?.[nd]?.inputs?.[inp]; if (typeof v === "number") dn[f.key] = v; }
+    if (Object.keys(dn).length) out.advDenoise = dn;
+    return out;
+  }
   function build(text) {
     const P = prefs();
     if (P.useAdvanced && P.advanced?.workflow) {
@@ -634,7 +717,7 @@ window.__startComfy = () => {
       if (extra.length) workflow = LCore().chainLoras(workflow, extra).workflow;
       const sm = K().summarizeWorkflow(workflow);
       const seed = Object.values(usedSeeds)[0];
-      return { workflow, params: { mode: "advanced", workflowName: adv.name || "", positive: text, negative: sm.negative, ckpt: sm.ckpt, steps: sm.steps, cfg: sm.cfg, sampler: sm.sampler, scheduler: sm.scheduler, width: sm.width, height: sm.height, seed, seeds: usedSeeds, wfValues: K().primitiveValues(workflow, C.objInfo), ...(extra.length ? { loras: extra.map(loraRow) } : {}) } };
+      return { workflow, params: { mode: "advanced", workflowName: adv.name || "", positive: text, negative: sm.negative, ckpt: sm.ckpt, steps: sm.steps, cfg: sm.cfg, sampler: sm.sampler, scheduler: sm.scheduler, width: sm.width, height: sm.height, seed, seeds: usedSeeds, wfValues: K().primitiveValues(workflow, C.objInfo), ...advI2iParams(adv, workflow), ...(extra.length ? { loras: extra.map(loraRow) } : {}) } };
     }
     const on = P.params.loras.filter((l) => l.name && l.on !== false);
     if (on.length && LCore()) text = LCore().withTriggers(text, window.LMWLoras?.triggers?.() || []);
@@ -647,6 +730,28 @@ window.__startComfy = () => {
   async function submit(text, opts = {}) {
     try { return await submitNow(text, opts); }
     catch (e) { console.warn("ComfyUI send:", e); toast("Couldn't send to ComfyUI: " + (e?.message || e), true); return false; }
+  }
+  // Before an Advanced run: a protected start image must still be in this tab, and an unprotected one restored by Reuse
+  // must still be in ComfyUI's input folder. Otherwise say so instead of letting ComfyUI refuse the prompt.
+  async function advI2iCheck() {
+    const adv = prefs().advanced;
+    const ins = K().imageInputs(adv.workflow, C.objInfo);
+    const i2i = adv.i2i || {};
+    for (const x of ins) {
+      const m = i2i[x.key]; if (!m) continue;
+      if (protOn()) {
+        if (!C.fupBlobs.get(x.key)) { clearAdvInit(x.key); toast(`Pick the start image for ${x.label} again (protected start images are removed from the PC after each run).`, true); return true; }
+        continue;
+      }
+      const path = String(adv.values?.[x.key] ?? "");
+      if (!path) continue;
+      const i = path.lastIndexOf("/");
+      const filename = m.subfolder ? path.slice(m.subfolder.length + 1) : path;
+      let gone = false;
+      try { gone = (await cfetch("/view?" + new URLSearchParams({ filename, subfolder: m.subfolder || "", type: "input" }), { method: "HEAD", timeout: 8000 })).status === 404; } catch {}
+      if (gone) { clearAdvInit(x.key); toast(`The start image for ${x.label} is no longer in ComfyUI's input folder, so it was removed. Pick it again to use img2img.`, true); return true; }
+    }
+    return false;
   }
   async function submitNow(text, opts = {}) {
     if (!base()) { toast("Connect the rig helper first (Settings)", true); L.openSettings(); return false; }
@@ -672,6 +777,10 @@ window.__startComfy = () => {
       let gone = false;
       try { gone = (await cfetch("/view?" + new URLSearchParams({ filename: P.params.init.name, subfolder: P.params.init.subfolder || "", type: "input" }), { method: "HEAD", timeout: 8000 })).status === 404; } catch {}
       if (gone) { P.params.init = null; savePrefs(); toast("The img2img start image is no longer in ComfyUI's input folder, so it was removed. Pick it again to use img2img.", true); }
+    }
+    if (advOn() && !opts.built) {
+      const bad = await advI2iCheck();
+      if (bad) return false;
     }
     if (!(P.useAdvanced && P.advanced?.workflow) && !P.params.ckpt) { toast("ComfyUI has no checkpoints. Put a model in ComfyUI/models/checkpoints and press ↻ in ⚙ Settings.", true); return false; }
     if (protOn()) {
@@ -706,6 +815,7 @@ window.__startComfy = () => {
     if (!g.workflow) g.workflow = built.workflow;
     if (rowParams.sealed) C.open.set(g.id, { positive: built.params.positive || "", negative: built.params.negative || "" });
     if (protOn() && built.params.init?.preview) g.initPreview = built.params.init.preview;
+    if (protOn() && built.params.mode === "advanced") { const k = Object.keys(built.params.advImages || {}).find((k) => C.i2iPv.get(k)); if (k) g.advInitPreview = C.i2iPv.get(k); }
     if (C.conv?.id === convId) { hideEmptyCard(); C.pane.appendChild(cardEl(g)); scrollEnd(); }
     galNotify(g);
     startRun(g);
@@ -861,7 +971,7 @@ window.__startComfy = () => {
     const pending = PENDING.includes(g.status);
     const imgs = g.images || [];
     const locked = vLocked() && imgs.length;
-    const initPv = vLocked() || ldOn() ? "" : p.init?.preview || g.initPreview || "";
+    const initPv = vLocked() || ldOn() ? "" : p.init?.preview || g.initPreview || (p.advImages && typeof p.advImages === "object" ? Object.values(p.advImages).find((m) => m?.preview)?.preview || "" : "") || g.advInitPreview || "";
     el.dataset.status = g.status;
     el.innerHTML = `
       <div class="cf-head"><div class="cf-prompt${p.hidden ? " cf-hidden-prompt" : ""}">${p.hidden ? "🔒 Prompt hidden" + (vLocked() ? " · unlock to see it" : "") : esc(p.positive || "")}</div>${initPv ? `<img class="cf-init" alt="Start image" title="Image to image" src="${esc(initPv)}"/>` : ""}</div>
@@ -951,6 +1061,26 @@ window.__startComfy = () => {
       const prim = new Set(K().detectFields(P.advanced.workflow, C.objInfo).filter((f) => f.prim).map((f) => f.key));
       for (const [k, v] of Object.entries(p.wfValues || {})) if (prim.has(k) && Number.isFinite(Number(v))) vals[k] = Number(v);
       Object.assign(vals, K().sanitizeWorkflowValues(P.advanced.workflow, vals, C.objInfo).values);
+      // img2img (1.7.32): restore the start image(s) and denoise the image used.
+      const ins = K().imageInputs(P.advanced.workflow, C.objInfo);
+      const ai = p.advImages && typeof p.advImages === "object" ? p.advImages : {};
+      const restored = {};
+      for (const x of ins) {
+        const m = ai[x.key];
+        if (m && !protOn() && typeof m.name === "string" && m.name) { vals[x.key] = m.subfolder && !m.name.startsWith(m.subfolder + "/") ? `${m.subfolder}/${m.name}` : m.name; restored[x.key] = { name: m.name, subfolder: m.subfolder || "", preview: m.preview || "", w: m.w, h: m.h }; }
+        else if (P.advanced.i2i?.[x.key] && !(protOn() && C.fupBlobs.get(x.key))) { vals[x.key] = x.value; }
+      }
+      if (protOn() && Object.keys(ai).length) {
+        // Protected start images are wiped after each run and never saved: keep the current one only if it's still in this tab.
+        for (const x of ins) if (ai[x.key] && P.advanced.i2i?.[x.key] && C.fupBlobs.get(x.key)) restored[x.key] = P.advanced.i2i[x.key];
+        if (Object.keys(ai).length !== Object.keys(restored).length) notes.push("Protected start images aren't kept, so pick the start image again for img2img.");
+      } else if (Object.keys(ai).length && !Object.keys(restored).length) notes.push("The start image went to an image input this workflow doesn't have.");
+      // nodes that had a start image before but not in this image: back to the workflow's own image
+      for (const x of ins) if (P.advanced.i2i?.[x.key] && !restored[x.key]) { vals[x.key] = x.value; C.fupBlobs.delete(x.key); C.i2iPv.delete(x.key); }
+      P.advanced.i2i = restored;
+      const dnf = new Set(K().denoiseFields(P.advanced.workflow, C.objInfo).map((f) => f.key));
+      for (const [k, v] of Object.entries(p.advDenoise || {})) if (dnf.has(k) && Number.isFinite(Number(v))) vals[k] = Number(v);
+      Object.assign(vals, K().sanitizeWorkflowValues(P.advanced.workflow, vals, C.objInfo).values);
       P.advanced.values = vals; P.advanced.seedMode = "fixed"; P.useAdvanced = true;
     } else {
       if (p.mode === "advanced") notes.push(hasAdv ? "It used a different imported workflow, so its settings went into Simple." : "It used an imported workflow that isn't loaded, so its settings went into Simple.");
@@ -1004,7 +1134,11 @@ window.__startComfy = () => {
     const nq = [...C.gens.values()].filter((g) => PENDING.includes(g.status)).length;
     const chip = (a, html, title, cls = "") => `<button type="button" class="cf-chip ${cls}" data-a="${a}" title="${esc(title)}">${html}</button>`;
     const parts = [];
-    if (P.useAdvanced && P.advanced?.workflow) parts.push(chip("panel-advanced", `🧩 ${esc(P.advanced.name || "Workflow")}`, "Imported workflow (Advanced)", "wide"));
+    if (P.useAdvanced && P.advanced?.workflow) {
+      parts.push(chip("panel-advanced", `🧩 ${esc(P.advanced.name || "Workflow")}`, "Imported workflow (Advanced)", "wide"));
+      const used = K().imageInputs(P.advanced.workflow, C.objInfo).map((x) => i2iOf(P.advanced, x.key)).filter(Boolean);
+      if (used.length && !vLocked()) parts.push(chip("panel-advanced", `${used[0].preview && !ldOn() ? `<img src="${esc(used[0].preview)}" alt=""/>` : "🖼"} img2img${used.length > 1 ? ` ×${used.length}` : ""}`, "Image to image (Advanced)"));
+    }
     else {
       parts.push(chip("panel-ckpt", `🖼 ${esc((p.ckpt || (C.obj ? "No checkpoint" : "Checkpoint…")).replace(/\.(safetensors|ckpt|pt)$/i, ""))}`, "Checkpoint", "wide"));
       parts.push(p.init ? chip("panel-img2img", `<img src="${esc(p.init.preview || "")}" alt=""/> img2img ${Number(p.denoise).toFixed(2)}`, "Image to image") : chip("panel-size", `⬚ ${p.width}×${p.height}`, "Size"));
@@ -1321,7 +1455,7 @@ window.__startComfy = () => {
         if (f.kind === "scheduler" && C.obj) return `<label class="cf-l">${esc(f.label)}<select data-fk="${esc(f.key)}">${opt(o.schedulers, v)}</select></label>`;
         if (f.kind === "ckpt" && C.obj) return `<label class="cf-l">${esc(f.label)}<select data-fk="${esc(f.key)}">${opt(o.checkpoints, v)}</select></label>`;
         if (f.kind === "lora" && C.obj) return `<label class="cf-l">${esc(f.label)}<select data-fk="${esc(f.key)}">${opt(o.loras, v)}</select></label>`;
-        if (f.kind === "image") return `<label class="cf-l">${esc(f.label)}<span class="cf-inline"><input type="text" data-fk="${esc(f.key)}" value="${esc(v)}"/><label class="btn sm">Upload…<input type="file" accept="image/*" data-fup="${esc(f.key)}" hidden/></label></span></label>`;
+        if (f.kind === "image") return ""; // shown in the Image to image section (1.7.32)
         return `<label class="cf-l">${esc(f.label)}<input type="number" step="any" data-fk="${esc(f.key)}" value="${esc(v)}"/></label>`;
       };
       const saved = C.workflows || [];
@@ -1330,6 +1464,7 @@ window.__startComfy = () => {
         <div class="row-btns"><label class="btn sm">Import workflow JSON…<input type="file" accept=".json,application/json" data-p="wffile" hidden/></label><button type="button" class="btn sm" data-p="wfpaste">Paste JSON…</button>${saved.length ? `<select class="cf-wf-saved" aria-label="Saved workflows"><option value="">Saved workflows…</option>${saved.map((w) => `<option value="${esc(w.id)}">${esc(w.name)}</option>`).join("")}</select>` : ""}</div>
         ${adv?.workflow ? `<div class="cf-sec"><div class="cf-sec-h">${esc(adv.name || "Imported workflow")} <span class="muted small">${Object.keys(adv.workflow).length} nodes</span></div>
           <label class="row-check"><input type="checkbox" data-p="useadv" ${P.useAdvanced ? "checked" : ""}/> Use this workflow for new images</label>
+          ${advI2iHtml(adv, fields)}
           <label class="cf-l">Seed<select data-p="advseed"><option value="random" ${adv.seedMode !== "fixed" ? "selected" : ""}>Random each run</option><option value="fixed" ${adv.seedMode === "fixed" ? "selected" : ""}>Fixed</option></select></label>
           ${(() => { const base = fields.filter((f) => !f.prim), extra = fields.filter((f) => f.prim); const main = base.length || !extra.length ? base.map(fieldHtml).join("") : ""; if (extra.length > 4) return `${main}<details class="cf-wfvals" data-wfvals ${C.wfValsOpen ? "open" : ""}><summary>Workflow values (${extra.length})</summary>${extra.map(fieldHtml).join("")}</details>`; return main + extra.map(fieldHtml).join(""); })() || `<p class="muted">No editable inputs found; it runs as is.</p>`}
           ${pos ? "" : `<p class="msg error small">No prompt input found: the message box text won't be used.</p>`}
@@ -1392,7 +1527,15 @@ window.__startComfy = () => {
       if (k === "strength" && e.type === "change") { savePrefs(); return paintPanel(); }
       return savePrefs();
     }
-    if (t.dataset.fk) { const adv = P.advanced; adv.values = { ...(adv.values || {}), [t.dataset.fk]: t.value }; return savePrefs(); }
+    if (t.dataset.fk) {
+      const adv = P.advanced; adv.values = { ...(adv.values || {}), [t.dataset.fk]: t.value };
+      // Keep the Image to image denoise slider and the field's own number box in step (1.7.32).
+      const sel = '[data-fk="' + CSS.escape(t.dataset.fk) + '"]';
+      const show = (el) => { const b = el?.closest("label")?.querySelector(".cf-dn"); if (b && Number.isFinite(Number(t.value))) b.textContent = Number(t.value).toFixed(2); };
+      if (t.classList.contains("cf-f-advdn")) { show(t); const o = C.panel.pop.querySelector(sel + ":not(.cf-f-advdn)"); if (o) o.value = t.value; }
+      else { const sl = C.panel.pop.querySelector(".cf-f-advdn" + sel); if (sl) { sl.value = t.value; show(sl); } }
+      return savePrefs();
+    }
     if (t.dataset.p === "expandsys") { P.expandSys = t.value; return savePrefs(); }
     if (e.type !== "change") return;
     if (t.dataset.p === "expandmodel") { P.expandModel = t.value; return savePrefs(); }
@@ -1406,9 +1549,11 @@ window.__startComfy = () => {
     if (t.dataset.p === "vidle") return privacySet({ idleMinutes: Number(t.value) });
     if (t.dataset.p === "vall") { C.pv = { ...(C.pv || {}), all: t.checked }; return; }
     if (t.dataset.p === "initfile" && t.files?.[0]) { await setInit(t.files[0], t.files[0].name); }
+    else if (t.dataset.i2i && t.files?.[0]) { await setAdvInit(t.files[0], t.files[0].name, t.dataset.i2i); }
     else if (t.dataset.fup && t.files?.[0]) { try { if (protOn()) C.fupBlobs.set(t.dataset.fup, t.files[0]); const up = await uploadImage(t.files[0], t.files[0].name); P.advanced.values = { ...(P.advanced.values || {}), [t.dataset.fup]: up.subfolder ? `${up.subfolder}/${up.name}` : up.name }; savePrefs(); paintPanel(); } catch (err) { toast(err.message, true); } }
     else if (t.dataset.p === "wffile" && t.files?.[0]) { importWorkflow(await t.files[0].text(), t.files[0].name.replace(/\.json$/i, "")); }
     else if (t.dataset.p === "useadv") { P.useAdvanced = t.checked; savePrefs(); paintPanel(); }
+    else if (t.dataset.p === "i2itarget") { P.advanced.i2iTarget = t.value || ""; savePrefs(); }
     else if (t.dataset.p === "advseed") { P.advanced.seedMode = t.value; savePrefs(); paintPanel(); }
     else if (t.dataset.p === "helpertoggle") { P.helper = t.checked; savePrefs(); }
     else if (t.classList.contains("cf-wf-saved") && t.value) { const w = (C.workflows || []).find((x) => x.id === t.value); if (w) { P.advanced = { name: w.name, workflow: w.workflow, fields: K().detectFields(w.workflow), values: {}, seedMode: K().seedModeFromFields?.(K().detectFields(w.workflow)) || "random", savedId: w.id }; P.useAdvanced = true; savePrefs(); paintPanel(); toast(`Workflow “${w.name}” loaded`); } }
@@ -1444,6 +1589,13 @@ window.__startComfy = () => {
     else if (a === "stacksave") { const n = await lmwAskText("Name this LoRA stack", { ok: "Save stack", maxLength: 60 }); if (n && n.trim()) window.LMWLoras?.saveStack(n.trim(), p.loras.filter((l) => l.name)).catch((er) => toast(er.message, true)); }
     else if (a === "dellora") { p.loras.splice(Number(b.closest(".cf-lora").dataset.i), 1); savePrefs(); window.LMWLoras?.isOpen && window.LMWLoras.repaint(); paintPanel(); }
     else if (a === "clearinit") { p.init = null; savePrefs(); paintPanel(); }
+    else if (a === "i2iclear") { clearAdvInit(b.dataset.k); }
+    else if (a === "i2icancel") { C.i2iPending = null; paintPanel(); }
+    else if (a === "i2ipick") {
+      const pend = C.i2iPending; if (!pend) return;
+      if (b.dataset.k === "*") { for (const x of advInputs()) await setAdvInit(pend.blob, pend.name, x.key); C.i2iPending = null; if (C.panel) paintPanel(); }
+      else await setAdvInit(pend.blob, pend.name, b.dataset.k);
+    }
     else if (a === "reloadinfo") { await loadObjectInfo(true); toast("Models reloaded from ComfyUI"); }
     else if (a === "saveurl") saveUrl(C.panel.pop.querySelector(".cf-url").value);
     else if (a === "wfpaste") { const t = await lmwAskText("Paste the workflow JSON (ComfyUI → Workflow → Export (API)):", { ok: "Import", multiline: true }); if (t) importWorkflow(t, "Pasted workflow"); }
