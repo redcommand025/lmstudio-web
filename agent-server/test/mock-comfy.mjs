@@ -30,7 +30,7 @@ export function startMockComfy(port = 0, opts = {}) {
   const reset = () => { st = { n: 0, queue: [], running: null, history: {}, files: new Map(), uploads: [], prompts: [], interrupts: 0, originRejects: 0, clients: new Map(), loaded: null, loadMs: 300, loads: 0, frees: [], freeFlag: false, memGB: 5.9 }; };
   reset();
   const OBJECT_INFO = {
-    CheckpointLoaderSimple: { input: { required: { ckpt_name: [["sd_xl_base_1.0.safetensors", "dreamshaper_8.safetensors"]] } }, output: ["MODEL", "CLIP", "VAE"], category: "loaders" },
+    CheckpointLoaderSimple: { input: { required: { ckpt_name: [["sd_xl_base_1.0.safetensors", "dreamshaper_8.safetensors", "NovaFurryILV18A.safetensors"]] } }, output: ["MODEL", "CLIP", "VAE"], category: "loaders" },
     LoraLoader: { input: { required: { model: ["MODEL"], clip: ["CLIP"], lora_name: [["add_detail.safetensors", "pixel_art.safetensors", ...(opts.loras || [])]], strength_model: ["FLOAT", { default: 1, min: -100, max: 100 }], strength_clip: ["FLOAT", { default: 1, min: -100, max: 100 }] } }, output: ["MODEL", "CLIP"] },
     KSampler: { input: { required: { model: ["MODEL"], seed: ["INT", { default: 0, min: 0, max: 2 ** 64 - 1 }], steps: ["INT", { default: 20, min: 1, max: 10000 }], cfg: ["FLOAT", { default: 8, min: 0, max: 100 }], sampler_name: [["euler", "euler_ancestral", "dpmpp_2m", "dpmpp_2m_sde"]], scheduler: [["normal", "karras", "exponential", "simple"]], positive: ["CONDITIONING"], negative: ["CONDITIONING"], latent_image: ["LATENT"], denoise: ["FLOAT", { default: 1 }] } } },
     CLIPTextEncode: { input: { required: { text: ["STRING", { multiline: true }], clip: ["CLIP"] } } },
@@ -38,6 +38,10 @@ export function startMockComfy(port = 0, opts = {}) {
     VAEDecode: { input: { required: { samples: ["LATENT"], vae: ["VAE"] } } },
     VAEEncode: { input: { required: { pixels: ["IMAGE"], vae: ["VAE"] } } },
     LoadImage: { input: { required: { image: [["example.png"], { image_upload: true }] } } },
+    LoadImageMask: { input: { required: { image: [["example.png"], { image_upload: true }], channel: [["alpha", "red", "green", "blue"]] } } },
+    KSamplerAdvanced: { input: { required: { model: ["MODEL"], add_noise: [["enable", "disable"]], noise_seed: ["INT", { default: 0, min: 0, max: 2 ** 64 - 1 }], steps: ["INT", { default: 20, min: 1, max: 10000 }], cfg: ["FLOAT", { default: 8, min: 0, max: 100 }], sampler_name: [["euler", "euler_ancestral", "dpmpp_2m"]], scheduler: [["normal", "karras", "simple"]], positive: ["CONDITIONING"], negative: ["CONDITIONING"], latent_image: ["LATENT"], start_at_step: ["INT", { default: 0, min: 0, max: 10000 }], end_at_step: ["INT", { default: 10000, min: 0, max: 10000 }], return_with_leftover_noise: [["disable", "enable"]] } } },
+    LoadLoraModel: { input: { required: { model: ["MODEL"] } } },
+    SaveImageAdvanced: { input: { required: { images: ["IMAGE"], filename_prefix: ["STRING", { default: "ComfyUI" }] } } },
     SaveImage: { input: { required: { images: ["IMAGE"], filename_prefix: ["STRING", { default: "ComfyUI" }] } } },
     PreviewImage: { input: { required: { images: ["IMAGE"] } } },
     FaceDetailer: { input: { required: { image: ["IMAGE"], seed: ["INT", { default: 0 }] } }, output: ["IMAGE"] },
@@ -168,7 +172,7 @@ export function startMockComfy(port = 0, opts = {}) {
       }
       for (const k of find("VAEDecode")) { if (job.interrupted) throw new Error("interrupted"); await exec(k); }
       const outputs = {};
-      for (const k of [...find("SaveImage"), ...find("PreviewImage")]) {
+      for (const k of [...find("SaveImage"), ...find("SaveImageAdvanced"), ...find("PreviewImage")]) {
         await exec(k);
         const temp = prompt[k].class_type === "PreviewImage";
         const el = nodes.find(([, n]) => n.class_type === "EmptyLatentImage")?.[1].inputs || {};

@@ -637,6 +637,7 @@ window.__startComfy = () => {
   function advI2iHtml(adv, fields) {
     const ins = K().imageInputs(adv.workflow, C.objInfo);
     const pend = C.i2iPending;
+    const needMsg = ins.length && adv.i2iMsg && /^Pick a start image/.test(adv.i2iMsg) ? `<p class="msg error small cf-i2i-need">${esc(adv.i2iMsg)}</p>` : "";
     if (!ins.length) return adv.i2iMsg ? `<div class="cf-sec cf-adv-i2i"><div class="cf-sec-h">🖼 Image to image</div><p class="msg error small cf-i2i-none">${esc(adv.i2iMsg)}</p></div>` : `<div class="cf-sec cf-adv-i2i"><div class="cf-sec-h">🖼 Image to image</div><p class="muted small cf-i2i-none">This workflow has no image input (a Load Image node), so it can't use a start image.</p></div>`;
     const hide = vLocked();
     const rows = ins.map((x) => {
@@ -650,9 +651,22 @@ window.__startComfy = () => {
     const chooser = ins.length > 1 ? `<label class="cf-l">Send a start image (↺ on a result) to<select data-p="i2itarget"><option value="" ${!adv.i2iTarget ? "selected" : ""}>Ask each time…</option>${ins.map((x) => `<option value="${esc(x.key)}" ${adv.i2iTarget === x.key ? "selected" : ""}>${esc(x.label)} (node ${esc(x.node)})</option>`).join("")}</select></label>` : "";
     const pendHtml = pend ? `<div class="cf-i2i-pending"><p class="small">Which image input should get the start image?</p><div class="row-btns">${ins.map((x) => `<button type="button" class="btn sm" data-p="i2ipick" data-k="${esc(x.key)}">${esc(x.label)} (node ${esc(x.node)})</button>`).join("")}<button type="button" class="btn sm" data-p="i2ipick" data-k="*">All of them</button><button type="button" class="btn sm" data-p="i2icancel">Cancel</button></div></div>` : "";
     const dn = K().denoiseFields(adv.workflow, C.objInfo);
+    // 1.7.33: steps may be edited through the workflow's own controls; use the values that will be sent.
+    const eff = (() => { try { return K().applyFields(adv.workflow, K().sanitizeWorkflowValues(adv.workflow, adv.values || {}, C.objInfo).values, { randomizeSeeds: false, info: C.objInfo }).workflow; } catch { return adv.workflow; } })();
+    const st = K().strengthSamplers(eff, C.objInfo);
     const dnHtml = dn.length ? dn.map((f) => { const v = Number(adv.values?.[f.key] ?? f.value); return `<label class="cf-l">${/^denoise/i.test(f.label) ? "" : "Denoise · "}${esc(f.label)} <b class="cf-dn">${Number.isFinite(v) ? v.toFixed(2) : ""}</b><input class="cf-f-advdn" type="range" min="${esc(Math.max(0.01, f.min))}" max="${esc(f.max)}" step="${esc(f.step)}" data-fk="${esc(f.key)}" value="${esc(v)}"/></label>`; }).join("")
-      : `<p class="muted small">This workflow has no editable denoise (it's fixed in the workflow or set by a node this site can't edit).</p>`;
-    return `<div class="cf-sec cf-adv-i2i"><div class="cf-sec-h">🖼 Image to image</div>${pendHtml}${rows}${chooser}${dnHtml}</div>`;
+      : st.length ? "" : `<p class="muted small">This workflow has no editable denoise (it's fixed in the workflow or set by a node this site can't edit).</p>`;
+    const stHtml = st.map((sm) => {
+      const saved = adv.strength?.[sm.node];
+      const cur = saved !== undefined && saved !== "" && Number.isFinite(Number(saved)) ? Number(saved) : null;
+      const steps = sm.steps;
+      const start = cur !== null && steps ? K().startStepFor(steps, cur) : sm.start;
+      const shown = cur !== null ? cur : steps ? K().strengthFor(steps, sm.start) : 1;
+      const imgLabel = ins.find((x) => x.node === sm.image)?.label || "start image";
+      return `<label class="cf-l cf-i2i-strength">Strength (how much to change the ${esc(imgLabel)}) <b class="cf-st">${shown.toFixed(2)}</b><input class="cf-f-strength" type="range" min="0.05" max="1" step="0.01" data-st="${esc(sm.node)}" value="${esc(shown)}"/></label>
+        <p class="muted small cf-st-info" data-stinfo="${esc(sm.node)}">${esc(sm.label)} (node ${esc(sm.node)}) starts at step ${esc(start)}${steps ? ` of ${esc(steps)}` : ""}${cur === null ? " (workflow's own setting)" : ""}.${steps === 1 ? " This sampler has only 1 step, so it always starts at step 0 and strength can't change it. Raise Steps to use lower strengths." : ""}${sm.addNoise === "disable" && cur !== null ? "" : ""}</p>`;
+    }).join("");
+    return `<div class="cf-sec cf-adv-i2i"><div class="cf-sec-h">🖼 Image to image</div>${needMsg}${pendHtml}${rows}${chooser}${dnHtml}${stHtml}</div>`;
   }
 
   async function setInit(blob, name) {
@@ -715,9 +729,10 @@ window.__startComfy = () => {
       if (pos) vals[pos.key] = text;
       let { workflow, usedSeeds } = K().applyFields(adv.workflow, vals, { randomizeSeeds: adv.seedMode !== "fixed", info: C.objInfo });
       if (extra.length) workflow = LCore().chainLoras(workflow, extra).workflow;
+      const usedStrength = adv.strength && typeof adv.strength === "object" ? K().applyStrengths(workflow, adv.strength) : {};
       const sm = K().summarizeWorkflow(workflow);
       const seed = Object.values(usedSeeds)[0];
-      return { workflow, params: { mode: "advanced", workflowName: adv.name || "", positive: text, negative: sm.negative, ckpt: sm.ckpt, steps: sm.steps, cfg: sm.cfg, sampler: sm.sampler, scheduler: sm.scheduler, width: sm.width, height: sm.height, seed, seeds: usedSeeds, wfValues: K().primitiveValues(workflow, C.objInfo), ...advI2iParams(adv, workflow), ...(extra.length ? { loras: extra.map(loraRow) } : {}) } };
+      return { workflow, params: { mode: "advanced", workflowName: adv.name || "", positive: text, negative: sm.negative, ckpt: sm.ckpt, steps: sm.steps, cfg: sm.cfg, sampler: sm.sampler, scheduler: sm.scheduler, width: sm.width, height: sm.height, seed, seeds: usedSeeds, wfValues: K().primitiveValues(workflow, C.objInfo), ...advI2iParams(adv, workflow), ...(Object.keys(usedStrength).length ? { advStrength: Object.fromEntries(Object.keys(usedStrength).map((n) => [n, Number(adv.strength[n])])), advStartSteps: usedStrength } : {}), ...(extra.length ? { loras: extra.map(loraRow) } : {}) } };
     }
     const on = P.params.loras.filter((l) => l.name && l.on !== false);
     if (on.length && LCore()) text = LCore().withTriggers(text, window.LMWLoras?.triggers?.() || []);
@@ -735,6 +750,17 @@ window.__startComfy = () => {
   // must still be in ComfyUI's input folder. Otherwise say so instead of letting ComfyUI refuse the prompt.
   async function advI2iCheck() {
     const adv = prefs().advanced;
+    {
+      // 1.7.33: an image input with no file (LoadImage exported with nothing selected, and no start image picked) would make ComfyUI reject the prompt.
+      let eff = null;
+      try { eff = K().applyFields(adv.workflow, K().sanitizeWorkflowValues(adv.workflow, adv.values || {}, C.objInfo).values, { randomizeSeeds: false, info: C.objInfo }).workflow; } catch {}
+      const empty = eff ? K().emptyImageInputs(eff, C.objInfo).filter((x) => !(protOn() && C.fupBlobs.get(x.key))) : [];
+      if (empty.length) {
+        const msg = `Pick a start image for ${empty.map((x) => x.label + " (node " + x.node + ")").join(", ")} first. This workflow's Load Image has no image, so ComfyUI would refuse the prompt.`;
+        adv.i2iMsg = msg; savePrefs(); openPanel("advanced"); paintPanel(); toast(msg, true); return true;
+      }
+      if (adv.i2iMsg && /^Pick a start image/.test(adv.i2iMsg)) { delete adv.i2iMsg; savePrefs(); }
+    }
     const ins = K().imageInputs(adv.workflow, C.objInfo);
     const i2i = adv.i2i || {};
     for (const x of ins) {
@@ -1078,6 +1104,12 @@ window.__startComfy = () => {
       // nodes that had a start image before but not in this image: back to the workflow's own image
       for (const x of ins) if (P.advanced.i2i?.[x.key] && !restored[x.key]) { vals[x.key] = x.value; C.fupBlobs.delete(x.key); C.i2iPv.delete(x.key); }
       P.advanced.i2i = restored;
+      {
+        const sms = new Set(K().strengthSamplers(P.advanced.workflow, C.objInfo).map((x) => x.node));
+        const rs = {};
+        for (const [n, v] of Object.entries(p.advStrength || {})) if (sms.has(String(n)) && Number.isFinite(Number(v))) rs[n] = Math.max(0, Math.min(1, Number(v)));
+        P.advanced.strength = rs;
+      }
       const dnf = new Set(K().denoiseFields(P.advanced.workflow, C.objInfo).map((f) => f.key));
       for (const [k, v] of Object.entries(p.advDenoise || {})) if (dnf.has(k) && Number.isFinite(Number(v))) vals[k] = Number(v);
       Object.assign(vals, K().sanitizeWorkflowValues(P.advanced.workflow, vals, C.objInfo).values);
@@ -1525,6 +1557,14 @@ window.__startComfy = () => {
       p.loras[i] = { ...cur, [k]: Number.isFinite(n) ? n : 0, ...(k === "strength" && (cur.clipStrength == null || cur.clipStrength === cur.strength) && Number.isFinite(n) ? { clipStrength: n } : {}) };
       window.LMWLoras?.rowEdited?.(p.loras[i].name, { strength: p.loras[i].strength, clipStrength: p.loras[i].clipStrength ?? p.loras[i].strength }, e.type === "change");   // the library item follows
       if (k === "strength" && e.type === "change") { savePrefs(); return paintPanel(); }
+      return savePrefs();
+    }
+    if (t.dataset.st) {
+      const adv = P.advanced; const v = Math.max(0, Math.min(1, Number(t.value)));
+      adv.strength = { ...(adv.strength || {}), [t.dataset.st]: v };
+      const b = t.closest("label")?.querySelector(".cf-st"); if (b) b.textContent = v.toFixed(2);
+      const info = C.panel.pop.querySelector(`[data-stinfo="${CSS.escape(t.dataset.st)}"]`);
+      if (info && e.type === "change") { savePrefs(); paintPanel(); return; }
       return savePrefs();
     }
     if (t.dataset.fk) {

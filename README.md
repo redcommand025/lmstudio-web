@@ -480,6 +480,13 @@ While the helper has real work (LoRA training or image gathering in Create LoRA,
 - **Errors you can read:** Python prints chained errors ("The above exception was the direct cause of the following exception"); the message now shows the root cause and the last error, and a **Show trainer log** button on the job shows the last 60 trainer lines (kept in memory only, fetched on demand).
 - Tests: `node agent-server/test/trainerenv.mjs` and `node agent-server/test/loracreate.mjs` (fake venv python with pip that reproduces the bug).
 
+### 🖼 ComfyUI Advanced img2img: empty Load Image and KSamplerAdvanced strength (site v1.7.33)
+
+- Fixed: a Load Image node exported with no image selected has empty inputs (no `image` entry), so 1.7.32 didn't recognise it and the Image to image section said the workflow had no image input. LoadImage, LoadImageMask and LoadImageOutput are now recognised by their type even with empty inputs, and the chosen start image is written into the node when the workflow is sent.
+- If an image input has no image and no start image is picked, nothing is sent. The Advanced tab shows "Pick a start image…" instead of letting ComfyUI reject the prompt.
+- KSamplerAdvanced has no denoise. When it takes its latent from the encoded start image, the Image to image section shows **Strength (how much to change)**. Strength s sets `start_at_step = round(steps × (1 − s))` on that sampler only and keeps `add_noise` enabled. Later samplers in a chain are left alone. The start step is kept below the step count, so with 1 step it stays 0 and the section says so. Until the slider is moved, the workflow's own start step is sent. Reuse settings restores the strength.
+- The helper didn't change, so a page refresh is enough.
+
 ### 🖼 ComfyUI Advanced: image to image (site v1.7.32)
 
 - img2img now works with imported (Advanced) workflows. Before, choosing a start image (Upload a start image, or ↺ / Send to img2img on a result) switched you back to Simple mode.

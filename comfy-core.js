@@ -199,8 +199,14 @@ export function seedSource(wf, link, depth = 0) {
 // A node that loads a picture from ComfyUI's input folder: LoadImage, LoadImageMask, LoadImageOutput and custom loaders whose
 // `image` input is an upload dropdown (object_info marks it image_upload). A node whose `image` is wired from another node
 // isn't an input. Without object_info only nodes named like LoadImage count.
+const IMAGE_LOADER = /^(LoadImage|LoadImageMask|LoadImageOutput)$/i;
 export function isImageInputNode(n, info = null) {
-  if (!n || typeof n.inputs?.image !== "string") return false;
+  if (!n || typeof n.inputs !== "object" || n.inputs === null) return false;
+  const img = n.inputs.image;
+  if (isLink(img)) return false; // wired from another node: not a file input
+  // 1.7.33: an Export (API) made with no image selected leaves LoadImage with empty inputs (no `image` key).
+  // Known loaders count by class_type whatever their inputs hold.
+  if (IMAGE_LOADER.test(String(n.class_type || "").trim())) return img === undefined || typeof img === "string";
   if (/LoadImage/i.test(String(n.class_type || ""))) return true;
   const spec = info?.[n.class_type]?.input;
   const d = spec && (spec.required?.image ?? spec.optional?.image);
@@ -209,12 +215,84 @@ export function isImageInputNode(n, info = null) {
 export function imageInputs(wf, info = null) {
   if (!isApiWorkflow(wf)) return [];
   return Object.entries(wf).filter(([, n]) => isImageInputNode(n, info)).sort((a, b) => (Number(a[0]) || 0) - (Number(b[0]) || 0))
-    .map(([id, n]) => ({ key: `${id}.image`, node: id, input: "image", label: n._meta?.title || n.class_type, class_type: n.class_type, value: n.inputs.image }));
+    .map(([id, n]) => ({ key: `${id}.image`, node: id, input: "image", label: n._meta?.title || n.class_type, class_type: n.class_type, value: typeof n.inputs.image === "string" ? n.inputs.image : "" }));
 }
+
 // Denoise inputs of an Advanced workflow that can be edited: a literal denoise on a sampler, or an Int/Float primitive feeding one.
 export function denoiseFields(wf, info = null) {
   let fields = []; try { fields = detectFields(wf, info); } catch { return []; }
   return fields.filter((f) => f.kind === "denoise" || (f.prim && (/denoise/i.test(f.feeds || "") || /denoise/i.test(f.label || "")))).map((f) => ({ key: f.key, label: f.label, value: f.value, min: f.min ?? 0, max: f.max ?? 1, step: f.step ?? 0.01 }));
+}
+
+// Image inputs that would be sent with no file at all (empty LoadImage and nothing picked): ComfyUI would reject the prompt.
+export function emptyImageInputs(wf, info = null) {
+  return imageInputs(wf, info).filter((x) => !String(wf[x.node]?.inputs?.image || "").trim());
+}
+
+// ---------- img2img strength for KSamplerAdvanced (1.7.33) ----------
+// KSamplerAdvanced has no denoise: how much of the start image is changed depends on start_at_step.
+// strength s -> start_at_step = round(steps x (1 - s)), like ComfyUI's own denoise on KSampler. Only the KSamplerAdvanced
+// whose latent comes (through VAEEncode) from an image-input node is adjusted; later samplers in a chain are left alone.
+function upstreamThrough(wf, link, stopRe, depth = 0) {
+  if (!isLink(link) || depth > 8) return null;
+  const n = wf[link[0]]; if (!n) return null;
+  if (stopRe.test(n.class_type || "")) return String(link[0]);
+  if (/Sampler/i.test(n.class_type || "")) return null;
+  for (const v of Object.values(n.inputs || {})) { const r = upstreamThrough(wf, v, stopRe, depth + 1); if (r) return r; }
+  return null;
+}
+function stepsOf(wf, n, depth = 0) {
+  const v = n.inputs?.steps;
+  if (typeof v === "number") return v;
+  if (numericLit(v)) return Number(v);
+  if (isLink(v) && depth < 8) {
+    const src = wf[v[0]]; if (!src) return null;
+    const k = INT_KEYS.find((kk) => numericLit(src.inputs?.[kk]));
+    if (k) return Number(src.inputs[k]);
+    const l = Object.values(src.inputs || {}).filter(isLink);
+    if (l.length === 1) return stepsOf(wf, { inputs: { steps: l[0] } }, depth + 1);
+  }
+  return null;
+}
+export function strengthSamplers(wf, info = null) {
+  if (!isApiWorkflow(wf)) return [];
+  const imgs = new Set(imageInputs(wf, info).map((x) => String(x.node)));
+  if (!imgs.size) return [];
+  const out = [];
+  for (const [id, n] of Object.entries(wf)) {
+    if (n.class_type !== "KSamplerAdvanced") continue;
+    const enc = upstreamThrough(wf, n.inputs?.latent_image, /^VAEEncode/);
+    if (!enc) continue;
+    const px = wf[enc].inputs?.pixels;
+    const r = isLink(px) ? (imgs.has(String(px[0])) ? String(px[0]) : upstreamThrough(wf, px, /^LoadImage/i)) : null;
+    if (!r || !imgs.has(r)) continue;
+    const steps = stepsOf(wf, n);
+    out.push({ node: String(id), image: r, label: n._meta?.title || n.class_type, steps: Number.isFinite(steps) && steps > 0 ? Math.round(steps) : null, start: Number(n.inputs.start_at_step) || 0, addNoise: n.inputs.add_noise });
+  }
+  return out;
+}
+export function startStepFor(steps, strength) {
+  const st = Math.max(1, Math.round(Number(steps) || 1));
+  const s = Math.max(0, Math.min(1, Number(strength)));
+  // keep at least the last step, so the sampler always runs (steps = 1 -> always start at 0)
+  return Math.max(0, Math.min(st - 1, Math.round(st * (1 - s))));
+}
+export function strengthFor(steps, start) {
+  const st = Math.max(1, Math.round(Number(steps) || 1));
+  return Math.max(0, Math.min(1, Math.round((1 - (Number(start) || 0) / st) * 100) / 100));
+}
+// Apply saved strengths { [samplerNode]: strength } to a built workflow (in place). Returns { node: start_at_step }.
+export function applyStrengths(wf, strengths = {}) {
+  const used = {};
+  for (const sm of strengthSamplers(wf)) {
+    const s = strengths?.[sm.node];
+    if (s === undefined || s === null || s === "" || !Number.isFinite(Number(s)) || !sm.steps) continue;
+    const start = startStepFor(sm.steps, s);
+    wf[sm.node].inputs.start_at_step = start;
+    if (wf[sm.node].inputs.add_noise !== undefined) wf[sm.node].inputs.add_noise = "enable";
+    used[sm.node] = start;
+  }
+  return used;
 }
 
 // ---------- integer / float primitive nodes (1.7.31) ----------
@@ -312,7 +390,9 @@ export function applyFields(wf, values = {}, { randomizeSeeds = false, rng = Mat
   const usedSeeds = {};
   for (const [key, v] of Object.entries(values)) {
     const [node, input] = key.split(".");
-    if (!out[node] || !(input in out[node].inputs) || v === undefined || v === null || v === "") continue;
+    if (!out[node] || v === undefined || v === null || v === "") continue;
+    // 1.7.33: a LoadImage exported with no image selected has no `image` key yet; add it.
+    if (!(input in out[node].inputs) && !(input === "image" && isImageInputNode(out[node]))) continue;
     const cur = out[node].inputs[input];
     out[node].inputs[input] = typeof cur === "number" || (numericLit(cur) && Number.isFinite(Number(v))) ? Number(v) : v;
   }
