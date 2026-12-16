@@ -480,6 +480,17 @@ While the helper has real work (LoRA training or image gathering in Create LoRA,
 - **Errors you can read:** Python prints chained errors ("The above exception was the direct cause of the following exception"); the message now shows the root cause and the last error, and a **Show trainer log** button on the job shows the last 60 trainer lines (kept in memory only, fetched on demand).
 - Tests: `node agent-server/test/trainerenv.mjs` and `node agent-server/test/loracreate.mjs` (fake venv python with pip that reproduces the bug).
 
+### 🖼 ComfyUI Advanced: image to image (site v1.7.32)
+
+- img2img now works with imported (Advanced) workflows. Before, choosing a start image (Upload a start image, or ↺ / Send to img2img on a result) switched you back to Simple mode.
+- The Advanced tab has an **Image to image** section. It finds the workflow's image inputs: LoadImage, LoadImageMask, LoadImageOutput and custom loaders whose image input is an upload list. Each one gets its own picker labelled with the node title. The chosen picture is uploaded to ComfyUI and its file name is set on that node.
+- If the workflow has several image inputs, ↺ / Send to img2img asks in the page which input should get the picture (or all of them). You can also pick a default target.
+- If the workflow has no image input, the section says so, and sending a start image shows a clear message instead of ignoring it. You stay in Advanced mode.
+- The workflow's denoise gets a slider in that section: a literal denoise on a sampler, or an Int/Float node that feeds denoise. The existing controls still work as before.
+- Each Advanced result saves which start image and denoise it used. **Reuse settings** restores them, unless the file is gone from ComfyUI's input folder, in which case it tells you.
+- Protected (vault) mode: the start image stays in this tab, is uploaded fresh for each run with a random name, and is wiped by the helper afterwards. Its preview is kept in memory only.
+- The helper didn't change, so a page refresh is enough.
+
 ### 🔢 ComfyUI Advanced: controls for every Int and Float node (site v1.7.31)
 
 - Every integer primitive in an imported (API-format) workflow now gets its own number box, whatever it feeds: steps, width, height, batch size, a detailer's guide size and so on. Recognised nodes include Int, PrimitiveInt, Primitive integer, Seed (rgthree), CR Seed, CR Int, easy seed, easy int, JWInteger and INTConstant, also through a Reroute. Float primitives (PrimitiveFloat, Float, easy float, JWFloat, …) get a decimal box.
