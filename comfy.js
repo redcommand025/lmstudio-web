@@ -344,6 +344,7 @@ window.__startComfy = () => {
     if (!res) res = { status: hint?.status || (g.live.images?.length ? "done" : "error"), images: (g.live.images || []).filter((i) => i.type !== "temp"), error: hint?.error };
     if (hint?.status === "error" && hint.error) res.error = hint.error;
     if (hint?.status === "interrupted") res.status = "interrupted";
+    if (res.status === "done" && !(res.images || []).length && !g.live.images?.length && !hint?.force) { res.status = "error"; res.error = "ComfyUI finished without making a new image. It skips a job it has already run with the same prompt, seed and settings. Change the seed (🎲 Random) or the prompt and try again."; }
     g.status = res.status; g.images = res.images || []; g.error = res.error || null;
     if (C.executing === g.prompt_id) C.executing = null;
     if (g.live.preview) { const u = g.live.preview; setTimeout(() => URL.revokeObjectURL(u), 3000); }
@@ -538,6 +539,10 @@ window.__startComfy = () => {
     return { workflow, params };
   }
   async function submit(text, opts = {}) {
+    try { return await submitNow(text, opts); }
+    catch (e) { console.warn("ComfyUI send:", e); toast("Couldn't send to ComfyUI: " + (e?.message || e), true); return false; }
+  }
+  async function submitNow(text, opts = {}) {
     if (!base()) { toast("Connect the rig helper first (Settings)", true); L.openSettings(); return false; }
     // The helper can't be reached (or earlier prompts are still waiting): keep the prompt and send it when it's back.
     // The settings in use at that moment are the ones it runs with.
@@ -551,6 +556,17 @@ window.__startComfy = () => {
     if (!info?.ok) { toast(C.infoKind === "old" ? "Restart the helper to version 1.3.0 for ComfyUI" : "ComfyUI isn't reachable. See the steps on screen.", true); paintEmpty(true); return false; }
     await loadObjectInfo();
     const P = prefs();
+    if (!(P.useAdvanced && P.advanced?.workflow) && C.obj) {
+      // Values restored from an older image (Reuse settings) can name a model, sampler or LoRA this ComfyUI no longer has: swap them now and say so.
+      const fix = K().sanitizeParams(P.params, C.obj, K().DEFAULT_PARAMS);
+      if (fix.notes.length) { Object.assign(P.params, fix.params); savePrefs(); toast(fix.notes.join(" "), true); }
+    }
+    if (!(P.useAdvanced && P.advanced?.workflow) && !protOn() && !opts.built && P.params.init?.name) {
+      // A start image restored by Reuse settings may have been cleaned out of ComfyUI's input folder since: ComfyUI would refuse the prompt.
+      let gone = false;
+      try { gone = (await cfetch("/view?" + new URLSearchParams({ filename: P.params.init.name, subfolder: P.params.init.subfolder || "", type: "input" }), { method: "HEAD", timeout: 8000 })).status === 404; } catch {}
+      if (gone) { P.params.init = null; savePrefs(); toast("The img2img start image is no longer in ComfyUI's input folder, so it was removed. Pick it again to use img2img.", true); }
+    }
     if (!(P.useAdvanced && P.advanced?.workflow) && !P.params.ckpt) { toast("ComfyUI has no checkpoints. Put a model in ComfyUI/models/checkpoints and press ↻ in ⚙ Settings.", true); return false; }
     if (protOn()) {
       // Protected inputs are wiped after each prompt, so upload the start image(s) fresh for every run.
@@ -587,6 +603,12 @@ window.__startComfy = () => {
     if (C.conv?.id === convId) { hideEmptyCard(); C.pane.appendChild(cardEl(g)); scrollEnd(); }
     galNotify(g);
     startRun(g);
+    // The same prompt + seed + settings sent twice (Reuse settings keeps the seed) would be skipped by ComfyUI's cache and make no new image: give the repeat's file its own name so the save step runs again (the sampler stays cached, so it is quick).
+    try {
+      const sig = JSON.stringify(built.workflow), seen = (C.sentSigs ||= new Set());
+      if (seen.has(sig)) for (const n of Object.values(built.workflow)) if (n && n.class_type === "SaveImage" && n.inputs) n.inputs.filename_prefix = String(n.inputs.filename_prefix || "ComfyUI") + "-" + Date.now().toString(36);
+      if (seen.size > 60) seen.clear(); seen.add(sig);
+    } catch {}
     try {
       const j = await cjson("/prompt", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ prompt: built.workflow, client_id: clientId }), timeout: 30000 });
       g.prompt_id = j.prompt_id; C.byPrompt.set(g.prompt_id, g);
@@ -601,9 +623,10 @@ window.__startComfy = () => {
       if (built.params.loras?.length) window.LMWLoras?.used?.(built.params.loras.map((l) => l.name));
       refreshQueueSoon();
     } catch (e) {
-      const msg = e.body ? K().errorText(e.body) : e.message || String(e);
+      const msg = e.body ? K().errorText(e.body) : e.name === "AbortError" ? "ComfyUI didn't answer within 30 seconds." : e.message || String(e);
       g.status = "queued"; // let finish() record it
       await finish(g, { status: "error", error: msg, force: true });
+      toast("ComfyUI didn't take the prompt: " + msg, true);
     }
     return true;
   }
@@ -800,14 +823,39 @@ window.__startComfy = () => {
       else if (a === "view" && im) lightbox(g, Number(b.closest(".cf-fig").dataset.i));
     });
   }
+  // Reuse settings: loads a finished image's prompt and settings back into the composer. Everything is cleaned on the way in
+  // (numbers, seed, dropdown names, LoRAs), anything this ComfyUI doesn't have is swapped for what it does and said so, and a
+  // failure is shown instead of leaving a half-loaded form.
   function reuse(g, quiet = false) {
+    try { reuseNow(g, quiet); }
+    catch (err) { console.warn("Reuse settings:", err); if (!quiet) toast("Couldn't load these settings: " + (err?.message || err), true); }
+  }
+  function reuseNow(g, quiet) {
     const p = prm(g), P = prefs();
     if (p.hidden && !quiet) { toast("Unlock first to reuse this prompt", true); openUnlock(); return; }
-    if (p.mode === "simple") {
-      Object.assign(P.params, { negative: p.negative ?? P.params.negative, ckpt: p.ckpt || P.params.ckpt, sampler: p.sampler || P.params.sampler, scheduler: p.scheduler || P.params.scheduler, steps: p.steps || P.params.steps, cfg: p.cfg ?? P.params.cfg, width: p.width || P.params.width, height: p.height || P.params.height, batch: p.batch || 1, loras: p.loras || [], seed: p.seed, seedMode: "fixed", init: protOn() ? null : p.init || null, denoise: p.denoise ?? P.params.denoise });
+    const notes = [];
+    const hasAdv = !!P.advanced?.workflow;
+    // An imported-workflow image goes back to Advanced only when that same workflow is still loaded; otherwise its settings go into Simple.
+    const advOk = p.mode === "advanced" && hasAdv && (!p.workflowName || !P.advanced.name || p.workflowName === P.advanced.name);
+    if (advOk) {
+      const keys = new Set(Object.keys(P.advanced.workflow || {}));
+      const vals = { ...(P.advanced.values || {}) };
+      for (const [k, v] of Object.entries(p.seeds || {})) if (keys.has(String(k).split(".")[0]) && Number.isFinite(Number(v)) && Number(v) >= 0) vals[k] = Number(v);
+      P.advanced.values = vals; P.advanced.seedMode = "fixed"; P.useAdvanced = true;
+    } else {
+      if (p.mode === "advanced") notes.push(hasAdv ? "It used a different imported workflow, so its settings went into Simple." : "It used an imported workflow that isn't loaded, so its settings went into Simple.");
+      const s = K().sanitizeParams({ ...p, seed: p.seed, seedMode: "fixed" }, C.obj, P.params);
+      const keepInit = !protOn() && p.init && typeof p.init.name === "string" && p.init.name;
+      Object.assign(P.params, s.params, { init: keepInit ? { name: p.init.name, subfolder: p.init.subfolder || "", preview: p.init.preview || "" } : null });
+      if (!keepInit) P.params.denoise = s.params.denoise;
+      if (s.params.seedMode !== "fixed") notes.push("This image has no saved seed, so the seed is random.");
+      notes.push(...s.notes);
       P.useAdvanced = false;
-    } else if (P.advanced) { P.useAdvanced = true; P.advanced.seedMode = "fixed"; for (const [k, v] of Object.entries(p.seeds || {})) P.advanced.values = { ...(P.advanced.values || {}), [k]: v }; }
-    if (!quiet) { const inp = $("#input"); inp.value = p.positive || ""; L.autosize(); inp.focus(); toast("Settings loaded (seed fixed). Press 🎨 to run."); }
+    }
+    if (!quiet) {
+      const inp = $("#input"); inp.value = typeof p.positive === "string" ? p.positive : ""; L.autosize(); inp.focus();
+      toast(notes.length ? "Settings loaded. " + notes.join(" ") : advOk || P.params.seedMode === "fixed" ? "Settings loaded (seed fixed). Press 🎨 to run." : "Settings loaded. Press 🎨 to run.", notes.length > 0);
+    }
     savePrefs(); if (C.panel) paintPanel();
   }
   async function delGen(g, opts = {}) {

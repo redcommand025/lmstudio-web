@@ -1,0 +1,30 @@
+// Runs comfy.js's real "Reuse settings" code (reuse / reuseNow) against stubs.  node tests/reuse-settings.test.mjs
+import fs from "node:fs";
+import * as K0 from "../comfy-core.js";
+let fails = 0;
+const ok = (c, m, x) => { console.log((c ? "PASS " : "FAIL ") + m + (c || x === undefined ? "" : "  " + JSON.stringify(x))); if (!c) fails++; };
+const src = fs.readFileSync(new URL("../comfy.js", import.meta.url), "utf8");
+const a = src.indexOf("  function reuse(g, quiet = false) {"), b = src.indexOf("  async function delGen(");
+if (a < 0 || b < a) throw new Error("reuse() not found in comfy.js");
+const body = src.slice(a, b), toasts = [];
+const mk = (P, C, prot = false) => new Function("K", "C", "prefs", "prm", "protOn", "toast", "$", "L", "openUnlock", "savePrefs", "paintPanel", body + "; return reuse;")(
+  () => K0, C, () => P, (g) => g.params, () => prot, (m, e) => toasts.push([m, !!e]), () => ({ value: "", focus() {} }), { autosize() {} }, () => {}, () => {}, () => {});
+const obj = { checkpoints: ["a.safetensors"], samplers: ["euler"], schedulers: ["normal"], loras: ["l.safetensors"], hasLora: true };
+const P = { params: { ...K0.DEFAULT_PARAMS, ckpt: "a.safetensors", loras: [] }, useAdvanced: true, advanced: null };
+const reuse = mk(P, { obj, panel: null });
+reuse({ params: { mode: "simple", positive: "fox", ckpt: "gone", sampler: "x", steps: 30, seed: 7, loras: [{ name: "zz", strength: 1 }, { name: "l.safetensors", strength: 0.5 }], init: null } });
+ok(P.params.ckpt === "a.safetensors" && P.params.sampler === "euler" && P.params.steps === 30 && P.params.seed === 7 && P.params.seedMode === "fixed" && P.useAdvanced === false, "simple image: values restored, missing model/sampler swapped, seed fixed, back on Simple", P.params);
+ok(P.params.loras.length === 1 && P.params.loras[0].name === "l.safetensors", "missing LoRA left out, installed one kept");
+ok(/isn't installed/.test(toasts.at(-1)[0]) && toasts.at(-1)[1] === true, "the user is told what was swapped", toasts.at(-1));
+reuse({ params: { positive: "x" } });
+ok(P.params.seedMode === "random" && /no saved seed/.test(toasts.at(-1)[0]), "an old row without mode/seed loads as Simple with a random seed (not a fixed undefined)", toasts.at(-1));
+reuse({ params: { mode: "advanced", positive: "x", ckpt: "a.safetensors", steps: 9, seed: 5, seeds: { "3.seed": 5 }, workflowName: "wf" } });
+ok(P.useAdvanced === false && P.params.steps === 9 && /isn't loaded/.test(toasts.at(-1)[0]), "an imported-workflow image with no workflow loaded goes into Simple, and says so", toasts.at(-1));
+P.advanced = { name: "wf", workflow: { "3": { class_type: "KSampler", inputs: { seed: 1 } } }, values: {} };
+reuse({ params: { mode: "advanced", positive: "x", seeds: { "3.seed": 5, "99.seed": 6 }, workflowName: "wf" } });
+ok(P.useAdvanced === true && JSON.stringify(P.advanced.values) === '{"3.seed":5}' && P.advanced.seedMode === "fixed", "same workflow still loaded: Advanced with its seeds (unknown nodes ignored)", P.advanced.values);
+const bad = mk({ get params() { throw new Error("boom"); } }, {});
+const warn = console.warn; console.warn = () => {};
+bad({ params: {} }); console.warn = warn;
+ok(/Couldn't load these settings: boom/.test(toasts.at(-1)[0]) && toasts.at(-1)[1], "an exception while restoring is shown to the user, not swallowed", toasts.at(-1));
+console.log(fails ? fails + " FAILED" : "ALL PASS"); process.exit(fails ? 1 : 0);

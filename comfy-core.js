@@ -65,6 +65,57 @@ export function defaultWorkflow(p = {}) {
 export const usesImg2img = (wf) => Object.values(wf || {}).some((n) => n.class_type === "LoadImage");
 
 // ---------- imported workflows ----------
+// ---------- restoring / checking saved settings (Reuse settings, and a last check before every send) ----------
+const numIn = (v, d, lo, hi, int = false) => { const n = typeof v === "string" ? (v.trim() === "" ? NaN : Number(v)) : typeof v === "number" ? v : NaN; if (!Number.isFinite(n)) return d; const c = Math.min(hi, Math.max(lo, n)); return int ? Math.round(c) : c; };
+const base = (s) => String(s || "").replace(/\\/g, "/").split("/").pop();
+// A saved/restored value for a ComfyUI dropdown: kept when ComfyUI lists it (or when the list isn't known), else the
+// fallback, else the first one in the list. 'notes' says in plain words what was swapped.
+function pick(val, avail, fb, label, notes) {
+  const v = typeof val === "string" ? val : "";
+  if (!avail || !avail.length) return v || fb || "";
+  if (v && avail.includes(v)) return v;
+  const alt = fb && avail.includes(fb) ? fb : avail[0];
+  if (v) notes.push(`${label} "${base(v)}" isn't installed in ComfyUI, using "${base(alt)}".`);
+  return alt;
+}
+// Cleans simple-mode settings (numbers, seed, LoRAs, dropdown names) so the workflow built from them is one ComfyUI
+// accepts. src: the settings to clean (e.g. a saved generation's params); fb: current settings used where a value is
+// missing or unusable; obj: parseObjectInfo() result or null. Returns { params, notes } (notes = things worth telling the user).
+export function sanitizeParams(src = {}, obj = null, fb = DEFAULT_PARAMS) {
+  const s = src && typeof src === "object" ? src : {}, f = { ...DEFAULT_PARAMS, ...(fb || {}) }, notes = [];
+  const out = {};
+  out.negative = typeof s.negative === "string" ? s.negative : f.negative;
+  out.ckpt = pick(s.ckpt || "", obj?.checkpoints, f.ckpt, "Checkpoint", notes);
+  out.sampler = pick(s.sampler || "", obj?.samplers, f.sampler, "Sampler", notes) || f.sampler;
+  out.scheduler = pick(s.scheduler || "", obj?.schedulers, f.scheduler, "Scheduler", notes) || f.scheduler;
+  out.steps = numIn(s.steps, numIn(f.steps, 20, 1, 1000, true), 1, 1000, true);
+  out.cfg = numIn(s.cfg, numIn(f.cfg, 7, 0, 100), 0, 100);
+  out.width = numIn(s.width, numIn(f.width, 1024, 16, 16384, true), 16, 16384, true);
+  out.height = numIn(s.height, numIn(f.height, 1024, 16, 16384, true), 16, 16384, true);
+  out.batch = numIn(s.batch, 1, 1, 8, true);
+  out.denoise = numIn(s.denoise, numIn(f.denoise, 0.75, 0.01, 1), 0.01, 1);
+  // Seed: a whole number >= 0. Anything else (empty, NaN, negative, text) means "random".
+  const sd = typeof s.seed === "string" ? (s.seed.trim() === "" ? NaN : Number(s.seed)) : s.seed;
+  const okSeed = typeof sd === "number" && Number.isFinite(sd) && sd >= 0;
+  out.seed = okSeed ? Math.floor(sd) : -1;
+  out.seedMode = s.seedMode === "fixed" && okSeed ? "fixed" : s.seedMode === "random" || !okSeed ? "random" : "fixed";
+  // LoRAs: objects or plain names; only ones this ComfyUI lists (when it can tell us).
+  const rows = Array.isArray(s.loras) ? s.loras : [];
+  const loras = [], gone = [];
+  for (const r of rows) {
+    const l = typeof r === "string" ? { name: r } : r && typeof r === "object" ? r : null;
+    if (!l || typeof l.name !== "string" || !l.name) continue;
+    if (obj && (!obj.hasLora || (obj.loras?.length && !obj.loras.includes(l.name)))) { gone.push(base(l.name)); continue; }
+    const strength = numIn(l.strength, 1, -20, 20);
+    const row = { ...l, name: l.name, strength };
+    if (l.clipStrength != null) row.clipStrength = numIn(l.clipStrength, strength, -20, 20); else delete row.clipStrength;
+    loras.push(row);
+  }
+  if (gone.length) notes.push(`LoRA${gone.length > 1 ? "s" : ""} ${gone.map((n) => '"' + n + '"').join(", ")} ${obj && !obj.hasLora ? "can't be used (this ComfyUI has no LoRA loader)" : gone.length > 1 ? "aren't installed" : "isn't installed"} and ${gone.length > 1 ? "were" : "was"} left out.`);
+  out.loras = loras;
+  return { params: out, notes };
+}
+
 export function isApiWorkflow(obj) {
   if (!obj || typeof obj !== "object" || Array.isArray(obj)) return false;
   if (obj.nodes && obj.links) return false; // UI-format save (needs "Export (API)")

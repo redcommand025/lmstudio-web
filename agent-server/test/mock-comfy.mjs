@@ -31,10 +31,10 @@ export function startMockComfy(port = 0, opts = {}) {
   reset();
   const OBJECT_INFO = {
     CheckpointLoaderSimple: { input: { required: { ckpt_name: [["sd_xl_base_1.0.safetensors", "dreamshaper_8.safetensors"]] } }, output: ["MODEL", "CLIP", "VAE"], category: "loaders" },
-    LoraLoader: { input: { required: { model: ["MODEL"], clip: ["CLIP"], lora_name: [["add_detail.safetensors", "pixel_art.safetensors", ...(opts.loras || [])]], strength_model: ["FLOAT", { default: 1 }], strength_clip: ["FLOAT", { default: 1 }] } }, output: ["MODEL", "CLIP"] },
-    KSampler: { input: { required: { model: ["MODEL"], seed: ["INT", { default: 0 }], steps: ["INT", { default: 20 }], cfg: ["FLOAT", { default: 8 }], sampler_name: [["euler", "euler_ancestral", "dpmpp_2m", "dpmpp_2m_sde"]], scheduler: [["normal", "karras", "exponential", "simple"]], positive: ["CONDITIONING"], negative: ["CONDITIONING"], latent_image: ["LATENT"], denoise: ["FLOAT", { default: 1 }] } } },
+    LoraLoader: { input: { required: { model: ["MODEL"], clip: ["CLIP"], lora_name: [["add_detail.safetensors", "pixel_art.safetensors", ...(opts.loras || [])]], strength_model: ["FLOAT", { default: 1, min: -100, max: 100 }], strength_clip: ["FLOAT", { default: 1, min: -100, max: 100 }] } }, output: ["MODEL", "CLIP"] },
+    KSampler: { input: { required: { model: ["MODEL"], seed: ["INT", { default: 0, min: 0, max: 2 ** 64 - 1 }], steps: ["INT", { default: 20, min: 1, max: 10000 }], cfg: ["FLOAT", { default: 8, min: 0, max: 100 }], sampler_name: [["euler", "euler_ancestral", "dpmpp_2m", "dpmpp_2m_sde"]], scheduler: [["normal", "karras", "exponential", "simple"]], positive: ["CONDITIONING"], negative: ["CONDITIONING"], latent_image: ["LATENT"], denoise: ["FLOAT", { default: 1 }] } } },
     CLIPTextEncode: { input: { required: { text: ["STRING", { multiline: true }], clip: ["CLIP"] } } },
-    EmptyLatentImage: { input: { required: { width: ["INT", { default: 512 }], height: ["INT", { default: 512 }], batch_size: ["INT", { default: 1 }] } } },
+    EmptyLatentImage: { input: { required: { width: ["INT", { default: 512, min: 16, max: 16384 }], height: ["INT", { default: 512, min: 16, max: 16384 }], batch_size: ["INT", { default: 1, min: 1, max: 4096 }] } } },
     VAEDecode: { input: { required: { samples: ["LATENT"], vae: ["VAE"] } } },
     VAEEncode: { input: { required: { pixels: ["IMAGE"], vae: ["VAE"] } } },
     LoadImage: { input: { required: { image: [["example.png"], { image_upload: true }] } } },
@@ -42,6 +42,31 @@ export function startMockComfy(port = 0, opts = {}) {
     PreviewImage: { input: { required: { images: ["IMAGE"] } } },
     RepeatLatentBatch: { input: { required: { samples: ["LATENT"], amount: ["INT", { default: 1 }] } } },
   };
+  // Like ComfyUI's validate_prompt: every required input present, links point at real nodes, dropdown values in their list (LoadImage: or an
+  // uploaded file), numbers convertible and inside min/max. Fails with the same 400 + node_errors shape.
+  function validatePrompt(prompt) {
+    const nodeErrors = {};
+    for (const [id, n] of Object.entries(prompt)) {
+      const errs = [], req = OBJECT_INFO[n.class_type]?.input?.required || {}, inp = n.inputs || {};
+      for (const [name, spec] of Object.entries(req)) {
+        const v = inp[name], kind = spec[0], cfg = spec[1] || {};
+        const bad = (type, message, details) => errs.push({ type, message, details, extra_info: { input_name: name, input_config: spec, received_value: v } });
+        if (v === undefined || v === null) { bad("required_input_missing", "Required input is missing", name); continue; }
+        if (Array.isArray(v)) { if (!prompt[String(v[0])]) bad("bad_linked_input", "Bad linked input, must be a length-2 list of [node_id, slot_index]", name + ", received_value=" + JSON.stringify(v)); continue; }
+        if (Array.isArray(kind)) {
+          const okFile = n.class_type === "LoadImage" && name === "image" && !!fget("input/" + String(v).replace(/ \[input\]$/, ""));
+          if (!kind.includes(v) && !okFile) bad("value_not_in_list", "Value not in list", name + ": '" + v + "' not in " + JSON.stringify(kind.slice(0, 8)));
+        } else if (kind === "INT" || kind === "FLOAT") {
+          const x = typeof v === "number" ? v : typeof v === "string" && v.trim() !== "" ? Number(v) : NaN;
+          if (!Number.isFinite(x) || (kind === "INT" && !Number.isInteger(x))) { bad("invalid_input_type", "Failed to convert an input value to a " + kind + " value", name + ", " + v + ", could not convert " + JSON.stringify(v)); continue; }
+          if (cfg.min != null && x < cfg.min) bad("value_smaller_than_min", "Value " + x + " smaller than min of " + cfg.min, name);
+          else if (cfg.max != null && x > cfg.max) bad("value_bigger_than_max", "Value " + x + " bigger than max of " + cfg.max, name);
+        } else if (kind === "STRING" && typeof v !== "string") bad("invalid_input_type", "Failed to convert an input value to a STRING value", name);
+      }
+      if (errs.length) nodeErrors[id] = { errors: errs, dependent_outputs: [], class_type: n.class_type };
+    }
+    return nodeErrors;
+  }
   const wsSend = (sock, data, bin = false) => {
     if (!sock || sock.destroyed) return;
     const payload = bin ? data : Buffer.from(JSON.stringify(data));
@@ -155,8 +180,8 @@ export function startMockComfy(port = 0, opts = {}) {
       const prompt = j.prompt || {};
       const bad = Object.entries(prompt).find(([, n]) => !OBJECT_INFO[n.class_type]);
       if (bad) return json(res, 400, { error: { type: "invalid_prompt", message: `Cannot execute because node ${bad[1].class_type} does not exist.`, details: "" }, node_errors: {} });
-      const ck = Object.entries(prompt).find(([, n]) => n.class_type === "CheckpointLoaderSimple");
-      if (ck && !OBJECT_INFO.CheckpointLoaderSimple.input.required.ckpt_name[0].includes(ck[1].inputs.ckpt_name)) return json(res, 400, { error: { type: "prompt_outputs_failed_validation", message: "Prompt outputs failed validation" }, node_errors: { [ck[0]]: { errors: [{ type: "value_not_in_list", message: "Value not in list", details: `ckpt_name: '${ck[1].inputs.ckpt_name}' not in list` }], class_type: "CheckpointLoaderSimple" } } });
+      const ne = validatePrompt(prompt);
+      if (Object.keys(ne).length) return json(res, 400, { error: { type: "prompt_outputs_failed_validation", message: "Prompt outputs failed validation", details: "", extra_info: {} }, node_errors: ne });
       const id = crypto.randomUUID();
       const job = { id, prompt, client_id: j.client_id || "", number: st.prompts.length };
       st.prompts.push({ id, client_id: job.client_id, prompt });

@@ -480,6 +480,12 @@ While the helper has real work (LoRA training or image gathering in Create LoRA,
 - **Errors you can read:** Python prints chained errors ("The above exception was the direct cause of the following exception"); the message now shows the root cause and the last error, and a **Show trainer log** button on the job shows the last 60 trainer lines (kept in memory only, fetched on demand).
 - Tests: `node agent-server/test/trainerenv.mjs` and `node agent-server/test/loracreate.mjs` (fake venv python with pip that reproduces the bug).
 
+### 🎨 ComfyUI: Reuse settings no longer sends a prompt ComfyUI refuses (page + test mock; helper v1.7.25)
+- **Fix:** Reuse settings copied the old image's checkpoint, sampler, scheduler, LoRAs, seed and start image straight back into the form, and nothing checked them again before sending (ComfyUI's lists are only re-read every 5 minutes). If a model, sampler or LoRA was gone, or a value was empty or text, ComfyUI answered "value not in list" and the prompt never ran.
+- **Now:** Reuse cleans every value (numbers, seed, LoRA rows) and swaps anything this ComfyUI doesn't have for one it does, with a message saying exactly what changed ("Checkpoint "x" isn't installed in ComfyUI, using "y"", "LoRA "z" … was left out"). The same check runs right before every send. A start image that is no longer in ComfyUI's input folder is dropped with a message. An imported-workflow image goes back to Advanced only when that workflow is still loaded; otherwise its settings go into Simple.
+- **Errors are shown:** any error while loading the settings or sending (including ComfyUI's node errors and a 30 s timeout) is shown as a message as well as on the card. A repeat of the exact same prompt + seed + settings is saved under its own file name so ComfyUI doesn't skip it, and a job that finishes with no image says why.
+- Page-only change (refresh). The test mock ComfyUI now validates prompts like the real one (dropdown values, required inputs, number ranges, node_errors). Tests: `node agent-server/test/comfy-reuse.mjs`, `node tests/reuse-settings.test.mjs`.
+
 ### 🖼 Create LoRA: add "too small" pictures in Review if you want them (helper v1.7.24)
 
 Pictures that can't reach the chosen training size used to be skipped. Now the ones that are only a bit small are kept for you to decide:
