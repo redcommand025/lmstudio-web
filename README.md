@@ -480,6 +480,15 @@ While the helper has real work (LoRA training or image gathering in Create LoRA,
 - **Errors you can read:** Python prints chained errors ("The above exception was the direct cause of the following exception"); the message now shows the root cause and the last error, and a **Show trainer log** button on the job shows the last 60 trainer lines (kept in memory only, fetched on demand).
 - Tests: `node agent-server/test/trainerenv.mjs` and `node agent-server/test/loracreate.mjs` (fake venv python with pip that reproduces the bug).
 
+### 🖼 Hugging Face previews in Browse LoRAs (v1.7.37)
+
+- **Browse → Hugging Face cards now show preview pictures like Civitai cards.** The helper finds them in the repo's model card first (`thumbnail`, then the sample pictures in `widget`), then among image files in the repo (preferring `images/`, `samples/`, `examples/`, `assets/` and preview/sample/cover names, and skipping logos, icons, badges, buttons, workflow screenshots and benchmark charts). Only `https://` links on huggingface.co / hf.co are used.
+- **Light on slow connections:** Hugging Face pictures are often 0.5–8 MB originals, so the page asks the helper for a small copy (450 px on cards, 768 px in the ⓘ view; "Full image" gets the original). The small copies are kept in the helper's memory only, never written to disk. The Hugging Face search now asks for `cardData` too (about the same size as before).
+- **ⓘ view:** shows up to 6 pictures with ‹ ›. If the repo lists no pictures, it also looks for pictures linked in the README (the browse list never does this).
+- **Low data:** HF previews wait for a tap on Load, like Civitai ones. Repos with no pictures, and pictures that fail to load, keep the initials placeholder.
+- **Downloads:** installing an HF LoRA saves its preview (and more pictures) to the Library, like Civitai downloads.
+- Needs the new helper (restart it). Test: `node agent-server/test/hf-previews.mjs`.
+
 ### ✎ Rename LoRAs in the LoRA tab (v1.7.36)
 
 - **Rename button** in a LoRA's detail view (LoRA tab → tap a LoRA). It opens an inline box pre-filled with the current name (no need to type `.safetensors`), with Save name / Cancel. Enter saves, Escape cancels. No native pop-ups, so it works in no-storage Chrome.

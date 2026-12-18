@@ -245,7 +245,7 @@ export function hfPreviewList(model = {}, repo = "", opts = {}) {
   for (const t of Array.isArray(card.thumbnail) ? card.thumbnail : [card.thumbnail]) if (t) add(t);
   for (const w of widgetUrls(card.widget)) add(w);
   const sibs = (Array.isArray(model.siblings) ? model.siblings : []).map((s) => String(s?.rfilename || s || "")).filter((n) => HF_IMG.test(n));
-  const score = (n) => (HF_GOOD_DIR.test(n) ? 4 : 0) + (HF_GOOD_NAME.test(n.split("/").pop()) ? 3 : 0) - (HF_BAD.test(n) ? 10 : 0) - (n.split("/").length > 3 ? 1 : 0);
+  const score = (n) => (HF_GOOD_DIR.test(n) ? 4 : 0) + (HF_GOOD_NAME.test(n.split("/").pop()) ? 3 : 0) - (HF_BAD.test(n) ? 10 : 0) - (n.split("/").length > 3 ? 1 : 0) - (/^(wandb|logs?|\.git)\//i.test(n) ? 10 : 0);
   const ranked = sibs.map((n, i) => ({ n, i, s: score(n) })).sort((a, b) => b.s - a.s || a.i - b.i);
   const usable = ranked.some((x) => x.s >= 0) ? ranked.filter((x) => x.s >= 0) : ranked.filter((x) => x.s > -10);
   for (const x of usable) add(x.n);
