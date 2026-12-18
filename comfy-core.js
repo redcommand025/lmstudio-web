@@ -282,9 +282,9 @@ export function strengthFor(steps, start) {
   return Math.max(0, Math.min(1, Math.round((1 - (Number(start) || 0) / st) * 100) / 100));
 }
 // Apply saved strengths { [samplerNode]: strength } to a built workflow (in place). Returns { node: start_at_step }.
-export function applyStrengths(wf, strengths = {}) {
+export function applyStrengths(wf, strengths = {}, info = null) {
   const used = {};
-  for (const sm of strengthSamplers(wf)) {
+  for (const sm of strengthSamplers(wf, info)) {
     const s = strengths?.[sm.node];
     if (s === undefined || s === null || s === "" || !Number.isFinite(Number(s)) || !sm.steps) continue;
     const start = startStepFor(sm.steps, s);
@@ -390,11 +390,13 @@ export function applyFields(wf, values = {}, { randomizeSeeds = false, rng = Mat
   const usedSeeds = {};
   for (const [key, v] of Object.entries(values)) {
     const [node, input] = key.split(".");
-    if (!out[node] || v === undefined || v === null || v === "") continue;
+    const isText = input === "text" || input === "text_g" || input === "text_l" || input === "prompt";
+    if (!out[node] || v === undefined || v === null || (v === "" && !isText)) continue;
     // 1.7.33: a LoadImage exported with no image selected has no `image` key yet; add it.
-    if (!(input in out[node].inputs) && !(input === "image" && isImageInputNode(out[node]))) continue;
+    if (!(input in out[node].inputs) && !(input === "image" && isImageInputNode(out[node], info))) continue;
     const cur = out[node].inputs[input];
-    out[node].inputs[input] = typeof cur === "number" || (numericLit(cur) && Number.isFinite(Number(v))) ? Number(v) : v;
+    if (typeof cur === "number" || numericLit(cur)) { if (Number.isFinite(Number(v))) out[node].inputs[input] = Number(v); }
+    else out[node].inputs[input] = v;
   }
   for (const [id, n] of Object.entries(out)) for (const k of ["seed", "noise_seed"]) if (typeof n.inputs[k] === "number") {
     if (randomizeSeeds) n.inputs[k] = randomSeed(rng);

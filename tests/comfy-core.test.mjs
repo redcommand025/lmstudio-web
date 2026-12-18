@@ -61,5 +61,19 @@ ok(bodyMax.max_tokens === -1, "max token budget of -1 is kept");
 ok(K.expandChatBody({ model: "m", idea: "x", sys: "Custom instruction." }).messages[0].content === "Custom instruction.", "custom instruction template");
 ok(K.finalizeExpand({ content: "Here is your prompt: \"a fox, rim light\"" }) === "a fox, rim light", "finalizeExpand composes extract + clean");
 
+// Bug pass regressions (v1.7.34)
+const apClear = K.applyFields(api, { "17.text": "", "3.steps": "not-a-number" });
+ok(apClear.workflow["17"].inputs.text === "" && apClear.workflow["3"].inputs.steps === 12, "applyFields: empty text prompt clears the field; non-numeric input keeps existing number (no NaN)");
+const customWf = {
+  "1": { class_type: "MyCustomPicLoader", inputs: {} },
+  "2": { class_type: "VAEEncode", inputs: { pixels: ["1", 0], vae: ["4", 2] } },
+  "3": { class_type: "KSamplerAdvanced", inputs: { steps: 20, start_at_step: 0, add_noise: "disable", latent_image: ["2", 0] } },
+  "4": { class_type: "CheckpointLoaderSimple", inputs: { ckpt_name: "m.safetensors" } },
+};
+const customInfo = { MyCustomPicLoader: { input: { required: { image: [["a.png"], { image_upload: true }] } } } };
+const apCustom = K.applyFields(customWf, { "1.image": "start.png" }, { info: customInfo });
+const stCustom = K.applyStrengths(apCustom.workflow, { "3": 0.5 }, customInfo);
+ok(apCustom.workflow["1"].inputs.image === "start.png" && stCustom["3"] === 10 && apCustom.workflow["3"].inputs.start_at_step === 10 && apCustom.workflow["3"].inputs.add_noise === "enable", "applyFields + applyStrengths: custom image_upload loader from object_info with empty inputs works");
+
 console.log(fails ? `${fails} FAILED` : "ALL PASS");
 process.exit(fails ? 1 : 0);

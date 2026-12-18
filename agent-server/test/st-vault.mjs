@@ -275,6 +275,26 @@ try {
     await br.close();
   }
 
+  // ---- SillyTavern vault browser script: refreshImages keeps valid query strings across multiple lock/unlock cycles ----
+  {
+    const src = fs.readFileSync(path.join(here, "..", "sillytavern-vault.browser.js"), "utf8");
+    const m = src.match(/function refreshImages\(\) \{[\s\S]*?\n  \}/);
+    ok(!!m, "sillytavern-vault.browser.js has refreshImages()");
+    if (m) {
+      const attrs = [
+        "/backgrounds/bg.png",
+        "/user/images/char/pic.png?foo=1",
+        "/thumbnail?type=bg&file=a.png",
+      ];
+      const imgs = attrs.map((v) => ({ _s: v, getAttribute() { return this._s; }, setAttribute(_k, x) { this._s = x; } }));
+      const fn = new Function("document", m[0] + "; refreshImages(); refreshImages();");
+      fn({ querySelectorAll: () => imgs });
+      ok(imgs[0]._s.startsWith("/backgrounds/bg.png?lmwv=") && !imgs[0]._s.includes("&lmwv="), "refreshImages: 2nd cycle on queryless URL still uses ?lmwv= (" + imgs[0]._s + ")");
+      ok(/^\/user\/images\/char\/pic\.png\?foo=1&lmwv=\d+$/.test(imgs[1]._s), "refreshImages: 2nd cycle preserves existing query params (" + imgs[1]._s + ")");
+      ok(/^\/thumbnail\?type=bg&file=a\.png&lmwv=\d+$/.test(imgs[2]._s), "refreshImages: 2nd cycle preserves thumbnail query params (" + imgs[2]._s + ")");
+    }
+  }
+
   // ---- nothing sensitive in logs ----
   const stLogs = JSON.stringify((await api("/api/sillytavern/logs")).j);
   ok(!all.includes(PW) && !stLogs.includes(PW), "the password never appears in the helper's output or SillyTavern's log");

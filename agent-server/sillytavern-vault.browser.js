@@ -53,7 +53,7 @@
     var t = Date.now();
     Array.prototype.forEach.call(document.querySelectorAll("img"), function (im) {
       var s = im.getAttribute("src") || "";
-      if (/(^|\/)(user\/images|backgrounds|User%20Avatars)\//.test(s) || /thumbnail\?type=(bg|persona)/.test(s)) im.setAttribute("src", s.replace(/([?&])lmwv=\d+&?/, "$1").replace(/[?&]$/, "") + (s.indexOf("?") < 0 ? "?" : "&") + "lmwv=" + t);
+      if (/(^|\/)(user\/images|backgrounds|User%20Avatars)\//.test(s) || /thumbnail\?type=(bg|persona)/.test(s)) { var u = s.replace(/([?&])lmwv=\d+&?/, "$1").replace(/[?&]$/, ""); im.setAttribute("src", u + (u.indexOf("?") < 0 ? "?" : "&") + "lmwv=" + t); }
     });
   }
   function load() {

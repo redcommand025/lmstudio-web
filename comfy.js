@@ -81,6 +81,12 @@ window.__startComfy = () => {
     openEpoch++;
     privTitles.clear(); titlesAt = 0;
     for (const [k, u] of [...C.blobs]) if (k.startsWith("vault:")) { URL.revokeObjectURL(u); C.blobs.delete(k); }
+    for (const g of C.gens.values()) {
+      if (g.live?.preview) { URL.revokeObjectURL(g.live.preview); g.live.preview = null; }
+      delete g.initPreview; delete g.advInitPreview;
+      if (g.params?.sealed) g.workflow = null;
+    }
+    C.i2iPv?.clear?.(); C.fupBlobs?.clear?.(); C.i2iPending = null; C.initBlob = null;
     C.open.clear();
     try { window.LMWAiImage?.onLocked?.(); } catch {} // the AI's images in chats are protected too
   }
@@ -126,7 +132,8 @@ window.__startComfy = () => {
     for (const g of C.gens.values()) if (g.el?.isConnected) paintCard(g);
     if (G.tab === "gallery" && state.mode === "comfy") galRender();
     if (G.lb) G.lb.repaint?.();
-    if (C.panel?.tab === "privacy") paintPanel();
+    paintStrip();
+    if (C.panel) paintPanel();
   }
   // Sidebar titles: with "hide prompts" a ComfyUI chat is saved as "Private image". While this browser can see the
   // vault, show the chat's first prompt instead (decrypted in memory only; the saved title stays "Private image").
@@ -292,6 +299,7 @@ window.__startComfy = () => {
   const waitWs = (ms = 3000) => new Promise((res) => { const t0 = Date.now(); const tick = () => (C.wsOpen || Date.now() - t0 > ms ? res(C.wsOpen) : setTimeout(tick, 100)); tick(); });
   function onWs(data) {
     if (typeof data !== "string") {
+      if (vLocked() || ldOn()) return;
       const f = K().parsePreviewFrame(data);
       const g = C.executing && C.byPrompt.get(C.executing);
       if (f && g) { const old = g.live.preview; g.live.preview = URL.createObjectURL(new Blob([f.bytes], { type: f.mime })); if (old) setTimeout(() => URL.revokeObjectURL(old), 2000); paintLive(g); }
@@ -729,7 +737,7 @@ window.__startComfy = () => {
       if (pos) vals[pos.key] = text;
       let { workflow, usedSeeds } = K().applyFields(adv.workflow, vals, { randomizeSeeds: adv.seedMode !== "fixed", info: C.objInfo });
       if (extra.length) workflow = LCore().chainLoras(workflow, extra).workflow;
-      const usedStrength = adv.strength && typeof adv.strength === "object" ? K().applyStrengths(workflow, adv.strength) : {};
+      const usedStrength = adv.strength && typeof adv.strength === "object" ? K().applyStrengths(workflow, adv.strength, C.objInfo) : {};
       const sm = K().summarizeWorkflow(workflow);
       const seed = Object.values(usedSeeds)[0];
       return { workflow, params: { mode: "advanced", workflowName: adv.name || "", positive: text, negative: sm.negative, ckpt: sm.ckpt, steps: sm.steps, cfg: sm.cfg, sampler: sm.sampler, scheduler: sm.scheduler, width: sm.width, height: sm.height, seed, seeds: usedSeeds, wfValues: K().primitiveValues(workflow, C.objInfo), ...advI2iParams(adv, workflow), ...(Object.keys(usedStrength).length ? { advStrength: Object.fromEntries(Object.keys(usedStrength).map((n) => [n, Number(adv.strength[n])])), advStartSteps: usedStrength } : {}), ...(extra.length ? { loras: extra.map(loraRow) } : {}) } };
@@ -816,7 +824,7 @@ window.__startComfy = () => {
           if (!C.initBlob) { P.params.init = null; savePrefs(); toast("Pick the start image again (protected start images are removed from the PC after each run).", true); return false; }
           const up = await uploadImage(C.initBlob, "init.png"); P.params.init = { ...P.params.init, name: up.name, subfolder: up.subfolder || "" };
         }
-        if (P.useAdvanced && P.advanced) for (const [k, b] of C.fupBlobs) { const up = await uploadImage(b, "init.png"); P.advanced.values = { ...(P.advanced.values || {}), [k]: up.subfolder ? `${up.subfolder}/${up.name}` : up.name }; }
+        if (P.useAdvanced && P.advanced) { const validKeys = new Set(K().imageInputs(P.advanced.workflow, C.objInfo).map((x) => x.key)); for (const [k, b] of C.fupBlobs) { if (!validKeys.has(k)) continue; const up = await uploadImage(b, "init.png"); P.advanced.values = { ...(P.advanced.values || {}), [k]: up.subfolder ? `${up.subfolder}/${up.name}` : up.name }; } }
       } catch (e) { toast(e.message || String(e), true); return false; }
     }
     if (!opts.built && P.params.loras.some((l) => l.name)) await window.LMWLoras?.ensure?.();
@@ -987,7 +995,8 @@ window.__startComfy = () => {
     const bar = live.querySelector(".cf-prog i");
     bar.style.width = (g.live.kind === "sampling" && g.live.pct != null ? g.live.pct : g.status === "running" ? 4 : 0) + "%";
     const pv = live.querySelector(".cf-preview");
-    if (g.live.preview && !ldOn()) { pv.src = g.live.preview; pv.classList.remove("hidden"); }
+    if (g.live.preview && !ldOn() && !vLocked()) { pv.src = g.live.preview; pv.classList.remove("hidden"); }
+    else if (pv) { pv.removeAttribute("src"); pv.classList.add("hidden"); }
     galPaintTile(g);
   }
   function paintCard(g) {
@@ -1173,7 +1182,7 @@ window.__startComfy = () => {
     }
     else {
       parts.push(chip("panel-ckpt", `🖼 ${esc((p.ckpt || (C.obj ? "No checkpoint" : "Checkpoint…")).replace(/\.(safetensors|ckpt|pt)$/i, ""))}`, "Checkpoint", "wide"));
-      parts.push(p.init ? chip("panel-img2img", `<img src="${esc(p.init.preview || "")}" alt=""/> img2img ${Number(p.denoise).toFixed(2)}`, "Image to image") : chip("panel-size", `⬚ ${p.width}×${p.height}`, "Size"));
+      parts.push(p.init ? chip("panel-img2img", `${p.init.preview && !vLocked() && !ldOn() ? `<img src="${esc(p.init.preview)}" alt=""/>` : "🖼"} img2img ${Number(p.denoise).toFixed(2)}`, "Image to image") : chip("panel-size", `⬚ ${p.width}×${p.height}`, "Size"));
       parts.push(chip("panel-steps", `${p.steps} steps · CFG ${p.cfg}`, "Steps and CFG"));
       parts.push(chip("panel-seed", p.seedMode === "fixed" ? `🌱 ${p.seed}` : "🎲 Random", "Seed"));
       if (p.batch > 1) parts.push(chip("panel-batch", `×${p.batch}`, "Batch"));
@@ -1469,7 +1478,7 @@ window.__startComfy = () => {
       </div>
       ${o.hasLora || p.loras.length ? loraSecHtml(p, o) : ""}
       <div class="cf-sec"><div class="cf-sec-h">Image to image</div>
-        ${p.init ? `<div class="cf-init-row"><img src="${esc(p.init.preview || "")}" alt="Start image"/><div><div class="small">${esc(p.init.name)}${p.init.w ? ` · ${p.init.w}×${p.init.h}` : ""}</div><label class="cf-l">Denoise <b class="cf-dn">${Number(p.denoise).toFixed(2)}</b><input class="cf-f-denoise" type="range" min="0.05" max="1" step="0.01" data-k="denoise" value="${esc(p.denoise)}"/></label><span class="muted small">Low keeps the picture, high changes more.</span></div><button type="button" class="icon-btn" data-p="clearinit" aria-label="Stop using the start image">✕</button></div>`
+        ${p.init ? `<div class="cf-init-row">${p.init.preview && !vLocked() ? `<img src="${esc(p.init.preview)}" alt="Start image"/>` : ""}<div><div class="small">${esc(p.init.name)}${p.init.w ? ` · ${p.init.w}×${p.init.h}` : ""}</div><label class="cf-l">Denoise <b class="cf-dn">${Number(p.denoise).toFixed(2)}</b><input class="cf-f-denoise" type="range" min="0.05" max="1" step="0.01" data-k="denoise" value="${esc(p.denoise)}"/></label><span class="muted small">Low keeps the picture, high changes more.</span></div><button type="button" class="icon-btn" data-p="clearinit" aria-label="Stop using the start image">✕</button></div>`
           : `<label class="btn sm cf-upload">Upload a start image…<input type="file" accept="image/*" data-p="initfile" hidden/></label><span class="muted small"> or press ↺ on any result</span>`}
       </div>`;
     else if (tab === "advanced") {
@@ -1596,15 +1605,16 @@ window.__startComfy = () => {
     else if (t.dataset.p === "i2itarget") { P.advanced.i2iTarget = t.value || ""; savePrefs(); }
     else if (t.dataset.p === "advseed") { P.advanced.seedMode = t.value; savePrefs(); paintPanel(); }
     else if (t.dataset.p === "helpertoggle") { P.helper = t.checked; savePrefs(); }
-    else if (t.classList.contains("cf-wf-saved") && t.value) { const w = (C.workflows || []).find((x) => x.id === t.value); if (w) { P.advanced = { name: w.name, workflow: w.workflow, fields: K().detectFields(w.workflow), values: {}, seedMode: K().seedModeFromFields?.(K().detectFields(w.workflow)) || "random", savedId: w.id }; P.useAdvanced = true; savePrefs(); paintPanel(); toast(`Workflow “${w.name}” loaded`); } }
+    else if (t.classList.contains("cf-wf-saved") && t.value) { const w = (C.workflows || []).find((x) => x.id === t.value); if (w) { C.fupBlobs.clear(); C.i2iPv.clear(); C.i2iPending = null; const fl = K().detectFields(w.workflow, C.objInfo); P.advanced = { name: w.name, workflow: w.workflow, fields: fl, values: {}, seedMode: K().seedModeFromFields?.(fl) || "random", savedId: w.id }; P.useAdvanced = true; savePrefs(); paintPanel(); toast(`Workflow “${w.name}” loaded`); } }
   }
   function importWorkflow(text, name) {
     let wf;
     try { wf = JSON.parse(text); } catch { return toast("That file isn't valid JSON", true); }
     if (wf && wf.prompt && K().isApiWorkflow(wf.prompt)) wf = wf.prompt;
     try {
-      const fields = K().detectFields(wf);
+      const fields = K().detectFields(wf, C.objInfo);
       const P = prefs();
+      C.fupBlobs.clear(); C.i2iPv.clear(); C.i2iPending = null;
       P.advanced = { name: name || "Imported workflow", workflow: wf, fields, values: {}, seedMode: K().seedModeFromFields?.(fields) || "random" };
       P.useAdvanced = true;
       savePrefs(); paintPanel();
@@ -1628,7 +1638,7 @@ window.__startComfy = () => {
     else if (a === "loralib") { closePanel(); window.LMWLoras?.open?.("library"); }
     else if (a === "stacksave") { const n = await lmwAskText("Name this LoRA stack", { ok: "Save stack", maxLength: 60 }); if (n && n.trim()) window.LMWLoras?.saveStack(n.trim(), p.loras.filter((l) => l.name)).catch((er) => toast(er.message, true)); }
     else if (a === "dellora") { p.loras.splice(Number(b.closest(".cf-lora").dataset.i), 1); savePrefs(); window.LMWLoras?.isOpen && window.LMWLoras.repaint(); paintPanel(); }
-    else if (a === "clearinit") { p.init = null; savePrefs(); paintPanel(); }
+    else if (a === "clearinit") { p.init = null; C.initBlob = null; savePrefs(); paintPanel(); }
     else if (a === "i2iclear") { clearAdvInit(b.dataset.k); }
     else if (a === "i2icancel") { C.i2iPending = null; paintPanel(); }
     else if (a === "i2ipick") {
@@ -1639,7 +1649,7 @@ window.__startComfy = () => {
     else if (a === "reloadinfo") { await loadObjectInfo(true); toast("Models reloaded from ComfyUI"); }
     else if (a === "saveurl") saveUrl(C.panel.pop.querySelector(".cf-url").value);
     else if (a === "wfpaste") { const t = await lmwAskText("Paste the workflow JSON (ComfyUI → Workflow → Export (API)):", { ok: "Import", multiline: true }); if (t) importWorkflow(t, "Pasted workflow"); }
-    else if (a === "wfclear") { P.advanced = null; P.useAdvanced = false; savePrefs(); paintPanel(); }
+    else if (a === "wfclear") { P.advanced = null; P.useAdvanced = false; C.fupBlobs.clear(); C.i2iPv.clear(); C.i2iPending = null; savePrefs(); paintPanel(); }
     else if (a === "wfsave") {
       const name = C.panel.pop.querySelector(".cf-wf-name").value.trim() || P.advanced.name || "Workflow";
       const row = { name, workflow: P.advanced.workflow, fields: P.advanced.fields || [], updated_at: new Date().toISOString() };
