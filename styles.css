@@ -1885,3 +1885,8 @@ span.gal-lb-full { align-self: center; padding: 0 4px; }
 .lc-q { margin: 2px 0; }
 .lc-q summary { cursor: pointer; }
 .lc-q code { word-break: break-word; }
+
+/* 1.7.36: rename box in the LoRA detail. On a phone the name field takes its own full-width line so the name is readable. */
+.lp-ren .lp-addrow { flex-wrap: wrap; }
+.lp-ren .lp-addrow input { flex: 1 1 160px; min-width: 0; }
+@media (max-width: 600px) { .lp-ren .lp-addrow input { flex-basis: 100%; } }
