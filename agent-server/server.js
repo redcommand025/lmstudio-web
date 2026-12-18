@@ -37,7 +37,7 @@ import { makePanic, panicArgs } from "./panic.js";
 import { makeLoraCreate } from "./loracreate.js";
 import { makeKeepAwake } from "./keepawake.js";
 
-const VERSION = "1.7.34";
+const VERSION = "1.7.35";
 // 1.6.3: which code is this? A stale npx cache can keep running an older helper. npx github:… unpacks the repo tarball,
 // whose package.json has no commit, so the commit is stamped here on each release (and read from git when run from a clone).
 const RELEASE_COMMIT = "";
@@ -291,6 +291,7 @@ loras.onChange(() => imagegen.invalidate()); // 1.7.5: a finished LoRA download 
 const imageIO = {
   generate: (a, s, o) => keepAwake.hold("generating an image", () => imagegen.generate(a, s, o)),
   catalog: (ckpt) => imagegen.catalog(ckpt),
+  listLoras: (args, ckpt) => imagegen.listLoras(args, ckpt),
   // Row for the gallery (comfy_generations) + the small record kept in the chat message. With "hide all prompts" the prompt is sealed.
   pack: async (res) => { const vs = vault.status(""); const hide = !!(vs.active && vs.allPrompts); let sealed = null; if (hide) sealed = vault.seal([JSON.stringify({ positive: res.params.positive, negative: res.params.negative, workflow: null })]).sealed[0]; return packResult(res, { hide, sealed }); },
 };
@@ -736,7 +737,8 @@ const server = http.createServer(async (req, res) => {
     if (p === "/api/tools/call" && req.method === "POST") return await handleToolCall(req, res, cors);
     if (p === "/api/images/generate" && req.method === "POST") return await handleImageGenerate(req, res, cors);
     // 1.6.6: the compact LoRA list (one entry per character, with trigger words) for chats that run in the tab.
-    if (p === "/api/images/loras" && req.method === "GET") return send(res, 200, { ok: true, text: await imagegen.catalog(url.searchParams.get("ckpt") || "") }, cors);
+    if (p === "/api/images/loras" && req.method === "GET") { const q = Object.fromEntries(url.searchParams); const filtered = ["query", "q", "search", "category", "base", "limit", "offset"].some((k) => q[k] != null && q[k] !== "");
+      return send(res, 200, { ok: true, text: filtered ? await imagegen.listLoras(q, q.ckpt || "") : await imagegen.catalog(q.ckpt || "") }, cors); }
     if (p === "/api/tools/preview" && req.method === "POST") return await handlePreview(req, res, cors);
     if (p === "/api/tools/abort" && req.method === "POST") {
       const { id } = await readJson(req);

@@ -68,6 +68,20 @@ window.__startLong = () => {
     p.then((t) => { loraCatText = t; });
     return p;
   }
+  // 1.7.35: list_loras passes the model's filters to the helper. No filters → the cached plain list (older helpers ignore
+  // filters and answer with the plain list too).
+  async function loraList(args) {
+    const a = args && typeof args === "object" ? args : {};
+    const qs = new URLSearchParams();
+    for (const k of ["query", "q", "search", "name", "category", "base", "base_model", "limit", "offset"]) if (a[k] != null && a[k] !== "" && typeof a[k] !== "object") qs.set(k, String(a[k]).slice(0, 120));
+    if (![...qs.keys()].length || !imageOn()) return loraCatalog();
+    const hb = L.rigBase;
+    if (!hb) return "";
+    qs.set("ckpt", String(imageSettings().params.ckpt || ""));
+    const ctrl = new AbortController(), t = setTimeout(() => ctrl.abort(), window.LMWNet?.slow?.() ? 16000 : 8000);
+    try { const r = await fetch(hb + "/api/images/loras?" + qs.toString(), { headers: { Authorization: "Bearer " + L.helperToken() }, signal: ctrl.signal }); const j = r.ok ? await r.json() : null; return String(j?.text || ""); }
+    catch { return ""; } finally { clearTimeout(t); }
+  }
   const agentImageOn = () => imageOn() && !((state.settings.agent_prefs || {}).disabledTools || []).includes("generate_image");
   async function savePrefs(patch) {
     const p = { ...(state.settings.context_prefs || {}), ...patch };
@@ -162,7 +176,7 @@ window.__startLong = () => {
     if (C.MEMORY_TOOLS.includes(name)) await loadMemories();
     return C.execTool(name, args, { msgs: (msgs || []).filter((m) => m.role !== "system"), memories: state.memories || [], memoryIO: memoryOn(convId) ? siteMemoryIO(convId) : null,
       imageIO: name === "generate_image" && imageOn() ? async (a) => { if (!window.LMWAiImage) await L.lazy.need("aiimg"); return window.LMWAiImage.generate(convId, a, imageSettings()); } : null,
-      loraIO: imageOn() ? () => loraCatalog() : null });
+      loraIO: imageOn() ? (a) => loraList(a) : null });
   }
 
   // ---------- prompt building (in-tab fallback; the helper runs the same core) ----------

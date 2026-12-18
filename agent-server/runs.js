@@ -934,7 +934,7 @@ export class RunEngine {
   async _ctxTool(r, name, args) {
     const msgs = r.kind === "agent" ? (r.history || []) : (r.thread || []);
     { const t = toolPhase(name, args); this._phase(r, t.kind, t.label, { detail: t.detail, tool: name }); }
-    return C.execTool(name, args, { msgs, memories: r.ctx?.memories || [], memoryIO: this._memoryIO(r), imageIO: r.ctx?.imageOn ? (a) => this._image(r, a) : null, loraIO: r.ctx?.imageOn ? () => this._loraCatalog(r) : null });
+    return C.execTool(name, args, { msgs, memories: r.ctx?.memories || [], memoryIO: this._memoryIO(r), imageIO: r.ctx?.imageOn ? (a) => this._image(r, a) : null, loraIO: r.ctx?.imageOn ? (a) => this._loraList(r, a) : null });
   }
   // generate_image (helper 1.6.5): make the image on ComfyUI with the user's settings, save it as a gallery row under this
   // conversation (so it shows in the ComfyUI gallery and vault), and hand the model a short text. Stopping the run
@@ -1118,6 +1118,12 @@ export class RunEngine {
   // 1.6.6: the compact LoRA list (names + trigger words, one entry per character) for the generate_image description.
   async _loraCatalog(r) {
     try { return (await this.hooks?.image?.catalog?.(r.ctx?.image?.params?.ckpt || "")) || ""; } catch { return ""; }
+  }
+  // 1.7.35: list_loras with the model's filters (query / category / base / limit / offset).
+  async _loraList(r, args) {
+    const ckpt = r.ctx?.image?.params?.ckpt || "";
+    try { if (this.hooks?.image?.listLoras) return (await this.hooks.image.listLoras(args || {}, ckpt)) || ""; } catch { return ""; }
+    return this._loraCatalog(r);
   }
   async _runAgent(r) {
     await this._gpuReady(r);

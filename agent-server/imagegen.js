@@ -14,30 +14,69 @@ const strip = (s) => String(s || "").replace(/\\/g, "/").replace(/\.(safetensors
 export const MAX_PROMPT = 2400;
 export const DOWN_HINT = "ComfyUI isn't running. Tell the user to start ComfyUI on the rig (or turn on 'start ComfyUI when I make an image' in ComfyUI → ⚙ → GPU), then try again.";
 
+// A number a local model may send as text: "512", "512px", "0,8" → number (NaN when there is none).
+const numOf = (v) => { if (typeof v === "number") return v; const m = /-?\d+(?:[.,]\d+)?/.exec(String(v ?? "")); return m ? Number(m[0].replace(",", ".")) : NaN; };
 // Size from the user's own setting: SD1.5-sized models keep ~512, everything else ~1024. Explicit width/height win.
 export function pickSize(a = {}, base = {}) {
   const side = Math.max(Number(base.width) || 0, Number(base.height) || 0);
   const big = side >= 900 || !side;
   const sq = big ? [1024, 1024] : [512, 512], po = big ? [832, 1216] : [512, 768], la = big ? [1216, 832] : [768, 512];
-  const w0 = Number(a.width), h0 = Number(a.height);
+  // "832x1216" / "832×1216" given as one size
+  const pair = /^\s*(\d{3,4})\s*[x×*]\s*(\d{3,4})\s*$/i.exec(String(a.size ?? a.resolution ?? (typeof a.width === "string" && /[x×*]/.test(a.width) ? a.width : "")));
+  const w0 = pair ? Number(pair[1]) : numOf(a.width), h0 = pair ? Number(pair[2]) : numOf(a.height);
   if (w0 > 0 || h0 > 0) {
     let w = clampInt(w0 > 0 ? w0 : h0, 256, 2048, sq[0]), h = clampInt(h0 > 0 ? h0 : w0, 256, 2048, sq[1]);
     w = Math.round(w / 8) * 8; h = Math.round(h / 8) * 8;
     const cap = 1536 * 1536; if (w * h > cap) { const k = Math.sqrt(cap / (w * h)); w = Math.round(w * k / 8) * 8; h = Math.round(h * k / 8) * 8; }
     return { width: w, height: h };
   }
-  const asp = String(a.aspect || "").toLowerCase();
+  const asp = String(a.aspect ?? a.aspect_ratio ?? a.orientation ?? "").toLowerCase().trim();
+  const ratio = /^(\d+(?:\.\d+)?)\s*[:x\/]\s*(\d+(?:\.\d+)?)$/.exec(asp);
+  if (ratio) { const r = Number(ratio[1]) / Number(ratio[2]); return r < 0.9 ? { width: po[0], height: po[1] } : r > 1.1 ? { width: la[0], height: la[1] } : { width: sq[0], height: sq[1] }; }
   const [width, height] = /^p|tall|vert/.test(asp) ? po : /^l|wide|horiz/.test(asp) ? la : sq;
   return { width, height };
 }
+// LoRAs as local models send them: an array of objects or names, one object, a JSON string, "a, b", "a; b",
+// "<lora:a:0.8>, <lora:b:1>", or "a:0.8" / "a@0.8" / "a (0.8)". → [{ name, strength?, trigger? }]
+export function normLoras(v) {
+  if (v == null || v === "") return [];
+  if (typeof v === "string") {
+    const t = v.trim();
+    if (/^[\[{]/.test(t)) { try { return normLoras(JSON.parse(t)); } catch {} }
+    const tags = [...t.matchAll(/<lora:([^:>]+)(?::([^:>]*))?(?::[^>]*)?>/gi)];
+    const parts = tags.length ? tags.map((m) => ({ name: m[1].trim(), ...(m[2] != null && m[2] !== "" ? { strength: m[2] } : {}) })) : t.split(/\s*[,;\n]\s*|\s+\+\s+/).filter(Boolean);
+    return normLoras(parts);
+  }
+  if (!Array.isArray(v)) v = typeof v === "object" ? (v.name || v.lora ? [v] : Object.entries(v).map(([name, strength]) => ({ name, strength }))) : [];
+  const out = [];
+  for (let l of v) {
+    if (typeof l === "string") {
+      let name = l.trim(), strength;
+      const tag = /^<lora:([^:>]+)(?::([^:>]*))?(?::[^>]*)?>$/i.exec(name);
+      if (tag) { name = tag[1].trim(); strength = tag[2]; }
+      else { const m = /^(.+?)\s*(?::\s*|@\s*|\(\s*)(-?\d*\.?\d+)\s*\)?$/.exec(name); if (m && !/^\d+$/.test(m[1])) { name = m[1].trim(); strength = m[2]; } }
+      l = { name, ...(strength != null && strength !== "" ? { strength } : {}) };
+    }
+    if (!l || typeof l !== "object") continue;
+    const name = String(l.name ?? l.lora ?? l.file ?? "").trim();
+    if (!name) continue;
+    let strength = l.strength ?? l.weight ?? l.strength_model;
+    if (strength != null && strength !== "") { const n = numOf(strength); strength = Number.isFinite(n) ? (/%\s*$/.test(String(strength)) ? n / 100 : n) : undefined; } else strength = undefined;
+    const trig = l.trigger ?? l.trigger_word ?? l.triggerWord;
+    out.push({ name, ...(strength !== undefined ? { strength } : {}), ...(trig != null ? { trigger: String(trig).slice(0, 120) } : {}) });
+  }
+  return out.slice(0, 6);
+}
+const firstStr = (...xs) => { for (const x of xs) { if (typeof x === "string" && x.trim()) return x; if (Array.isArray(x) && x.every((y) => typeof y === "string") && x.join("").trim()) return x.join(", "); } return ""; };
 // Validate and clean what the model sent. Throws a short message the model can act on.
 export function normArgs(a = {}, base = {}) {
+  if (typeof a === "string") { try { a = JSON.parse(a); } catch { a = { prompt: a }; } }
   a = a && typeof a === "object" ? a : {};
-  const prompt = String(a.prompt || "").trim().slice(0, MAX_PROMPT);
-  if (!prompt) throw new Error("prompt is required.");
-  const seedN = Number(a.seed);
-  const loras = (Array.isArray(a.loras) ? a.loras : typeof a.loras === "string" && a.loras ? [a.loras] : []).slice(0, 6).map((l) => typeof l === "string" ? { name: l } : { name: String(l?.name || ""), strength: l?.strength, ...(l && (l.trigger ?? l.trigger_word) != null ? { trigger: String(l.trigger ?? l.trigger_word).slice(0, 120) } : {}) }).filter((l) => l.name);
-  return { prompt, negative: String(a.negative_prompt ?? a.negative ?? "").trim().slice(0, MAX_PROMPT), ...pickSize(a, base), loras, seed: Number.isFinite(seedN) && seedN >= 0 ? Math.floor(seedN) % K.MAX_SEED : -1, count: clampInt(a.count, 1, 4, 1) };
+  const prompt = firstStr(a.prompt, a.positive_prompt, a.positive, a.description, a.text).trim().slice(0, MAX_PROMPT);
+  if (!prompt) throw new Error("prompt is required: describe what to draw in the \"prompt\" argument.");
+  const seedN = numOf(a.seed);
+  const loras = normLoras(a.loras ?? a.lora ?? a.lora_names);
+  return { prompt, negative: firstStr(a.negative_prompt, a.negative, a.negativePrompt).trim().slice(0, MAX_PROMPT), ...pickSize(a, base), loras, seed: Number.isFinite(seedN) && seedN >= 0 ? Math.floor(seedN) % K.MAX_SEED : -1, count: clampInt(numOf(a.count ?? a.n ?? a.num_images ?? a.batch), 1, 4, 1) };
 }
 // What the user's ComfyUI settings (sent by the site) contribute. Only plain values are kept.
 export function normSettings(s = {}) {
@@ -84,6 +123,23 @@ export function makeImageGen({ comfyBase, vault = null, gpu = null, loras = null
   // LoRA files an imported workflow already loads.
   const workflowLoras = (wf) => Object.values(wf || {}).filter((n) => /^LoraLoader/.test(n?.class_type || "")).map((n) => String(n.inputs?.lora_name || "")).filter(Boolean);
 
+  // Unknown / ambiguous LoRA names: say which, suggest close names, and how to look them up. Nothing is generated, so the
+  // model can retry with a corrected name instead of silently getting an image without the LoRA.
+  function missingText(r, wanted, lib, known) {
+    const pool = lib.length ? lib : known.map((n) => ({ name: strip(n).split("/").pop(), file: n }));
+    const parts = [];
+    for (const m of r.missing) {
+      const amb = (r.ambiguous || []).find((x) => x.want === m);
+      if (amb) { parts.push('"' + m + '" matches more than one LoRA: ' + amb.options.slice(0, 6).join(", ") + ". Use one of those names."); continue; }
+      const sug = AL.suggestLoras(pool, m, 4).map((x) => String(x.it.name || strip(x.it.file)).split("/").pop());
+      parts.push('Unknown LoRA "' + m + '".' + (sug.length ? " Did you mean: " + [...new Set(sug)].join(", ") + "?" : ""));
+    }
+    const names = (lib.length ? AL.groupCharacters(lib).map((g) => g.items[0].name) : known.map((n) => strip(n).split("/").pop())).slice(0, 25);
+    parts.push(names.length ? "Available: " + names.join(", ") + (names.length === 25 ? ", …" : "") + ". Call list_loras to search the library." : "The library has no LoRAs: call generate_image again without loras.");
+    parts.push("No image was made.");
+    return parts.join(" ");
+  }
+
   // 1.6.6: no repeated LoRA, one LoRA per character, one trigger word per LoRA (ailora.js).
   async function resolveLoras(wanted, info, st) {
     const lib = await libItems();
@@ -91,10 +147,7 @@ export function makeImageGen({ comfyBase, vault = null, gpu = null, loras = null
     const ckptBase = await ckptBaseOf(ckpt);
     const existing = st.advanced ? workflowLoras(st.advanced.workflow) : [];
     const r = AL.resolveChoice({ wanted, lib, known: info.loras || [], existing, ckptBase });
-    if (r.missing.length) {
-      const names = (lib.length ? AL.groupCharacters(lib).map((g) => g.items[0].name) : (info.loras || []).map((n) => strip(n).split("/").pop())).slice(0, 40);
-      throw new Error(`Unknown LoRA ${r.missing.map((m) => `"${m}"`).join(", ")}. ${names.length ? "Available: " + names.join(", ") + "." : "The library has no LoRAs."}`);
-    }
+    if (r.missing.length) throw new Error(missingText(r, wanted, lib, info.loras || []));
     return r;
   }
 
@@ -210,7 +263,7 @@ export function makeImageGen({ comfyBase, vault = null, gpu = null, loras = null
       return {
         ok: true, images: res.images.slice(0, 4), promptId: pid, seed: b.seed,
         params: { mode: b.mode, ...(b.workflowName ? { workflowName: b.workflowName } : {}), source: "ai", positive: b.positive, negative: b.negative, ckpt: b.ckpt, sampler: b.sampler, scheduler: b.scheduler, steps: b.steps, cfg: b.cfg, width: b.width, height: b.height, batch: n.count, seed: b.seed, seedMode: "fixed", loras: loraRows },
-        content: [`Generated ${res.images.length} image${res.images.length === 1 ? "" : "s"} (seed ${b.seed}, ${b.width}×${b.height}, ${String(b.ckpt || "workflow").replace(/\.(safetensors|ckpt)$/i, "")}). ${res.images.length === 1 ? "It is" : "They are"} shown to the user in the chat; don't try to describe ${res.images.length === 1 ? "it" : "them"}.`, AL.loraNote(lr.used, lr.collapsed)].filter(Boolean).join(" "),
+        content: [`Generated ${res.images.length} image${res.images.length === 1 ? "" : "s"} (seed ${b.seed}, ${b.width}×${b.height}, ${String(b.ckpt || "workflow").replace(/\.(safetensors|ckpt)$/i, "")}). ${res.images.length === 1 ? "It is" : "They are"} shown to the user in the chat; don't try to describe ${res.images.length === 1 ? "it" : "them"}.`, AL.loraNote(lr.used, lr.collapsed, lr.matched)].filter(Boolean).join(" "),
       };
     } catch (e) {
       if (e.aborted || signal?.aborted) {
@@ -223,8 +276,14 @@ export function makeImageGen({ comfyBase, vault = null, gpu = null, loras = null
       return fail(String(e.message || e).slice(0, 400));
     }
   }
+  // list_loras (1.7.35): filtered, one line per character, for the model's arguments.
+  async function listLoras(args = {}, ckpt = "") {
+    let lib = [], libKnown = true;
+    try { const r = await loras?.list?.(); if (!r) libKnown = false; lib = r?.items || []; } catch { libKnown = false; }
+    return AL.listLorasText(lib, args, { ckptBase: await ckptBaseOf(ckpt), libKnown });
+  }
   function invalidate() { catCache = { key: null, at: 0, text: "" }; }
-  return { generate, ready, lastReady, catalog, invalidate };
+  return { generate, ready, lastReady, catalog, listLoras, invalidate };
 }
 
 // The gallery row (comfy_generations: id, prompt_id, client_id, params, images) and the small record the chat message keeps.

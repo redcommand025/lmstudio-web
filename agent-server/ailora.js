@@ -89,10 +89,75 @@ function bestOf(cands, ckptBase) {
 }
 
 // ---------- resolving the model's choice ----------
-function findItem(lib, name) {
+// Loose comparison key: lowercase, no extension, no folder, letters and digits only
+// ("Asuka XL v2.safetensors" = "asuka-xl_v2" = "<lora:Asuka XL v2:0.8>").
+export const looseKey = (s) => stripExt(String(s || "").trim().replace(/^<lora:/i, "").replace(/>$/, "")).split("/").pop().toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+const civName = (it) => (it?.civitai?.name ? String(it.civitai.name) : "");
+const namesOf = (it) => [it.file, it.name, civName(it)].filter(Boolean);
+function editDist(a, b) {
+  if (a === b) return 0;
+  if (!a.length || !b.length) return a.length || b.length;
+  let prev = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    const cur = [i];
+    for (let j = 1; j <= b.length; j++) cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    prev = cur;
+  }
+  return prev[b.length];
+}
+// How close a wanted name is to a library item: 0..1 (1 = same). Used for suggestions and typo matching.
+function closeness(want, it) {
+  const w = looseKey(want); if (!w) return 0;
+  let best = 0;
+  const cands = [...namesOf(it).map(looseKey), ...triggerWords(it).map(trigKey), looseKey(nameKey(it.name || it.file))];
+  for (const c of cands) {
+    if (!c) continue;
+    let sc = 1 - editDist(w, c) / Math.max(w.length, c.length);
+    if (c.includes(w) || w.includes(c)) sc = Math.max(sc, 0.6 + 0.3 * Math.min(w.length, c.length) / Math.max(w.length, c.length));
+    best = Math.max(best, sc);
+  }
+  // word overlap ("asuka plugsuit" vs "asuka_xl_v2" + trigger "red plugsuit")
+  const wt = new Set(String(want).toLowerCase().match(/[\p{L}\p{N}]+/gu) || []);
+  const it2 = new Set([...namesOf(it), ...triggerWords(it)].join(" ").toLowerCase().match(/[\p{L}\p{N}]+/gu) || []);
+  if (wt.size) { let hit = 0; for (const t of wt) if (it2.has(t) || [...it2].some((x) => t.length >= 4 && x.startsWith(t))) hit++; best = Math.max(best, 0.5 * hit / wt.size + (hit === wt.size ? 0.2 : 0)); }
+  return best;
+}
+// Library items closest to a name the model used, best first.
+export function suggestLoras(lib, want, n = 5) {
+  return lib.map((it) => ({ it, sc: closeness(want, it) })).filter((x) => x.sc >= 0.45).sort((a, b) => b.sc - a.sc).slice(0, n);
+}
+// Find the library item for a name the model used. Exact (file / name / Civitai name) first, then loose spelling,
+// then the character name without version bits, then trigger words, then a close typo when it is clearly one LoRA.
+// → { item, how } | { ambiguous: [items] } | null
+function findItem(lib, name, ckptBase = "") {
   const key = fileKey(name), tail = key.split("/").pop();
-  return lib.find((i) => fileKey(i.file) === key) || lib.find((i) => fileKey(i.name) === tail || baseName(i.file) === tail)
+  const ex = lib.find((i) => fileKey(i.file) === key) || lib.find((i) => fileKey(i.name) === tail || baseName(i.file) === tail)
     || lib.find((i) => i.civitai?.name && String(i.civitai.name).toLowerCase() === key) || null;
+  if (ex) return { item: ex, how: "exact" };
+  const lk = looseKey(name);
+  if (!lk) return null;
+  const pick = (cands, how) => {
+    const uniq = [...new Set(cands)];
+    if (!uniq.length) return null;
+    if (uniq.length === 1) return { item: uniq[0], how };
+    // several files: fine when they are versions of one character (the caller keeps the one that fits)
+    const gs = groupCharacters(lib);
+    const g = gs.find((x) => x.items.includes(uniq[0]));
+    if (g && uniq.every((u) => g.items.includes(u))) return { item: bestOf(uniq.map((item) => ({ item })), ckptBase).item, how };
+    return { ambiguous: uniq };
+  };
+  let r = pick(lib.filter((i) => namesOf(i).some((n) => looseKey(n) === lk)), "loose");
+  if (r) return r;
+  const nk = nameKey(name);
+  if (nk.length >= 3) { r = pick(lib.filter((i) => nameKey(i.name || i.file) === nk || (civName(i) && nameKey(civName(i)) === nk)), "character"); if (r) return r; }
+  r = pick(lib.filter((i) => triggerWords(i).some((t) => trigKey(t) === trigKey(name) && isDistinctive(t))), "trigger");
+  if (r) return r;
+  if (lk.length >= 4) {
+    const near = lib.map((it) => ({ it, sc: closeness(name, it) })).filter((x) => x.sc >= 0.8).sort((a, b) => b.sc - a.sc);
+    if (near.length && (near.length === 1 || near[0].sc - near[1].sc >= 0.08)) return { item: near[0].it, how: "typo" };
+    if (near.length > 1) { r = pick(near.filter((x) => near[0].sc - x.sc < 0.08).map((x) => x.it), "typo"); if (r && r.item) return r; if (r) return r; }
+  }
+  return null;
 }
 const idOf = (it) => it?.hash || it?.id || "";
 
@@ -103,13 +168,23 @@ export function resolveChoice({ wanted = [], lib = [], known = [], existing = []
   const groups = groupCharacters(lib);
   const groupOf = new Map();
   for (const g of groups) for (const it of g.items) groupOf.set(it, g);
-  const missing = [], chosen = [];
+  const missing = [], chosen = [], matched = [], ambiguous = [];
   const seenFiles = new Set(), seenIds = new Set(), seenNames = new Set();
   for (const w of wanted) {
-    const item = findItem(lib, w.name);
+    const f = findItem(lib, w.name, ckptBase);
+    if (f?.ambiguous) { ambiguous.push({ want: w.name, options: f.ambiguous.map((i) => displayName(i.name || i.file)) }); missing.push(w.name); continue; }
+    const item = f?.item || null;
     const cand = item ? fileKey(item.file) : fileKey(w.name);
-    const file = known.find((n) => fileKey(n) === cand) || known.find((n) => baseName(n) === cand.split("/").pop());
+    let file = known.find((n) => fileKey(n) === cand) || known.find((n) => baseName(n) === cand.split("/").pop());
+    // Not in the library: still accept a ComfyUI LoRA file whose name matches loosely.
+    if (!file && !item) {
+      const lk = looseKey(w.name), nk = looseKey(nameKey(w.name));
+      if (lk) file = known.find((n) => looseKey(n) === lk);
+      // "detail tweaker" → detail_tweaker_xl: a unique file whose name starts with it (version / base bits ignored)
+      if (!file && nk.length >= 4) { const pre = known.filter((n) => looseKey(n).startsWith(lk) || (looseKey(nameKey(n)) && looseKey(nameKey(n)) === nk)); if (pre.length === 1) file = pre[0]; }
+    }
     if (!file) { missing.push(w.name); continue; }
+    if (item && f.how !== "exact" && looseKey(w.name) !== looseKey(file)) matched.push({ want: w.name, name: displayName(file) });
     const ids = [fileKey(file), item && idOf(item), baseName(file)].filter(Boolean);
     const dup = seenFiles.has(fileKey(file)) || (item && idOf(item) && seenIds.has(idOf(item))) || seenNames.has(baseName(file));
     if (dup) { chosen.push({ dupOf: true, file, item, w }); continue; }
@@ -120,7 +195,7 @@ export function resolveChoice({ wanted = [], lib = [], known = [], existing = []
   const uniq = chosen.filter((c) => !c.dupOf);
   const collapsed = [];
   // Against LoRAs the workflow already loads (same file or same character).
-  const exItems = existing.map((f) => ({ file: f, item: findItem(lib, f) }));
+  const exItems = existing.map((f) => ({ file: f, item: findItem(lib, f)?.item || null }));
   const kept = [], inWorkflow = [];
   for (const c of uniq) {
     const g = c.item ? groupOf.get(c.item) : null;
@@ -162,7 +237,9 @@ export function resolveChoice({ wanted = [], lib = [], known = [], existing = []
     const valid = want && words.find((t) => trigKey(t) === trigKey(want));
     used.push({ name: displayName(c.file), trigger: valid || words[0] || "", choseInvalid: !!(want && !valid), strength });
   }
-  return { list, used: [...used, ...inWorkflow], collapsed, missing };
+  // Base-model fit: tell the model when a LoRA was made for a different kind of checkpoint.
+  for (const u of used) { const it = lib.find((i) => displayName(i.file || i.name) === u.name); if (it && ckptBase && fitScore(it, ckptBase) === 0) u.mismatch = "made for " + it.base + ", checkpoint is " + ckptBase; }
+  return { list, used: [...used, ...inWorkflow], collapsed, missing, matched, ambiguous };
 }
 
 // Put exactly one trigger word per used LoRA into the prompt (in front), skipping ones already in it. → { prompt, used }
@@ -179,8 +256,11 @@ export function addOneTrigger(prompt, used) {
 }
 
 // The short note for the model: which LoRAs were used, the trigger word for each, and collapsed characters.
-export function loraNote(used, collapsed) {
+export function loraNote(used, collapsed, matched = []) {
   const parts = [];
+  if (matched.length) parts.push("Matched: " + matched.map((m) => '"' + m.want + '" → ' + m.name).join("; ") + ".");
+  const mm = used.filter((u) => u.mismatch);
+  if (mm.length) parts.push("Base model differs: " + mm.map((u) => u.name + " (" + u.mismatch + ")").join("; ") + "; it may look weak or odd. list_loras shows which LoRAs fit.");
   if (used.length) parts.push("LoRAs used: " + used.map((u) => `${u.name}${u.trigger ? ` (trigger "${u.trigger}"${u.added ? " added" : `, ${u.why}`}${u.choseInvalid ? "; your trigger choice wasn't one of its trigger words" : ""})` : ""}`).join("; ") + ".");
   if (collapsed.length) parts.push("Same character, only one LoRA kept: " + collapsed.map((c) => `${c.dropped.join(", ")} → ${c.kept}`).join("; ") + ".");
   return parts.join(" ");
@@ -204,4 +284,77 @@ export function catalogText(lib, { ckptBase = "", maxChars = 140000000 } = {}) {
     lines.push(line); len += line.length + 3;
   }
   return head + lines.join("; ") + (skipped ? `; …and ${skipped} more` : "") + ".";
+}
+
+// ---------- list_loras (1.7.35) ----------
+// One line per character (versions grouped), with the exact name to pass to generate_image, category, base model and how
+// it fits the checkpoint, the saved strength, and trigger words. Optional filters keep the answer short for local models.
+const fitWord = (it, ckptBase) => { if (!ckptBase || !it.base) return ""; const f = fitScore(it, ckptBase); return f === 3 ? "fits" : f === 2 ? "same family" : f === 0 ? "other base" : ""; };
+const strengthText = (it) => { const s = Number(it.strength ?? 1), c = Number(it.clipStrength ?? s); return (s !== 1 || c !== s) ? " · strength " + s + (c !== s ? " (clip " + c + ")" : "") : ""; };
+function entryLine(g, ckptBase) {
+  const it = g.rep;
+  const fit = fitWord(it, ckptBase);
+  const meta = [(it.categories || []).slice(0, 2).join("/"), it.base || "", fit].filter(Boolean).join(" · ");
+  const tw = triggerWords(it).slice(0, 4);
+  const civ = civName(it) && looseKey(civName(it)) !== looseKey(it.name || it.file) ? ' "' + String(civName(it)).slice(0, 60) + '"' : "";
+  return "- " + displayName(it.name || it.file) + civ + (meta ? " [" + meta + "]" : "") + strengthText(it) + (tw.length ? " · triggers: " + tw.join(", ") : "") + (g.items.length > 1 ? " (" + g.items.length + " versions, use this one)" : "");
+}
+const intArg = (v, d) => { const n = Math.floor(Number(v)); return Number.isFinite(n) && n > 0 ? n : d; };
+const plural = (n, w) => n + " " + w + (n === 1 ? "" : "s");
+// args: { query?, category?, base?, limit?, offset? } as the model sent them (strings are fine).
+// libKnown: false when the library couldn't be read. → text for the model
+export function listLorasText(lib, args = {}, { ckptBase = "", libKnown = true, maxChars = 6000 } = {}) {
+  args = args && typeof args === "object" ? args : typeof args === "string" ? { query: args } : {};
+  const str = (v) => (v == null ? "" : Array.isArray(v) ? v.join(" ") : String(v)).trim().slice(0, 120);
+  const query = str(args.query ?? args.q ?? args.search ?? args.name ?? args.character);
+  const category = str(args.category ?? args.categories ?? args.type);
+  const base = str(args.base ?? args.base_model ?? args.baseModel);
+  if (!libKnown) return "The LoRA library couldn't be read right now. You can still call generate_image; leave out loras unless the user named one.";
+  if (!lib.length) return "The user's LoRA library is empty. Call generate_image without loras.";
+  let groups = groupCharacters(lib).map((g) => ({ ...g, rep: g.items.length > 1 ? bestOf(g.items.map((item) => ({ item })), ckptBase).item : g.items[0] }));
+  const total = groups.length;
+  const cats = [...new Set(lib.flatMap((i) => i.categories || []))];
+  if (category) {
+    const ck = trigKey(category);
+    if (ck) groups = groups.filter((g) => g.items.some((i) => (i.categories || []).some((c) => { const k = trigKey(c); return k === ck || k.includes(ck) || ck.includes(k); })));
+  }
+  if (base) {
+    const b = LC.normBase(base) || base;
+    const same = (i) => LC.baseMatch(i.base || "", b) === "ok";
+    // Show the version made for the asked base, not the one picked for the checkpoint.
+    groups = groups.filter((g) => g.items.some((i) => ["ok", "soft"].includes(LC.baseMatch(i.base || "", b)))).map((g) => { const pool = g.items.some(same) ? g.items.filter(same) : g.items.filter((i) => LC.baseMatch(i.base || "", b) === "soft"); return pool.includes(g.rep) ? g : { ...g, rep: bestOf(pool.map((item) => ({ item })), b).item }; });
+  }
+  let scored = groups.map((g) => ({ g, sc: 0 }));
+  const filters = [query ? 'matching "' + query + '"' : "", category ? 'in category "' + category + '"' : "", base ? 'for base "' + base + '"' : ""].filter(Boolean).join(" ");
+  if (query) {
+    scored = groups.map((g) => ({ g, sc: Math.max(...g.items.map((i) => Math.max(closeness(query, i), (i.categories || []).some((c) => trigKey(c) && trigKey(query).includes(trigKey(c))) ? 0.5 : 0))) }));
+    const hit = scored.filter((x) => x.sc >= 0.45);
+    if (!hit.length) {
+      const near = [...groups].sort((a, b) => fitScore(b.rep, ckptBase) - fitScore(a.rep, ckptBase)).slice(0, 8).map((g) => displayName(g.rep.name || g.rep.file));
+      return "No LoRA " + (filters || "matches") + (filters ? " was found" : "") + ". The library has " + plural(total, "LoRA") + (cats.length ? " (categories: " + cats.join(", ") + ")" : "") + "."
+        + (near.length ? " Some names in the library: " + near.join(", ") + (total > near.length ? ", …" : "") + "." : "") + " Call list_loras with no query to see them all, or call generate_image without this LoRA.";
+    }
+    scored = hit.sort((a, b) => b.sc - a.sc || fitScore(b.g.rep, ckptBase) - fitScore(a.g.rep, ckptBase));
+  } else {
+    scored.sort((a, b) => fitScore(b.g.rep, ckptBase) - fitScore(a.g.rep, ckptBase) || (b.g.rep.favorite ? 1 : 0) - (a.g.rep.favorite ? 1 : 0));
+  }
+  const n = scored.length;
+  if (!n) return "No LoRA " + filters + ". The library has " + plural(total, "LoRA") + (cats.length ? " (categories: " + cats.join(", ") + ")" : "") + ". Call list_loras with no filter to see them all.";
+  const limit = Math.min(100, intArg(args.limit, query ? 20 : 40));
+  const offset = Math.max(0, Math.floor(Number(args.offset)) || 0);
+  if (offset >= n) return "offset " + offset + " is past the end: " + plural(n, "LoRA") + " match. Use a smaller offset.";
+  const lines = []; let len = 0, shown = 0;
+  for (const { g } of scored.slice(offset, offset + limit)) {
+    const line = entryLine(g, ckptBase);
+    if (len + line.length > maxChars && shown) break;
+    lines.push(line); len += line.length + 1; shown++;
+  }
+  const end = offset + shown;
+  const head = plural(n, "LoRA") + (filters ? " " + filters : "") + " (of " + total + " in the library)" + (ckptBase ? "; checkpoint base: " + ckptBase + ", fitting ones first" : "") + "."
+    + (offset || end < n ? " Showing " + (offset + 1) + "-" + end + "." : "")
+    + " Use the name at the start of a line in generate_image loras (trigger words are added automatically).";
+  const tail = [];
+  if (end < n) tail.push((n - end) + " more: call list_loras again with offset " + end + (query ? ' and query "' + query + '"' : "") + ", or narrow it with query / category.");
+  if (!query && !category && cats.length && n > 8) tail.push("Categories: " + cats.join(", ") + ".");
+  return [head, ...lines, ...tail].join("\n");
 }

@@ -328,13 +328,13 @@ export const TOOL_DEFS = {
 };
 // generate_image runs on the rig helper (ComfyUI). Short on purpose: it is sent with every request.
 TOOL_DEFS.generate_image = {
-  description: "Make an AI image with the user's ComfyUI and show it in the chat. Use when the user asks for a picture, or an image would clearly help. Write the prompt as a detailed Stable Diffusion style description.",
+  description: "Make an AI image with the user's ComfyUI and show it in the chat. Use when the user asks for a picture, or an image would clearly help. Write the prompt as a detailed Stable Diffusion style description. For a specific character or style, call list_loras first for the exact LoRA name.",
   parameters: { type: "object", properties: {
     prompt: { type: "string", description: "What to draw: subject, style, lighting, details" },
     negative_prompt: { type: "string", description: "What to avoid (optional)" },
     aspect: { type: "string", enum: ["square", "portrait", "landscape"], description: "Shape (default square)" },
     width: { type: "integer", description: "Pixels, optional (overrides aspect)" }, height: { type: "integer", description: "Pixels, optional" },
-    loras: { type: "array", items: { type: "object", properties: { name: { type: "string" }, strength: { type: "number" }, trigger: { type: "string", description: "One of this LoRA's trigger words (optional)" } }, required: ["name"] }, description: "LoRAs from the library list (optional). One per character; repeats are ignored." },
+    loras: { type: "array", items: { type: "object", properties: { name: { type: "string" }, strength: { type: "number", description: "Optional; default is the strength saved in the library" }, trigger: { type: "string", description: "One of this LoRA's trigger words (optional)" } }, required: ["name"] }, description: "LoRAs to use (optional). One per character; repeats are ignored." },
     seed: { type: "integer", description: "Fixed seed (optional)" },
     count: { type: "integer", description: "1-4 images (default 1)" },
   }, required: ["prompt"] },
@@ -342,8 +342,14 @@ TOOL_DEFS.generate_image = {
 };
 // On-demand LoRA lookup: replaces the permanent catalog block that used to sit in every prompt. The model calls it only when it needs a specific character/style and isn't sure which LoRA exists; the full list is fetched then, not always.
 TOOL_DEFS.list_loras = {
-  description: "List the LoRAs in the user's library with their trigger words and base-model compatibility. Call it before generate_image when you need a specific character or style but aren't sure which LoRA exists.",
-  parameters: { type: "object", properties: {} },
+  description: "List the LoRAs in the user's library: exact name, category, base model and whether it fits the current checkpoint, saved strength, and trigger words. Call it before generate_image when you need a specific character or style. Use query to search (a character, style or trigger word).",
+  parameters: { type: "object", properties: {
+    query: { type: "string", description: "Optional search: character, style, LoRA name or trigger word" },
+    category: { type: "string", description: "Optional category filter, e.g. Character or Style" },
+    base: { type: "string", description: "Optional base-model filter, e.g. SDXL, Pony, Illustrious, SD 1.5" },
+    limit: { type: "integer", description: "Max lines (default 40, 20 with a query)" },
+    offset: { type: "integer", description: "Skip this many lines, to see more" },
+  } },
   readOnly: true,
 };
 export const HISTORY_TOOLS = ["search_history", "read_history"];
@@ -378,7 +384,7 @@ export function toolLabel(name, args = {}) {
   if (name === "read_history") return a.id ? `Read earlier message #${short(a.id) || a.id}` : `Read earlier messages ${a.from || "?"}–${a.to || a.from || "?"}`;
   if (name === "remember") return `Remembered: ${String(a.fact || "").slice(0, 80)}`;
   if (name === "forget") return `Forgot memory ${a.id || ""}`;
-  if (name === "list_loras") return "Listed available LoRAs";
+  if (name === "list_loras") { const q = String(a.query ?? a.q ?? a.search ?? a.name ?? "").trim(); return q ? "Listed LoRAs matching “" + q.slice(0, 60) + "”" : "Listed available LoRAs"; }
   if (name === "generate_image") return `Image: ${String(a.prompt || "").replace(/\s+/g, " ").slice(0, 70)}`;
   return name;
 }
@@ -423,7 +429,7 @@ export function readHistory(msgs, args = {}) {
   for (let i = from - 1; i < to; i++) out.push(fmt(msgs[i], i));
   return cap(out.join("\n\n"));
 }
-// Run a context tool. memoryIO: { add(fact) → row, remove(id) }. imageIO: (args) → { ok, content, image? }. loraIO: () → catalog text. Returns { ok, content, label, memory? }.
+// Run a context tool. memoryIO: { add(fact) → row, remove(id) }. imageIO: (args) → { ok, content, image? }. loraIO: (args) → LoRA list text (args: list_loras filters). Returns { ok, content, label, memory? }.
 export async function execTool(name, args, { msgs = [], memories = [], memoryIO = null, imageIO = null, loraIO = null } = {}) {
   const a = args && typeof args === "object" ? args : {};
   const label = toolLabel(name, a);
@@ -452,12 +458,12 @@ export async function execTool(name, args, { msgs = [], memories = [], memoryIO 
     }
     if (name === "list_loras") {
       if (!loraIO) return { ok: false, content: "Error: image making is turned off or isn't available here.", label };
-      const text = String((await loraIO()) || "").trim();
+      const text = String((await loraIO(a)) || "").trim();
       return { ok: true, content: text || "The library has no LoRAs.", label };
     }
     if (name === "generate_image") {
       if (!imageIO) return { ok: false, content: "Error: image making is turned off or isn't available here.", label };
-      if (!String(a.prompt || "").trim()) return { ok: false, content: "Error: prompt is required.", label };
+      if (![a.prompt, a.positive_prompt, a.positive, a.description].some((x) => String(Array.isArray(x) ? x.join(" ") : x || "").trim())) return { ok: false, content: "Error: prompt is required.", label };
       const r = await imageIO(a);   // { ok, content, image? }  (the helper's answer, already short)
       return { ok: !!r.ok, content: r.content, label: r.ok ? (r.image?.priv ? "Image (prompt hidden)" : label) : "Image failed: " + String(r.content || "").replace(/^Error:\s*/, "").slice(0, 80), ...(r.image ? { image: r.image } : {}) };
     }

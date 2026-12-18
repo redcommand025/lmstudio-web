@@ -480,6 +480,17 @@ While the helper has real work (LoRA training or image gathering in Create LoRA,
 - **Errors you can read:** Python prints chained errors ("The above exception was the direct cause of the following exception"); the message now shows the root cause and the last error, and a **Show trainer log** button on the job shows the last 60 trainer lines (kept in memory only, fetched on demand).
 - Tests: `node agent-server/test/trainerenv.mjs` and `node agent-server/test/loracreate.mjs` (fake venv python with pip that reproduces the bug).
 
+### 🧰 Smoother AI image tools: `list_loras` and `generate_image` (v1.7.35)
+
+- **`list_loras` can search and filter:** optional `query` (character, style, LoRA name or trigger word), `category`, `base`, `limit` and `offset`. It answers one line per character, with the exact name to use first, then the Civitai name, category, base model and whether it fits the current checkpoint, the saved strength when it isn't 1, and trigger words. Big libraries come 40 lines at a time (20 with a query) with a hint for the next page, so local models don't get a huge block. No match, an empty library, or a library that can't be read each get a clear message.
+- **`generate_image` understands LoRA names that are slightly off:** different case, spaces, hyphens or underscores, a missing `.safetensors`, `<lora:name:0.8>` tags, the character name ("asuka"), a trigger word, or the Civitai model name. When several versions of one character match, it uses the one that fits the current checkpoint. Small typos are matched when only one LoRA is close. The result says what was matched (`Matched: "asuka" → asuka_xl`). A word that fits several unrelated LoRAs is not guessed.
+- **Unknown LoRA errors help the model recover:** they suggest close names ("Did you mean: …?"), list what's available, and say to call `list_loras`. Nothing is generated, so the model can retry with the right name.
+- **Base-model mismatch:** if a chosen LoRA was made for a different kind of checkpoint, the result says so.
+- **Argument shapes from local models:** `loras` as a comma-separated string, a JSON string, one object, a `{name: strength}` map, or `<lora:…>` tags; strengths like `"0.7"`, `"80%"`, `name:0.7` or `name@0.7`; numbers sent as text (`"512"`, `"512px"`, `"2"`); `positive_prompt`, `aspect_ratio` (`16:9`, `9:16`), and `size: "832x1216"`.
+- **Tool descriptions:** `generate_image` now tells the model to call `list_loras` for the exact LoRA name, and the strength default is documented. They stay short.
+- Tests: `node agent-server/test/imgtools.mjs`.
+- The helper and the site both changed, so restart the helper with the pinned command and refresh the page. If the helper isn't restarted, `list_loras` still works but ignores the new filters.
+
 ### 🔧 Bug pass: vault lock privacy, SillyTavern image refresh, Advanced workflow fixes (v1.7.34)
 
 - **Vault lock privacy (site):** locking the vault now immediately hides and clears running live previews (and stops new binary preview frames while locked), clears in-memory decrypted workflows on sealed rows, clears in-memory img2img start-image previews/blobs, and hides Simple-mode img2img previews in the composer strip and Settings panel.
