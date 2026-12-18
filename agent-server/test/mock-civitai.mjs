@@ -147,6 +147,37 @@ export function startMockCivitai(port = 0, opts = {}) {
       if (cur !== "hc1") hdr.Link = `<${base()}/api/models?cursor=hc1>; rel="next"`;
       res.writeHead(200, hdr); return res.end(JSON.stringify(page.map((x) => ({ id: x.id, author: "someone", downloads: x.downloads, likes: x.likes, lastModified: x.lastModified, tags: ["lora"] }))));
     }
+    // 1.7.37 Hugging Face previews: search=hfprev lists repos with different preview sources. cardData is only sent when
+    // the request expands it (like the real Hub, where full=true leaves cardData out).
+    if (u.pathname === "/api/models" && u.searchParams.get("search") === "hfprev") {
+      st.browseQ = (st.browseQ || []).concat([u.search]);
+      const cd = u.searchParams.getAll("expand[]").includes("cardData");
+      const B = base();
+      const R = [
+        { id: "prev/thumb", cardData: { thumbnail: "images/my thumb (1).png" }, siblings: [{ rfilename: "l.safetensors" }, { rfilename: "images/my thumb (1).png" }] },
+        { id: "prev/widget", cardData: { widget: [{ text: "x", output: { url: B + "/prev/widget/resolve/main/samples/w%201.png" } }, { output: "samples/w2.png" }] }, siblings: [{ rfilename: "l.safetensors" }, { rfilename: "samples/w 1.png" }, { rfilename: "samples/w2.png" }] },
+        { id: "prev/sibs", cardData: {}, siblings: [{ rfilename: "logo.png" }, { rfilename: "Workflow/wf.png" }, { rfilename: "l.safetensors" }, { rfilename: "pics/a.png" }, { rfilename: "preview.jpg" }] },
+        { id: "prev/none", cardData: {}, siblings: [{ rfilename: "l.safetensors" }, { rfilename: "README.md" }] },
+        { id: "prev/readme", cardData: {}, siblings: [{ rfilename: "l.safetensors" }, { rfilename: "README.md" }] },
+        { id: "prev/broken", cardData: { thumbnail: "images/missing.png" }, siblings: [{ rfilename: "l.safetensors" }, { rfilename: "images/missing.png" }] },
+        { id: "prev/unsafe", cardData: { thumbnail: "javascript:alert(1)//x.png", widget: [{ output: { url: "https://evil.example/x.png" } }, { output: "data:image/png;base64,AAAA.png" }] }, siblings: [{ rfilename: "l.safetensors" }] },
+      ];
+      return send(res, 200, R.map((x, i) => ({ id: x.id, author: "prev", downloads: 100 - i, likes: 1, tags: ["lora"], siblings: x.siblings, ...(cd ? { cardData: x.cardData } : {}) })));
+    }
+    if (/^\/api\/models\/prev\//.test(u.pathname)) {
+      const id = u.pathname.slice("/api/models/".length);
+      const sib = { "prev/thumb": ["l.safetensors", "images/my thumb (1).png"], "prev/readme": ["l.safetensors", "README.md"], "prev/none": ["l.safetensors"] }[id];
+      if (!sib) return send(res, 404, { error: "nope" });
+      return send(res, 200, { id, cardData: id === "prev/thumb" ? { thumbnail: "images/my thumb (1).png" } : {}, tags: ["lora"], siblings: sib.map((rfilename) => ({ rfilename, ...(rfilename.endsWith(".safetensors") ? { lfs: { size: files.hf.length, sha256: sha(files.hf) } } : {}) })) });
+    }
+    if (u.pathname === "/prev/readme/raw/main/README.md") return send(res, 200, "---\nlicense: mit\n---\n# Readme pics\n\n<img src=\"https://img.shields.io/badge/x-y-blue.png\">\n\n![sample](docs/readme%20sample.png)\n", "text/plain");
+    if (u.pathname === "/prev/thumb/resolve/main/l.safetensors") return send(res, 200, files.hf, "application/octet-stream");
+    if ((m = u.pathname.match(/^\/prev\/[\w-]+\/resolve\/main\/(.+)$/))) {
+      const f = decodeURIComponent(m[1]);
+      st.imgHits = (st.imgHits || []).concat([u.pathname]);
+      if (/missing/.test(f) || f.endsWith(".safetensors")) return send(res, 404, "no", "text/plain");
+      return send(res, 200, solidPng(1200, 1500, [40, 90, 200]), "image/png");
+    }
     if (u.pathname === "/api/models") return send(res, 200, [{ id: "someone/hfrepo", author: "someone", downloads: 77, likes: 5, tags: ["lora", "base_model:stabilityai/stable-diffusion-xl-base-1.0", "base_model:adapter:stabilityai/stable-diffusion-xl-base-1.0"] }, { id: "someone/multi", author: "someone", downloads: 12, likes: 1, tags: ["lora", "base_model:stabilityai/stable-diffusion-xl-base-1.0"] }]);
     if (u.pathname === "/api/models/someone/multi") return send(res, 200, { id: "someone/multi", cardData: { instance_prompt: "multistyle", base_model: "stabilityai/stable-diffusion-xl-base-1.0" }, tags: ["lora", "style"], siblings: [{ rfilename: "a.safetensors", lfs: { size: files.hf2a.length, sha256: sha(files.hf2a) } }, { rfilename: "b.safetensors", lfs: { size: files.hf2b.length, sha256: sha(files.hf2b) } }] });
     if (u.pathname === "/api/models/someone/hfrepo") return send(res, 200, { id: "someone/hfrepo", cardData: { instance_prompt: "hfstyle", base_model: "stabilityai/stable-diffusion-xl-base-1.0" }, tags: ["lora"], siblings: [{ rfilename: "style.safetensors", lfs: { size: files.hf.length, sha256: sha(files.hf) } }, { rfilename: "README.md" }] });

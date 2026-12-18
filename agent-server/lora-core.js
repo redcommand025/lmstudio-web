@@ -187,3 +187,86 @@ export function safeLoraName(name) {
   if (/^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(n)) throw new Error("That file name isn't allowed.");
   return n;
 }
+
+
+// ---------- Hugging Face preview images (1.7.37) ----------
+// Browse LoRAs → Hugging Face shows the repo's sample pictures, like Civitai cards. Sources, best first:
+//   1. cardData.thumbnail   2. cardData.widget[].output(.url)   3. image files in the repo (siblings), preferring
+//   images/ samples/ examples/ assets/ folders and preview/sample/thumb/cover names, and skipping obvious non-previews
+//   (icons, logos, badges, buttons, workflow screenshots, benchmark charts) when a better picture exists.
+// Only https:// URLs on huggingface.co / hf.co (or a test host) come out; repo paths are encoded per segment.
+const HF_IMG = /\.(png|jpe?g|webp|gif|avif)$/i;
+const HF_BAD = /(^|[\/_.\- ])(icons?|logos?|badges?|btn|buttons?|workflows?|datasets?|benchmarks?|bench|eval|charts?|plots?|graphs?|diagrams?|kld|discord|github)([\/_.\- ]|$)/i;
+const HF_GOOD_DIR = /(^|\/)(images?|samples?|examples?|assets|previews?|gallery|outputs?|results?|showcase)\//i;
+const HF_GOOD_NAME = /(preview|sample|thumb|cover|example|showcase)/i;
+const hfHostOk = (h, extra = []) => /(^|\.)huggingface\.co$|(^|\.)hf\.co$/i.test(h) || extra.includes(String(h).toLowerCase());
+const encPath = (p) => p.split("/").map((s) => { let d = s; try { d = decodeURIComponent(s); } catch {} return encodeURIComponent(d); }).join("/");
+
+// One candidate (absolute URL or repo-relative path) → a safe absolute image URL, or "".
+export function hfImageUrl(repo, raw, { base = "https://huggingface.co", extraHosts = [] } = {}) {
+  if (raw && typeof raw === "object") raw = raw.url || raw.path || raw.src || "";
+  let s = String(raw || "").trim().replace(/^<|>$/g, "");
+  if (!s || s.length > 2000 || !/^[\w.-]{1,96}\/[\w.-]{1,96}$/.test(String(repo || ""))) return "";
+  if (/^\/\//.test(s)) s = "https:" + s;
+  if (/^[a-z][a-z0-9+.-]*:/i.test(s)) {
+    let u; try { u = new URL(s); } catch { return ""; }
+    const testHttp = u.protocol === "http:" && extraHosts.includes(u.host.toLowerCase());
+    if (u.protocol !== "https:" && !testHttp) return "";
+    if (!hfHostOk(u.hostname, extraHosts) && !extraHosts.includes(u.host.toLowerCase())) return "";
+    if (u.username || u.password) return "";
+    u.pathname = u.pathname.replace(/^(\/[^/]+\/[^/]+)\/blob\//, "$1/resolve/");
+    if (!HF_IMG.test(u.pathname)) return "";
+    return u.toString();
+  }
+  // Repo-relative path (optionally ./ or /), never climbing out of the repo.
+  s = s.split(/[?#]/)[0].replace(/^\.\//, "").replace(/^\/+/, "");
+  if (!s || /(^|\/)\.\.(\/|$)/.test(s) || s.includes("\\") || !HF_IMG.test(s)) return "";
+  return `${String(base).replace(/\/+$/, "")}/${repo}/resolve/main/${encPath(s)}`;
+}
+
+function widgetUrls(widget) {
+  const out = [];
+  for (const e of Array.isArray(widget) ? widget : []) {
+    const o = e && typeof e === "object" ? e.output : null;
+    for (const x of Array.isArray(o) ? o : [o]) {
+      if (typeof x === "string") out.push(x);
+      else if (x && typeof x === "object" && (x.url || x.path)) out.push(x.url || x.path);
+    }
+  }
+  return out;
+}
+
+// → up to `max` preview URLs for a Hugging Face model object (list entry or repo info), best first.
+export function hfPreviewList(model = {}, repo = "", opts = {}) {
+  const id = String(repo || model.id || model.modelId || "");
+  const card = model.cardData && typeof model.cardData === "object" ? model.cardData : {};
+  const seen = new Set(), out = [];
+  const add = (raw) => { const u = hfImageUrl(id, raw, opts); if (u && !seen.has(u)) { seen.add(u); out.push(u); } };
+  for (const t of Array.isArray(card.thumbnail) ? card.thumbnail : [card.thumbnail]) if (t) add(t);
+  for (const w of widgetUrls(card.widget)) add(w);
+  const sibs = (Array.isArray(model.siblings) ? model.siblings : []).map((s) => String(s?.rfilename || s || "")).filter((n) => HF_IMG.test(n));
+  const score = (n) => (HF_GOOD_DIR.test(n) ? 4 : 0) + (HF_GOOD_NAME.test(n.split("/").pop()) ? 3 : 0) - (HF_BAD.test(n) ? 10 : 0) - (n.split("/").length > 3 ? 1 : 0);
+  const ranked = sibs.map((n, i) => ({ n, i, s: score(n) })).sort((a, b) => b.s - a.s || a.i - b.i);
+  const usable = ranked.some((x) => x.s >= 0) ? ranked.filter((x) => x.s >= 0) : ranked.filter((x) => x.s > -10);
+  for (const x of usable) add(x.n);
+  return out.slice(0, Math.max(1, opts.max || 6));
+}
+
+// Detail view fallback: pictures linked from the model card (README.md) when cardData and the file list gave none.
+export function hfReadmeImages(readme, repo, opts = {}) {
+  const txt = String(readme || "").replace(/^\uFEFF?\s*---\r?\n[\s\S]*?\r?\n---[^\n]*\r?\n?/, "");
+  const hits = [];
+  for (const m of txt.matchAll(/!\[[^\]]*\]\(\s*<?([^\s)>]+)>?(?:\s+["'][^"']*["'])?\s*\)/g)) hits.push([m.index, m[1]]);
+  for (const m of txt.matchAll(/<img\b[^>]*?\bsrc\s*=\s*["']([^"']+)["']/gi)) hits.push([m.index, m[1]]);
+  const found = hits.sort((a, b) => a[0] - b[0]).map((h) => h[1]);
+  const seen = new Set(), out = [];
+  for (const f of found) {
+    const abs = /^(?:https?:)?\/\/huggingface\.co\/([^/]+\/[^/]+)\/(?:resolve|blob)\/[^/]+\/(.+)$/i.exec(f);
+    const target = abs ? abs[1] : repo;
+    const raw = abs ? abs[2] : f;
+    const u = hfImageUrl(target, raw, opts);
+    let name = ""; try { name = decodeURIComponent((u.split("/").pop() || "")); } catch { name = u; }
+    if (u && !seen.has(u) && !HF_BAD.test(name)) { seen.add(u); out.push(u); }
+  }
+  return out.slice(0, Math.max(1, opts.max || 6));
+}

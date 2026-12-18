@@ -20,7 +20,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import net from "node:net";
 import * as LC from "./lora-core.js";
-import { previewWidth } from "./previews.js";
+import { previewWidth, makePreview } from "./previews.js";
 
 export const STARTER_CATEGORIES = ["Pokemon_anthro", "Pokemon_feral"];
 const EXT = /\.(safetensors|pt|ckpt)$/i;
@@ -126,6 +126,7 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
   const PDIR = path.join(dir, "lora-previews");
   const CIV = (env.LMW_CIVITAI_BASE || "https://civitai.com").replace(/\/+$/, "");
   const HF = (env.LMW_HF_BASE || "https://huggingface.co").replace(/\/+$/, "");
+  const hfImgOpts = { base: HF, extraHosts: String(env.LMW_LORA_TEST_HOSTS || "").split(",").map((s) => s.trim().toLowerCase()).filter(Boolean), max: 6 };
   const extraHosts = String(env.LMW_LORA_TEST_HOSTS || "").split(",").map((s) => s.trim()).filter(Boolean);
   let data = load();
   let saveT = null;
@@ -403,6 +404,41 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
   // Hugging Face: repo owner = author; description from the model card (README.md), stored as sanitised text.
   const hfQ = []; let hfRun = null;
   function hfInfoLater(hash, repo) { hfQ.push({ hash, repo }); if (hfRun) return; hfRun = (async () => { while (hfQ.length) { const x = hfQ.shift(); try { await hfInfo(x.hash, x.repo); } catch {} } })().finally(() => { hfRun = null; }); }
+  // 1.7.37: Hugging Face sample pictures are often 0.5–8 MB originals (HF has no thumbnail transform like Civitai's
+  // /width=450/). The page asks the helper for a downscaled copy instead: GET /api/loras/hfimg?u=<hf image>&w=450.
+  // Only huggingface.co / hf.co image links (or a test host) are fetched, and the small copies live in memory only,
+  // so browsing never writes pictures to disk.
+  const hfThumb = new Map(); let hfThumbBytes = 0; const HF_THUMB_MAX = 32 << 20;
+  function hfThumbPut(k, v) {
+    hfThumb.set(k, v); hfThumbBytes += v.body.length;
+    while (hfThumbBytes > HF_THUMB_MAX && hfThumb.size) { const [k0, v0] = hfThumb.entries().next().value; hfThumb.delete(k0); hfThumbBytes -= v0.body.length; }
+  }
+  const sniff = (buf) => (buf[0] === 0x89 ? "image/png" : buf[0] === 0xff ? "image/jpeg" : buf.subarray(0, 3).toString() === "GIF" ? "image/gif" : buf.subarray(8, 12).toString() === "WEBP" ? "image/webp" : "");
+  async function hfImage(raw, wq) {
+    let url; try { url = new URL(String(raw || "")); } catch { throw Object.assign(new Error("Bad image link"), { status: 400 }); }
+    const testHost = hfImgOpts.extraHosts.includes(url.host.toLowerCase());
+    if ((url.protocol !== "https:" && !(url.protocol === "http:" && testHost)) || !(LC.hostAllowed(url.hostname, []) || testHost) || url.username || url.password || !/\.(png|jpe?g|webp|gif|avif)$/i.test(url.pathname)) throw Object.assign(new Error("Only Hugging Face image links are allowed."), { status: 400 });
+    const w = wq ? previewWidth(wq) : 0;
+    const key = url.toString() + "|" + w;
+    if (hfThumb.has(key)) return hfThumb.get(key);
+    const h = { "User-Agent": "lmstudio-web-helper" };
+    if (conf().hfToken && /(^|\.)(huggingface\.co|hf\.co)$/i.test(url.hostname) && url.origin === new URL(HF).origin) h.Authorization = "Bearer " + conf().hfToken;
+    const ctrl = new AbortController(); const t = setTimeout(() => ctrl.abort(), 25000);
+    let buf, mime;
+    try {
+      const r = await fetchImpl(url, { headers: h, signal: ctrl.signal });
+      if (!r.ok) throw Object.assign(new Error("preview " + r.status), { status: 404 });
+      buf = Buffer.from(await r.arrayBuffer());
+    } finally { clearTimeout(t); }
+    if (buf.length > MAX_PREVIEW) throw Object.assign(new Error("preview too big"), { status: 413 });
+    mime = sniff(buf);
+    if (!mime) throw Object.assign(new Error("not an image"), { status: 415 });
+    let out = { body: buf, mime };
+    if (w) { const pv = makePreview(buf, w); if (pv && pv.buf.length < buf.length) out = { body: pv.buf, mime: "image/jpeg" }; }
+    hfThumbPut(key, out);
+    return out;
+  }
+
   async function hfInfo(hash, repo) {
     const it = data.items[hash]; if (!it) return;
     let readme = "";
@@ -784,7 +820,10 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
       return { ok: true, src, items, next: r.j?.metadata?.nextCursor ? String(r.j.metadata.nextCursor) : "" };
     }
     const u = new URL(HF + "/api/models");
-    u.searchParams.set("filter", "lora"); u.searchParams.set("limit", String(Math.min(40, Number(q.limit) || 24))); u.searchParams.set("full", "true");
+    u.searchParams.set("filter", "lora"); u.searchParams.set("limit", String(Math.min(40, Number(q.limit) || 24)));
+    // 1.7.37: expand[] instead of full=true. full=true never includes cardData (the model card's thumbnail / widget
+    // sample pictures); asking for cardData + siblings (+ the fields the cards show) is about the same size on the wire.
+    for (const k of ["cardData", "siblings", "tags", "author", "lastModified"]) u.searchParams.append("expand[]", k);
     if (q.q) u.searchParams.set("search", String(q.q).slice(0, 100));
     // 1.7.12 Relevance: the Hub has no relevance sort either; without `sort` it uses its default ranking, so relevance sends none.
     if (q.sort !== "relevance") { u.searchParams.set("sort", q.sort === "newest" ? "lastModified" : q.sort === "rated" || q.sort === "likes" ? "likes" : "downloads"); u.searchParams.set("direction", "-1"); }
@@ -795,7 +834,10 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
     let items = (Array.isArray(r.j) ? r.j : []).map((m) => {
       const tags = (m.tags || []).map(String);
       const bm = tags.find((t) => t.startsWith("base_model:") && !t.startsWith("base_model:adapter:")) || tags.find((t) => t.startsWith("base_model:")) || "";
-      return { src: "hf", id: String(m.id || m.modelId || ""), name: String(m.id || "").split("/").pop().slice(0, 200), creator: String(m.author || String(m.id || "").split("/")[0]).slice(0, 80), nsfw: tags.includes("not-for-all-audiences"), tags: tags.filter((t) => !/[:/]/.test(t)).slice(0, 10), downloads: Number(m.downloads) || 0, likes: Number(m.likes) || 0, rating: 0, lastModified: String(m.lastModified || ""), url: `https://huggingface.co/${m.id}`, authorUrl: `https://huggingface.co/${encodeURIComponent(String(m.author || String(m.id || "").split("/")[0]))}`, info: "", base: LC.normBase(bm.replace(/^base_model:(adapter:)?/, "")) || "", triggers: [], image: "", description: "", installed: false };
+      const x0 = { src: "hf", id: String(m.id || m.modelId || ""), name: String(m.id || "").split("/").pop().slice(0, 200), creator: String(m.author || String(m.id || "").split("/")[0]).slice(0, 80), nsfw: tags.includes("not-for-all-audiences"), tags: tags.filter((t) => !/[:/]/.test(t)).slice(0, 10), downloads: Number(m.downloads) || 0, likes: Number(m.likes) || 0, rating: 0, lastModified: String(m.lastModified || ""), url: `https://huggingface.co/${m.id}`, authorUrl: `https://huggingface.co/${encodeURIComponent(String(m.author || String(m.id || "").split("/")[0]))}`, info: "", base: LC.normBase(bm.replace(/^base_model:(adapter:)?/, "")) || "", triggers: [], image: "", images: [], description: "", installed: false };
+      const imgs = LC.hfPreviewList(m, x0.id, hfImgOpts);
+      x0.images = imgs; x0.image = imgs[0] || "";
+      return x0;
     });
     if (q.base) items = items.filter((x) => !x.base || x.base === q.base);
     if (q.nsfw !== "1") items = items.filter((x) => !x.nsfw);
@@ -803,18 +845,27 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
     let next = ""; try { next = nx ? new URL(nx[1]).searchParams.get("cursor") || "" : ""; } catch {}
     return { ok: true, src, items, next };
   }
-  async function hfRepo(repo) {
+  async function hfRepo(repo, q0 = {}) {
     if (!/^[\w.-]{1,96}\/[\w.-]{1,96}$/.test(String(repo || ""))) throw Object.assign(new Error("That isn't a Hugging Face repo id."), { status: 400 });
     const r = await getJson(`${HF}/api/models/${repo}?blobs=true`, conf().hfToken ? { Authorization: "Bearer " + conf().hfToken } : {}, 20000);
     if (!r.ok) throw Object.assign(new Error(r.status === 401 || r.status === 403 ? "This repo is gated. Add a Hugging Face token in LoRA settings." : `Hugging Face answered ${r.status}`), { status: 502 });
     const m = r.j || {}, card = m.cardData || {};
     const inst = installedHashes();
     const files = (m.siblings || []).filter((s) => /\.safetensors$/i.test(s.rfilename || "")).slice(0, 40).map((s) => ({ name: path.posix.basename(s.rfilename), path: s.rfilename, size: Number(s.lfs?.size || s.size) || 0, sha256: String(s.lfs?.sha256 || "").toLowerCase(), url: `${HF}/${repo}/resolve/main/${s.rfilename.split("/").map(encodeURIComponent).join("/")}` }));
-    const img = (m.siblings || []).map((s) => s.rfilename).find((n) => /\.(png|jpe?g|webp)$/i.test(n || ""));
+    let imgs = LC.hfPreviewList(m, repo, hfImgOpts);
+    if (!imgs.length && q0.readme) {
+      // 1.7.37: detail view only (the page asks with readme=1): pictures linked from the model card.
+      try {
+        const ctrl = new AbortController(); const t = setTimeout(() => ctrl.abort(), 10000);
+        const rr = await fetchImpl(`${HF}/${repo}/raw/main/README.md`, { headers: conf().hfToken ? { Authorization: "Bearer " + conf().hfToken } : {}, signal: ctrl.signal });
+        clearTimeout(t);
+        if (rr.ok) imgs = LC.hfReadmeImages((await rr.text()).slice(0, 400000), repo, hfImgOpts);
+      } catch {}
+    }
     const words = LC.splitWords([card.instance_prompt, ...(Array.isArray(card.widget) ? [] : [])].filter(Boolean).join(","));
     const tags = (m.tags || []).map(String);
     const bm = card.base_model ? (Array.isArray(card.base_model) ? card.base_model[0] : card.base_model) : "";
-    return { ok: true, repo, files: files.map((f) => ({ ...f, installed: !!f.sha256 && inst.has(f.sha256) })), triggers: words, base: LC.normBase(bm) || "", image: img ? `${HF}/${repo}/resolve/main/${img.split("/").map(encodeURIComponent).join("/")}` : "", nsfw: tags.includes("not-for-all-audiences"), gated: !!m.gated, tags: tags.filter((t) => !/[:/]/.test(t)).slice(0, 10) };
+    return { ok: true, repo, files: files.map((f) => ({ ...f, installed: !!f.sha256 && inst.has(f.sha256) })), triggers: words, base: LC.normBase(bm) || "", image: imgs[0] || "", images: imgs, nsfw: tags.includes("not-for-all-audiences"), gated: !!m.gated, tags: tags.filter((t) => !/[:/]/.test(t)).slice(0, 10) };
   }
 
   // ---------- downloads ----------
@@ -992,14 +1043,14 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
   const safeHost = (u) => { try { return new URL(u).host; } catch { return ""; } };
   async function resolveHf(b) {
     const repo = String(b.id || "");
-    const r = await hfRepo(repo);
+    const r = await hfRepo(repo, { readme: true });
     if (!r.files.length) throw Object.assign(new Error("That repo has no .safetensors file."), { status: 409 });
     let f = b.hfFile ? r.files.find((x) => x.path === String(b.hfFile)) : r.files.length === 1 ? r.files[0] : null;
     if (b.hfFile && !f) throw Object.assign(new Error("That file isn't in the repo any more."), { status: 404 });
     if (!f) return { pick: r.files.map((x) => ({ path: x.path, name: x.name, size: x.size })) };
     return {
       src: "hf", key: `hf:${repo}/${f.path}`, ref: `hf:${repo}`, vid: "", fileName: LC.safeLoraName(f.name), url: f.url, sha256: f.sha256 || "", size: f.size || 0, note: "",
-      meta: { name: repo, base: r.base || LC.normBase(b.base) || "", triggers: r.triggers || [], image: r.image || "", url: `https://huggingface.co/${repo}`, tags: r.tags || [], categories: [], author: "", description: "" },
+      meta: { name: repo, base: r.base || LC.normBase(b.base) || "", triggers: r.triggers || [], image: r.image || "", images: r.images || [], url: `https://huggingface.co/${repo}`, tags: r.tags || [], categories: [], author: "", description: "" },
     };
   }
   const uniqueName = (d, name, vid) => {
@@ -1150,6 +1201,7 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
         await storePreview(it, await fetchImage(u)).catch((e) => log.warn?.(`[loras] preview for ${job.fileName}: ${e.message}`));
       }
       if (job.civ?.images?.length > 1) saveExtraPreviews(it, job.civ.images).catch(() => {});
+      else if (job.src === "hf" && Array.isArray(job.meta.images) && job.meta.images.length > 1 && it.preview) saveExtraPreviews(it, [job.meta.image, ...job.meta.images.filter((u) => u !== job.meta.image)]).catch(() => {});
       if (job.src === "hf") {
         const repo = /^https:\/\/huggingface\.co\/([^/]+\/[^/?#]+)/.exec(job.meta.url || "")?.[1] || "";
         const owner = repo.split("/")[0] || job.meta.author || "";
@@ -1206,10 +1258,15 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
       if (p === "/api/loras" && req.method === "GET") { if (url.searchParams.get("rescan") === "1") await rescan(true); return ok(await list()); }
       if (p === "/api/loras/jobs" && req.method === "GET") return ok({ ok: true, jobs: jobsView(), hashing: { pending: hashQ.length + (hashing ? 1 : 0) } });
       if (p === "/api/loras/browse" && req.method === "GET") return ok(await browse(Object.fromEntries(url.searchParams)));
-      if (p === "/api/loras/hf" && req.method === "GET") return ok(await hfRepo(url.searchParams.get("repo")));
+      if (p === "/api/loras/hf" && req.method === "GET") return ok(await hfRepo(url.searchParams.get("repo"), { readme: url.searchParams.get("readme") === "1" }));
       if (p === "/api/loras/ckpt" && req.method === "GET") return ok(await ckptBase(url.searchParams.get("name")));
       const im = p.match(/^\/api\/loras\/item\/(.+)$/);
       if (im && req.method === "GET") return ok(itemDetail(im[1]));
+      if (p === "/api/loras/hfimg" && req.method === "GET") {
+        const r = await hfImage(url.searchParams.get("u"), url.searchParams.get("w"));
+        res.writeHead(200, { ...Object.fromEntries(Object.entries(nc).filter(([k]) => k.toLowerCase() !== "content-type")), "Content-Type": r.mime, "Content-Length": r.body.length, "X-Content-Type-Options": "nosniff", "Cache-Control": "private, max-age=3600" });
+        return res.end(r.body);
+      }
       const pm = p.match(/^\/api\/loras\/preview\/([0-9a-f]{64})(?:\/([1-5]))?$/);
       if (pm && req.method === "GET") {
         const r = await readPreviewN(pm[1], Number(pm[2] || 0), sid);   // 423 when the vault is locked (readItem checks the session)
@@ -1224,7 +1281,7 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
             return res.end(pv.buf);
           }
         }
-        res.writeHead(200, { ...nc, "Content-Type": r.mime, "Content-Length": r.body.length, "X-Content-Type-Options": "nosniff" });
+        res.writeHead(200, { ...Object.fromEntries(Object.entries(nc).filter(([k]) => k.toLowerCase() !== "content-type")), "Content-Type": r.mime, "Content-Length": r.body.length, "X-Content-Type-Options": "nosniff" });
         return res.end(r.body);
       }
       if (req.method !== "POST") return send(res, 404, { error: "Not found" }, nc);

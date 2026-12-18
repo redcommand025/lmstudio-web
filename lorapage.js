@@ -315,12 +315,63 @@ window.__startLoras = () => {
   function browseImgHtml(x, i) {
     const vi = Number(x.vSel || 0), v = x.versions?.[vi] || null;
     const img = browseImgUrl(x);
-    if (!img) return `<span class="lp-ph">${esc((x.name || "?").slice(0, 2).toUpperCase())}</span>`;
+    const ph = `<span class="lp-ph">${esc((x.name || "?").slice(0, 2).toUpperCase())}</span>`;
+    if (!img || hfDead.has(img)) return ph;
     const k = civKey(img);
     if (ldOn() && !ldAllowed(k)) return ldPh(true);
+    // 1.7.37: Hugging Face pictures are big originals, so the card asks the helper for a small copy (filled in by fillHfThumbs).
+    if (isHfImg(img)) return `<img data-hfpv="${esc(img)}" data-bi-ph="${esc((x.name || "?").slice(0, 2).toUpperCase())}" alt="" decoding="async" hidden/>`;
     return `<img src="${esc(civWidth(img, CARD_W))}" data-full="${esc(img)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer"/>`;
   }
-  function dropPreviews() { for (const m of [S.previews, S.xpv]) { for (const u of m.values()) if (typeof u === "string" && u.startsWith("blob:")) URL.revokeObjectURL(u); m.clear(); } S.prevMiss.clear(); }
+  // ---------- Hugging Face browse previews (1.7.37) ----------
+  // HF has no thumbnail size in its image links, so the helper fetches the picture and sends back a downscaled JPEG
+  // (GET /api/loras/hfimg?u=…&w=…). Blob URLs stay in memory only. An older helper without that route → the picture is
+  // loaded straight from Hugging Face instead. A picture that fails everywhere falls back to the initials placeholder.
+  const isHfImg = (u) => { try { const x = new URL(u); return /\/(resolve|blob)\//.test(x.pathname) && !/(^|\.)civitai\.com$/i.test(x.hostname); } catch { return false; } };
+  const hfDead = new Set();
+  S.hfpv = new Map(); S.hfDirect = false;
+  async function hfThumbUrl(u, w) {
+    const key = u + "#" + (w || "full");
+    if (S.hfpv.has(key)) return S.hfpv.get(key);
+    const p = (async () => {
+      if (!S.hfDirect) {
+        const r = await fetch(base() + "/api/loras/hfimg?u=" + encodeURIComponent(u) + (w ? "&w=" + w : ""), { headers: { Authorization: "Bearer " + L.helperToken() } }).catch(() => null);
+        if (r && r.ok) return URL.createObjectURL(await r.blob());
+        if (!r) return null;
+        const json = (r.headers.get("content-type") || "").includes("json");
+        if ((r.status === 404 || r.status === 405) && !json) { S.hfDirect = true; return u; }   // older helper: no such route
+        return null;   // the picture is missing / not an image
+      }
+      return u;
+    })().catch(() => null);
+    S.hfpv.set(key, p);
+    const v = await p; if (v == null) S.hfpv.delete(key);
+    return v;
+  }
+  const hfPhOf = (img) => img.dataset.biPh ?? img.dataset.hfpvPh ?? "";
+  function hfFail(img) {
+    const u = img.dataset.hfpv || img.dataset.hfpvInfo || "";
+    if (u && !img.dataset.triedDirect && img.getAttribute("src") !== u) { img.dataset.triedDirect = "1"; img.referrerPolicy = "no-referrer"; img.hidden = false; img.src = u; return; }
+    if (u) hfDead.add(u);
+    const box = img.parentElement, ph = hfPhOf(img), card = img.dataset.hfpv != null;
+    img.remove();
+    if (box && !box.querySelector("img, .lp-ph")) box.insertAdjacentHTML("afterbegin", `<span class="lp-ph">${esc(ph || "?")}</span>`);
+    void card;
+  }
+  function fillHfThumbs(root) {
+    root.querySelectorAll("img[data-hfpv]").forEach(async (img) => {
+      const u = img.dataset.hfpv;
+      img.onerror = () => hfFail(img);
+      if (ldOn() && !ldAllowed(civKey(u))) return;
+      const v = await hfThumbUrl(u, CARD_W);
+      if (!img.isConnected) return;
+      if (!v) { img.dataset.triedDirect = "1"; return hfFail(img); }
+      if (img.getAttribute("src") !== v) img.src = v;
+      img.hidden = false;
+    });
+  }
+
+  function dropPreviews() { for (const m of [S.previews, S.xpv, S.hfpv]) { for (const u of m.values()) if (typeof u === "string" && u.startsWith("blob:")) URL.revokeObjectURL(u); m.clear(); } S.prevMiss.clear(); }
   // Load-all bar (Low data), like the gallery.
   function ldBarHtml(root) {
     if (!ldOn() || libLocked()) return "";
@@ -449,6 +500,7 @@ window.__startLoras = () => {
     setHtml(el, `<div class="lp-head"><button type="button" class="icon-btn lp-back" data-l="close" aria-label="Close LoRA library">←</button><h2>LoRAs</h2><div class="as-tabs lp-tabs" role="tablist">${tabsHtml()}</div></div>${note}<div class="lp-body">${body}</div>`);
     const b = el.querySelector(".lp-body"); if (b) b.scrollTop = y;
     fillPreviews(el);
+    fillHfThumbs(el);
     ldSyncBars();
     if (S.tab === "create" || S.tab === "settings") window.LMWLoraCreate?.mounted(el);
     if (S.detail) paintDetail();
@@ -737,7 +789,7 @@ window.__startLoras = () => {
   function appendBrowse(from) {
     const grid = S.el?.querySelector(".lp-grid.browse"), slot = moreSlot();
     if (S.tab !== "browse" || !grid || grid.children.length !== from) return false;
-    grid.insertAdjacentHTML("beforeend", browseCards(from));
+    grid.insertAdjacentHTML("beforeend", browseCards(from)); fillHfThumbs(grid);
     const tmp = document.createElement("div"); tmp.innerHTML = moreHtml();
     if (slot) slot.replaceWith(...tmp.childNodes); else if (tmp.firstElementChild) grid.insertAdjacentElement("afterend", tmp.firstElementChild);
     ldSyncBars();
@@ -1218,6 +1270,19 @@ window.__startLoras = () => {
     paintInfo();
     pop.querySelector(".lp-pop-x")?.focus();
     if (src.kind === "lib") loadDetail(src.id);
+    if (src.kind === "browse") loadHfInfo(src.bi);
+  }
+  // 1.7.37: an HF result whose list entry had no picture: ask the repo (which also reads pictures linked in its model card).
+  async function loadHfInfo(bi) {
+    const x = S.browse.items[bi];
+    if (!x || x.src !== "hf" || (x.images && x.images.length) || x.image || x.hfInfoTried) return;
+    x.hfInfoTried = true;
+    try {
+      const r = await api("/hf?readme=1&repo=" + encodeURIComponent(x.id), null, { timeout: 30000 });
+      const imgs = (r.images && r.images.length ? r.images : [r.image]).map(httpsUrl).filter(Boolean);
+      if (imgs.length) { x.images = imgs; x.image = imgs[0]; if (S.el) paint(); }
+    } catch {}
+    if (S.info && S.info.src.kind === "browse" && S.info.src.bi === bi) paintInfo();
   }
   // 1.6.3: the library list is slim; full description, tags, training tags and previews come from /api/loras/item/<id> when opened.
   async function loadDetail(id, force = false) {
@@ -1343,6 +1408,16 @@ window.__startLoras = () => {
     };
     if (pv.url) {
       if (isVideoUrl(pv.url)) return;
+      if (isHfImg(pv.url)) {
+        // 1.7.37: downscaled copy from the helper (768 px); "Full image" asks the helper for the original.
+        const v = await hfThumbUrl(pv.url, full ? 0 : INFO_W);
+        if (!I || S.info !== I || !box.isConnected || d.previews[I.idx] !== pv) return;
+        if (!v) { box.insertAdjacentHTML("afterbegin", `<span class="lp-ph">${esc((d.title || "?").slice(0, 2).toUpperCase())}</span>`); return; }
+        put(v);
+        const im = box.querySelector("img");
+        if (im && v !== pv.url) { im.dataset.hfpvInfo = pv.url; im.dataset.hfpvPh = (d.title || "?").slice(0, 2).toUpperCase(); im.onerror = () => hfFail(im); }
+        return;
+      }
       return put(full ? civOriginal(pv.url) : civWidth(pv.url, INFO_W));
     }
     const u = await libPreviewW(pv.lib, pv.n, full ? 0 : INFO_W);
