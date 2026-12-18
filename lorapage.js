@@ -14,7 +14,7 @@ window.__startLoras = () => {
     browse: { src: "civitai", q: "", base: "", sort: "downloads", nsfw: false, items: [], next: "", loading: false, err: "" },
 
     jobs: [], jobsT: null, info: null, xpv: new Map(), ckpt: { name: "", base: "", src: "" }, ckptReq: "",
-    ask: null, hfPick: null, loadSeq: 0, starting: new Set(),
+    ask: null, ren: null, hfPick: null, loadSeq: 0, starting: new Set(),
   };
   const base = () => L.rigBase;
   const vsess = () => CF()?.state?.vsess || "";
@@ -372,7 +372,7 @@ window.__startLoras = () => {
   }
   function onKey(e) {
     if (window.LMWLoraCreate?.onKey(e)) { e.stopPropagation(); return; }
-    if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); if (S.ask) { S.ask = null; paint(); } else if (S.detail) closeDetail(); else close(); return; }
+    if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); if (S.ren) { S.ren = null; paintDetail(); } else if (S.ask) { S.ask = null; paint(); } else if (S.detail) closeDetail(); else close(); return; }
     if (e.key === "Enter" && e.target.dataset?.enter) {
       e.preventDefault();
       if (e.target.dataset.lk === "bq") { S.browse.q = e.target.value; useRelevanceForNewWords(); search(); return; }
@@ -520,9 +520,80 @@ window.__startLoras = () => {
   }
   const phHtml = (it) => `<span class="lp-ph">${esc((it.name || "?").replace(/[^\p{L}\p{N}]/gu, "").slice(0, 2).toUpperCase() || "◇")}</span>`;
 
+  // ---------- rename a LoRA file (1.7.36) ----------
+  const renExt = (it) => (/\.(safetensors|pt|ckpt)$/i.exec(it?.file || "") || [".safetensors"])[0];
+  function renCheck(it, raw) {
+    let n = String(raw ?? "").normalize("NFC").trim();
+    const ext = renExt(it);
+    if (n.toLowerCase().endsWith(ext.toLowerCase())) n = n.slice(0, -ext.length).trim();
+    const base = String(it.file || "").replace(/\\/g, "/").split("/").pop();
+    if (!n) return { err: "Type a new name for the LoRA." };
+    if (/[\\/]/.test(n) || n.includes("..") || /^\./.test(n)) return { err: "The name can't contain / or \\ or .. or start with a dot." };
+    if (/[<>:"|?*\x00-\x1f]/.test(n)) return { err: "The name can't contain any of < > : \" | ? *" };
+    if (/[. ]$/.test(n)) return { err: "The name can't end with a dot or a space." };
+    if (/^(con|prn|aux|nul|com\d|lpt\d)$/i.test(n)) return { err: "That name is reserved by Windows." };
+    if (n + ext === base) return { err: "That's already this LoRA's name." };
+    const dir = String(it.file || "").replace(/\\/g, "/").split("/").slice(0, -1).join("/");
+    const want = (dir ? dir + "/" : "") + n + ext;
+    const clash = items().find((x) => x !== it && x.id !== it.id && norm(x.file) === norm(want));
+    if (clash) return { err: `There's already a LoRA called ${n + ext} in that folder.` };
+    return { name: n };
+  }
+  // Point saved references at the new file name: the LoRA rows for the next image (Simple mode, and "also apply"
+  // in Advanced), LoRA nodes inside the loaded Advanced workflow, and stacks kept on this page.
+  function retargetLora(from, to) {
+    if (!from || !to || norm(from) === norm(to) && from === to) return;
+    const P0 = P(), same = (n) => norm(n) === norm(from);
+    let ch = false;
+    for (const l of P0.params?.loras || []) if (l.name && same(l.name)) { l.name = String(l.name).includes("\\") ? to.replace(/\//g, "\\") : to; ch = true; }
+    const adv = P0.advanced;
+    if (adv?.workflow) {
+      for (const [id, n] of Object.entries(adv.workflow)) {
+        if (typeof n?.inputs?.lora_name === "string" && same(n.inputs.lora_name)) { n.inputs.lora_name = to; ch = true; }
+        const k = `${id}.lora_name`;
+        if (adv.values && typeof adv.values[k] === "string" && same(adv.values[k])) { adv.values[k] = to; ch = true; }
+      }
+    }
+    if (ch) CF().savePrefs();
+  }
+  async function saveRename(it) {
+    const ren = S.ren; if (!ren || !it) return;
+    if (ren.busy) return;
+    const inp = S.detail?.el?.querySelector('[data-lk="lorarename"]');
+    const raw = inp ? inp.value : ren.value;
+    ren.value = raw;
+    const c = renCheck(it, raw);
+    if (c.err) { ren.err = c.err; paintDetail(); S.detail?.el?.querySelector('[data-lk="lorarename"]')?.focus(); return; }
+    ren.busy = true; ren.err = ""; paintDetail();
+    const oldFile = it.file;
+    try {
+      const r = await api("/rename", { id: it.id, file: it.file, name: c.name });
+      S.loadSeq++;
+      if (S.lib && r.item) {
+        const i = S.lib.items.findIndex((x) => x.id === it.id || norm(x.file) === norm(oldFile));
+        if (i >= 0) S.lib.items[i] = { ...S.lib.items[i], ...r.item };
+        if (Array.isArray(r.stacks)) S.lib.stacks = r.stacks;
+      }
+      const newFile = r.file || r.item?.file || oldFile;
+      retargetLora(oldFile, newFile);
+      if (S.detail) { S.detail.file = newFile; if (r.item?.id) S.detail.id = r.item.id; }
+      S.ren = null;
+      dropDraft("lk:lorarename");
+      await load(true);
+      await CF().loadObj?.(true);
+      repaint(); paintDetail();
+      CF().paint?.();
+      toast(`Renamed to ${r.item?.name || c.name}`);
+    } catch (er) {
+      if (S.ren === ren) { ren.busy = false; ren.err = er.status === 404 && /Not found/i.test(er.message) ? "This helper can't rename LoRAs yet. Restart the helper with the newest command." : er.message; }
+      paintDetail();
+      S.detail?.el?.querySelector('[data-lk="lorarename"]')?.focus();
+    }
+  }
+
   // ----- Detail sheet -----
   function openDetail(id) { S.detail = { id, file: byId(id)?.file || "" }; paintDetail(); loadDetail(id); }
-  function closeDetail() { S.detail?.el?.remove(); S.detail?.scrim?.remove(); S.detail = null; }
+  function closeDetail() { S.detail?.el?.remove(); S.detail?.scrim?.remove(); S.detail = null; S.ren = null; }
   function paintDetail() {
     const d = S.detail; if (!d || !S.el) return;
     d.id = resolveId(d.id, d.file);
@@ -546,7 +617,10 @@ window.__startLoras = () => {
     setHtml(d.el, `<div class="lp-d-head"><div class="lp-thumb sm" data-pv="${esc(it.id)}">${phHtml(it)}</div><div class="lp-d-title"><b>${esc(it.name)}</b><span class="muted small">${esc(it.file)}${it.size ? " · " + fmtBytes(it.size) : ""}${it.uses ? ` · used ${it.uses}×` : ""}</span></div><button type="button" class="icon-btn" data-l="dclose" aria-label="Close">✕</button></div>
       <div class="lp-d-body">
         ${ro ? `<p class="muted small">${it.hashing ? "Reading this file… details appear in a moment." : "Restart the helper to 1.6.0 to edit LoRA details."}</p>` : ""}
-        <div class="lp-d-row"><button type="button" class="btn sm lp-use ${on ? "on" : ""}" data-l="use" data-id="${esc(it.id)}">${on ? "✓ On for the next image" : "＋ Use in the next image"}</button><button type="button" class="btn sm ${it.favorite ? "on" : ""}" data-l="star" data-id="${esc(it.id)}" ${ro ? "disabled" : ""}>${it.favorite ? "★ Favorite" : "☆ Favorite"}</button></div>
+        ${S.ren && S.ren.id === it.id ? `<div class="cf-sec lp-ren"><div class="cf-sec-h">Rename this LoRA</div>
+          <div class="cf-inline lp-addrow"><input type="text" data-lk="lorarename" data-enter="1" value="${esc(S.ren.value ?? it.name)}" maxlength="180" autocomplete="off" spellcheck="false" aria-label="New name for ${esc(it.name)}" ${S.ren.busy ? "disabled" : ""}/><span class="muted small">${esc((/\.(safetensors|pt|ckpt)$/i.exec(it.file || "") || [".safetensors"])[0])}</span><button type="button" class="btn sm primary" data-l="rensave" data-id="${esc(it.id)}" ${S.ren.busy ? "disabled" : ""}>Save name</button><button type="button" class="btn sm" data-l="rencancel" ${S.ren.busy ? "disabled" : ""}>Cancel</button></div>
+          ${S.ren.err ? `<p class="lp-warn bad" role="alert">${esc(S.ren.err)}</p>` : `<p class="muted small">Renames the file on the PC, so the new name shows in ComfyUI and for the AI too. Its folder and file type stay the same, and its trigger words, categories, strength and preview stay with it.</p>`}</div>` : ""}
+        <div class="lp-d-row"><button type="button" class="btn sm lp-use ${on ? "on" : ""}" data-l="use" data-id="${esc(it.id)}">${on ? "✓ On for the next image" : "＋ Use in the next image"}</button><button type="button" class="btn sm ${it.favorite ? "on" : ""}" data-l="star" data-id="${esc(it.id)}" ${ro ? "disabled" : ""}>${it.favorite ? "★ Favorite" : "☆ Favorite"}</button><button type="button" class="btn sm" data-l="rename" data-id="${esc(it.id)}" ${it.readonly ? "disabled" : ""} title="Rename this LoRA file">✎ Rename</button></div>
         <div class="cf-sec"><div class="cf-sec-h">Base model</div>
           <div class="cf-inline"><select data-d="base" ${ro ? "disabled" : ""}><option value="">Unknown</option>${LC().BASES.map((b) => `<option ${it.base === b ? "selected" : ""}>${esc(b)}</option>`).join("")}</select><span class="muted small">${it.baseSrc ? `from ${esc(srcLabel[it.baseSrc] || it.baseSrc)}` : ""}</span></div>
           ${m ? `<p class="lp-warn ${m.cls}">⚠ ${esc(m.text)}</p>` : ""}</div>
@@ -1040,6 +1114,9 @@ window.__startLoras = () => {
       }
       case "lookup": if (it) { toast("Reading the file and checking Civitai…"); try { await api("/lookup", { id: it.id }, { timeout: 60000 }); await load(true); repaint(); toast(byId(it.id)?.civitai?.found ? "Found on Civitai" : "Not on Civitai; read what the file has"); } catch (er) { toast(er.message, true); } } return;
       case "delete": if (it) { S.ask = { kind: "loradel", id: it.id }; paintDetail(); } return;
+      case "rename": if (it && !it.readonly) { S.ren = { id: it.id, value: it.name, err: "" }; S.ask = null; paintDetail(); const i = S.detail?.el?.querySelector('[data-lk="lorarename"]'); if (i) { i.focus(); try { i.select(); } catch {} } } return;
+      case "rencancel": S.ren = null; paintDetail(); return;
+      case "rensave": return saveRename(it || byId(S.ren?.id));
       case "src": S.browse.src = b.dataset.s; S.browse.items = []; if (S.browse.src === "hf" && S.browse.sort === "rated") S.browse.sort = "downloads"; saveBrowsePrefs(); return search();
       case "search": S.browse.q = val("bq"); useRelevanceForNewWords(); return search();
       case "more": return search(true);

@@ -480,6 +480,14 @@ While the helper has real work (LoRA training or image gathering in Create LoRA,
 - **Errors you can read:** Python prints chained errors ("The above exception was the direct cause of the following exception"); the message now shows the root cause and the last error, and a **Show trainer log** button on the job shows the last 60 trainer lines (kept in memory only, fetched on demand).
 - Tests: `node agent-server/test/trainerenv.mjs` and `node agent-server/test/loracreate.mjs` (fake venv python with pip that reproduces the bug).
 
+### ✎ Rename LoRAs in the LoRA tab (v1.7.36)
+
+- **Rename button** in a LoRA's detail view (LoRA tab → tap a LoRA). It opens an inline box pre-filled with the current name (no need to type `.safetensors`), with Save name / Cancel. Enter saves, Escape cancels. No native pop-ups, so it works in no-storage Chrome.
+- **The file is renamed on the PC**, in the same folder and with the same extension, so the new name shows in the LoRA tab, in ComfyUI's LoRA list, in `list_loras` and in `generate_image`. Sidecar files next to it (preview images, `.json` / `.txt` / `.civitai.info`) are renamed too.
+- **Nothing is lost:** trigger words, categories, strengths, favorite, base model, Civitai info and preview images are stored by the file's SHA256 and stay with it. Stacks that use the LoRA, the LoRAs turned on for the next image, and LoRA nodes in the Advanced workflow that's currently loaded are pointed at the new name.
+- **Checks:** empty names, `/ \ ..`, `< > : " | ? *`, names ending in a dot or space, Windows reserved names, and a name that's already taken in that folder are refused with a message in the box. Nothing is overwritten. Case-only renames work on Windows/macOS.
+- Needs the new helper (restart it). Test: `node agent-server/test/lorarename.mjs`.
+
 ### 🧰 Smoother AI image tools: `list_loras` and `generate_image` (v1.7.35)
 
 - **`list_loras` can search and filter:** optional `query` (character, style, LoRA name or trigger word), `category`, `base`, `limit` and `offset`. It answers one line per character, with the exact name to use first, then the Civitai name, category, base model and whether it fits the current checkpoint, the saved strength when it isn't 1, and trigger words. Big libraries come 40 lines at a time (20 with a query) with a hint for the next page, so local models don't get a huge block. No match, an empty library, or a library that can't be read each get a clear message.

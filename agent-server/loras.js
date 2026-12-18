@@ -3,7 +3,7 @@
 //   POST /api/loras/item           → { id, patch } edit categories, trigger words, auto-add, favorite, strengths, base
 //   GET  /api/loras/item/<id>      → one LoRA with the full info block (description, all tags, training tags, previews) (1.6.3)
 //   POST /api/loras/used           → { files } bump use counts / last used
-//   POST /api/loras/rescan | lookup { id } | delete { id } | categories | stacks | config { dir, civitaiKey, hfToken }
+//   POST /api/loras/rescan | lookup { id } | delete { id } | rename { id, name } (1.7.36) | categories | stacks | config { dir, civitaiKey, hfToken }
 //   GET  /api/loras/preview/<id>   → preview image (vault-encrypted at rest; needs the vault session when locked)
 //   GET  /api/loras/ckpt?name=     → base model of a checkpoint
 //   GET  /api/loras/browse         → search Civitai / Hugging Face (normalised, descriptions as plain text)
@@ -595,6 +595,106 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
     try { await civitaiLookup(id); } catch (e) { persist(); throw Object.assign(new Error("Civitai lookup failed: " + e.message), { status: 502 }); }
     return f ? view(it, f, true) : null;
   }
+  // ---------- rename (1.7.36) ----------
+  // POST /api/loras/rename { id, name } renames the LoRA file in place (same folder, same extension). Metadata is keyed by
+  // the file's SHA256, so triggers, categories, strengths, base model, Civitai info and previews stay with it; the hash
+  // cache entry, stacks and queued backfills follow the new path.
+  const ACTIVE_DL = ["queued", "downloading", "verifying", "paused"];
+  function cleanRename(raw, ext) {
+    let n = String(raw ?? "").normalize("NFC").trim();
+    if (n.toLowerCase().endsWith(ext.toLowerCase())) n = n.slice(0, -ext.length).trim();
+    if (!n) throw Object.assign(new Error("Type a new name for the LoRA."), { status: 400 });
+    if (/[\\\\/]/.test(n) || n.includes("..") || /^\./.test(n)) throw Object.assign(new Error("The name can't contain / or \\ or .. or start with a dot."), { status: 400 });
+    if (/[<>:"|?*\x00-\x1f]/.test(n)) throw Object.assign(new Error('The name can\'t contain any of < > : " | ? *'), { status: 400 });
+    if (/[. ]$/.test(n)) throw Object.assign(new Error("The name can't end with a dot or a space."), { status: 400 });
+    if (/^(con|prn|aux|nul|com\d|lpt\d)$/i.test(n)) throw Object.assign(new Error("That name is reserved by Windows."), { status: 400 });
+    if ((n + ext).length > 180) throw Object.assign(new Error("That name is too long."), { status: 400 });
+    return n;
+  }
+  const existsNoFollow = async (p) => { try { await fsp.lstat(p); return true; } catch { return false; } };
+  let renaming = Promise.resolve();
+  function rename(id, name, file = "") {
+    const run = renaming.catch(() => {}).then(() => renameNow(String(id || ""), name, String(file || "")));
+    renaming = run;
+    return run;
+  }
+  async function renameNow(id, rawName, wantFile = "") {
+    if (!scan.at || !scan.dir) await rescan();
+    const idOf = (x) => data.files[x.rel]?.hash || "f:" + x.rel;
+    const sl = (v) => String(v || "").replace(/\\/g, "/");
+    // Two identical copies share a hash (= id); the page also sends the file path so the right copy is renamed.
+    const f = (wantFile && scan.files.find((x) => sl(x.rel) === sl(wantFile) && idOf(x) === id)) || scan.files.find((x) => idOf(x) === id);
+    if (!f || !scan.dir) throw Object.assign(new Error("That LoRA file wasn't found."), { status: 404 });
+    const oldFull = inside(scan.dir, f.rel);
+    const oldBase = path.basename(f.rel);
+    const ext = (EXT.exec(oldBase) || [".safetensors"])[0];
+    const stem = cleanRename(rawName, ext);
+    const newBase = stem + ext;
+    if (newBase === oldBase) throw Object.assign(new Error("That's already this LoRA's name."), { status: 400 });
+    const sub = path.dirname(f.rel);
+    const newRel = sub === "." ? newBase : path.join(sub, newBase);
+    const newFull = inside(scan.dir, newRel);
+    if (path.dirname(newFull) !== path.dirname(oldFull)) throw Object.assign(new Error("That name isn't allowed."), { status: 400 });
+    let ost = null; try { ost = await fsp.stat(oldFull); } catch {}
+    if (!ost || !ost.isFile()) throw Object.assign(new Error("That LoRA file wasn't found."), { status: 404 });
+    const caseOnly = newBase.toLowerCase() === oldBase.toLowerCase();
+    const dir = path.dirname(oldFull);
+    const dirents = await fsp.readdir(dir).catch(() => []);
+    const clash = dirents.find((n) => n.toLowerCase() === newBase.toLowerCase() && !(caseOnly && n === oldBase));
+    if (clash || (!caseOnly && (await existsNoFollow(newFull)))) throw Object.assign(new Error(`There's already a file called ${clash || newBase} in that folder.`), { status: 409 });
+    if ([...jobs.values()].some((j) => ACTIVE_DL.includes(j.state) && String(j.fileName || "").toLowerCase() === newBase.toLowerCase())) throw Object.assign(new Error(`${newBase} is being downloaded right now.`), { status: 409 });
+    // Sidecar files some tools keep next to a LoRA (preview images, info json, notes) follow it.
+    const oldStem = oldBase.slice(0, -ext.length);
+    const sideSuffix = (n) => {
+      if (n.length <= oldStem.length + 1 || n.slice(0, oldStem.length + 1) !== oldStem + ".") return null;
+      const s = n.slice(oldStem.length);
+      return /^(\.preview)?\.(png|jpe?g|webp|gif|json|txt|info|yaml|yml|toml)$/i.test(s) || /^\.metadata\.json$/i.test(s) ? s : null;
+    };
+    const sides = [];
+    for (const n of dirents) {
+      const s = sideSuffix(n); if (!s) continue;
+      const target = stem + s;
+      if (dirents.some((m) => m.toLowerCase() === target.toLowerCase() && !(caseOnly && m === n))) continue; // never overwrite
+      sides.push({ from: path.join(dir, n), to: path.join(dir, target), n });
+    }
+    const move = async (from, to) => {
+      if (from.toLowerCase() === to.toLowerCase()) {
+        const tmp = from + ".lmw-rename-" + crypto.randomBytes(4).toString("hex");
+        await fsp.rename(from, tmp);
+        try { await fsp.rename(tmp, to); } catch (e) { await fsp.rename(tmp, from).catch(() => {}); throw e; }
+      } else await fsp.rename(from, to);
+    };
+    try { await move(oldFull, newFull); }
+    catch (e) {
+      if (e.code === "ENOENT") throw Object.assign(new Error("That LoRA file wasn't found."), { status: 404 });
+      if (["EBUSY", "EPERM", "EACCES", "EXDEV"].includes(e.code)) throw Object.assign(new Error("The file couldn't be renamed (it may be in use, or the folder isn't writable)."), { status: 409 });
+      throw e;
+    }
+    let movedSides = 0;
+    for (const s of sides) { try { if (s.from.toLowerCase() === s.to.toLowerCase() || !(await existsNoFollow(s.to))) { await move(s.from, s.to); movedSides++; } } catch (e) { log.warn?.(`[loras] couldn't rename a sidecar file: ${e.message}`); } }
+    const cached = data.files[f.rel];
+    let st = null; try { st = fs.statSync(newFull); } catch {}
+    delete data.files[f.rel];
+    if (cached) data.files[newRel] = { ...cached, ...(st ? { size: st.size, mtimeMs: Math.round(st.mtimeMs) } : {}) };
+    const pend = data.items["f:" + f.rel];
+    if (pend) { delete data.items["f:" + f.rel]; data.items["f:" + newRel] = pend; }
+    for (const it of Object.values(data.items)) if (it && it.file === f.rel) it.file = newRel;
+    const slash = (x) => String(x || "").replace(/\\/g, "/");
+    const newSlash = newRel.split(path.sep).join("/");
+    for (const s of data.stacks || []) for (const l of s.loras || []) if (slash(l.name) === slash(f.rel)) l.name = String(l.name).includes("\\") ? newRel : newSlash;
+    for (const x of bfQ) if (x.full === oldFull) x.full = newFull;
+    for (const x of hashQ) if (x.rel === f.rel) x.rel = newRel;
+    const oldSlash = f.rel.split(path.sep).join("/");
+    f.rel = newRel;
+    if (st) { f.size = st.size; f.mtimeMs = Math.round(st.mtimeMs); }
+    persist(true);
+    emitChange();
+    const h = data.files[newRel]?.hash;
+    const it = (h && data.items[h]) || data.items["f:" + newRel] || {};
+    log.info?.("[loras] renamed a LoRA file" + (movedSides ? ` (+${movedSides} sidecar)` : ""));
+    return { ok: true, from: oldSlash, file: newSlash, sidecars: movedSides, item: view(h ? { ...it, hash: h } : it, f, true), stacks: data.stacks };
+  }
+
   async function remove(id, sid) {
     const f = scan.files.find((x) => data.files[x.rel]?.hash === id || "f:" + x.rel === id);
     if (!f || !scan.dir) throw Object.assign(new Error("That LoRA file wasn't found."), { status: 404 });
@@ -1134,6 +1234,7 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
       if (p === "/api/loras/used") return ok(used(Array.isArray(b.files) ? b.files.map(String) : []));
       if (p === "/api/loras/lookup") return ok({ ok: true, item: await lookup(String(b.id || "")) });
       if (p === "/api/loras/delete") return ok(await remove(String(b.id || ""), sid));
+      if (p === "/api/loras/rename") return ok(await rename(String(b.id || ""), b.name, b.file));
       if (p === "/api/loras/categories") return ok(categories(b));
       if (p === "/api/loras/stacks") return ok(stacks(b));
       if (p === "/api/loras/config") return ok(await setConfig(b));
@@ -1180,5 +1281,5 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
     return walk(root).filter((f) => /\.safetensors$/i.test(f.rel)).map((f) => ({ name: f.rel.split(path.sep).join("/"), size: f.size, full: path.join(root, f.rel) }));
   }
 
-  return { route, boot, rescan, importTrained, ckptFiles, loraDir, list, patch, used, categories, stacks, browse, hfRepo, download, get, onDl, onChange, jobsView, jobAction, ckptBase, lookup, remove, setConfig, itemDetail, _data: () => data, _jobs: jobs, _pump: () => Promise.all([hashing, looking]) };
+  return { route, boot, rescan, importTrained, ckptFiles, loraDir, list, patch, used, categories, stacks, browse, hfRepo, download, get, onDl, onChange, jobsView, jobAction, ckptBase, lookup, remove, rename, setConfig, itemDetail, _data: () => data, _jobs: jobs, _pump: () => Promise.all([hashing, looking]) };
 }
