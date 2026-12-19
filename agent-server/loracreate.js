@@ -44,9 +44,11 @@ export async function wipeDir(d) {
 export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, keepAwake = null, pySetup = null, freeGpu = async () => ({}), log = console, fetchImpl = (...a) => fetch(...a), env = process.env, version = "", platform = process.platform }) {
   const DS = path.join(dir, "lora-create");
   fs.mkdirSync(DS, { recursive: true, mode: 0o700 }); try { fs.chmodSync(DS, 0o700); } catch {}
-  const conf = () => { const c = (cfg.loraCreate ||= {}); c.userBanned ||= []; c.r34 ||= {}; c.e621 ||= {}; return c; };
+  const conf = () => { const c = (cfg.loraCreate ||= {}); c.userBanned ||= []; c.r34 ||= {}; c.e621 ||= {}; c.gelbooru ||= {}; return c; };
   const E621 = (env.LMW_E621_BASE || "https://e621.net").replace(/\/+$/, "");
   const R34 = (env.LMW_RULE34_BASE || "https://api.rule34.xxx").replace(/\/+$/, "");
+  const GEL = (env.LMW_GELBOORU_BASE || "https://gelbooru.com").replace(/\/+$/, "");
+  const DA = (env.LMW_DEVIANTART_BASE || "https://backend.deviantart.com").replace(/\/+$/, "");
   const testHosts = String(env.LMW_BOORU_TEST_HOSTS || "").split(",").map((s) => s.trim()).filter(Boolean);
   const GAP = env.LMW_BOORU_GAP_MS != null ? Number(env.LMW_BOORU_GAP_MS) : null;
 
@@ -153,9 +155,16 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
       catch (e) { if (signal?.aborted) throw err(499, "cancelled"); if (i >= 3) throw err(502, `Couldn't reach ${new URL(url).host}: ${e.message}`); await sleep(1500 * (i + 1), signal); continue; }
       if (r.status === 429 || r.status === 503) { if (i >= 4) throw err(429, `${new URL(url).host} is rate limiting the helper; try again in a few minutes.`); await sleep(3000 * (i + 1), signal); continue; }
       const t = await r.text();
-      if (/Missing authentication/i.test(t)) throw err(401, "Rule34 needs your API key and user ID (rule34.xxx → My Account → Options → API Access Credentials). Paste them in Create LoRA → Sites.", { fix: "r34" });
       const host = new URL(url).host;
-      if (r.status === 401 || r.status === 403) throw err(r.status, `${host} refused the request (HTTP ${r.status})${siteMsg(t) ? ": " + siteMsg(t) : ""}. ${host.includes("e621") ? "Check the e621 login and API key in Create LoRA → Sites." : "Check the API key and user ID in Create LoRA → Sites."}`, { fix: host.includes("e621") ? "e621" : "r34" });
+      if (/Missing authentication/i.test(t)) {
+        const isGel = host.includes("gelbooru");
+        throw err(401, isGel ? "Gelbooru needs your API key and user ID (gelbooru.com → My Account → Options → API Access Credentials). Paste them in Create LoRA → Sites." : "Rule34 needs your API key and user ID (rule34.xxx → My Account → Options → API Access Credentials). Paste them in Create LoRA → Sites.", { fix: isGel ? "gelbooru" : "r34" });
+      }
+      if (r.status === 401 || r.status === 403) {
+        const fix = host.includes("e621") ? "e621" : host.includes("gelbooru") ? "gelbooru" : host.includes("deviantart") ? "" : "r34";
+        const hint = fix === "e621" ? "Check the e621 login and API key in Create LoRA → Sites." : fix === "gelbooru" ? "Check the Gelbooru API key and user ID in Create LoRA → Sites." : fix === "r34" ? "Check the API key and user ID in Create LoRA → Sites." : "DeviantArt refused the request.";
+        throw err(r.status, `${host} refused the request (HTTP ${r.status})${siteMsg(t) ? ": " + siteMsg(t) : ""}. ${hint}`, { fix });
+      }
       if (!r.ok) throw err(r.status === 422 || r.status === 400 ? r.status : 502, `${host} answered HTTP ${r.status}${siteMsg(t) ? ": " + siteMsg(t) : ""}`);
       if (text) return t;
       if (!t.trim()) return null;
@@ -166,12 +175,16 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
     let url; try { url = new URL(u); } catch { return false; }
     if (testHosts.includes(url.host)) return true;
     if (url.protocol !== "https:") return false;
-    return src === "e621" ? /(^|\.)e621\.net$|(^|\.)e926\.net$/i.test(url.hostname) : /(^|\.)rule34\.xxx$/i.test(url.hostname);
+    if (src === "e621") return /(^|\.)e621\.net$|(^|\.)e926\.net$/i.test(url.hostname);
+    if (src === "rule34") return /(^|\.)rule34\.xxx$/i.test(url.hostname);
+    if (src === "gelbooru") return /(^|\.)gelbooru\.com$/i.test(url.hostname);
+    if (src === "deviantart") return /(^|\.)wixmp\.com$|(^|\.)deviantart\.net$|(^|\.)deviantart\.com$/i.test(url.hostname);
+    return false;
   }
   // Pictures are fetched politely and patiently (1.7.21): a busy CDN answering 429 / 5xx, a timeout on a slow link or a dropped
   // connection is retried with a growing pause (Retry-After honoured) and the pace for that site slows down for the rest of the job,
   // instead of being counted as a lost picture on the first try. 403/404/410 are final for that picture.
-  const imgSlow = { e621: 0, rule34: 0 }; // extra ms between pictures, grows after a 429 / timeout, reset by a new job
+  const imgSlow = { e621: 0, rule34: 0, gelbooru: 0, deviantart: 0 }; // extra ms between pictures, grows after a 429 / timeout, reset by a new job
   const retryAfterMs = (r) => { const h = r.headers?.get?.("retry-after"); const v = Number(h); return h != null && h !== "" && Number.isFinite(v) && v >= 0 ? Math.min(60_000, v * 1000) : -1; };
   async function getImage(u, src, signal) {
     if (!imgHostOk(u, src)) throw err(400, "image host not allowed");
@@ -203,20 +216,27 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
   // How far each site lets a search page (numbered pages). e621: pages 1..750. Rule34 (Gelbooru API): pid × limit below 200000.
   // Hard safety stop only (a site that never ends and never repeats). e621 numbered pages end at 750 (HTTP 410 "You cannot go beyond
   // page 750", checked live); newest-first switches to "b<id>" cursor paging there, which has no such limit.
-  const PAGE_CEILING = { e621: 750, rule34: 5000 };
+  const PAGE_CEILING = { e621: 750, rule34: 5000, gelbooru: 200, deviantart: 20 };
   // Consecutive pages that brought no post this site hadn't shown before (random order re-shuffles, or a site repeating its last page).
   const STALE_PAGES = 3;
   const ORDER = {
     e621: { score: "order:score", favs: "order:favcount", newest: "order:id_desc", random: "order:random" },
     rule34: { score: "sort:score:desc", favs: "sort:score:desc", newest: "sort:id:desc", random: "sort:random" },
+    gelbooru: { score: "sort:score:desc", favs: "sort:score:desc", newest: "sort:id:desc", random: "sort:random" },
+    deviantart: { score: "boost:popular", favs: "boost:popular", newest: "sort:time", random: "boost:popular" },
   };
-  // e621 allows 40 tags per search (checked live: 41 → HTTP 422 "You cannot search for more than 40 tags at a time"). Rule34's limit
-  // isn't published, so it gets a smaller budget; if a search comes back empty or is refused, it is repeated without the extras.
-  const TAG_BUDGET = { e621: 40, rule34: 20 };
+  // e621 allows 40 tags per search (checked live: 41 → HTTP 422 "You cannot search for more than 40 tags at a time"). Rule34 & Gelbooru
+  // get a smaller budget; if a search comes back empty or is refused, it is repeated without the extras.
+  const TAG_BUDGET = { e621: 40, rule34: 20, gelbooru: 20, deviantart: 8 };
   // 1.7.23: each site searches its own tags (req.siteTags[src]) when the job has them, else the shared ones, in that site's syntax
-  // ("~a ~b" on e621, "( a ~ b )" on Rule34), and leaves out the shared plus its own "-tags". Old jobs (tags only) build as before.
+  // ("~a ~b" on e621, "( a ~ b )" on Rule34, "{ a ~ b }" on Gelbooru, plain words on DeviantArt). Old jobs (tags only) build as before.
   function queryParts(src, req) {
+    if (src === "local") return { base: [], anim: [], excl: [], ban: [] };
     const pos = D.tagsFor(req, src);
+    if (src === "deviantart") {
+      const base = [ORDER.deviantart[req.order] || ORDER.deviantart.score, ...D.siteTagQuery(src, pos)];
+      return { base, anim: [], excl: [], ban: [] };
+    }
     const base = [...D.siteTagQuery(src, pos), ...(req.minScore > 0 ? [`score:>${req.minScore}`] : []), ORDER[src][req.order] || ORDER[src].score];
     const anim = src === "e621" ? ["-animated"] : ["-video", "-animated"];
     const excl = D.excludeFor(req, src).filter((t) => !t.includes("*")).slice(0, Math.max(0, TAG_BUDGET[src] - base.length - anim.length - 2));
@@ -227,13 +247,16 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
     return { base, anim, excl, ban };
   }
   function buildQuery(src, req, core = false) {
+    if (src === "local") return "";
     const q = queryParts(src, req);
-    if (core) return [...q.base, ...q.anim].join(" ");
+    if (core || src === "deviantart") return [...q.base, ...q.anim].join(" ");
     return [...q.base, ...q.anim, ...q.excl.map((t) => "-" + t), ...q.ban.map((t) => "-" + t)].join(" ");
   }
   // What the job card shows as "searched": the real query, with the banned "-tags" summed up rather than listed.
   function shownQuery(src, req, core = false) {
+    if (src === "local") return String(req.localDir || "Local folder") + (req.localRecursive ? " (including subfolders)" : "");
     const q = queryParts(src, req);
+    if (src === "deviantart") return q.base.join(" ") + " (photography/real-people & banned tags filtered on each item)";
     return core ? [...q.base, ...q.anim].join(" ") + " (plain retry; banned tags checked on each post)" : [...q.base, ...q.anim, ...q.excl.map((t) => "-" + t)].join(" ") + (q.ban.length ? ` (+${q.ban.length} banned tags left out)` : "");
   }
   // e621 answers in two layouts. Since Nov 2026 the default is "v2": a bare ARRAY of posts with files{meta,original,preview,sample},
@@ -301,6 +324,34 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
   }
   // core = the plain query (tags, score, order, no animation): used to retry when the long one with all the "-tags" is refused or empty.
   // before = e621 cursor ("b<id>"): the posts just before that id, for newest-first searches past the numbered-page limit.
+  function gelbooruPost(p) {
+    const flat = D.splitTags(p.tags);
+    const ext = String(p.image || p.file_url || "").split("?")[0].split(".").pop();
+    const w = Number(p.width), h = Number(p.height);
+    const variants = [];
+    if (p.preview_url && w && h) {
+      const pw = Number(p.preview_width) || Math.round(w * Math.min(1, 250 / Math.max(w, h)));
+      const ph = Number(p.preview_height) || Math.round(h * Math.min(1, 250 / Math.max(w, h)));
+      variants.push({ w: pw, h: ph, url: p.preview_url, kind: "preview" });
+    }
+    if (p.sample_url && (p.sample === true || p.sample === 1 || p.sample === "1" || p.sample === "true") && p.sample_width && p.sample_height && p.sample_url !== p.file_url) variants.push({ w: Number(p.sample_width), h: Number(p.sample_height), url: p.sample_url, kind: "sample" });
+    if (p.file_url && w && h) variants.push({ w, h, url: p.file_url, kind: "original" });
+    return { src: "gelbooru", id: String(p.id), md5: String(p.md5 || p.hash || "").toLowerCase(), ext, score: Number(p.score || 0), favs: 0, deleted: p.status === "deleted", tags: { "": flat }, flat, variants };
+  }
+  function gelbooruList(j) {
+    if (j == null || j === "") return [];
+    if (Array.isArray(j)) return j;
+    if (typeof j === "string") throw err(/auth|key|user/i.test(j) ? 401 : 502, `Gelbooru said: ${j.slice(0, 200)}`, /auth|key|user/i.test(j) ? { fix: "gelbooru" } : {});
+    if (typeof j === "object") {
+      if (Array.isArray(j.post)) return j.post;
+      if (j.post && typeof j.post === "object") return [j.post];
+      if (j["@attributes"] && !("post" in j)) return [];
+      if (j.id != null && (j.file_url || j.tags)) return [j];
+      const m = j.message || j.error || j.reason;
+      if (m) throw err(/auth|key|user/i.test(String(m)) ? 401 : 502, `Gelbooru said: ${String(m).slice(0, 200)}`, /auth|key|user/i.test(String(m)) ? { fix: "gelbooru" } : {});
+    }
+    throw err(502, "Gelbooru answered in a layout this helper doesn't know. Update the helper (npx …) and try again.");
+  }
   async function fetchPage(src, req, page, signal, core = false, before = "") {
     const q = buildQuery(src, req, core);
     if (src === "e621") {
@@ -309,6 +360,16 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
       // mode=extended: tags by category (artist, species, character …) in the new layout; the old layout ignores it.
       const j = await getJson(`${E621}/posts.json?limit=320&page=${before ? "b" + before : page + 1}&mode=extended&tags=${encodeURIComponent(q)}`, { key: "e621", gap: 1000, headers, signal });
       return e621List(j).map(e621Post);
+    }
+    if (src === "gelbooru") {
+      const c = conf().gelbooru || {};
+      if (!c.key || !c.user) throw err(401, "Gelbooru needs your API key and user ID (gelbooru.com → My Account → Options → API Access Credentials). Paste them in Create LoRA → Sites.", { fix: "gelbooru" });
+      const j = await getJson(`${GEL}/index.php?page=dapi&s=post&q=index&json=1&limit=100&pid=${page}&tags=${encodeURIComponent(q)}&api_key=${encodeURIComponent(c.key)}&user_id=${encodeURIComponent(c.user)}`, { key: "gelbooru", gap: 1100, signal });
+      return gelbooruList(j).map(gelbooruPost);
+    }
+    if (src === "deviantart") {
+      const xml = await getJson(`${DA}/rss.xml?type=deviation&q=${encodeURIComponent(q)}&offset=${page * 60}`, { key: "deviantart", gap: 1100, signal, text: true });
+      return D.parseDeviantArtRss(xml).items;
     }
     const c = conf().r34 || {};
     if (!c.key || !c.user) throw err(401, "Rule34 needs your API key and user ID (rule34.xxx → My Account → Options → API Access Credentials). Paste them in Create LoRA → Sites.", { fix: "r34" });
@@ -341,6 +402,9 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
       await throttle("e621-ac", 500, signal);
       const url = q.length >= 3 ? `${E621}/tags/autocomplete.json?search%5Bname_matches%5D=${encodeURIComponent(q)}&expiry=7` : `${E621}/tags.json?search%5Bname_matches%5D=${encodeURIComponent(q + "*")}&search%5Border%5D=count&search%5Bhide_empty%5D=true&limit=10`;
       list = D.parseE621Tags(await acFetch(url, headers, signal));
+    } else if (src === "gelbooru") {
+      await throttle("gelbooru-ac", 350, signal);
+      list = D.parseGelbooruAutocomplete(await acFetch(`${GEL}/index.php?page=autocomplete2&term=${encodeURIComponent(q)}&type=tag_query&limit=10`, {}, signal));
     } else {
       await throttle("rule34-ac", 300, signal);
       try { list = D.parseR34Autocomplete(await acFetch(`${R34_AC}/autocomplete.php?q=${encodeURIComponent(q)}`, {}, signal)); }
@@ -353,7 +417,9 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
   async function autocomplete(qRaw, siteRaw, signal) {
     const q = D.normTag(D.bareTag(String(qRaw || "")).replace(/\*/g, "")).slice(0, 60);
     const want = String(siteRaw || "both").toLowerCase();
-    const sites = want === "e621" ? ["e621"] : want === "r34" || want === "rule34" ? ["rule34"] : ["e621", "rule34"];
+    const mapSite = (x) => (x === "r34" || x === "rule34" ? "rule34" : x === "gel" || x === "gelbooru" ? "gelbooru" : x === "e621" ? "e621" : "");
+    const sites = want === "both" ? ["e621", "rule34"] : want === "all" ? ["e621", "rule34", "gelbooru"] : [...new Set(want.split(",").map((x) => mapSite(x.trim())).filter(Boolean))];
+    if (!sites.length) return { ok: true, q, sites: {}, suggestions: [] };
     const status = {};
     if (q.length < 2) return { ok: true, q, sites: status, suggestions: [] };
     const got = await Promise.allSettled(sites.map((x) => acSite(x, q, signal)));
@@ -378,6 +444,84 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
         }
       } catch (e) { if (signal?.aborted) throw e; break; }
     }
+  }
+  const gelTypes = new Map();
+  async function gelbooruTagTypes(tags, signal, maxReq = 15) {
+    const c = conf().gelbooru || {};
+    if (!c.key || !c.user) return;
+    const need = [...new Set(tags)].filter((t) => !gelTypes.has(t));
+    for (let i = 0, n = 0; i < need.length && n < maxReq; i += 100, n++) {
+      try {
+        const names = need.slice(i, i + 100).join(" ");
+        const j = await getJson(`${GEL}/index.php?page=dapi&s=tag&q=index&json=1&limit=100&names=${encodeURIComponent(names)}&api_key=${encodeURIComponent(c.key)}&user_id=${encodeURIComponent(c.user)}`, { key: "gelbooru", gap: 1100, signal });
+        const arr = Array.isArray(j?.tag) ? j.tag : Array.isArray(j) ? j : [];
+        for (const a of arr) if (a?.name) gelTypes.set(D.normTag(a.name), D.R34_TYPES[a.type] || "general");
+      } catch (e) { if (signal?.aborted) throw e; break; }
+    }
+  }
+  // ---------- local folder import (read-only, encrypted directly into dataset storage) ----------
+  const LOCAL_MAX_FILES = 5000, LOCAL_MAX_DEPTH = 4;
+  function resolveLocalDir(raw) {
+    const s = String(raw || "").trim();
+    if (!s) throw err(400, "Type or pick a local folder path on the PC.");
+    if (s.includes("\0")) throw err(400, "That folder path isn't valid.");
+    const expanded = s === "~" ? home() : /^~[\/]/.test(s) ? path.join(home(), s.slice(2)) : s;
+    if (!path.isAbsolute(expanded)) throw err(400, "Use a full folder path (e.g. C:\\Pictures\\dataset or /home/user/dataset).");
+    const resolved = path.resolve(expanded);
+    let st;
+    try { st = fs.statSync(resolved); } catch (e) { throw err(400, e.code === "ENOENT" ? "That folder doesn't exist on the PC." : `Couldn't open that folder: ${e.message}`); }
+    if (!st.isDirectory()) throw err(400, "That path is a file, not a folder.");
+    return resolved;
+  }
+  async function browseLocalDir(raw) {
+    const dirPath = raw ? resolveLocalDir(raw) : path.resolve(home());
+    let ents;
+    try { ents = await fsp.readdir(dirPath, { withFileTypes: true }); }
+    catch (e) { throw err(400, `Couldn't read that folder: ${e.message}`); }
+    const dirs = [];
+    let imageCount = 0, truncated = false;
+    for (const e of ents) {
+      if (e.name.startsWith(".")) continue;
+      if (e.isDirectory()) {
+        if (dirs.length < 200) dirs.push({ name: e.name, path: path.join(dirPath, e.name) });
+        else truncated = true;
+      } else if (e.isFile() && /\.(png|jpe?g|webp)$/i.test(e.name)) {
+        imageCount++;
+      }
+    }
+    dirs.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }));
+    const parent = path.dirname(dirPath);
+    return { ok: true, path: dirPath, parent: parent !== dirPath ? parent : "", dirs, imageCount, truncated };
+  }
+  async function listLocalImages(rootDir, recursive, signal) {
+    const out = [];
+    const walk = async (cur, depth) => {
+      if (signal?.aborted || out.length >= LOCAL_MAX_FILES) return;
+      let ents;
+      try { ents = await fsp.readdir(cur, { withFileTypes: true }); } catch { return; }
+      ents.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }));
+      for (const e of ents) {
+        if (signal?.aborted || out.length >= LOCAL_MAX_FILES) return;
+        if (e.name.startsWith(".")) continue;
+        const full = path.join(cur, e.name);
+        if (e.isDirectory()) {
+          if (recursive && depth < LOCAL_MAX_DEPTH) await walk(full, depth + 1);
+        } else if (e.isFile() && /\.(png|jpe?g|webp)$/i.test(e.name)) {
+          out.push(full);
+        }
+      }
+    };
+    await walk(rootDir, 0);
+    return out;
+  }
+  async function readSidecarCaption(imgPath) {
+    const txtPath = imgPath.replace(/\.[^.]+$/, ".txt");
+    try {
+      const st = await fsp.stat(txtPath);
+      if (!st.isFile() || st.size > 16384) return "";
+      const raw = await fsp.readFile(txtPath, "utf8");
+      return raw.replace(/[\r\n]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 2000);
+    } catch { return ""; }
   }
   // e621 implications for the commonest tags (antecedent → consequents), memory only; the simple rules cover the rest.
   async function e621Implications(tags, signal, maxReq = 5) {
@@ -408,6 +552,8 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
       o.req = { tags: j.req.tags, trigger: j.req.trigger, exclude: j.req.exclude, minScore: j.req.minScore, order: j.req.order, sources: j.req.sources, count: j.req.count, ckpt: j.req.ckpt };
       if (j.req.siteTags) o.req.siteTags = j.req.siteTags;
       if (j.req.siteExclude) o.req.siteExclude = j.req.siteExclude;
+      if (j.req.localDir) o.req.localDir = j.req.localDir;
+      if (j.req.localRecursive) o.req.localRecursive = true;
       // The exact search each site got (kept in memory only, like the request itself; never written to job.json in the clear).
       try { o.queries = Object.fromEntries((j.req.sources || []).map((x) => [x, shownQuery(x, j.req, !!j.coreUsed?.[x])])); } catch {}
     }
@@ -459,27 +605,32 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
     const main = D.parseTagField(Array.isArray(b.tags) ? b.tags.join(" ") : b.tags);
     const tags = main.tags.slice(0, 6);
     const exclude = D.mergeBanned(main.exclude, D.splitTags(b.exclude).map((t) => t.replace(/^[-~]+/, "")).filter(Boolean)).slice(0, 40);
-    const sources = ["e621", "rule34"].filter((s) => (Array.isArray(b.sources) ? b.sources : ["e621", "rule34"]).includes(s));
-    if (!sources.length) throw err(400, "Pick at least one site.");
+    const sources = D.ALL_SOURCES.filter((x) => (Array.isArray(b.sources) ? b.sources : ["e621", "rule34"]).includes(x));
+    if (!sources.length) throw err(400, "Pick at least one source.");
+    const online = sources.filter((x) => x !== "local");
+    const localDir = sources.includes("local") ? resolveLocalDir(b.localDir) : "";
+    const localRecursive = !!(sources.includes("local") && b.localRecursive);
     // Per-site tags (1.7.23): a filled-in site box is used INSTEAD of the shared tags on that site; its "-tags" are left out there only.
     const siteTags = {}, siteExclude = {};
-    for (const src of sources) {
+    for (const src of online) {
       const raw = b.siteTags && typeof b.siteTags === "object" ? b.siteTags[src] : "";
       const f = D.parseTagField(Array.isArray(raw) ? raw.join(" ") : raw);
       if (f.tags.length) siteTags[src] = f.tags.slice(0, 6);
       if (f.exclude.length) siteExclude[src] = f.exclude.slice(0, 40);
     }
-    if (!tags.length && !sources.every((s) => siteTags[s])) throw err(400, sources.some((s) => siteTags[s]) ? `Type a tag for ${sources.filter((s) => !siteTags[s]).map((s) => (s === "e621" ? "e621" : "Rule34")).join(" and ")} too (or in the main tag box).` : "Type a tag to gather images for.");
+    const SN = { e621: "e621", rule34: "Rule34", gelbooru: "Gelbooru", deviantart: "DeviantArt", local: "Local folder" };
+    if (online.length && !tags.length && !online.every((x) => siteTags[x])) throw err(400, online.some((x) => siteTags[x]) ? `Type a tag for ${online.filter((x) => !siteTags[x]).map((x) => SN[x] || x).join(" and ")} too (or in the main tag box).` : "Type a tag to gather images for.");
     const match = D.banMatcher([...lockedTags(), ...userBanned()]);
     const hit = [...tags, ...Object.values(siteTags).flat()].map(D.bareTag).find((t) => match(t));
     if (hit) throw err(400, `“${hit}” is on the banned list, so it can't be gathered.`, { banned: true });
-    const first = [...tags, ...sources.flatMap((s) => siteTags[s] || [])].map(D.bareTag).find((t) => !t.includes("*")) || D.bareTag(tags[0] || Object.values(siteTags).flat()[0] || "").replace(/\*/g, "");
-    const trigger = String(b.trigger || "").trim().replace(/[,\n\r]/g, " ").slice(0, 60) || first.replace(/_\([^)]*\)$/, "").replace(/_/g, " ");
-    if (match(D.normTag(trigger))) throw err(400, "That trigger word is on the banned list.", { banned: true });
+    const first = [...tags, ...online.flatMap((x) => siteTags[x] || [])].map(D.bareTag).find((t) => !t.includes("*")) || D.bareTag(tags[0] || Object.values(siteTags).flat()[0] || "").replace(/\*/g, "") || (localDir ? path.basename(localDir).replace(/[^a-zA-Z0-9_-]+/g, " ").trim() : "");
+    const trigger = String(b.trigger || "").trim().replace(/[,\n\r]/g, " ").slice(0, 60) || first.replace(/_\([^)]*\)$/, "").replace(/_/g, " ") || "lora_concept";
+    if (D.bannedHit(D.textSafetyTokens(trigger), match)) throw err(400, "That trigger word is on the banned list.", { banned: true });
     const size = D.SIZES.includes(Number(b.size)) ? Number(b.size) : D.recommendedSize(b.base);
     return {
       tags, exclude, sources, trigger, size,
       ...(Object.keys(siteTags).length ? { siteTags } : {}), ...(Object.keys(siteExclude).length ? { siteExclude } : {}),
+      ...(localDir ? { localDir, ...(localRecursive ? { localRecursive: true } : {}) } : {}),
       count: D.clampInt(b.count, D.COUNT_MIN, D.COUNT_MAX, D.DEFAULT_COUNT),
       minScore: D.clampInt(b.minScore, 0, 100000, 0),
       order: D.GRAB_ORDERS[b.order] ? b.order : "score",
@@ -491,6 +642,7 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
     if (Array.isArray(b.userBanned)) setUserBanned(b.userBanned);
     const req = cleanReq(b);
     if (req.sources.includes("rule34") && !(conf().r34.key && conf().r34.user)) throw err(400, "Rule34 needs your API key and user ID first (rule34.xxx → My Account → Options → API Access Credentials). Paste them under Sites, or untick Rule34.", { fix: "r34" });
+    if (req.sources.includes("gelbooru") && !(conf().gelbooru.key && conf().gelbooru.user)) throw err(400, "Gelbooru needs your API key and user ID first (gelbooru.com → My Account → Options → API Access Credentials). Paste them under Sites, or untick Gelbooru.", { fix: "gelbooru" });
     const running = [...jobs.values()].find((x) => ["gathering", "training", "starting"].includes(x.state));
     if (running) throw err(409, "Another Create LoRA job is running. Wait for it or stop it first.", { busy: true });
     const s = await sealer();
@@ -535,19 +687,71 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
     const stale = Object.fromEntries(req.sources.map((x) => [x, 0]));
     const cursor = {}; // e621 newest-first: lowest id seen, for "b<id>" paging past page 750
     const ended = {};  // why each site stopped (shown when fewer than req.count were found)
-    const NAMES = { e621: "e621", rule34: "Rule34" };
+    const NAMES = { e621: "e621", rule34: "Rule34", gelbooru: "Gelbooru", deviantart: "DeviantArt", local: "Local folder" };
+    const SRC_CODE = { e621: "e", rule34: "r", gelbooru: "g", deviantart: "d", local: "l" };
     j.scan = Object.fromEntries(req.sources.map((x) => [x, { pages: 0, posts: 0, done: false }]));
     const endSite = (src, why) => { done[src] = true; ended[src] = why; j.scan[src].done = true; };
     let lastSave = Date.now();
     let consecFail = 0, stalls = 0;
     const failed = (why) => { j.counts.failed++; const w = String(why || "failed").slice(0, 60); const m = (j.counts.failWhy ||= {}); m[w] = (m[w] || 0) + 1; };
-    imgSlow.e621 = 0; imgSlow.rule34 = 0;
+    imgSlow.e621 = 0; imgSlow.rule34 = 0; imgSlow.gelbooru = 0; imgSlow.deviantart = 0;
     const saveSeen = () => { j.sealedSeen = (j.kind === "vault" ? V.sealText(Buffer.from(vault.pubKey(), "base64"), JSON.stringify([...j.seen])) : s.pubText(JSON.stringify([...j.seen]))); persistJob(j); };
     try {
       while (kept() < req.count && req.sources.some((x) => !done[x])) {
         for (const src of req.sources) {
           if (done[src] || kept() >= req.count) continue;
           if (signal.aborted) throw err(499, "cancelled");
+          if (src === "local") {
+            j.phase = "downloading"; bump();
+            let files;
+            try { files = await listLocalImages(resolveLocalDir(req.localDir), !!req.localRecursive, signal); }
+            catch (e) { j.counts.localError = e.message; siteErr.local = e; endSite("local", "Local folder failed"); continue; }
+            j.scan.local.pages = 1; j.scan.local.posts = files.length; fetched.local = files.length;
+            for (const fp of files) {
+              if (signal.aborted) throw err(499, "cancelled");
+              if (kept() >= req.count) break;
+              j.counts.checked++;
+              let buf;
+              try {
+                const st = await fsp.stat(fp);
+                if (!st.isFile() || st.size > MAX_IMG) { failed(st.size > MAX_IMG ? "too big" : "not a file"); continue; }
+                buf = await fsp.readFile(fp);
+              } catch (e) { failed("couldn't read: " + (e.code || e.message)); continue; }
+              const sidecar = await readSidecarCaption(fp);
+              const safetyToks = D.textSafetyTokens(path.basename(fp, path.extname(fp)) + " " + sidecar);
+              if (D.bannedHit(safetyToks, match)) { j.counts.banned++; buf.fill(0); continue; }
+              if (D.bannedHit(safetyToks, exclBy.local)) { j.counts.excluded++; buf.fill(0); continue; }
+              const mime = V.sniffMime(buf);
+              if (!/^image\/(jpeg|png|webp)$/.test(mime)) { j.counts.animated++; buf.fill(0); continue; }
+              const dim = V.imageSize(buf);
+              if (!dim || !D.aboveFloor(dim.w, dim.h)) { j.counts.small++; buf.fill(0); continue; }
+              let small = false;
+              if (!D.meetsSize(dim.w, dim.h, req.size)) { if (smallKept() >= smallMax) { j.counts.small++; buf.fill(0); continue; } small = true; }
+              const md5 = crypto.createHash("md5").update(buf).digest("hex");
+              if (j.seen.has(md5)) { j.counts.dup++; buf.fill(0); continue; }
+              j.seen.add(md5);
+              const n = j.items.length ? j.items[j.items.length - 1].n + 1 : 1;
+              const meta = { v: 1, mime, src: "local", post: path.basename(fp), tags: { "": [] }, w: dim.w, h: dim.h, variant: "local", caption: sidecar, ...(sidecar ? { captionEdited: true } : {}), ...(small ? { small: true } : {}) };
+              let saved = false, bytes = 0;
+              for (let t = 0; t < 3 && !saved; t++) {
+                try {
+                  const plain = V.packItem(meta, buf, null);
+                  const sealed = sealFn(plain); plain.fill(0);
+                  const f = path.join(jdir(j.id), n + ".bin");
+                  await fsp.writeFile(f + ".tmp", sealed, { mode: 0o600 }); await fsp.rename(f + ".tmp", f);
+                  bytes = sealed.length; saved = true;
+                } catch (e) { if (signal.aborted) throw err(499, "cancelled"); if (t === 2) { failed("couldn't save: " + (e.code || e.message)); } else await sleep(300 * (t + 1), signal); }
+              }
+              buf.fill(0);
+              if (!saved) { j.seen.delete(md5); continue; }
+              j.items.push({ n, w: dim.w, h: dim.h, src: "l", rej: small, bytes, vk: "local", ...(small ? { small: true } : {}) });
+              if (small) j.counts.smallKept = (j.counts.smallKept || 0) + 1;
+              bump();
+              if (Date.now() - lastSave > 3000) { saveSeen(); lastSave = Date.now(); }
+            }
+            endSite("local", files.length ? "Local folder finished" : "Local folder had no PNG/JPG/WebP images");
+            continue;
+          }
           const pg = pages[src];
           const useCursor = src === "e621" && req.order === "newest" && pg >= PAGE_CEILING.e621 && cursor[src];
           if (pg >= PAGE_CEILING[src] && !useCursor) { endSite(src, `${NAMES[src]} reached its last search page (${PAGE_CEILING[src]})`); continue; }
@@ -587,13 +791,15 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
             if (signal.aborted) throw err(499, "cancelled");
             if (kept() >= req.count) break;
             j.counts.checked++;
-            // 1. Banned tags: the WHOLE tag list of the post, whatever the search did.
-            if (D.bannedHit(p.flat, match)) { j.counts.banned++; continue; }
+            // 1. Banned tags: the WHOLE tag list (and title/description/category for DeviantArt), whatever the search did.
+            if (src === "deviantart" && D.isDeviantArtPhotoOrReal(p)) { j.counts.banned++; continue; }
+            const checkTags = p.safetyTags || p.flat;
+            if (D.bannedHit(checkTags, match)) { j.counts.banned++; continue; }
             if (p.deleted) { failed("deleted post"); continue; }
             if (p.md5 && j.seen.has(p.md5)) { j.counts.dup++; continue; }
-            if (D.bannedHit(p.flat, exclBy[src])) { j.counts.excluded++; continue; }
+            if (D.bannedHit(checkTags, exclBy[src])) { j.counts.excluded++; continue; }
             if (D.isAnimated(p.ext, p.flat) || !D.isStillImage(p.ext)) { j.counts.animated++; continue; }
-            if (req.minScore > 0 && !(p.score > req.minScore)) { j.counts.lowScore++; continue; }
+            if (src !== "deviantart" && req.minScore > 0 && !(p.score > req.minScore)) { j.counts.lowScore++; continue; }
             let v = D.pickVariant(p.variants, req.size), small = false;
             if (!v) {
               // Too small for the chosen size: kept as an opt-in extra if it's above the floor and the cap isn't reached. It has
@@ -644,7 +850,7 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
             buf.fill(0);
             if (!saved) { j.seen.delete(md5); if (p.md5) j.seen.delete(p.md5); continue; }
             // Small extras start left out (rej) and are only trained on if the user adds them in Review (the same rej toggle).
-            j.items.push({ n, w: dim.w, h: dim.h, src: src === "e621" ? "e" : "r", rej: small, bytes, vk: v.kind, ...(small ? { small: true } : {}) });
+            j.items.push({ n, w: dim.w, h: dim.h, src: SRC_CODE[src] || "r", rej: small, bytes, vk: v.kind, ...(small ? { small: true } : {}) });
             if (small) j.counts.smallKept = (j.counts.smallKept || 0) + 1;
             bump();
             if (Date.now() - lastSave > 3000) { saveSeen(); lastSave = Date.now(); }
@@ -696,9 +902,19 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
         m.byCat = by;
       }
     }
+    if (j.req.sources.includes("gelbooru")) {
+      const all = metas.filter((m) => m.meta.src === "gelbooru").flatMap((m) => m.meta.tags[""] || []);
+      const freq = new Map(); for (const t of all) freq.set(t, (freq.get(t) || 0) + 1);
+      await gelbooruTagTypes([...freq].sort((a, b) => b[1] - a[1]).map(([t]) => t), signal);
+      for (const m of metas) if (m.meta.src === "gelbooru") {
+        const by = {};
+        for (const t of m.meta.tags[""] || []) { const c = gelTypes.get(t) ?? ""; (by[c] ||= []).push(t); }
+        m.byCat = by;
+      }
+    }
     const freq = new Map(); for (const m of metas) for (const t of Object.values(m.byCat || m.meta.tags).flat()) freq.set(t, (freq.get(t) || 0) + 1);
     const top = [...freq].sort((a, b) => b[1] - a[1]).slice(0, 200).map(([t]) => t);
-    const implies = await e621Implications(top, signal).catch((e) => { if (signal?.aborted) throw e; return new Map(); });
+    const implies = top.length ? await e621Implications(top, signal).catch((e) => { if (signal?.aborted) throw e; return new Map(); }) : new Map();
     const st = D.cleanAdvanced(j.req.advanced, D.recommendSettings(j.base, live.length, j.size));
     const caps = D.buildCaptions(metas.map((m) => ({ tags: m.byCat || m.meta.tags })), { trigger: j.req.trigger, drop: [...D.allReqTags(j.req), ...D.allReqExclude(j.req)], banned: D.banMatcher([...lockedTags(), ...userBanned()]), maxTags: st.maxTags, nearAll: st.nearAll, keepCopyright: st.keepCopyright, implies });
     for (let i = 0; i < metas.length; i++) {
@@ -1210,15 +1426,17 @@ export function makeLoraCreate({ cfg, save, dir, vault, loras, previews = null, 
         const opening = [...jobs.values()].map((j) => unsealBg(j, sid)).filter(Boolean);
         if (opening.length) await Promise.race([Promise.allSettled(opening), sleep(1200)]);
         const c = conf();
-        return send(res, 200, { ok: true, ver, helper: version, jobs: [...jobs.values()].sort((a, b) => b.createdAt - a.createdAt).slice(0, 20).map((j) => view(j)), sites: { r34: !!(c.r34.key && c.r34.user), r34User: c.r34.user ? String(c.r34.user).replace(/\d(?=\d{2})/g, "•") : "", e621: !!(c.e621.user && c.e621.key), e621User: c.e621.user || "" }, banned: { locked: lockedTags().length, user: userBanned().length, source: BANNED_PAGE }, trainer: trainerCached(), install: installView(), python: pyInfo(), vault: { active: !!vault?.active?.(), needsSession: !!vault?.needsSession?.() } }, nc);
+        return send(res, 200, { ok: true, ver, helper: version, jobs: [...jobs.values()].sort((a, b) => b.createdAt - a.createdAt).slice(0, 20).map((j) => view(j)), sites: { r34: !!(c.r34.key && c.r34.user), r34User: c.r34.user ? String(c.r34.user).replace(/\d(?=\d{2})/g, "•") : "", gelbooru: !!(c.gelbooru.key && c.gelbooru.user), gelbooruUser: c.gelbooru.user ? String(c.gelbooru.user).replace(/\d(?=\d{2})/g, "•") : "", e621: !!(c.e621.user && c.e621.key), e621User: c.e621.user || "" }, banned: { locked: lockedTags().length, user: userBanned().length, source: BANNED_PAGE }, trainer: trainerCached(), install: installView(), python: pyInfo(), vault: { active: !!vault?.active?.(), needsSession: !!vault?.needsSession?.() } }, nc);
       }
+      if (p === "/local/browse" && req.method === "GET") return send(res, 200, await browseLocalDir(url.searchParams.get("path") || ""), nc);
       if (p === "/banned" && req.method === "GET") return send(res, 200, { ok: true, ...bannedView() }, nc);
       if (p === "/banned" && req.method === "POST") { const b = await readJson(req); return send(res, 200, { ok: true, ...((setUserBanned(b.user), bannedView())) }, nc); }
       if (p === "/sites" && req.method === "POST") {
         const b = await readJson(req); const c = conf();
         if (b.r34 && typeof b.r34 === "object") { if (b.r34.clear) c.r34 = {}; else { if (typeof b.r34.key === "string" && b.r34.key.trim()) c.r34.key = b.r34.key.trim().slice(0, 300); if (b.r34.user != null && String(b.r34.user).trim()) c.r34.user = String(b.r34.user).replace(/\D/g, "").slice(0, 20); } }
+        if (b.gelbooru && typeof b.gelbooru === "object") { if (b.gelbooru.clear) c.gelbooru = {}; else { if (typeof b.gelbooru.key === "string" && b.gelbooru.key.trim()) c.gelbooru.key = b.gelbooru.key.trim().slice(0, 300); if (b.gelbooru.user != null && String(b.gelbooru.user).trim()) c.gelbooru.user = String(b.gelbooru.user).replace(/\D/g, "").slice(0, 20); } }
         if (b.e621 && typeof b.e621 === "object") { if (b.e621.clear) c.e621 = {}; else { if (typeof b.e621.user === "string") c.e621.user = b.e621.user.trim().slice(0, 60); if (typeof b.e621.key === "string" && b.e621.key.trim()) c.e621.key = b.e621.key.trim().slice(0, 200); } }
-        save(); return send(res, 200, { ok: true, r34: !!(c.r34.key && c.r34.user), e621: !!(c.e621.user && c.e621.key) }, nc);
+        save(); return send(res, 200, { ok: true, r34: !!(c.r34.key && c.r34.user), gelbooru: !!(c.gelbooru.key && c.gelbooru.user), e621: !!(c.e621.user && c.e621.key) }, nc);
       }
       if (p === "/ckpts" && req.method === "GET") { const list = await loras.ckptFiles(); const out = []; for (const f of list.slice(0, 200)) { const b = await loras.ckptBase(f.name).catch(() => ({ base: "" })); out.push({ name: f.name, size: f.size, base: b.base || "" }); } return send(res, 200, { ok: true, ckpts: out }, nc); }
       if (p === "/recommend" && req.method === "GET") { const base = url.searchParams.get("base") || ""; const n = Number(url.searchParams.get("n")) || D.DEFAULT_COUNT; const size = Number(url.searchParams.get("size")) || D.recommendedSize(base); return send(res, 200, { ok: true, recommendedSize: D.recommendedSize(base), settings: D.recommendSettings(base, n, size) }, nc); }

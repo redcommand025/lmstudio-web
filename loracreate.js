@@ -8,7 +8,10 @@ window.__startLoraCreate = (ctx) => {
   const { esc, toast } = window.LMW;
   const BANNED_PAGE = "https://github.com/redcommand025/lmstudio-web/blob/main/banned-tags.txt";
   const DC = () => window.LMWDatasetCore;
-  const S = { st: null, ver: -1, polling: false, pollGen: 0, err: "", review: null, ask: null, ckpts: null, banned: null, bannedErr: "", imgs: new Map(), loading: false, adv: false, act: null, starting: false };
+  const S = { st: null, ver: -1, polling: false, pollGen: 0, err: "", review: null, ask: null, browse: null, ckpts: null, banned: null, bannedErr: "", imgs: new Map(), loading: false, adv: false, act: null, starting: false };
+  const SN = { e621: "e621", rule34: "Rule34", gelbooru: "Gelbooru", deviantart: "DeviantArt", local: "Local folder" };
+  const SRC_BADGE = { e: "e621", r: "R34", g: "Gel", d: "DA", l: "Local" };
+  const ONLINE_SRCS = ["e621", "rule34", "gelbooru", "deviantart"];
   const prefs = () => (ctx.prefs().loraCreate ||= { form: {}, userBanned: [] });
   const form = () => (prefs().form ||= {});
   const save = () => ctx.savePrefs();
@@ -76,8 +79,8 @@ window.__startLoraCreate = (ctx) => {
   const val = (k) => ctx.root()?.querySelector(`[data-lk="lc-${k}"]`);
   function readForm() {
     const f = form();
-    for (const k of ["tags", "tags-e621", "tags-rule34", "trigger", "exclude", "count", "minScore", "order", "ckpt", "size"]) { const el = val(k); if (el) f[k] = el.value; }
-    for (const k of ["e621", "rule34", "review"]) { const el = val(k); if (el) f[k] = el.checked; }
+    for (const k of ["tags", "tags-e621", "tags-rule34", "tags-gelbooru", "tags-deviantart", "localDir", "trigger", "exclude", "count", "minScore", "order", "ckpt", "size"]) { const el = val(k); if (el) f[k] = el.value; }
+    for (const k of ["e621", "rule34", "gelbooru", "deviantart", "local", "localRecursive", "review"]) { const el = val(k); if (el) f[k] = el.checked; }
     const adv = {};
     for (const el of ctx.root()?.querySelectorAll("[data-lk^='lc-adv-']") || []) { const k = el.dataset.lk.slice(7); if (el.type === "checkbox") adv[k] = el.checked; else if (el.value !== "") adv[k] = el.tagName === "SELECT" ? el.value : Number(el.value); }
     f.advanced = adv;
@@ -115,7 +118,7 @@ window.__startLoraCreate = (ctx) => {
     const g = jobs.find((j) => j.state === "gathering");
     if (g) {
       const c = g.counts || {};
-      const pages = g.scan ? Object.entries(g.scan).map(([k, v]) => `${k === "e621" ? "e621" : "Rule34"} page ${nfmt(v.pages || 0)}${v.done ? " (done)" : ""}`).join(", ") : "";
+      const pages = g.scan ? Object.entries(g.scan).map(([k, v]) => k === "local" ? `Local folder${v.done ? " (done)" : ""}` : `${SN[k] || k} page ${nfmt(v.pages || 0)}${v.done ? " (done)" : ""}`).join(", ") : "";
       const what = g.phase === "waiting" ? "waiting: the site is limiting requests" : g.phase === "searching" ? "searching" : g.phase === "captioning" ? "writing captions" : "downloading";
       return { kind: "busy", text: `Gathering (${what}): ${nfmt(g.total)} of ${nfmt(g.target)} pictures kept · ${nfmt(c.checked || 0)} posts checked${pages ? " · " + pages : ""}` };
     }
@@ -162,9 +165,8 @@ window.__startLoraCreate = (ctx) => {
   }
   function jobHtml(j) {
     const r = j.req || {};
-    const SN = { e621: "e621", rule34: "Rule34" };
     const own = r.siteTags && typeof r.siteTags === "object" ? Object.entries(r.siteTags).filter(([, v]) => Array.isArray(v) && v.length) : [];
-    const what = [(r.tags || []).length ? (r.tags || []).join(" ") : "", ...own.map(([k, v]) => `${SN[k] || k}: ${v.join(" ")}`)].filter(Boolean).join(" · ");
+    const what = [(r.tags || []).length ? (r.tags || []).join(" ") : "", ...own.map(([k, v]) => `${SN[k] || k}: ${v.join(" ")}`), r.localDir ? `Local folder` : ""].filter(Boolean).join(" · ");
     const title = j.locked ? (j.opening ? "⏳ Opening dataset…" : "🔒 Locked dataset") : `${esc(what)} <span class="muted">→ “${esc(r.trigger || "")}”</span>`;
     const searched = j.queries && Object.keys(j.queries).length ? `<details class="small lc-q"><summary class="muted">Search used</summary>${Object.entries(j.queries).map(([k, q]) => `<div><b>${esc(SN[k] || k)}</b>: <code>${esc(q)}</code></div>`).join("")}</details>` : "";
     const pr = j.progress;
@@ -173,7 +175,7 @@ window.__startLoraCreate = (ctx) => {
     const eta = pr?.eta == null ? "" : pr.eta < 60 ? " · under a minute left" : ` · about ${pr.eta >= 3600 ? Math.floor(pr.eta / 3600) + " h " : ""}${Math.round((pr.eta % 3600) / 60)} min left`;
     const c = j.counts || {};
     const skipped = [c.banned ? `${nfmt(c.banned)} banned` : "", c.excluded ? `${nfmt(c.excluded)} excluded` : "", c.dup ? `${nfmt(c.dup)} duplicates` : "", c.lowScore ? `${nfmt(c.lowScore)} score too low` : "", c.small ? `${nfmt(c.small)} too small` : "", c.animated ? `${nfmt(c.animated)} animated` : "", c.failed ? `${nfmt(c.failed)} failed${c.failWhy ? " (" + Object.entries(c.failWhy).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([k, n]) => `${esc(k)} ×${nfmt(n)}`).join(", ") + ")" : ""}` : ""].filter(Boolean).join(" · ");
-    const siteErr = ["e621Error", "rule34Error"].filter((k) => c[k]).map((k) => `<p class="lp-warn small">${k === "e621Error" ? "e621" : "Rule34"}: ${esc(c[k])}</p>`).join("");
+    const siteErr = ["e621Error", "rule34Error", "gelbooruError", "deviantartError", "localError"].filter((k) => c[k]).map((k) => `<p class="lp-warn small">${SN[k.replace(/Error$/, "")] || k}: ${esc(c[k])}</p>`).join("");
     let line = "";
     if (j.state === "gathering") line = `${nfmt(full)} of ${nfmt(j.target)} pictures${j.small ? ` (+${nfmt(j.small)} smaller, for Review)` : ""} · ${esc(PHASE[j.phase] || "")}`;
     else if (j.state === "training") line = j.phase === "training" || (pr && pr.step) ? `Step ${nfmt(pr.step)} of ${nfmt(pr.total)}${pr.loss != null ? ` · loss ${Number(pr.loss).toFixed(3)}` : ""}${eta}` : esc(PHASE[j.phase] || "starting…");
@@ -210,18 +212,30 @@ window.__startLoraCreate = (ctx) => {
     const ck = (S.ckpts || []).map((c) => `<option value="${esc(c.name)}" ${c.name === f.ckpt ? "selected" : ""}>${esc(c.name.replace(/\.safetensors$/i, ""))}${c.base ? ` (${esc(c.base)})` : ""}</option>`).join("");
     const trainOk = D ? D.trainable(base) : true;
     const busy = (st.jobs || []).some((j) => ["gathering", "training"].includes(j.state));
+    const hasOnline = f.e621 !== false || f.rule34 !== false || !!f.gelbooru || !!f.deviantart;
     return `<div class="cf-sec lc-form"><div class="cf-sec-h">New LoRA</div>
-      <label class="lc-f"><span>Tags to learn</span><input type="text" data-lk="lc-tags" placeholder="e.g. character_name or a style tag" value="${esc(f.tags || "")}" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="done" aria-autocomplete="list"/><small class="muted">Searched on every site you tick. Suggestions show how many posts each site has. <code>-tag</code> leaves a tag out, <code>~a ~b</code> means either one.</small></label>
+      <div class="lc-f"><span>Sources</span><div class="lc-row">
+        <label class="lc-chk"><input type="checkbox" data-lk="lc-e621" ${f.e621 !== false ? "checked" : ""}/> e621</label>
+        <label class="lc-chk"><input type="checkbox" data-lk="lc-rule34" ${f.rule34 !== false ? "checked" : ""}/> Rule34</label>
+        <label class="lc-chk"><input type="checkbox" data-lk="lc-gelbooru" ${f.gelbooru ? "checked" : ""}/> Gelbooru</label>
+        <label class="lc-chk"><input type="checkbox" data-lk="lc-deviantart" ${f.deviantart ? "checked" : ""}/> DeviantArt</label>
+        <label class="lc-chk"><input type="checkbox" data-lk="lc-local" ${f.local ? "checked" : ""}/> Local folder</label>
+      </div>
+      ${(f.rule34 !== false && st.sites && !st.sites.r34) ? `<a href="#" class="small" data-lc="gosites">Rule34 needs an API key</a>` : ""}
+      ${(f.gelbooru && st.sites && !st.sites.gelbooru) ? `<a href="#" class="small" data-lc="gosites">Gelbooru needs an API key</a>` : ""}
+      ${f.deviantart ? `<small class="muted">DeviantArt uses its public RSS feed. Photography, cosplay, stock, and real-people items are automatically filtered out.</small>` : ""}
+      </div>
+      ${f.local ? localFolderHtml() : ""}
+      ${hasOnline ? `<label class="lc-f"><span>Tags to learn</span><input type="text" data-lk="lc-tags" placeholder="e.g. character_name or a style tag" value="${esc(f.tags || "")}" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="done" aria-autocomplete="list"/><small class="muted">Searched on every online site you tick. Suggestions show how many posts each booru has. <code>-tag</code> leaves a tag out, <code>~a ~b</code> means either one.</small></label>` : ""}
       <label class="lc-f"><span>Trigger word</span><input type="text" data-lk="lc-trigger" placeholder="the word you'll type in prompts" value="${esc(f.trigger || "")}" autocomplete="off" autocapitalize="off" spellcheck="false"/></label>
-      <div class="lc-f"><span>Sites</span><div class="lc-row"><label class="lc-chk"><input type="checkbox" data-lk="lc-e621" ${f.e621 !== false ? "checked" : ""}/> e621</label><label class="lc-chk"><input type="checkbox" data-lk="lc-rule34" ${f.rule34 !== false ? "checked" : ""}/> Rule34</label>${st.sites && !st.sites.r34 ? `<a href="#" class="small" data-lc="gosites">Rule34 needs an API key</a>` : ""}</div></div>
       ${siteTagsHtml()}
       <div class="lc-2">
         <label class="lc-f"><span>How many pictures</span><input type="number" inputmode="numeric" min="10" max="1000" step="10" data-lk="lc-count" value="${esc(f.count || 150)}"/></label>
-        <label class="lc-f"><span>Score higher than</span><input type="number" inputmode="numeric" min="0" step="10" data-lk="lc-minScore" value="${esc(f.minScore ?? 0)}"/>${Number(f.minScore) >= 300 ? `<small class="lp-warn">That's a high score: most tags have only a handful of posts above it. 0–100 is typical.</small>` : ""}</label>
+        ${hasOnline ? `<label class="lc-f"><span>Score higher than</span><input type="number" inputmode="numeric" min="0" step="10" data-lk="lc-minScore" value="${esc(f.minScore ?? 0)}"/>${Number(f.minScore) >= 300 ? `<small class="lp-warn">That's a high score: most tags have only a handful of posts above it. 0–100 is typical.</small>` : ""}</label>` : `<div></div>`}
       </div>
-      <p class="muted small">100–300 pictures is the sweet spot: fewer than about 50 and the LoRA learns poorly, more than 300 mostly adds gathering and training time. A higher score keeps only popular posts (usually better pictures), but finds fewer.</p>
-      <label class="lc-f"><span>Grab order</span><select data-lk="lc-order">${orders}</select></label>
-      ${(f.order === "favs") ? `<p class="muted small">Rule34 has no favourites count, so its posts come highest score first.</p>` : ""}
+      <p class="muted small">100–300 pictures is the sweet spot: fewer than about 50 and the LoRA learns poorly, more than 300 mostly adds gathering and training time.${hasOnline ? " A higher score keeps only popular posts (usually better pictures), but finds fewer." : ""}</p>
+      ${hasOnline ? `<label class="lc-f"><span>Grab order</span><select data-lk="lc-order">${orders}</select></label>
+      ${(f.order === "favs") ? `<p class="muted small">Rule34, Gelbooru, and DeviantArt have no favourites count, so their posts come highest score / most popular first.</p>` : ""}` : ""}
       <label class="lc-f"><span>Leave out tags</span><input type="text" data-lk="lc-exclude" placeholder="space-separated, e.g. comic text" value="${esc(f.exclude || "")}" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="done" aria-autocomplete="list"/></label>
       <label class="lc-f"><span>Train for checkpoint</span><select data-lk="lc-ckpt">${ck || `<option value="">${S.ckpts === null || (S.ckpts && !S.ckpts.length) ? "No checkpoints found in models/checkpoints" : ""}</option>`}</select></label>
       ${f.ckpt && !base ? `<p class="lp-warn small">Couldn't tell which base model this checkpoint is (SD 1.5 or SDXL). Training needs one of those.</p>` : ""}
@@ -233,15 +247,33 @@ window.__startLoraCreate = (ctx) => {
       <div class="lp-d-row"><button type="button" class="btn primary${busy || S.starting ? " is-off" : ""}" data-lc="start" ${busy || S.starting ? 'aria-disabled="true"' : ""} ${S.starting ? 'aria-busy="true"' : ""}>${S.starting ? "Starting…" : f.review !== false ? "Gather pictures" : "Gather and train"}</button>${busy ? `<span class="muted small">One job at a time: wait for the one above, or stop it.</span>` : ""}</div>
     </div>`;
   }
-  // 1.7.23: the two sites often name the same character differently, so each can get its own tags. Shown when both are ticked.
+  function localFolderHtml() {
+    const f = form(), b = S.browse;
+    return `<div class="lc-local">
+      <label class="lc-f"><span>Local folder on PC</span>
+        <div class="cf-inline lp-addrow"><input type="text" data-lk="lc-localDir" placeholder="e.g. C:\\Pictures\\dataset or /home/user/dataset" value="${esc(f.localDir || "")}" autocomplete="off" autocapitalize="off" spellcheck="false"/><button type="button" class="btn sm" data-lc="localbrowse">${b ? "Hide" : "Browse…"}</button></div>
+        <small class="muted">Read-only: originals are never modified. Imports PNG, JPG, and WebP (≥ 256 px shortest side) plus optional matching <code>.txt</code> caption files, encrypted directly into your dataset.</small>
+      </label>
+      <label class="lc-chk"><input type="checkbox" data-lk="lc-localRecursive" ${f.localRecursive ? "checked" : ""}/> Include subfolders</label>
+      ${b ? `<div class="lc-browse">
+        ${b.loading ? `<p class="muted small">Listing folders on the PC…</p>` : b.err ? `<p class="lp-warn small">${esc(b.err)}</p>` : `
+          <div class="lc-browse-h"><code class="small">${esc(b.path)}</code><span class="muted small">${nfmt(b.imageCount)} image${b.imageCount === 1 ? "" : "s"} here</span></div>
+          <div class="lp-d-row">${b.parent ? `<button type="button" class="btn sm" data-lc="localnav" data-p="${esc(b.parent)}">↑ Up</button>` : ""}<button type="button" class="btn sm primary" data-lc="localpick" data-p="${esc(b.path)}">Use this folder</button></div>
+          ${b.dirs?.length ? `<div class="lc-browse-list">${b.dirs.map((d) => `<button type="button" class="lc-browse-d" data-lc="localnav" data-p="${esc(d.path)}">📁 ${esc(d.name)}</button>`).join("")}</div>` : `<p class="muted small">No subfolders.</p>`}
+        `}
+      </div>` : ""}
+    </div>`;
+  }
+  // 1.7.23+: each ticked online site can get its own tags. Shown when 2+ online sites are ticked.
   function siteTagsHtml() {
     const f = form();
-    if (f.e621 === false || f.rule34 === false) return "";
-    const any = !!(String(f["tags-e621"] || "").trim() || String(f["tags-rule34"] || "").trim());
-    const box = (k, name) => `<label class="lc-f"><span>${name} tags</span><input type="text" data-lk="lc-tags-${k}" placeholder="blank = the tags above" value="${esc(f["tags-" + k] || "")}" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="done" aria-autocomplete="list"/></label>`;
+    const ticked = [f.e621 !== false && "e621", f.rule34 !== false && "rule34", f.gelbooru && "gelbooru", f.deviantart && "deviantart"].filter(Boolean);
+    if (ticked.length < 2) return "";
+    const any = ticked.some((k) => String(f["tags-" + k] || "").trim());
+    const box = (k) => `<label class="lc-f"><span>${SN[k]} tags</span><input type="text" data-lk="lc-tags-${k}" placeholder="blank = the tags above" value="${esc(f["tags-" + k] || "")}" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="done" aria-autocomplete="list"/></label>`;
     return `<details class="lc-adv lc-sitetags" ${S.siteOpen ?? any ? "open" : ""}><summary data-lc="sitetags">Different tags per site${any ? " <span class=\"lc-ac-p\">on</span>" : ""}</summary>
-      <p class="muted small">A filled-in box is searched on that site <b>instead of</b> the tags above; a blank one uses them. Suggestions here come from that site only. Leave out tags apply to both.</p>
-      <div class="lc-2">${box("e621", "e621")}${box("rule34", "Rule34")}</div>
+      <p class="muted small">A filled-in box is searched on that site <b>instead of</b> the tags above; a blank one uses them. Leave out tags apply to all.</p>
+      <div class="lc-2">${ticked.map(box).join("")}</div>
     </details>`;
   }
   function advHtml() {
@@ -271,6 +303,11 @@ window.__startLoraCreate = (ctx) => {
       <p class="muted small">Since August 2025 Rule34's API needs a key: on rule34.xxx open My Account → Options, find “API Access Credentials” (tick “Generate New Key?” and Save if it's empty), and copy the long key and the short user ID. They're stored on your PC only and never sent back to this page.</p>
       <div class="lc-2"><input type="password" data-lk="lc-r34key" autocomplete="off" placeholder="${s.r34 ? "•••••••• (saved)" : "API key"}"/><input type="text" inputmode="numeric" data-lk="lc-r34user" autocomplete="off" placeholder="User ID"/></div>
       <div class="lp-d-row"><button type="button" class="btn sm" data-lc="saver34">Save</button>${s.r34 ? `<button type="button" class="btn sm danger" data-lc="clearr34">Remove</button>` : ""}</div>
+      <p class="small"><b>Gelbooru</b> ${s.gelbooru ? `<span class="lp-inst">✓ key saved${s.gelbooruUser ? ` (user ${esc(s.gelbooruUser)})` : ""}</span>` : `<span class="lp-warn">needs an API key</span>`}</p>
+      <p class="muted small">Gelbooru's API requires an account key: on gelbooru.com open My Account → Options → “API Access Credentials” and copy the API key and user ID. Stored on your PC only and never sent back to this page.</p>
+      <div class="lc-2"><input type="password" data-lk="lc-gelkey" autocomplete="off" placeholder="${s.gelbooru ? "•••••••• (saved)" : "API key"}"/><input type="text" inputmode="numeric" data-lk="lc-geluser" autocomplete="off" placeholder="User ID"/></div>
+      <div class="lp-d-row"><button type="button" class="btn sm" data-lc="savegel">Save</button>${s.gelbooru ? `<button type="button" class="btn sm danger" data-lc="cleargel">Remove</button>` : ""}</div>
+      <p class="small"><b>DeviantArt</b> <span class="muted">works without an account (public RSS; photography &amp; real people filtered out)</span></p>
       <p class="small"><b>e621</b> ${s.e621 ? `<span class="lp-inst">✓ signed in as ${esc(s.e621User)}</span>` : `<span class="muted">works without an account</span>`}</p>
       <p class="muted small">Optional: your e621 username and API key (e621 → Account → Manage API access) show posts that are hidden from guests and put your name in the helper's User-Agent, as e621 asks. The PC keeps to e621's rate limits.</p>
       <div class="lc-2"><input type="text" data-lk="lc-e6user" autocomplete="off" autocapitalize="off" placeholder="Username" value="${esc(s.e621User || "")}"/><input type="password" data-lk="lc-e6key" autocomplete="off" placeholder="${s.e621 ? "•••••••• (saved)" : "API key"}"/></div>
@@ -378,7 +415,7 @@ window.__startLoraCreate = (ctx) => {
       ${R.err ? `<p class="lp-warn bad">${esc(R.err)}</p>` : ""}${R.loading ? `<p class="muted">Opening the pictures on the PC…</p>` : ""}
       <p class="muted small">Tap ✕ to leave a picture out. Captions are the post's useful tags (trigger word first); edit any of them. Changes are saved on the PC, encrypted.</p>
       ${ld ? `<div class="ld-bar"><span class="small muted">Data saver is on: pictures load when you tap them.</span><button type="button" class="btn sm" data-lc="ldall">Load all ${shown.length}</button></div>` : ""}
-      <div class="lc-grid">${main.slice(0, R.page).map((x) => `<div class="lc-tile ${x.rej ? "rej" : ""}" data-n="${x.n}">${imgBox(R.id, x.n, 256)}<button type="button" class="lc-x" data-lc="rej" data-n="${x.n}" aria-pressed="${x.rej}" aria-label="${x.rej ? "Put back" : "Leave out"}">${x.rej ? "↺" : "✕"}</button><span class="lc-src">${x.src === "e" ? "e621" : "R34"} · ${x.w}×${x.h}</span>${capBox(x)}</div>`).join("")}</div>
+      <div class="lc-grid">${main.slice(0, R.page).map((x) => `<div class="lc-tile ${x.rej ? "rej" : ""}" data-n="${x.n}">${imgBox(R.id, x.n, 256)}<button type="button" class="lc-x" data-lc="rej" data-n="${x.n}" aria-pressed="${x.rej}" aria-label="${x.rej ? "Put back" : "Leave out"}">${x.rej ? "↺" : "✕"}</button><span class="lc-src">${SRC_BADGE[x.src] || x.src} · ${x.w}×${x.h}</span>${capBox(x)}</div>`).join("")}</div>
       ${main.length > R.page ? `<div class="lp-d-row"><button type="button" class="btn sm" data-lc="revmore">Show ${Math.min(60, main.length - R.page)} more</button></div>` : ""}
       ${sm.length ? smallHtml(R, sm, smAdded) : ""}
     </div>`;
@@ -390,13 +427,13 @@ window.__startLoraCreate = (ctx) => {
       <button type="button" class="lc-small-h" data-lc="smallopen" aria-expanded="${open}"><span aria-hidden="true">${open ? "▾" : "▸"}</span> <b>Too small (${nfmt(sm.length)})</b> <span class="muted small">${nfmt(added)} added to training</span></button>
       ${open ? `<p class="muted small">These are below the preferred size${size ? ` (${size} px)` : ""} and aren't included unless you add them. A few are fine, but many low-res pictures can soften detail. Pictures under ${floor} px on the shortest side are skipped.</p>
       <div class="lp-d-row"><button type="button" class="btn sm" data-lc="smallall" ${added === sm.length ? "disabled" : ""}>Add all</button><button type="button" class="btn sm" data-lc="smallnone" ${added ? "" : "disabled"}>Remove all</button></div>
-      <div class="lc-grid lc-sgrid">${sm.map((x) => `<div class="lc-tile lc-stile ${x.rej ? "out" : "added"}" data-n="${x.n}">${imgBox(R.id, x.n, 256)}<span class="lc-src">${x.src === "e" ? "e621" : "R34"} · ${x.w}×${x.h}</span><button type="button" class="btn sm ${x.rej ? "" : "primary"}" data-lc="rej" data-n="${x.n}" aria-pressed="${!x.rej}">${x.rej ? "Add to training" : "✓ Added"}</button>${x.rej ? "" : capBox(x)}</div>`).join("")}</div>` : ""}
+      <div class="lc-grid lc-sgrid">${sm.map((x) => `<div class="lc-tile lc-stile ${x.rej ? "out" : "added"}" data-n="${x.n}">${imgBox(R.id, x.n, 256)}<span class="lc-src">${SRC_BADGE[x.src] || x.src} · ${x.w}×${x.h}</span><button type="button" class="btn sm ${x.rej ? "" : "primary"}" data-lc="rej" data-n="${x.n}" aria-pressed="${!x.rej}">${x.rej ? "Add to training" : "✓ Added"}</button>${x.rej ? "" : capBox(x)}</div>`).join("")}</div>` : ""}
     </section>`;
   }
 
   // ---------- actions ----------
   function ask(o) { S.ask = o; ctx.repaint(); ctx.root()?.querySelector(".lc-ask button")?.focus(); }
-  async function act(fn, okMsg, busyMsg = "Asking the PC…") { setAct("busy", busyMsg); try { const r = await fn(); if (okMsg) toast(okMsg); setAct(okMsg ? "ok" : null, okMsg || ""); await refresh(); return r; } catch (e) { toast(e.message, true); setAct("error", e.message || String(e)); if (e.fix === "r34" || e.fix === "e621") scrollTo("lc-sites"); if (e.fix === "trainer" || e.fix === "repair") scrollTo("lc-trainer"); return null; } }
+  async function act(fn, okMsg, busyMsg = "Asking the PC…") { setAct("busy", busyMsg); try { const r = await fn(); if (okMsg) toast(okMsg); setAct(okMsg ? "ok" : null, okMsg || ""); await refresh(); return r; } catch (e) { toast(e.message, true); setAct("error", e.message || String(e)); if (e.fix === "r34" || e.fix === "e621" || e.fix === "gelbooru") scrollTo("lc-sites"); if (e.fix === "trainer" || e.fix === "repair") scrollTo("lc-trainer"); return null; } }
   function scrollTo(id) { setTimeout(() => ctx.root()?.querySelector("#" + id)?.scrollIntoView({ behavior: "smooth", block: "start" }), 50); }
   // 1.7.26: Gather never fails silently. The status box says "Starting gather…" on the tap (before the POST, which can take a
   // while on a slow link), a second tap while it starts is ignored with a note, and every reason it can't start is shown there
@@ -419,17 +456,18 @@ window.__startLoraCreate = (ctx) => {
     const base = baseOf();
     if (!f.ckpt) return startFail("Pick the checkpoint to train for (Train for checkpoint).");
     if (base && !D.trainable(base)) return startFail(`${base} checkpoints can't be trained here yet: pick an SD 1.5 or SDXL / Pony / Illustrious one.`);
-    const sources = [f.e621 !== false && "e621", f.rule34 !== false && "rule34"].filter(Boolean);
-    if (!sources.length) return startFail("Pick at least one site.");
-    // Per-site boxes count only while both sites are ticked (that's when they're shown).
-    const siteTags = sources.length > 1 ? { e621: String(f["tags-e621"] || "").trim(), rule34: String(f["tags-rule34"] || "").trim() } : {};
-    const has = (s) => D.parseTagField(s).tags.length > 0;
-    if (!has(f.tags) && !(sources.length > 1 && has(siteTags.e621) && has(siteTags.rule34))) return startFail(sources.length > 1 && (has(siteTags.e621) || has(siteTags.rule34)) ? "Type tags for the other site too, or in the main tag box." : "Type a tag to learn first (Tags to learn).");
-    const body = { tags: f.tags, siteTags, trigger: f.trigger, exclude: f.exclude, count: Number(f.count) || 150, minScore: Number(f.minScore) || 0, order: f.order || "score", size: sizeNow(), base, ckpt: f.ckpt, review: f.review !== false, sources, advanced: f.advanced || {}, userBanned: prefs().userBanned || [] };
-    setAct("busy", `Starting gather… asking the PC to search ${sources.map((s) => (s === "e621" ? "e621" : "Rule34")).join(" and ")}.`);
+    const sources = [f.e621 !== false && "e621", f.rule34 !== false && "rule34", f.gelbooru && "gelbooru", f.deviantart && "deviantart", f.local && "local"].filter(Boolean);
+    if (!sources.length) return startFail("Pick at least one source.");
+    const online = sources.filter((x) => x !== "local");
+    if (sources.includes("local") && !String(f.localDir || "").trim()) return startFail("Type or browse for a local folder path on the PC.");
+    const siteTags = online.length > 1 ? Object.fromEntries(online.map((k) => [k, String(f["tags-" + k] || "").trim()])) : {};
+    const has = (x) => D.parseTagField(x).tags.length > 0;
+    if (online.length && !has(f.tags) && !(online.length > 1 && online.every((k) => has(siteTags[k])))) return startFail(online.length > 1 && online.some((k) => has(siteTags[k])) ? "Type tags for each online site, or in the main tag box." : "Type a tag to learn first (Tags to learn).");
+    const body = { tags: f.tags, siteTags, ...(sources.includes("local") ? { localDir: String(f.localDir || "").trim(), localRecursive: !!f.localRecursive } : {}), trigger: f.trigger, exclude: f.exclude, count: Number(f.count) || 150, minScore: Number(f.minScore) || 0, order: f.order || "score", size: sizeNow(), base, ckpt: f.ckpt, review: f.review !== false, sources, advanced: f.advanced || {}, userBanned: prefs().userBanned || [] };
+    setAct("busy", `Starting gather… asking the PC to gather from ${sources.map((x) => SN[x] || x).join(", ")}.`);
     let r;
     try { r = await api("/jobs", body); }
-    catch (e) { startFail(`Couldn't start gathering: ${e.message || e}`); if (e.fix === "r34" || e.fix === "e621") scrollTo("lc-sites"); if (e.fix === "trainer" || e.fix === "repair") scrollTo("lc-trainer"); return; }
+    catch (e) { startFail(`Couldn't start gathering: ${e.message || e}`); if (e.fix === "r34" || e.fix === "e621" || e.fix === "gelbooru") scrollTo("lc-sites"); if (e.fix === "trainer" || e.fix === "repair") scrollTo("lc-trainer"); return; }
     toast(f.review !== false ? "Gathering pictures on the PC. You can close this page; it keeps going." : "Gathering on the PC, then training starts by itself. You can close this page.");
     setAct("ok", "Gather started on the PC: searching the sites…");
     await refresh();
@@ -487,6 +525,18 @@ window.__startLoraCreate = (ctx) => {
       case "gotrainer": S.review = null; ctx.repaint(); return scrollTo("lc-trainer");
       case "saver34": { const k = val("r34key")?.value.trim(), u = val("r34user")?.value.trim(); if (!k || !u) return toast("Paste both the API key and the user ID", true); return act(() => api("/sites", { r34: { key: k, user: u } }), "Rule34 key saved on the PC"); }
       case "clearr34": return act(() => api("/sites", { r34: { clear: true } }), "Rule34 key removed");
+      case "savegel": { const k = val("gelkey")?.value.trim(), u = val("geluser")?.value.trim(); if (!k && !u) return toast("Paste the Gelbooru API key and user ID", true); return act(() => api("/sites", { gelbooru: { ...(k ? { key: k } : {}), ...(u ? { user: u } : {}) } }), "Gelbooru key saved on the PC"); }
+      case "cleargel": return act(() => api("/sites", { gelbooru: { clear: true } }), "Gelbooru key removed");
+      case "localbrowse": {
+        if (S.browse) { S.browse = null; return ctx.repaint(); }
+        readForm(); return openBrowse(form().localDir || "");
+      }
+      case "localnav": return openBrowse(b.dataset.p || "");
+      case "localpick": {
+        const p = b.dataset.p || ""; form().localDir = p; S.browse = null; save(); ctx.repaint();
+        const el = val("localDir"); if (el) el.value = p;
+        return;
+      }
       case "savee6": { const u = val("e6user")?.value.trim(), k = val("e6key")?.value.trim(); return act(() => api("/sites", { e621: { user: u || "", ...(k ? { key: k } : {}) } }), "e621 details saved on the PC"); }
       case "cleare6": return act(() => api("/sites", { e621: { clear: true } }), "e621 details removed");
       case "install": { const p = S.st?.trainer?.install || {}; return ask({ title: "Install kohya sd-scripts on the PC?", body: `It downloads about <b>${fmtMB(p.downloadMB || 3450)}</b> (${fmtMB(p.diskMB || 7500)} on disk) into <code>${esc(p.dir || "")}</code>: sd-scripts from GitHub, then PyTorch with CUDA and its packages from the Python package index. It needs Python 3.10 or 3.11 (if that's missing or not on PATH I'll ask whether to set it up for you) and Git, which must already be on the PC.`, yes: "Install", run: () => act(() => api("/trainer/install", { confirm: true }), "Installing on the PC… this takes a while") }); }
@@ -498,11 +548,17 @@ window.__startLoraCreate = (ctx) => {
     }
     return true;
   }
+  async function openBrowse(p) {
+    S.browse = { loading: true, path: p || "" }; ctx.repaint();
+    try { S.browse = await api("/local/browse" + (p ? "?path=" + encodeURIComponent(p) : "")); }
+    catch (e) { S.browse = { err: e.message || "Couldn't open that folder" }; }
+    ctx.repaint();
+  }
   async function onInput(e) {
     const t = e.target;
     if (!t.dataset?.lk?.startsWith("lc-")) return false;
     if (e.type === "input" && t.dataset.lk in AC_FIELDS) acInput(t);
-    if ((t.dataset.lk === "lc-e621" || t.dataset.lk === "lc-rule34") && e.type === "change") { readForm(); save(); acClose(); ctx.repaint(); return true; }
+    if (["lc-e621", "lc-rule34", "lc-gelbooru", "lc-deviantart", "lc-local", "lc-localRecursive"].includes(t.dataset.lk) && e.type === "change") { readForm(); save(); acClose(); ctx.repaint(); return true; }
     if (t.dataset.lk === "lc-ckpt" || t.dataset.lk === "lc-size" || t.dataset.lk === "lc-order" || t.dataset.lk === "lc-count" || t.dataset.lk === "lc-review" || t.dataset.lk.startsWith("lc-adv-")) {
       if (e.type === "change") {
         readForm();
@@ -547,13 +603,17 @@ window.__startLoraCreate = (ctx) => {
   // Works on the tag at the caret (space-separated, a leading "-" / "~" is kept). One request at a time: typing waits 250 ms, a newer
   // word aborts the older request, answers are kept for the session (100 words), and an older helper without the route (404) just
   // turns it off. The helper leaves out banned tags. The list is a small fixed box under the field, so a repaint doesn't close it.
-  const AC_FIELDS = { "lc-tags": "sel", "lc-exclude": "sel", "lc-tags-e621": "e621", "lc-tags-rule34": "r34" };
+  const AC_FIELDS = { "lc-tags": "sel", "lc-exclude": "sel", "lc-tags-e621": "e621", "lc-tags-rule34": "r34", "lc-tags-gelbooru": "gelbooru" };
   const AC = { el: null, lk: "", items: [], i: -1, tok: null, t: 0, ctl: null, off: false, seq: 0, cache: new Map(), note: "" };
   const acInputEl = () => (AC.lk ? ctx.root()?.querySelector(`[data-lk="${AC.lk}"]`) : null);
   function acSiteOf(lk) {
     const w = AC_FIELDS[lk]; if (w !== "sel") return w;
-    const f = form(); const e = val("e621") ? val("e621").checked : f.e621 !== false, r = val("rule34") ? val("rule34").checked : f.rule34 !== false;
-    return e && r ? "both" : r ? "r34" : "e621";
+    const f = form();
+    const e = val("e621") ? val("e621").checked : f.e621 !== false;
+    const r = val("rule34") ? val("rule34").checked : f.rule34 !== false;
+    const g = val("gelbooru") ? val("gelbooru").checked : !!f.gelbooru;
+    const list = [e && "e621", r && "rule34", g && "gelbooru"].filter(Boolean);
+    return list.length ? list.join(",") : "";
   }
   function acInput(t) {
     clearTimeout(AC.t);
@@ -564,7 +624,8 @@ window.__startLoraCreate = (ctx) => {
     AC.t = setTimeout(() => acFetch(lk, tok.word.toLowerCase()), 250);
   }
   async function acFetch(lk, q) {
-    const site = acSiteOf(lk), key = site + "|" + q;
+    const site = acSiteOf(lk); if (!site) return acClose();
+    const key = site + "|" + q;
     AC.ctl?.abort(); AC.ctl = null;
     let r = AC.cache.get(key);
     if (!r) {
@@ -583,7 +644,7 @@ window.__startLoraCreate = (ctx) => {
     if (!inp || document.activeElement !== inp) return;
     const tok = DC().tagTokenAt(inp.value, inp.selectionStart);
     if (tok.word.toLowerCase() !== q) return;   // the word changed meanwhile: its own request is on the way
-    const SN = { e621: "e621", rule34: "Rule34" };
+    // uses outer SN
     AC.lk = lk; AC.tok = tok; AC.items = r.suggestions; AC.i = AC.items.length ? 0 : -1;
     AC.note = Object.entries(r.sites || {}).filter(([, v]) => v !== "ok").map(([k]) => `${SN[k] || k} didn't answer`).join(" · ");
     if (!AC.items.length && !AC.note) return acClose();
@@ -599,8 +660,9 @@ window.__startLoraCreate = (ctx) => {
       window.addEventListener("scroll", acPlace, true); window.addEventListener("resize", acPlace);
       document.addEventListener("focusout", acBlur, true);
     }
-    const both = AC_FIELDS[AC.lk] === "sel" && acSiteOf(AC.lk) === "both";
-    AC.el.innerHTML = AC.items.map((s, i) => `<div class="lc-ac-i${i === AC.i ? " on" : ""}" role="option" id="lc-ac-${i}" aria-selected="${i === AC.i}" data-aci="${i}"><span class="lc-ac-t">${esc(s.tag)}${s.alias ? ` <small class="muted">← ${esc(s.alias)}</small>` : ""}${s.category ? ` <small class="muted">${esc(s.category)}</small>` : ""}</span><span class="lc-ac-ps">${["e621", "rule34"].filter((k) => s.counts?.[k] != null || (s.sites || []).includes(k)).map((k) => `<span class="lc-ac-p ${k === "e621" ? "e" : "r"}">${k === "e621" ? "e621" : "R34"} ${nfmt(s.counts?.[k] ?? s.count)}</span>`).join("")}${both && (s.sites || []).length === 1 ? `<span class="lc-ac-p none">not on ${s.sites[0] === "e621" ? "R34" : "e621"}</span>` : ""}</span></div>`).join("") + (AC.note ? `<div class="lc-ac-n muted">${esc(AC.note)}</div>` : "");
+    const selSites = AC_FIELDS[AC.lk] === "sel" ? acSiteOf(AC.lk).split(",").filter(Boolean) : [];
+    const pill = { e621: ["e", "e621"], rule34: ["r", "R34"], gelbooru: ["g", "Gel"] };
+    AC.el.innerHTML = AC.items.map((s, i) => `<div class="lc-ac-i${i === AC.i ? " on" : ""}" role="option" id="lc-ac-${i}" aria-selected="${i === AC.i}" data-aci="${i}"><span class="lc-ac-t">${esc(s.tag)}${s.alias ? ` <small class="muted">← ${esc(s.alias)}</small>` : ""}${s.category ? ` <small class="muted">${esc(s.category)}</small>` : ""}</span><span class="lc-ac-ps">${["e621", "rule34", "gelbooru"].filter((k) => s.counts?.[k] != null || (s.sites || []).includes(k)).map((k) => `<span class="lc-ac-p ${pill[k][0]}">${pill[k][1]} ${nfmt(s.counts?.[k] ?? s.count)}</span>`).join("")}${selSites.length === 2 && (s.sites || []).length === 1 ? `<span class="lc-ac-p none">not on ${pill[selSites.find((x) => x !== s.sites[0])]?.[1] || ""}</span>` : ""}</span></div>`).join("") + (AC.note ? `<div class="lc-ac-n muted">${esc(AC.note)}</div>` : "");
     const inp = acInputEl(); if (inp) { inp.setAttribute("aria-controls", "lc-ac"); inp.setAttribute("aria-expanded", "true"); if (AC.i >= 0) inp.setAttribute("aria-activedescendant", "lc-ac-" + AC.i); }
     acPlace();
     AC.el.querySelector(".lc-ac-i.on")?.scrollIntoView?.({ block: "nearest" });

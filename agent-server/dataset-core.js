@@ -211,7 +211,8 @@ export function totalSteps(n, s) { return Math.ceil((Math.max(1, n) * s.repeats)
 //   e621:   "tag" (all of), "-tag" (none of), "~a ~b" (any of), "*" wildcard.
 //   Rule34: "tag", "-tag", "( a ~ b )" (any of; the spaces matter, a trailing "~" would be a fuzzy search), "*" wildcard.
 // The page always writes the e621 style ("~a ~b"); the helper turns it into "( a ~ b )" for Rule34.
-export const SITES = ["e621", "rule34"];
+export const SITES = ["e621", "rule34", "gelbooru", "deviantart"];
+export const ALL_SOURCES = ["e621", "rule34", "gelbooru", "deviantart", "local"];
 const OP_RE = /^(order|sort|score|rating|limit|id|md5|width|height|user|pool|status|fav|parent|date|source|type|filetype):/;
 // One tag box's text → { tags (with "~" for any-of), exclude (without "-") }. Bare "(", ")", "~" tokens and site operators are dropped.
 export function parseTagField(s) {
@@ -236,8 +237,16 @@ export function excludeFor(req, src) { return mergeBanned(req?.exclude || [], re
 // The positive part of a site's query, in that site's syntax.
 export function siteTagQuery(src, tags) {
   const and = tags.filter((t) => !t.startsWith("~")), or = tags.filter((t) => t.startsWith("~")).map(bareTag);
+  if (src === "deviantart") {
+    const clean = (t) => bareTag(t).replace(/\*/g, "").replace(/_/g, " ").trim();
+    const a = and.map(clean).filter(Boolean), o = or.map(clean).filter(Boolean);
+    if (o.length < 2) return [...a, ...o];
+    return [...a, `(${o.join(" OR ")})`];
+  }
   if (or.length < 2) return [...and, ...or];
-  return src === "e621" ? [...and, ...or.map((t) => "~" + t)] : [...and, `( ${or.join(" ~ ")} )`];
+  if (src === "e621") return [...and, ...or.map((t) => "~" + t)];
+  if (src === "gelbooru") return [...and, `{ ${or.join(" ~ ")} }`];
+  return [...and, `( ${or.join(" ~ ")} )`];
 }
 // Every tag a job searched for or left out on any site (bare names): banned checks and caption clean-up use these.
 export function allReqTags(req) { return mergeBanned((req?.tags || []).map(bareTag), ...SITES.map((s) => (req?.siteTags?.[s] || []).map(bareTag))); }
@@ -262,6 +271,123 @@ export function parseR34Autocomplete(j) {
   }).filter((x) => x.tag);
 }
 // Both sites' suggestions → one list: per-site counts, banned tags (and aliases of them) removed, biggest first.
+
+export function parseGelbooruAutocomplete(j) {
+  const arr = Array.isArray(j) ? j : [];
+  return arr.filter((x) => x && typeof x === "object" && (x.value || x.label)).map((x) => {
+    const tag = normTag(unent(x.value || x.label || ""));
+    const cat = String(x.category || "").toLowerCase();
+    return { tag, count: Number(x.post_count ?? x.count) || 0, category: cat === "tag" ? "general" : cat };
+  }).filter((x) => x.tag);
+}
+
+// Extract normalized single words, bigrams, and trigrams from free text (titles, descriptions, categories, sidecar captions)
+// so banMatcher catches both single-word and multi-word banned tags (e.g. "real_person", "elementary_school_student").
+export function textSafetyTokens(text) {
+  const cleaned = unent(String(text || "")).replace(/<[^>]*>/g, " ").toLowerCase();
+  const out = new Set();
+  for (const raw of cleaned.split(/[\s,;:|/\\()\[\]{}"'!?<>]+/)) {
+    const t = normTag(raw.replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, ""));
+    if (t) out.add(t);
+  }
+  const words = cleaned.replace(/[^a-z0-9]+/g, " ").trim().split(/\s+/).filter(Boolean);
+  for (let i = 0; i < words.length; i++) {
+    out.add(words[i]);
+    if (i + 1 < words.length) out.add(words[i] + "_" + words[i + 1]);
+    if (i + 2 < words.length) out.add(words[i] + "_" + words[i + 1] + "_" + words[i + 2]);
+  }
+  return [...out];
+}
+
+// ---------- DeviantArt RSS (1.7.38) ----------
+// DeviantArt hosts photography and real people alongside artwork, so every item is checked against both the locked/user
+// banned list (across title, description, category, and keywords) AND this strict photography / real-people / cosplay / stock filter.
+const DA_PHOTO_CAT_RE = /(^|[\s/,-])(photography|photo|photos|cosplay|stock|resources|artisan|film|bodyart|macro|street|portrait|portraits|selfie|fashion|model|candid|journalism|people|conceptual_photography|nature_photography|fine_art_photography)($|[\s/,-])/i;
+const DA_PHOTO_WORD_RE = /^(photography|photograph|photographs|photographer|photographers|photo|photos|photoshoot|photo_shoot|cosplay|cosplayer|cosplayers|cosplaying|selfie|selfies|stock_photo|stock_photos|stock_image|stock_images|model_stock|stock_model|dslr|slr|canon_eos|nikon|sony_alpha|fujifilm|leica|hasselblad|35mm|50mm|85mm|raw_photo|street_photography|portrait_photography|fashion_photography|glamour_photography|boudoir|headshot|headshots|candid|real_life|real_person|real_people|live_action|photorealistic|photorealism|hyperrealistic|hyper_realistic|celebrity|actress|actor|irl)$/;
+export function isDeviantArtPhotoOrReal(item) {
+  if (!item || typeof item !== "object") return true;
+  if (DA_PHOTO_CAT_RE.test(String(item.category || ""))) return true;
+  const tokens = item.safetyTags || [
+    ...textSafetyTokens(item.title),
+    ...textSafetyTokens(item.description),
+    ...textSafetyTokens(item.category),
+    ...(item.flat || []).map(normTag),
+  ];
+  for (const t of tokens) if (DA_PHOTO_WORD_RE.test(t)) return true;
+  return false;
+}
+
+const stripCdata = (s) => String(s || "").replace(/^\s*<!\[CDATA\[([\s\S]*?)\]\]>\s*$/, "$1");
+const xmlTag = (block, name) => {
+  const m = new RegExp(`<${name}(?:\\s[^>]*)?>([\\s\\S]*?)</${name}>`, "i").exec(block);
+  return m ? unent(stripCdata(m[1]).trim()) : "";
+};
+const xmlAttrs = (str) => {
+  const o = {};
+  for (const m of String(str || "").matchAll(/([\w:-]+)="([^"]*)"/g)) o[m[1]] = unent(m[2]);
+  return o;
+};
+
+export function parseDeviantArtRss(xml) {
+  const s = String(xml || "");
+  let nextOffset = null;
+  for (const m of s.matchAll(/<atom:link\b([^>]*)\/?>/gi)) {
+    const a = xmlAttrs(m[1]);
+    if (a.rel === "next" && a.href) {
+      const om = /[?&]offset=(\d+)/.exec(a.href);
+      if (om) nextOffset = Number(om[1]);
+    }
+  }
+  const items = [];
+  for (const m of s.matchAll(/<item>([\s\S]*?)<\/item>/gi)) {
+    const b = m[1];
+    const title = xmlTag(b, "media:title") || xmlTag(b, "title");
+    const link = xmlTag(b, "link") || xmlTag(b, "guid");
+    const idm = /-(\d+)(?:\?.*)?$/.exec(link);
+    const id = idm ? idm[1] : String(link || title).slice(-40);
+    const kwRaw = xmlTag(b, "media:keywords");
+    const keywords = kwRaw ? kwRaw.split(/[,\s]+/).map(normTag).filter(Boolean) : [];
+    const descHtml = xmlTag(b, "media:description") || xmlTag(b, "description");
+    const description = unent(descHtml).replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim();
+    const catM = /<media:category\b([^>]*)>([\s\S]*?)<\/media:category>/i.exec(b);
+    const catAttrs = catM ? xmlAttrs(catM[1]) : {};
+    const category = [catAttrs.label || "", catM ? unent(stripCdata(catM[2]).trim()) : ""].filter(Boolean).join(" / ");
+    const rating = xmlTag(b, "media:rating").toLowerCase();
+    const variants = [];
+    let mainUrl = "";
+    for (const cm of b.matchAll(/<media:content\b([^>]*)\/?>/gi)) {
+      const a = xmlAttrs(cm[1]);
+      if (!a.url) continue;
+      if (a.medium && a.medium !== "image") continue;
+      const w = Number(a.width) || 0, h = Number(a.height) || 0;
+      if (!mainUrl) mainUrl = a.url;
+      if (w > 0 && h > 0) variants.push({ w, h, url: a.url, kind: "original" });
+    }
+    for (const tm of b.matchAll(/<media:thumbnail\b([^>]*)\/?>/gi)) {
+      const a = xmlAttrs(tm[1]);
+      if (!a.url) continue;
+      const w = Number(a.width) || 0, h = Number(a.height) || 0;
+      if (w > 0 && h > 0) variants.push({ w, h, url: a.url, kind: "sample" });
+    }
+    const extM = /\.([a-z0-9]{2,5})(?:\?|$)/i.exec(mainUrl || variants[0]?.url || "");
+    const ext = extM ? extM[1].toLowerCase() : "";
+    const titleTags = title ? title.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim().split(/\s+/).filter((w) => w.length >= 2) : [];
+    const flat = keywords.length ? [...new Set(keywords)] : [...new Set(titleTags)];
+    const safetyTags = [...new Set([
+      ...keywords,
+      ...textSafetyTokens(title),
+      ...textSafetyTokens(description),
+      ...textSafetyTokens(category),
+    ])];
+    items.push({
+      src: "deviantart", id, md5: "", ext, score: 0, favs: 0, deleted: false,
+      title, description, category, rating,
+      tags: { "": flat }, flat, safetyTags, variants,
+    });
+  }
+  return { items, nextOffset };
+}
+
 export function mergeSuggestions(bySite, { banned = () => false, limit = 12 } = {}) {
   const m = new Map();
   for (const src of SITES) for (const s of bySite?.[src] || []) {

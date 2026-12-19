@@ -480,6 +480,13 @@ While the helper has real work (LoRA training or image gathering in Create LoRA,
 - **Errors you can read:** Python prints chained errors ("The above exception was the direct cause of the following exception"); the message now shows the root cause and the last error, and a **Show trainer log** button on the job shows the last 60 trainer lines (kept in memory only, fetched on demand).
 - Tests: `node agent-server/test/trainerenv.mjs` and `node agent-server/test/loracreate.mjs` (fake venv python with pip that reproduces the bug).
 
+### 🗂 More Create LoRA image sources (v1.7.38)
+
+- **Gelbooru:** gather training sets from Gelbooru using your API key and user ID (stored on the PC only, never sent back to the page), with live tag autocomplete, tag-type captioning, and full locked + user banned-tag filtering.
+- **DeviantArt:** gather artwork via DeviantArt's public RSS feed without needing an account. Photography, cosplay, stock, and real-people categories and terms are strictly filtered out alongside the locked and user banned-tag lists.
+- **Local folder import:** import PNG, JPG, and WebP images directly from a folder on the PC (with an in-page folder browser and optional subfolder scan), read-only so originals are never touched. Optional matching `.txt` sidecar captions are preserved, the 256 px shortest-side floor is enforced, and everything is encrypted straight into dataset storage.
+- Needs the new helper (restart it) and a page refresh. Test: `node agent-server/test/loracreate-sources.mjs`.
+
 ### 🖼 Hugging Face previews in Browse LoRAs (v1.7.37)
 
 - **Browse → Hugging Face cards now show preview pictures like Civitai cards.** The helper finds them in the repo's model card first (`thumbnail`, then the sample pictures in `widget`), then among image files in the repo (preferring `images/`, `samples/`, `examples/`, `assets/` and preview/sample/cover names, and skipping logos, icons, badges, buttons, workflow screenshots and benchmark charts). Only `https://` links on huggingface.co / hf.co are used.
