@@ -124,6 +124,14 @@ export function isApiWorkflow(obj) {
 }
 const isLink = (v) => Array.isArray(v) && v.length === 2 && typeof v[0] === "string" && Number.isInteger(v[1]);
 const SAMPLERS = /^(KSampler|KSamplerAdvanced|SamplerCustom|SamplerCustomAdvanced)$/;
+// Bounds of a start_at_step / end_at_step input from object_info, else ComfyUI's own defaults (0…10000).
+function stepBounds(info, classType, input) {
+  const spec = info?.[classType]?.input;
+  const d = spec?.required?.[input] ?? spec?.optional?.[input];
+  const cfg = Array.isArray(d) && d[1] && typeof d[1] === "object" ? d[1] : {};
+  return { min: Number.isFinite(cfg.min) ? Math.max(0, Math.round(cfg.min)) : 0, max: Number.isFinite(cfg.max) ? Math.round(cfg.max) : 10000 };
+}
+export const isStepKind = (k) => k === "startstep" || k === "endstep";
 // Find the editable inputs. Prompts are labelled Positive/Negative by following the sampler's links.
 export function detectFields(wf, info = null) {
   if (!isApiWorkflow(wf)) throw new Error("This isn't a ComfyUI API-format workflow. In ComfyUI use Workflow → Export (API) (enable Dev mode options in older versions) and import that file.");
@@ -162,6 +170,13 @@ export function detectFields(wf, info = null) {
       if (typeof inp.sampler_name === "string") fields.push({ key: `${id}.sampler_name`, node: id, input: "sampler_name", kind: "sampler", label: `Sampler (${t})`, value: inp.sampler_name });
       if (typeof inp.scheduler === "string") fields.push({ key: `${id}.scheduler`, node: id, input: "scheduler", kind: "scheduler", label: `Scheduler (${t})`, value: inp.scheduler });
     }
+    // 1.7.39: Advanced samplers (KSamplerAdvanced…) have start_at_step / end_at_step. Literal whole numbers only; a wired input is left alone.
+    {
+      for (const [k, kind, name] of [["start_at_step", "startstep", "Start step"], ["end_at_step", "endstep", "End at step"]]) if (typeof inp[k] === "number" && Number.isFinite(inp[k])) {
+        const b = stepBounds(info, n.class_type, k);
+        fields.push({ key: `${id}.${k}`, node: id, input: k, kind, label: `${name} (${t})`, value: inp[k], min: b.min, max: b.max, step: 1 });
+      }
+    }
     if (n.class_type === "CFGGuider" && typeof inp.cfg === "number") fields.push({ key: `${id}.cfg`, node: id, input: "cfg", kind: "cfg", label: `CFG (${t})`, value: inp.cfg });
     if (typeof inp.image === "string" && isImageInputNode(n, info)) fields.push({ key: `${id}.image`, node: id, input: "image", kind: "image", label: `Image (${t})`, value: inp.image });
     if (/EmptyLatentImage|EmptySD3LatentImage|EmptyHunyuanLatent/.test(n.class_type)) {
@@ -170,6 +185,10 @@ export function detectFields(wf, info = null) {
     if (typeof inp.ckpt_name === "string") fields.push({ key: `${id}.ckpt_name`, node: id, input: "ckpt_name", kind: "ckpt", label: `Checkpoint (${t})`, value: inp.ckpt_name });
     if (typeof inp.lora_name === "string") fields.push({ key: `${id}.lora_name`, node: id, input: "lora_name", kind: "lora", label: `LoRA (${t})`, value: inp.lora_name });
   }
+  // Same label on several nodes (e.g. two "KSampler (Advanced)"): add the node id so each control is clear.
+  const stepLabels = {};
+  for (const f of fields) if (f.kind === "startstep" || f.kind === "endstep") stepLabels[f.label] = (stepLabels[f.label] || 0) + 1;
+  for (const f of fields) if ((f.kind === "startstep" || f.kind === "endstep") && stepLabels[f.label] > 1) f.label = f.label.replace(/\)$/, `, node ${f.node})`);
   addPrimitiveFields(wf, fields, info);
   for (const f of fields) if (f.shared) {
     const samplers = f.users.filter((u) => /sampler/i.test(wf[u]?.class_type || "")).length;
@@ -285,6 +304,8 @@ export function strengthFor(steps, start) {
 export function applyStrengths(wf, strengths = {}, info = null) {
   const used = {};
   for (const sm of strengthSamplers(wf, info)) {
+    // 1.7.39: with no start image on that input, the user's own Start step is used instead.
+    if (!String(wf[sm.image]?.inputs?.image ?? "").trim()) continue;
     const s = strengths?.[sm.node];
     if (s === undefined || s === null || s === "" || !Number.isFinite(Number(s)) || !sm.steps) continue;
     const start = startStepFor(sm.steps, s);
@@ -357,14 +378,14 @@ export function sanitizeWorkflowValues(wf, values = {}, info = null) {
   const out = { ...(values || {}) }, notes = [];
   let fields = [];
   try { fields = detectFields(wf, info); } catch { return { values: out, notes }; }
-  for (const f of fields) if (f.prim) {
+  for (const f of fields) if (f.prim || isStepKind(f.kind)) {
     const raw = out[f.key] !== undefined && out[f.key] !== null && out[f.key] !== "" ? out[f.key] : f.value;
     let v = Number(raw);
     if (!Number.isFinite(v)) { delete out[f.key]; continue; }
-    if (f.kind === "int") v = Math.round(v);
+    if (f.kind === "int" || isStepKind(f.kind)) v = Math.round(v);
     if (f.min != null && v < f.min) v = f.min;
     if (f.max != null && v > f.max) v = f.max;
-    if (f.kind === "int") v = Math.round(v);
+    if (f.kind === "int" || isStepKind(f.kind)) v = Math.round(v);
     if (out[f.key] !== undefined && Number(raw) !== v) notes.push(`${f.label}: ${raw} → ${v}`);
     if (out[f.key] !== undefined) out[f.key] = v;
   }
@@ -376,6 +397,14 @@ export function primitiveValues(wf, info = null) {
   let fields = [];
   try { fields = detectFields(wf, info); } catch { return out; }
   for (const f of fields) if (f.prim && wf[f.node] && numericLit(wf[f.node].inputs[f.input])) out[f.key] = Number(wf[f.node].inputs[f.input]);
+  return out;
+}
+// The start_at_step / end_at_step values a run used (before any img2img Strength override), for Reuse settings (1.7.39).
+export function stepValues(wf, info = null) {
+  const out = {};
+  let fields = [];
+  try { fields = detectFields(wf, info); } catch { return out; }
+  for (const f of fields) if (isStepKind(f.kind) && wf[f.node] && typeof wf[f.node].inputs[f.input] === "number") out[f.key] = wf[f.node].inputs[f.input];
   return out;
 }
 // Default seed mode from the source node's control_after_generate (randomize/increment/decrement → random, fixed → fixed).
@@ -395,6 +424,14 @@ export function applyFields(wf, values = {}, { randomizeSeeds = false, rng = Mat
     // 1.7.33: a LoadImage exported with no image selected has no `image` key yet; add it.
     if (!(input in out[node].inputs) && !(input === "image" && isImageInputNode(out[node], info))) continue;
     const cur = out[node].inputs[input];
+    // 1.7.39: start_at_step / end_at_step are whole numbers within their bounds; unusable input keeps the workflow's own value.
+    if ((input === "start_at_step" || input === "end_at_step") && typeof cur === "number") {
+      const n = typeof v === "string" && v.trim() === "" ? NaN : Number(v);
+      if (!Number.isFinite(n)) continue;
+      const b = stepBounds(info, out[node].class_type, input);
+      out[node].inputs[input] = Math.min(b.max, Math.max(b.min, Math.round(n)));
+      continue;
+    }
     if (typeof cur === "number" || numericLit(cur)) { if (Number.isFinite(Number(v))) out[node].inputs[input] = Number(v); }
     else out[node].inputs[input] = v;
   }

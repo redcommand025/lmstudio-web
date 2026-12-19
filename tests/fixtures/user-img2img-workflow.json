@@ -1,0 +1,198 @@
+{
+  "1": {
+    "inputs": {
+      "ckpt_name": "NovaFurryILV18A.safetensors"
+    },
+    "class_type": "CheckpointLoaderSimple",
+    "_meta": {
+      "title": "Load Checkpoint"
+    }
+  },
+  "2": {
+    "inputs": {
+      "add_noise": "enable",
+      "noise_seed": [
+        "11",
+        0
+      ],
+      "steps": 1,
+      "cfg": 8,
+      "sampler_name": "euler",
+      "scheduler": "simple",
+      "start_at_step": 0,
+      "end_at_step": 5000,
+      "return_with_leftover_noise": "enable",
+      "model": [
+        "3",
+        0
+      ],
+      "positive": [
+        "4",
+        0
+      ],
+      "negative": [
+        "5",
+        0
+      ],
+      "latent_image": [
+        "16",
+        0
+      ]
+    },
+    "class_type": "KSamplerAdvanced",
+    "_meta": {
+      "title": "KSampler (Advanced)"
+    }
+  },
+  "3": {
+    "inputs": {
+      "loras.0.lora_name": "1665763677334347667.safetensors",
+      "loras.0.strength": 1,
+      "loras.0.enabled": false,
+      "model": [
+        "1",
+        0
+      ]
+    },
+    "class_type": "LoadLoraModel",
+    "_meta": {
+      "title": "Load LoRA (Model)"
+    }
+  },
+  "4": {
+    "inputs": {
+      "text": "gradient \n",
+      "clip": [
+        "1",
+        1
+      ]
+    },
+    "class_type": "CLIPTextEncode",
+    "_meta": {
+      "title": "CLIP Text Encode (Prompt)"
+    }
+  },
+  "5": {
+    "inputs": {
+      "text": "(worst quality:1.4), (low quality:1.4), (normal quality:1.2), lowres, (jpeg artifacts:1.3), (compression artifacts:1.2), noise, grain, (blurry:1.3), (out of focus:1.2), soft focus, motion blur, overexposed, underexposed, oversaturated, undersaturated, bad lighting, harsh shadows, flat lighting, washed out, muddy colors, color banding, chromatic aberration, (ugly:1.3), (deformed:1.4), (disfigured:1.3), mutated, mutation, (bad anatomy:1.5), (bad proportions:1.4), extra limbs, missing limbs, extra arms, missing arms, extra legs, missing legs, fused limbs, disconnected limbs, (extra fingers:1.5), (missing fingers:1.4), fused fingers, too many fingers, too few fingers, extra toes, missing toes, (malformed hands:1.5), (malformed feet:1.4), (bad paws:1.5), (bad hands:1.5), (bad feet:1.3), poorly drawn hands, poorly drawn face, asymmetrical face, cross-eyed, lazy eye, (bad eyes:1.3), extra eyes, missing eyes, deformed eyes, bad mouth, extra mouth, missing mouth, bad teeth, extra teeth, long neck, short neck, cropped, cut off, out of frame, bad composition, amateur, poorly drawn, sketch, unfinished, rough, draft, low detail, flat shading, plastic skin, waxy skin, shiny skin, doll-like, mannequin, uncanny valley, (bad fur:1.4), (messy fur:1.3), matted fur, plastic fur, flat fur, incorrect fur direction, bad texture, low detail texture, repeating patterns, tiling, watermark, signature, text, letters, words, logo, username, artist name, copyright, border, frame, UI elements, multiple views, split image, collage, duplicated, cloned, extra body parts, floating limbs, disconnected, glitch, artifact, AI artifact, deepfried, oversharpened, undersharpened, bloom, noisy background, cluttered background, distracting background, lighter",
+      "clip": [
+        "1",
+        1
+      ]
+    },
+    "class_type": "CLIPTextEncode",
+    "_meta": {
+      "title": "CLIP Text Encode (Prompt)"
+    }
+  },
+  "7": {
+    "inputs": {
+      "add_noise": "enable",
+      "noise_seed": [
+        "11",
+        0
+      ],
+      "steps": 1,
+      "cfg": 8,
+      "sampler_name": "euler",
+      "scheduler": "simple",
+      "start_at_step": 0,
+      "end_at_step": 10000,
+      "return_with_leftover_noise": "disable",
+      "model": [
+        "3",
+        0
+      ],
+      "positive": [
+        "4",
+        0
+      ],
+      "negative": [
+        "5",
+        0
+      ],
+      "latent_image": [
+        "2",
+        0
+      ]
+    },
+    "class_type": "KSamplerAdvanced",
+    "_meta": {
+      "title": "KSampler (Advanced)"
+    }
+  },
+  "8": {
+    "inputs": {
+      "samples": [
+        "7",
+        0
+      ],
+      "vae": [
+        "1",
+        2
+      ]
+    },
+    "class_type": "VAEDecode",
+    "_meta": {
+      "title": "VAE Decode"
+    }
+  },
+  "11": {
+    "inputs": {
+      "value": -167752636518994
+    },
+    "class_type": "PrimitiveInt",
+    "_meta": {
+      "title": "seed"
+    }
+  },
+  "12": {
+    "inputs": {
+      "value": 0
+    },
+    "class_type": "PrimitiveInt",
+    "_meta": {
+      "title": "Int"
+    }
+  },
+  "16": {
+    "inputs": {
+      "pixels": [
+        "17",
+        0
+      ],
+      "vae": [
+        "1",
+        2
+      ]
+    },
+    "class_type": "VAEEncode",
+    "_meta": {
+      "title": "VAE Encode"
+    }
+  },
+  "17": {
+    "inputs": {},
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "Load Image"
+    }
+  },
+  "15:9": {
+    "inputs": {
+      "filename_prefix": "ComfyUI",
+      "format": "png",
+      "format.bit_depth": "16-bit",
+      "format.input_color_space": "sRGB",
+      "format.channels": "auto",
+      "images": [
+        "8",
+        0
+      ]
+    },
+    "class_type": "SaveImageAdvanced",
+    "_meta": {
+      "title": "Save Image (Advanced)"
+    }
+  }
+}

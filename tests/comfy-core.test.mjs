@@ -75,5 +75,37 @@ const apCustom = K.applyFields(customWf, { "1.image": "start.png" }, { info: cus
 const stCustom = K.applyStrengths(apCustom.workflow, { "3": 0.5 }, customInfo);
 ok(apCustom.workflow["1"].inputs.image === "start.png" && stCustom["3"] === 10 && apCustom.workflow["3"].inputs.start_at_step === 10 && apCustom.workflow["3"].inputs.add_noise === "enable", "applyFields + applyStrengths: custom image_upload loader from object_info with empty inputs works");
 
+
+// 1.7.39: Start step / End at step on Advanced samplers (the user's chained KSamplerAdvanced workflow, nodes 2 and 7)
+const uwf = JSON.parse(fs.readFileSync(new URL("./fixtures/user-img2img-workflow.json", import.meta.url)));
+const uf = K.detectFields(uwf);
+const sf = uf.filter((f) => K.isStepKind(f.kind));
+ok(sf.length === 4 && ["2.start_at_step", "2.end_at_step", "7.start_at_step", "7.end_at_step"].every((k) => sf.some((f) => f.key === k)), "both chained KSamplerAdvanced nodes get Start step + End at step", );
+ok(sf.find((f) => f.key === "2.start_at_step").label === "Start step (KSampler (Advanced), node 2)" && sf.find((f) => f.key === "7.end_at_step").label === "End at step (KSampler (Advanced), node 7)" && sf.find((f) => f.key === "2.end_at_step").value === 5000, "labels start with Start step / End at step and add the node id when two samplers share a title");
+ok(sf.every((f) => f.min === 0 && f.max === 10000 && f.step === 1), "default integer bounds 0…10000");
+const one = JSON.parse(JSON.stringify(uwf)); delete one["7"];
+ok(K.detectFields(one).find((f) => f.key === "2.start_at_step").label === "Start step (KSampler (Advanced))", "a single Advanced sampler keeps the plain 'Name (title)' label");
+const ob = K.detectFields(uwf, { KSamplerAdvanced: { input: { required: { start_at_step: ["INT", { min: 0, max: 500 }] } } } });
+ok(ob.find((f) => f.key === "2.start_at_step").max === 500 && ob.find((f) => f.key === "2.end_at_step").max === 10000, "object_info bounds are used when given");
+const linked = JSON.parse(JSON.stringify(uwf)); linked["7"].inputs.start_at_step = ["12", 0];
+ok(!K.detectFields(linked).some((f) => f.key === "7.start_at_step") && K.detectFields(linked).some((f) => f.key === "7.end_at_step"), "a wired start_at_step gets no control");
+const other = { "1": { class_type: "SamplerCustomAdvanced", inputs: { start_at_step: 0, end_at_step: 9 } } };
+ok(K.detectFields(other).filter((f) => K.isStepKind(f.kind)).length === 2, "other nodes with literal start/end step inputs get the controls too");
+const ua = K.applyFields(uwf, { "2.start_at_step": "3.6", "2.end_at_step": "99999", "7.start_at_step": "abc", "7.end_at_step": "-4" }).workflow;
+ok(ua["2"].inputs.start_at_step === 4 && ua["2"].inputs.end_at_step === 10000 && ua["7"].inputs.start_at_step === 0 && ua["7"].inputs.end_at_step === 0, "applyFields writes whole numbers, clamps, ignores NaN", );
+ok(Number.isInteger(ua["2"].inputs.start_at_step) && uwf["2"].inputs.start_at_step === 0, "applyFields edits a copy");
+const uo = K.applyFields(uwf, { "2.start_at_step": "2.6" }, { info: { KSamplerAdvanced: { input: { required: { start_at_step: ["INT", { min: 0, max: 2 }] } } } } }).workflow;
+ok(uo["2"].inputs.start_at_step === 2, "applyFields clamps to object_info max");
+const us = K.sanitizeWorkflowValues(uwf, { "2.start_at_step": "2.4", "7.end_at_step": "nope", "7.start_at_step": 20000 }).values;
+ok(us["2.start_at_step"] === 2 && !("7.end_at_step" in us) && us["7.start_at_step"] === 10000, "sanitize rounds/clamps step values and drops unusable ones");
+// txt2img: no start image on node 17 → Strength does not override the typed Start step
+const noImg = K.applyFields(uwf, { "2.start_at_step": 3, "7.start_at_step": 1, "7.end_at_step": 8, "2.steps": 20 }).workflow;
+const usedNo = K.applyStrengths(noImg, { "2": 0.5 });
+ok(Object.keys(usedNo).length === 0 && noImg["2"].inputs.start_at_step === 3 && noImg["7"].inputs.start_at_step === 1 && noImg["7"].inputs.end_at_step === 8, "no start image: typed Start/End steps apply to every KSamplerAdvanced");
+const withImg = K.applyFields(uwf, { "17.image": "start.png", "2.start_at_step": 3, "2.end_at_step": 15, "7.start_at_step": 1, "7.end_at_step": 8, "2.steps": 20 }).workflow;
+const usedImg = K.applyStrengths(withImg, { "2": 0.5 });
+ok(usedImg["2"] === 10 && withImg["2"].inputs.start_at_step === 10 && withImg["2"].inputs.end_at_step === 15 && withImg["7"].inputs.start_at_step === 1 && withImg["7"].inputs.end_at_step === 8, "start image + Strength: Strength sets node 2 start step, its End at step and node 7's Start/End still apply");
+ok(JSON.stringify(K.stepValues(ua)) === JSON.stringify({ "2.start_at_step": 4, "2.end_at_step": 10000, "7.start_at_step": 0, "7.end_at_step": 0 }), "stepValues lists the run's step values for Reuse");
+
 console.log(fails ? `${fails} FAILED` : "ALL PASS");
 process.exit(fails ? 1 : 0);

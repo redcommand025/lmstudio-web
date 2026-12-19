@@ -480,6 +480,13 @@ While the helper has real work (LoRA training or image gathering in Create LoRA,
 - **Errors you can read:** Python prints chained errors ("The above exception was the direct cause of the following exception"); the message now shows the root cause and the last error, and a **Show trainer log** button on the job shows the last 60 trainer lines (kept in memory only, fetched on demand).
 - Tests: `node agent-server/test/trainerenv.mjs` and `node agent-server/test/loracreate.mjs` (fake venv python with pip that reproduces the bug).
 
+### 🎚 Start step / End at step on Advanced samplers (v1.7.39)
+
+- **Advanced workflows:** imported workflows with Advanced samplers (such as `KSamplerAdvanced`, or any node with literal `start_at_step` / `end_at_step` inputs) now show **Start step** and **End at step** number boxes (whole numbers, 0–10000 or the node's own `object_info` limits). When several samplers share a title, each label adds its node id, e.g. `Start step (KSampler (Advanced), node 2)`.
+- **Image to image:** with no start image, your Start step and End at step apply to every sampler. With a start image and the **Strength** slider set, Strength still decides the start step of the sampler it feeds (a short note says so under that Start step); that sampler's End at step and any later chained sampler's Start/End steps still apply.
+- **Reuse settings** brings back the Start step / End at step an image used.
+- Site change only: refresh the page. Tests: `node tests/comfy-core.test.mjs` and `node tests/reuse-settings.test.mjs`.
+
 ### 🗂 More Create LoRA image sources (v1.7.38)
 
 - **Gelbooru:** gather training sets from Gelbooru using your API key and user ID (stored on the PC only, never sent back to the page), with live tag autocomplete, tag-type captioning, and full locked + user banned-tag filtering.

@@ -737,10 +737,11 @@ window.__startComfy = () => {
       if (pos) vals[pos.key] = text;
       let { workflow, usedSeeds } = K().applyFields(adv.workflow, vals, { randomizeSeeds: adv.seedMode !== "fixed", info: C.objInfo });
       if (extra.length) workflow = LCore().chainLoras(workflow, extra).workflow;
+      const runSteps = K().stepValues(workflow, C.objInfo); // 1.7.39: before Strength may override a start step
       const usedStrength = adv.strength && typeof adv.strength === "object" ? K().applyStrengths(workflow, adv.strength, C.objInfo) : {};
       const sm = K().summarizeWorkflow(workflow);
       const seed = Object.values(usedSeeds)[0];
-      return { workflow, params: { mode: "advanced", workflowName: adv.name || "", positive: text, negative: sm.negative, ckpt: sm.ckpt, steps: sm.steps, cfg: sm.cfg, sampler: sm.sampler, scheduler: sm.scheduler, width: sm.width, height: sm.height, seed, seeds: usedSeeds, wfValues: K().primitiveValues(workflow, C.objInfo), ...advI2iParams(adv, workflow), ...(Object.keys(usedStrength).length ? { advStrength: Object.fromEntries(Object.keys(usedStrength).map((n) => [n, Number(adv.strength[n])])), advStartSteps: usedStrength } : {}), ...(extra.length ? { loras: extra.map(loraRow) } : {}) } };
+      return { workflow, params: { mode: "advanced", workflowName: adv.name || "", positive: text, negative: sm.negative, ckpt: sm.ckpt, steps: sm.steps, cfg: sm.cfg, sampler: sm.sampler, scheduler: sm.scheduler, width: sm.width, height: sm.height, seed, seeds: usedSeeds, wfValues: K().primitiveValues(workflow, C.objInfo), ...(Object.keys(runSteps).length ? { advSteps: runSteps } : {}), ...advI2iParams(adv, workflow), ...(Object.keys(usedStrength).length ? { advStrength: Object.fromEntries(Object.keys(usedStrength).map((n) => [n, Number(adv.strength[n])])), advStartSteps: usedStrength } : {}), ...(extra.length ? { loras: extra.map(loraRow) } : {}) } };
     }
     const on = P.params.loras.filter((l) => l.name && l.on !== false);
     if (on.length && LCore()) text = LCore().withTriggers(text, window.LMWLoras?.triggers?.() || []);
@@ -1095,6 +1096,9 @@ window.__startComfy = () => {
       // Integer/float primitive values the image used (1.7.31).
       const prim = new Set(K().detectFields(P.advanced.workflow, C.objInfo).filter((f) => f.prim).map((f) => f.key));
       for (const [k, v] of Object.entries(p.wfValues || {})) if (prim.has(k) && Number.isFinite(Number(v))) vals[k] = Number(v);
+      // Start step / End at step the image used (1.7.39).
+      const stf = new Set(K().detectFields(P.advanced.workflow, C.objInfo).filter((f) => K().isStepKind(f.kind)).map((f) => f.key));
+      for (const [k, v] of Object.entries(p.advSteps || {})) if (stf.has(k) && Number.isFinite(Number(v))) vals[k] = Math.round(Number(v));
       Object.assign(vals, K().sanitizeWorkflowValues(P.advanced.workflow, vals, C.objInfo).values);
       // img2img (1.7.32): restore the start image(s) and denoise the image used.
       const ins = K().imageInputs(P.advanced.workflow, C.objInfo);
@@ -1486,10 +1490,18 @@ window.__startComfy = () => {
       const fields = adv?.workflow ? K().detectFields(adv.workflow, C.objInfo) : [];
       const pos = fields.find((f) => f.role === "positive") || fields.find((f) => f.kind === "text");
       const vals = adv?.values || {};
+      const strengthNodes = new Set((() => { try { if (!adv?.strength || typeof adv.strength !== "object") return []; const eff = K().applyFields(adv.workflow, K().sanitizeWorkflowValues(adv.workflow, vals, C.objInfo).values, { randomizeSeeds: false, info: C.objInfo }).workflow; return K().strengthSamplers(eff, C.objInfo).filter((sm) => { const sv = adv.strength[sm.node]; return sv !== undefined && sv !== "" && Number.isFinite(Number(sv)) && sm.steps && String(eff[sm.image]?.inputs?.image ?? "").trim(); }).map((sm) => String(sm.node)); } catch { return []; } })());
       const fieldHtml = (f) => {
         const v = vals[f.key] ?? f.value;
         if (pos && f.key === pos.key) return `<div class="cf-l">${esc(f.label)} <span class="muted small">— uses the message box</span></div>`;
         if (f.kind === "seed") return `<label class="cf-l">${esc(f.label)}<input type="number" data-fk="${esc(f.key)}" value="${esc(v)}" ${adv.seedMode === "fixed" ? "" : "disabled"}/></label>`;
+        if (f.kind === "startstep" || f.kind === "endstep") {
+          // 1.7.39: Start step / End at step on Advanced samplers. While img2img Strength is set for this sampler with a start image,
+          // Strength decides its start step; say so instead of silently ignoring the typed value.
+          const iv = Number(v);
+          const byStrength = f.kind === "startstep" && strengthNodes.has(String(f.node));
+          return `<label class="cf-l">${esc(f.label)}<input type="number" inputmode="numeric" data-fk="${esc(f.key)}" value="${esc(Number.isFinite(iv) ? iv : f.value)}" min="${esc(f.min ?? 0)}" max="${esc(f.max ?? 10000)}" step="1"/>${byStrength ? `<span class="muted small cf-step-note">Image to image Strength sets this start step while a start image is used.</span>` : ""}</label>`;
+        }
         if (f.prim) return `<label class="cf-l">${esc(f.label)}<input type="number" data-fk="${esc(f.key)}" value="${esc(v)}"${f.min != null ? ` min="${esc(f.min)}"` : ""}${f.max != null ? ` max="${esc(f.max)}"` : ""} step="${esc(f.step ?? (f.kind === "int" ? 1 : "any"))}"/>${f.feeds ? `<span class="muted small">feeds ${esc(f.feeds)}</span>` : ""}</label>`;
         if (f.kind === "text") return `<label class="cf-l">${esc(f.label)}<textarea rows="2" data-fk="${esc(f.key)}">${esc(v)}</textarea></label>`;
         if (f.kind === "sampler" && C.obj) return `<label class="cf-l">${esc(f.label)}<select data-fk="${esc(f.key)}">${opt(o.samplers, v)}</select></label>`;

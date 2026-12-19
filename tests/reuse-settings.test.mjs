@@ -23,6 +23,18 @@ ok(P.useAdvanced === false && P.params.steps === 9 && /isn't loaded/.test(toasts
 P.advanced = { name: "wf", workflow: { "3": { class_type: "KSampler", inputs: { seed: 1 } } }, values: {} };
 reuse({ params: { mode: "advanced", positive: "x", seeds: { "3.seed": 5, "99.seed": 6 }, workflowName: "wf" } });
 ok(P.useAdvanced === true && JSON.stringify(P.advanced.values) === '{"3.seed":5}' && P.advanced.seedMode === "fixed", "same workflow still loaded: Advanced with its seeds (unknown nodes ignored)", P.advanced.values);
+// 1.7.39: Reuse settings restores Start step / End at step of an Advanced image.
+{
+  const uwf = JSON.parse(fs.readFileSync(new URL("./fixtures/user-img2img-workflow.json", import.meta.url)));
+  const P2 = { params: { ...K0.DEFAULT_PARAMS, loras: [] }, useAdvanced: true, advanced: { name: "user-wf", workflow: uwf, values: { "2.start_at_step": 1 } } };
+  const r2 = mk(P2, { obj, objInfo: null, panel: null });
+  r2({ params: { mode: "advanced", positive: "x", workflowName: "user-wf", seeds: {}, advSteps: { "2.start_at_step": 3, "2.end_at_step": 12, "7.start_at_step": 4.4, "7.end_at_step": 99999, "99.start_at_step": 1, "2.cfg": 5 } } });
+  const v = P2.advanced.values;
+  ok(P2.useAdvanced === true && v["2.start_at_step"] === 3 && v["2.end_at_step"] === 12 && v["7.start_at_step"] === 4 && v["7.end_at_step"] === 10000, "advanced image: Start step / End at step restored (rounded, clamped)", v);
+  ok(!("99.start_at_step" in v) && !("2.cfg" in v), "unknown nodes and non-step keys are ignored", v);
+  const built = K0.applyFields(uwf, K0.sanitizeWorkflowValues(uwf, v).values, { randomizeSeeds: false }).workflow;
+  ok(built["2"].inputs.start_at_step === 3 && built["7"].inputs.end_at_step === 10000, "the restored values are what the next run sends");
+}
 const bad = mk({ get params() { throw new Error("boom"); } }, {});
 const warn = console.warn; console.warn = () => {};
 bad({ params: {} }); console.warn = warn;
