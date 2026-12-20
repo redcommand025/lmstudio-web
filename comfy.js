@@ -222,6 +222,7 @@ window.__startComfy = () => {
     clearTimeout(saveT);
     saveT = setTimeout(() => { const p = prefs(); L.saveSettings({ comfy_prefs: { params: { ...p.params, positive: "", init: protOn() ? null : p.params.init }, useAdvanced: p.useAdvanced, advanced: p.advanced, helper: p.helper, galleryTab: p.galleryTab || "chats", expandModel: p.expandModel || "", expandSys: p.expandSys || "", expandNeg: !!p.expandNeg, ...(p.loraView ? { loraView: { layout: p.loraView.layout, sort: p.loraView.sort, cat: p.loraView.cat, base: p.loraView.base, fav: !!p.loraView.fav, ...(p.loraView.browse ? { browse: p.loraView.browse } : {}) } } : {}), ...(p.loraCreate ? { loraCreate: { form: p.loraCreate.form || {}, userBanned: p.loraCreate.userBanned || [] } } : {}) } }).catch((e) => console.warn("ComfyUI prefs:", e)); }, 700);
     paintStrip();
+    if (state.mode === "comfy") L.updateSend?.();
   }
 
   // ---------- detection ----------
@@ -857,7 +858,7 @@ window.__startComfy = () => {
     // The same prompt + seed + settings sent twice (Reuse settings keeps the seed) would be skipped by ComfyUI's cache and make no new image: give the repeat's file its own name so the save step runs again (the sampler stays cached, so it is quick).
     try {
       const sig = JSON.stringify(built.workflow), seen = (C.sentSigs ||= new Set());
-      if (seen.has(sig)) for (const n of Object.values(built.workflow)) if (n && n.class_type === "SaveImage" && n.inputs) n.inputs.filename_prefix = String(n.inputs.filename_prefix || "ComfyUI") + "-" + Date.now().toString(36);
+      if (seen.has(sig)) for (const n of Object.values(built.workflow)) if (n && K().isSaveImageNode(n) && n.inputs && typeof n.inputs.filename_prefix === "string") n.inputs.filename_prefix = String(n.inputs.filename_prefix || "ComfyUI") + "-" + Date.now().toString(36);
       if (seen.size > 60) seen.clear(); seen.add(sig);
     } catch {}
     try {
@@ -1520,7 +1521,7 @@ window.__startComfy = () => {
           ${advI2iHtml(adv, fields)}
           <label class="cf-l">Seed<select data-p="advseed"><option value="random" ${adv.seedMode !== "fixed" ? "selected" : ""}>Random each run</option><option value="fixed" ${adv.seedMode === "fixed" ? "selected" : ""}>Fixed</option></select></label>
           ${(() => { const base = fields.filter((f) => !f.prim), extra = fields.filter((f) => f.prim); const main = base.length || !extra.length ? base.map(fieldHtml).join("") : ""; if (extra.length > 4) return `${main}<details class="cf-wfvals" data-wfvals ${C.wfValsOpen ? "open" : ""}><summary>Workflow values (${extra.length})</summary>${extra.map(fieldHtml).join("")}</details>`; return main + extra.map(fieldHtml).join(""); })() || `<p class="muted">No editable inputs found; it runs as is.</p>`}
-          ${pos ? "" : `<p class="msg error small">No prompt input found: the message box text won't be used.</p>`}
+          ${pos ? "" : `<p class="muted small cf-noprompt">This workflow has no prompt input, so the message box isn't needed: pick the image it should use, set its values, and press 🎨 Generate with the message box empty.</p>`}
           <div class="cf-sec"><label class="row-check"><input type="checkbox" data-p="advloras" ${adv.applyLoras ? "checked" : ""}/> Add my LoRAs to this workflow (${p.loras.filter((l) => l.name && l.on !== false).length} on, with their trigger words)</label>
           ${adv.applyLoras ? loraSecHtml(p, o) : `<p class="muted small">LoRA nodes are chained after the workflow's model loader. LoRAs it already loads aren't added twice.</p>`}</div>
           <div class="row-btns"><input type="text" class="cf-wf-name" placeholder="Name" value="${esc(adv.name || "")}"/><button type="button" class="btn sm" data-p="wfsave">Save to my workflows</button>${adv.savedId ? `<button type="button" class="btn sm" data-p="wfdel">Delete saved</button>` : ""}<button type="button" class="btn sm" data-p="wfclear">Remove</button></div></div>` : ""}`;
@@ -2822,6 +2823,8 @@ window.__startComfy = () => {
       return `ComfyUI ${C.info.version || ""} · ${(P.params.ckpt || "no checkpoint").replace(/\.(safetensors|ckpt|pt)$/i, "")}`;
     },
     activate() { prefs(); paintStrip(); probe(true); $("#empty")?.classList.add("hidden"); galActivate(); window.LMWLoras?.load?.().then(() => paintStrip()).catch(() => {}); },
+    // 1.7.42: true when the Advanced workflow in use has no prompt input, so an empty message box can still Generate.
+    promptless() { try { const P = prefs(); return !!(P.useAdvanced && P.advanced?.workflow && !K().workflowNeedsPrompt(P.advanced.workflow, C.objInfo)); } catch { return false; } },
     deactivate() { closePanel(); closeQueue(); closeLightbox(); window.LMWLoras?.close?.(); paintStrip(); galDeactivate(); },
     reset, open, submit, probe: () => probe(false), convId: () => C.conv?.id || null, helperDown: () => C.infoKind === "down",
     // GPU memory (comfygpu.js): what to warm up, and repaint hooks.

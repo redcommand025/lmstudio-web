@@ -107,5 +107,40 @@ const usedImg = K.applyStrengths(withImg, { "2": 0.5 });
 ok(usedImg["2"] === 10 && withImg["2"].inputs.start_at_step === 10 && withImg["2"].inputs.end_at_step === 15 && withImg["7"].inputs.start_at_step === 1 && withImg["7"].inputs.end_at_step === 8, "start image + Strength: Strength sets node 2 start step, its End at step and node 7's Start/End still apply");
 ok(JSON.stringify(K.stepValues(ua)) === JSON.stringify({ "2.start_at_step": 4, "2.end_at_step": 10000, "7.start_at_step": 0, "7.end_at_step": 0 }), "stepValues lists the run's step values for Reuse");
 
+
+// 1.7.42: the user's upscale workflow (no prompt, no sampler, no checkpoint; LoadImage with empty inputs; PrimitiveFloat
+// "upscale multiplier"; SaveImageAdvanced 16-bit PNG).
+{
+  const up = JSON.parse(fs.readFileSync(new URL("./fixtures/user-upscale-workflow.json", import.meta.url)));
+  ok(K.isApiWorkflow(up), "upscale: accepted as an API-format workflow");
+  const uf = K.detectFields(up);
+  const mult = uf.find((f) => f.key === "11.value");
+  ok(uf.length === 1 && mult && mult.prim && mult.kind === "float" && mult.label === "upscale multiplier" && mult.value === 0, "upscale: 'upscale multiplier' (PrimitiveFloat, value 0) is the editable control", uf);
+  ok(mult && (mult.step == null || mult.step !== 1), "upscale: multiplier isn't limited to whole numbers", mult);
+  ok(!uf.some((f) => f.kind === "text" || f.kind === "ckpt" || f.kind === "seed"), "upscale: no prompt / checkpoint / seed fields");
+  ok(K.workflowNeedsPrompt(up) === false && K.workflowNeedsPrompt(api) === true, "upscale: workflowNeedsPrompt false; a normal workflow still needs a prompt");
+  const ui = K.imageInputs(up);
+  ok(ui.length === 1 && ui[0].key === "12.image" && ui[0].value === "", "upscale: LoadImage (inputs {}) is the image input", ui);
+  ok(K.emptyImageInputs(up).length === 1, "upscale: empty LoadImage is reported before sending");
+  ok(K.emptyImageInputs(K.applyFields(up, { "12.image": "pic.png" }).workflow).length === 0, "upscale: after picking an image it is no longer empty");
+  for (const v of ["2", "1.5", "0.5", 2.25]) {
+    const w = K.applyFields(up, { "11.value": v, "12.image": "pic.png" }, { randomizeSeeds: true }).workflow;
+    ok(w["11"].inputs.value === Number(v) && w["12"].inputs.image === "pic.png", "upscale: multiplier " + v + " and image written", w["11"].inputs);
+  }
+  ok(K.applyFields(up, { "11.value": "0" }).workflow["11"].inputs.value === 0, "upscale: multiplier 0 stays 0 (not dropped)");
+  ok(K.sanitizeWorkflowValues(up, { "11.value": "1.5" }).values["11.value"] === 1.5, "upscale: sanitize keeps 1.5");
+  ok(K.sanitizeWorkflowValues(up, { "11.value": "0" }).values["11.value"] === 0, "upscale: sanitize keeps 0");
+  const built = K.applyFields(up, { "11.value": "2", "12.image": "pic.png" }).workflow;
+  ok(JSON.stringify(K.primitiveValues(built)) === '{"11.value":2}', "upscale: primitiveValues records the multiplier for Reuse", K.primitiveValues(built));
+  ok(built["6"].inputs["values.b"][0] === "11" && built["10"].inputs["values.a"][0] === "5" && built["7"].inputs.width[1] === 1 && built["8"].inputs["format.bit_depth"] === "16-bit", "upscale: dotted math inputs and SaveImageAdvanced options pass through unchanged");
+  const smu = K.summarizeWorkflow(up);
+  ok(smu.positive === "" && smu.ckpt === undefined && smu.seed === undefined, "upscale: summary works with no prompt/checkpoint/seed", smu);
+  const hist = { outputs: { 8: { images: [{ filename: "ComfyUI_00001_.png", subfolder: "", type: "output" }] } }, status: { status_str: "success", completed: true, messages: [["execution_success", {}]] } };
+  const ph = K.parseHistoryEntry(hist);
+  ok(ph.status === "done" && ph.images.length === 1 && ph.images[0].filename === "ComfyUI_00001_.png", "upscale: SaveImageAdvanced history output is the result", ph);
+  ok(K.phaseForNode("SaveImageAdvanced", "Save Image (Advanced)").kind === "saving", "upscale: SaveImageAdvanced shows as Saving");
+  ok(K.isSaveImageNode(up["8"]) && K.isSaveImageNode({ class_type: "SaveImage" }) && !K.isSaveImageNode({ class_type: "PreviewImage", _meta: { title: "Save Image preview" } }) && !K.isSaveImageNode({ class_type: "ImageScale" }), "isSaveImageNode: SaveImage + SaveImageAdvanced, not PreviewImage");
+}
+
 console.log(fails ? `${fails} FAILED` : "ALL PASS");
 process.exit(fails ? 1 : 0);

@@ -2063,11 +2063,13 @@ function startApp() {
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229 && !isTouchDevice()) { e.preventDefault(); $("#composer").requestSubmit(); }
     else if (e.key === "ArrowUp" && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey && !e.isComposing && !input.value && window.LMWActions?.editLast()) e.preventDefault();
   });
+  // An imported ComfyUI workflow without a prompt input (e.g. an upscaler) runs with the message box empty (1.7.42).
+  const comfyPromptless = () => { try { return !!window.LMWComfy?.promptless?.(); } catch { return false; } };
   function updateSend() {
     const btn = $("#send");
     document.body.classList.toggle("run-active", isActive(currentRun()));
-    if (isActive(currentRun()) && !(state.mode === "comfy" && input.value.trim())) { btn.textContent = "■"; btn.classList.add("stop"); btn.disabled = false; btn.title = "Stop"; }
-    else if (state.mode === "comfy") { btn.textContent = "🎨"; btn.classList.remove("stop"); btn.disabled = !input.value.trim(); btn.title = "Generate"; }
+    if (isActive(currentRun()) && !(state.mode === "comfy" && (input.value.trim() || comfyPromptless()))) { btn.textContent = "■"; btn.classList.add("stop"); btn.disabled = false; btn.title = "Stop"; }
+    else if (state.mode === "comfy") { btn.textContent = "🎨"; btn.classList.remove("stop"); btn.disabled = !input.value.trim() && !comfyPromptless(); btn.title = "Generate"; input.placeholder = comfyPromptless() ? "No prompt needed for this workflow: press 🎨 to run it" : "Describe the image you want…"; }
     else { btn.textContent = "↑"; btn.classList.remove("stop"); btn.disabled = !input.value.trim(); btn.title = "Send"; }
   }
   async function submitPrompt(text) {
@@ -2087,9 +2089,9 @@ function startApp() {
     e.preventDefault();
     const cur = currentRun();
     // ComfyUI queues more jobs while one runs: the button stops only when the box is empty.
-    if (isActive(cur) && !(state.mode === "comfy" && input.value.trim())) { cur.stop(); return; }
+    if (isActive(cur) && !(state.mode === "comfy" && (input.value.trim() || comfyPromptless()))) { cur.stop(); return; }
     const text = input.value.trim();
-    if (!text) return;
+    if (!text && !(state.mode === "comfy" && comfyPromptless())) return;
     if (state.mode === "st") return;
     if (state.mode === "comfy") { if (await window.LMWComfy?.submit(text)) { input.value = ""; autosize(); } return; }
     if (state.mode === "agent") {

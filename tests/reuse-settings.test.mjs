@@ -39,4 +39,21 @@ const bad = mk({ get params() { throw new Error("boom"); } }, {});
 const warn = console.warn; console.warn = () => {};
 bad({ params: {} }); console.warn = warn;
 ok(/Couldn't load these settings: boom/.test(toasts.at(-1)[0]) && toasts.at(-1)[1], "an exception while restoring is shown to the user, not swallowed", toasts.at(-1));
+
+// 1.7.42: Reuse settings on the user's upscale workflow (no prompt, sampler or checkpoint).
+{
+  const up = JSON.parse(fs.readFileSync(new URL("./fixtures/user-upscale-workflow.json", import.meta.url)));
+  const P3 = { params: { ...K0.DEFAULT_PARAMS, loras: [] }, useAdvanced: true, advanced: { name: "upscale", workflow: up, values: { "11.value": "1" } } };
+  const r3 = mk(P3, { obj, objInfo: null, panel: null, fupBlobs: new Map(), i2iPv: new Map() });
+  const before = toasts.length;
+  r3({ params: { mode: "advanced", positive: "", workflowName: "upscale", wfValues: { "11.value": 2 }, advImages: { "12.image": { name: "pic.png", subfolder: "", preview: "" } } } });
+  ok(P3.useAdvanced === true && Number(P3.advanced.values["11.value"]) === 2, "upscale: Reuse restores the upscale multiplier", P3.advanced.values);
+  ok(P3.advanced.values["12.image"] === "pic.png" && P3.advanced.i2i?.["12.image"]?.name === "pic.png", "upscale: Reuse restores the input image", P3.advanced);
+  ok(!toasts.slice(before).some((t) => t[1]), "upscale: Reuse shows no error", toasts.slice(before));
+  const again = K0.applyFields(up, K0.sanitizeWorkflowValues(up, P3.advanced.values).values, { randomizeSeeds: false }).workflow;
+  ok(again["11"].inputs.value === 2 && again["12"].inputs.image === "pic.png", "upscale: the restored settings are what the next run sends", again["11"].inputs);
+  r3({ params: { mode: "advanced", positive: "", workflowName: "upscale", wfValues: { "11.value": 1.5 } } });
+  ok(Number(P3.advanced.values["11.value"]) === 1.5, "upscale: Reuse keeps a fractional multiplier", P3.advanced.values);
+}
+
 console.log(fails ? fails + " FAILED" : "ALL PASS"); process.exit(fails ? 1 : 0);

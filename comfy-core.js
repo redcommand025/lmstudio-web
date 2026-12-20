@@ -237,6 +237,16 @@ export function imageInputs(wf, info = null) {
     .map(([id, n]) => ({ key: `${id}.image`, node: id, input: "image", label: n._meta?.title || n.class_type, class_type: n.class_type, value: typeof n.inputs.image === "string" ? n.inputs.image : "" }));
 }
 
+// 1.7.42: an Advanced workflow with no prompt input at all (an upscaler, a resize, a face restore…): the message box isn't
+// needed, so Generate can run it with the box empty.
+export function workflowNeedsPrompt(wf, info = null) {
+  let fields = []; try { fields = detectFields(wf, info); } catch { return true; }
+  return fields.some((f) => f.kind === "text");
+}
+// Nodes that save a finished picture (SaveImage, SaveImageAdvanced, SaveImageKJ, Save Image With Metadata…). PreviewImage
+// writes temp previews and isn't one of them.
+export const isSaveImageNode = (n) => /^SaveImage/i.test(String(n?.class_type || "")) || (/^Save Image/i.test(String(n?._meta?.title || "")) && !/preview/i.test(String(n?.class_type || "")));
+
 // Denoise inputs of an Advanced workflow that can be edited: a literal denoise on a sampler, or an Int/Float primitive feeding one.
 export function denoiseFields(wf, info = null) {
   let fields = []; try { fields = detectFields(wf, info); } catch { return []; }
