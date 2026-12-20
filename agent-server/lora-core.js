@@ -172,7 +172,7 @@ export function chainLoras(wf, loras) {
 }
 
 // ---------- download safety (helper side, exported for tests) ----------
-export const DOWNLOAD_HOSTS = ["civitai.com", "huggingface.co", "hf.co"];
+export const DOWNLOAD_HOSTS = ["civitai.com", "huggingface.co", "hf.co", "modelscope.cn"]; // 1.7.41: ModelScope (redirects may go to its CDN subdomains)
 export const hostAllowed = (host, extra = []) => {
   const h = String(host || "").toLowerCase().replace(/\.$/, "");
   return [...DOWNLOAD_HOSTS, ...extra].some((d) => h === d || h.endsWith("." + d));
@@ -279,4 +279,64 @@ export function hfReadmeImages(readme, repo, opts = {}) {
     if (u && !seen.has(u) && !HF_BAD.test(name)) { seen.add(u); out.push(u); }
   }
   return out.slice(0, Math.max(1, opts.max || 6));
+}
+
+// ---------- ModelScope (1.7.41) ----------
+// ModelScope repo ids look like "owner/name" (letters, digits, ".", "_", "-"; a few names carry "+").
+export const MS_REPO = /^[\w.-]{1,100}\/[\w.+-]{1,120}$/;
+// Preview pictures come from ModelScope's own image hosts. ModelScope's data sometimes spells the CDN "resouces."
+// (a typo that still serves the same pictures). A few older Muse covers sit in one fixed Aliyun OSS bucket.
+export const MS_IMG_HOSTS = ["resources.modelscope.cn", "resouces.modelscope.cn", "modelscope.cn", "www.modelscope.cn", "muse-ai.oss-cn-hangzhou.aliyuncs.com"];
+export function msImageOk(raw, extraHosts = []) {
+  let u; try { u = new URL(String(raw || "")); } catch { return false; }
+  const h = u.hostname.toLowerCase();
+  if (u.username || u.password) return false;
+  if (extraHosts.includes(u.host.toLowerCase())) return u.protocol === "http:" || u.protocol === "https:";
+  if (u.protocol !== "https:") return false;
+  if (!MS_IMG_HOSTS.includes(h)) return false;
+  // modelscope.cn itself is only allowed for repo files (covers stored in the repo), never arbitrary pages.
+  if (h === "modelscope.cn" || h === "www.modelscope.cn") return /^\/models\/[^/]+\/[^/]+\/resolve\//.test(u.pathname) || /^\/api\/v1\/models\/[^/]+\/[^/]+\/repo$/.test(u.pathname);
+  return true;
+}
+// One cover URL → a clean https URL on an allowed host ("" when not allowed). The "resouces" typo is rewritten.
+export function msCoverUrl(raw, extraHosts = []) {
+  let s = String((raw && typeof raw === "object" ? raw.url : raw) || "").trim();
+  if (!s || s.length > 2000) return "";
+  if (s.startsWith("//")) s = "https:" + s;
+  if (s.startsWith("http://")) { try { if (!extraHosts.includes(new URL(s).host.toLowerCase())) s = "https://" + s.slice(7); } catch { return ""; } }
+  s = s.replace(/^https:\/\/resouces\.modelscope\.cn\//i, "https://resources.modelscope.cn/");
+  return msImageOk(s, extraHosts) ? s : "";
+}
+// Cover pictures of a ModelScope model (search hit or detail): Muse version covers first, then CoverImages.
+export function msCovers(m = {}, extraHosts = [], max = 6) {
+  const out = [], seen = new Set();
+  const add = (c) => { const u = msCoverUrl(c, extraHosts); if (u && !seen.has(u)) { seen.add(u); out.push(u); } };
+  const muse = m && typeof m.MuseInfo === "object" && m.MuseInfo ? m.MuseInfo : {};
+  for (const v of Array.isArray(muse.versions) ? muse.versions : []) for (const c of Array.isArray(v?.coverImages) ? v.coverImages : []) add(c);
+  for (const c of Array.isArray(m.CoverImages) ? m.CoverImages : []) add(c);
+  return out.slice(0, max);
+}
+// Pictures linked from a ModelScope README (markdown or <img>), resolved against the repo.
+export function msReadmeImages(readme, repo, base = "https://www.modelscope.cn", extraHosts = [], max = 6) {
+  if (!MS_REPO.test(String(repo || ""))) return [];
+  const txt = String(readme || "");
+  const hits = [];
+  for (const m of txt.matchAll(/!\[[^\]]*\]\(\s*<?([^\s)>]+)>?(?:\s+["'][^"']*["'])?\s*\)/g)) hits.push([m.index, m[1]]);
+  for (const m of txt.matchAll(/<img\b[^>]*?\bsrc\s*=\s*["']([^"']+)["']/gi)) hits.push([m.index, m[1]]);
+  const out = [], seen = new Set();
+  const root = String(base).replace(/\/+$/, "");
+  for (const [, f0] of hits.sort((a, b) => a[0] - b[0])) {
+    let f = String(f0 || "").trim();
+    const abs = /^(?:https?:)?\/\/(?:www\.)?modelscope\.cn\/(?:models\/)?([^/]+\/[^/]+)\/(?:resolve|file\/view)\/[^/]+\/(.+)$/i.exec(f);
+    if (abs) f = root + "/models/" + abs[1] + "/resolve/master/" + abs[2];
+    else if (!/^[a-z][a-z0-9+.-]*:/i.test(f) && !f.startsWith("//")) {
+      f = f.split(/[?#]/)[0].replace(/^\.\//, "").replace(/^\/+/, "");
+      if (!f || /(^|\/)\.\.(\/|$)/.test(f) || f.includes("\\")) continue;
+      f = root + "/models/" + repo + "/resolve/master/" + encPath(f);
+    }
+    if (!/\.(png|jpe?g|webp|gif|avif)(\?|$)/i.test(f)) continue;
+    const u = msCoverUrl(f, extraHosts);
+    if (u && !seen.has(u) && !HF_BAD.test(u.split("/").pop() || "")) { seen.add(u); out.push(u); }
+  }
+  return out.slice(0, max);
 }

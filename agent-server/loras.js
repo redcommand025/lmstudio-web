@@ -393,7 +393,7 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
   async function fetchImage(u) {
     const url = new URL(u);
     if (url.protocol !== "https:" && !extraHosts.includes(url.host)) throw new Error("preview must be https");
-    if (!extraHosts.includes(url.host) && !/(^|\.)civitai\.com$|(^|\.)huggingface\.co$|(^|\.)hf\.co$/i.test(url.hostname)) throw new Error("preview host not allowed");
+    if (!extraHosts.includes(url.host) && !/(^|\.)civitai\.com$|(^|\.)huggingface\.co$|(^|\.)hf\.co$/i.test(url.hostname) && !LC.msImageOk(url.toString())) throw new Error("preview host not allowed");
     const r = await fetchImpl(url, { headers: { "User-Agent": "lmstudio-web-helper" } });
     if (!r.ok) throw new Error("preview " + r.status);
     const buf = Buffer.from(await r.arrayBuffer());
@@ -459,7 +459,9 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
   async function hfImage(raw, wq) {
     let url; try { url = new URL(String(raw || "")); } catch { throw Object.assign(new Error("Bad image link"), { status: 400 }); }
     const testHost = hfImgOpts.extraHosts.includes(url.host.toLowerCase());
-    if ((url.protocol !== "https:" && !(url.protocol === "http:" && testHost)) || !(LC.hostAllowed(url.hostname, []) || testHost) || url.username || url.password || !/\.(png|jpe?g|webp|gif|avif)$/i.test(url.pathname)) throw Object.assign(new Error("Only Hugging Face image links are allowed."), { status: 400 });
+    const msImg = LC.msImageOk(url.toString(), hfImgOpts.extraHosts) && (/\.(png|jpe?g|webp|gif|avif)$/i.test(url.pathname) || /^\/api\/v1\/models\/[^/]+\/[^/]+\/repo$/.test(url.pathname));
+    if (!msImg && ((url.protocol !== "https:" && !(url.protocol === "http:" && testHost)) || !(LC.hostAllowed(url.hostname, []) || testHost) || url.username || url.password || !/\.(png|jpe?g|webp|gif|avif)$/i.test(url.pathname))) throw Object.assign(new Error("Only Hugging Face or ModelScope image links are allowed."), { status: 400 });
+    if (!msImg && /(^|\.)modelscope\.cn$/i.test(url.hostname) && !testHost) throw Object.assign(new Error("Only Hugging Face or ModelScope image links are allowed."), { status: 400 });
     const w = wq ? previewWidth(wq) : 0;
     const key = url.toString() + "|" + w;
     if (hfThumb.has(key)) return hfThumb.get(key);
@@ -558,7 +560,7 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
   function view(it, f, full = false) {
     const c = it.civitai || null;
     const info = {
-        author: it.userAuthor ?? (c?.author || it.hf?.author || it.fileAuthor || ""), authorSrc: it.userAuthor != null ? "you" : c?.author ? "civitai" : it.hf?.author ? "hf" : it.fileAuthor ? "file" : "",
+        author: it.userAuthor ?? (c?.author || it.hf?.author || it.fileAuthor || ""), authorSrc: it.userAuthor != null ? "you" : c?.author ? "civitai" : it.hf?.author ? (it.hf.site === "modelscope" ? "modelscope" : "hf") : it.fileAuthor ? "file" : "",
         authorUrl: it.userAuthor != null ? "" : c?.authorUrl || it.hf?.authorUrl || "",
         description: it.userDescription ?? (c?.info || c?.description || it.hf?.description || it.fileDescription || ""), descSrc: it.userDescription != null ? "you" : c?.info || c?.description ? "civitai" : it.hf?.description ? "hf" : it.fileDescription ? "file" : "",
         editedAuthor: it.userAuthor != null, editedDescription: it.userDescription != null,
@@ -595,7 +597,7 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
     return {
       ok: true, helper: helperInfo(), loraDl: true, checkpoints: true, dir: scan.dir, dirHow: scan.how, dirSet: !!conf().dir, ckptDir: ckptScan.dir || conf().ckptDir || "", ckptDirHow: ckptScan.how || "", ckptDirSet: !!conf().ckptDir, items, categories: data.categories, stacks: data.stacks,
       hashing: { pending: hashQ.length + (hashing ? 1 : 0), total: hashTotal }, looking: lookQ.length + (looking ? 1 : 0),
-      civitaiKey: !!conf().civitaiKey, hfToken: !!conf().hfToken, jobs: jobsView(), vault: !!vault?.active?.(),
+      civitaiKey: !!conf().civitaiKey, hfToken: !!conf().hfToken, msToken: !!conf().msToken, modelscope: true, jobs: jobsView(), vault: !!vault?.active?.(),
     };
   }
   const itemFor = (id) => {
@@ -801,6 +803,7 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
       ckptDirCache = null;
     }
     if ("civitaiKey" in b) { const k = String(b.civitaiKey || "").trim(); if (k && !/^[\w-]{10,200}$/.test(k)) throw Object.assign(new Error("That doesn't look like a Civitai API key."), { status: 400 }); if (k) c.civitaiKey = k; else delete c.civitaiKey; }
+    if ("msToken" in b) { const k = String(b.msToken || "").trim(); if (k && !/^[\x21-\x7e]{8,300}$/.test(k)) throw Object.assign(new Error("That doesn't look like a ModelScope token."), { status: 400 }); if (k) c.msToken = k; else delete c.msToken; }
     if ("hfToken" in b) { const k = String(b.hfToken || "").trim(); if (k && !/^hf_[\w]{10,200}$/.test(k)) throw Object.assign(new Error("Hugging Face tokens start with hf_."), { status: 400 }); if (k) c.hfToken = k; else delete c.hfToken; }
     save();
     await rescan(true);
@@ -902,7 +905,7 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
       ...baseObj,
       info: {
         modelName: civ?.name || hf?.name || name, versionName: civ?.version || "",
-        author, authorUrl, authorSrc: civ?.author ? "civitai" : hf?.author ? "hf" : cf.fileAuthor ? "file" : "",
+        author, authorUrl, authorSrc: civ?.author ? "civitai" : hf?.author ? (hf.site === "modelscope" ? "modelscope" : "hf") : cf.fileAuthor ? "file" : "",
         description: desc, descSrc: civ?.info || civ?.description ? "civitai" : hf?.description ? "hf" : cf.fileDescription ? "file" : "",
         tags, tagsSrc: civ?.tags?.length ? "civitai" : hf?.tags?.length ? "hf" : "",
         previews: pCount, url,
@@ -1060,12 +1063,178 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
     const ok = kind === "checkpoint" ? /\.(safetensors|ckpt)$/i.test(nm) : /\.safetensors$/i.test(nm);
     return { id: f.id, name: nm, size: Math.round((Number(f.sizeKB) || 0) * 1024), sha256: String(f.hashes?.SHA256 || "").toLowerCase(), url: String(f.downloadUrl || ""), primary: !!f.primary, ok };
   }
+
+  // ---------- ModelScope (1.7.41) ----------
+  // Public ModelScope endpoints, no login needed for public repos:
+  //   search   PUT  /api/v1/dolphin/models   { PageSize, PageNumber, SortBy, Name, Criterion: [aigc_type = LoRA | Checkpoint] }
+  //   detail   GET  /api/v1/models/<owner>/<name>                 (README, Muse covers, base model, trigger words)
+  //   files    GET  /api/v1/models/<owner>/<name>/repo/files?Recursive=true
+  //   download GET  /api/v1/models/<owner>/<name>/repo?Revision=master&FilePath=<path>   (Range / resume supported)
+  // An optional ModelScope access token is sent as "Authorization: Bearer" plus the m_session_id cookie (what the
+  // official modelscope_hub client sends) and only to ModelScope itself, never to its CDN on a redirect.
+  const MS = (env.LMW_MS_BASE || "https://www.modelscope.cn").replace(/\/+$/, "");
+  const msImgExtra = hfImgOpts.extraHosts;
+  const msHeaders = () => { const t = String(conf().msToken || ""); return t ? { Authorization: "Bearer " + t, Cookie: "m_session_id=" + t } : {}; };
+  async function msJson(url, body, timeout = 20000) {
+    const ctrl = new AbortController(); const t = setTimeout(() => ctrl.abort(), timeout);
+    try {
+      const r = await fetchImpl(url, { method: body ? "PUT" : "GET", headers: { Accept: "application/json", "User-Agent": "lmstudio-web-helper", ...(body ? { "Content-Type": "application/json" } : {}), ...msHeaders() }, ...(body ? { body: JSON.stringify(body) } : {}), signal: ctrl.signal });
+      const txt = await r.text();
+      let j = null; try { j = JSON.parse(txt); } catch {}
+      return { status: r.status, ok: r.ok, j };
+    } finally { clearTimeout(t); }
+  }
+  const msId = (m) => (m.Path && m.Name ? String(m.Path) + "/" + String(m.Name) : String(m.BackendSupport?.model_id || ""));
+  const msTasks = (m) => (Array.isArray(m.Tasks) ? m.Tasks : []).map((t) => String(t?.Name || ""));
+  const msIsImage = (m) => msTasks(m).some((t) => /^(text-to-image-synthesis|image-to-image)$/.test(t));
+  const MS_NOT_CKPT = /(^|[\/_.\- ])(loras?|lycoris|vaes?|controlnets?|text[_\- ]?encoders?|embeddings?|gguf|workflows?|upscal\w*|clip)([\/_.\- ]|$)/i;
+  // Keep only models that fit the LoRA / Checkpoint tab.
+  function msFits(m, kind) {
+    const aigc = String(m.AigcType || "");
+    const libs = (Array.isArray(m.Libraries) ? m.Libraries : []).map((x) => String(x).toLowerCase());
+    const id = msId(m);
+    if (kind === "lora") {
+      if (aigc === "LoRA") return true;
+      if (aigc) return false;
+      return (libs.includes("lora") || /(^|[\/_.\- ])loras?([\/_.\- ]|$)/i.test(id)) && (msIsImage(m) || !msTasks(m).filter(Boolean).length);
+    }
+    if (aigc === "Checkpoint") return !msTasks(m).filter(Boolean).length || msIsImage(m); // not music / video checkpoints
+    if (aigc) return false;
+    // Official base models (SD 1.5, SDXL, Flux…) carry no AigcType: keep image models that aren't LoRAs / VAEs / GGUF…
+    if (!msIsImage(m) || MS_NOT_CKPT.test(id) || libs.includes("gguf") || libs.includes("lora") && !libs.includes("diffusers")) return false;
+    return libs.includes("safetensors") || libs.includes("diffusers") || libs.includes("pytorch");
+  }
+  const msBase = (m) => {
+    const muse = m.MuseInfo && typeof m.MuseInfo === "object" ? m.MuseInfo : {};
+    const cands = [muse.stableDiffusionSubVersionDesc, muse.stableDiffusionVersionDesc, m.SubVisionFoundation, m.VisionFoundation, muse.stableDiffusionVersion, ...(Array.isArray(m.BaseModel) ? m.BaseModel : [])];
+    for (const c of cands) { const b = LC.normBase(String(c || "").split("@")[0]); if (b) return b; }
+    return LC.baseFromName(msId(m)) || "";
+  };
+  const msWords = (w) => { let arr = w; if (typeof w === "string") { try { arr = JSON.parse(w); } catch { arr = LC.splitWords(w); } } return (Array.isArray(arr) ? arr : []).flatMap((x) => LC.splitWords(String(x || ""))).filter(Boolean); };
+  function msItem(m, kind) {
+    const id = msId(m);
+    const imgs = LC.msCovers(m, msImgExtra, 6);
+    const muse = m.MuseInfo && typeof m.MuseInfo === "object" ? m.MuseInfo : {};
+    const show = String(muse.model?.showName || "").trim();
+    const tags = [...new Set([...(Array.isArray(m.Tags) ? m.Tags : []), ...(Array.isArray(m.OfficialTags) ? m.OfficialTags : [])].map((t) => htmlToText(String(t || ""), 40)).filter(Boolean))].slice(0, 10);
+    const trig = [...new Set([...msWords(m.TriggerWords), ...(Array.isArray(muse.versions) ? muse.versions : []).slice(0, 3).flatMap((v) => msWords(v?.modelVersion?.triggerWords))])].slice(0, 20);
+    const owner = id.split("/")[0];
+    return {
+      src: "modelscope", kind, id, name: (show || String(m.Name || id.split("/").pop())).slice(0, 200), creator: owner.slice(0, 80), nsfw: false,
+      tags, downloads: Number(m.Downloads) || 0, likes: Number(m.Stars) || 0, rating: 0,
+      lastModified: m.LastUpdatedTime ? new Date(Number(m.LastUpdatedTime) * 1000).toISOString() : "",
+      url: "https://modelscope.cn/models/" + id, authorUrl: "https://modelscope.cn/profile/" + encodeURIComponent(owner),
+      description: htmlToText(m.Description || "", 600), info: "", base: msBase(m), triggers: kind === "lora" ? trig : [],
+      image: imgs[0] || "", images: imgs, installed: false,
+    };
+  }
+  const MS_SORT = { downloads: "DownloadsCount", likes: "StarsCount", rated: "StarsCount", newest: "GmtModified" };
+  async function msSearch(q, kind, page, size) {
+    const body = { PageSize: size, PageNumber: page, SortBy: MS_SORT[q.sort] || "Default", Target: "", SingleCriterion: [], Name: String(q.q || "").slice(0, 100), Criterion: [{ category: "aigc_type", predicate: "contains", values: [kind === "checkpoint" ? "Checkpoint" : "LoRA"] }] };
+    return msJson(MS + "/api/v1/dolphin/models", body, 25000);
+  }
+  async function msBrowse(q, kind) {
+    const want = Math.min(40, Number(q.limit) || 24);
+    const page = /^\d{1,5}$/.test(String(q.cursor || "")) ? Math.max(1, Number(q.cursor)) : 1;
+    // Checkpoints with search words: also look through ModelScope's plain search, because official base models
+    // (stable-diffusion-v1-5, SDXL, FLUX.1-dev…) aren't tagged as AIGC "Checkpoint".
+    const extra = kind === "checkpoint" && String(q.q || "").trim();
+    const [r, r2] = await Promise.all([
+      msSearch(q, kind, page, want),
+      extra ? msJson(MS + "/api/v1/dolphin/models", { PageSize: 50, PageNumber: page, SortBy: MS_SORT[q.sort] || "Default", Target: "", SingleCriterion: [], Name: String(q.q).slice(0, 100), Criterion: [] }, 25000).catch(() => null) : null,
+    ]);
+    if (!r.ok || r.j?.Code !== 200) throw Object.assign(new Error("ModelScope answered " + r.status + (r.j?.Message ? ": " + htmlToText(String(r.j.Message), 120) : "")), { status: 502 });
+    const M = r.j?.Data?.Model || {};
+    let models = (Array.isArray(M.Models) ? M.Models : []).filter((m) => msFits(m, kind));
+    let total = Number(M.TotalCount) || 0, raw = (M.Models || []).length;
+    if (r2 && r2.ok && r2.j?.Code === 200) {
+      const M2 = r2.j?.Data?.Model || {};
+      const seen = new Set(models.map(msId));
+      const more = (Array.isArray(M2.Models) ? M2.Models : []).filter((m) => !m.AigcType && msFits(m, kind) && !seen.has(msId(m)));
+      models = models.concat(more);
+      if ((M2.Models || []).length >= 50) { total = Math.max(total, page * 50 + 1); raw = Math.max(raw, 50); }
+    }
+    if (kind === "checkpoint" && !ckptScan.at) await rescanCkpts().catch(() => {});
+    const instNames = kind === "checkpoint" ? installedCkptNames() : new Set();
+    const inst = kind === "checkpoint" ? null : installedHashes();
+    void inst;
+    let items = models.filter((m) => LC.MS_REPO.test(msId(m))).map((m) => msItem(m, kind));
+    if (q.base) items = items.filter((x) => !x.base || x.base === q.base);
+    if (kind === "checkpoint") for (const x of items) x.installed = instNames.has((x.id.split("/").pop() + ".safetensors").toLowerCase());
+    const next = raw >= want && page * Math.max(want, 1) < Math.max(total, raw) || (extra && total > page * 50) ? String(page + 1) : "";
+    return { ok: true, src: "modelscope", kind, items, next };
+  }
+  async function msRepo(repo, q0 = {}) {
+    repo = String(repo || "");
+    if (!LC.MS_REPO.test(repo)) throw Object.assign(new Error("That isn't a ModelScope model id."), { status: 400 });
+    const kind = q0.kind === "checkpoint" ? "checkpoint" : "lora";
+    const enc = repo.split("/").map(encodeURIComponent).join("/");
+    const [fr, dr] = await Promise.all([
+      msJson(MS + "/api/v1/models/" + enc + "/repo/files?Recursive=true", null, 20000),
+      msJson(MS + "/api/v1/models/" + enc, null, 20000).catch(() => null),
+    ]);
+    if (!fr.ok || fr.j?.Code !== 200) {
+      const prot = dr?.j?.Data && Number(dr.j.Data.ProtectedMode) > 0;
+      throw Object.assign(new Error(prot || fr.status === 401 || fr.status === 403 ? "This ModelScope model is private or needs access approval." + (conf().msToken ? " The saved ModelScope token doesn't have access." : " Add a ModelScope token in Models → ⚙ settings if you have access.") : fr.j?.Code && fr.j.Code !== 200 ? "ModelScope couldn't list that model's files." : "ModelScope answered " + fr.status), { status: 502 });
+    }
+    const d = dr?.j?.Code === 200 ? dr.j.Data || {} : {};
+    if (kind === "checkpoint" && !ckptScan.at) await rescanCkpts().catch(() => {});
+    const inst = kind === "checkpoint" ? installedCkptHashes() : installedHashes();
+    const instNames = kind === "checkpoint" ? installedCkptNames() : new Set();
+    const fileRe = kind === "checkpoint" ? /\.(safetensors|ckpt)$/i : /\.safetensors$/i;
+    const compRe = /^(text_encoder\d*|vae[^/]*|tokenizer\d*|scheduler|safety_checker|feature_extractor|image_encoder|transformer\d*|unet)\//i;
+    let rawFiles = (Array.isArray(fr.j?.Data?.Files) ? fr.j.Data.Files : []).filter((f) => f && f.Type !== "tree" && fileRe.test(f.Path || ""));
+    if (kind === "checkpoint") {
+      const nonComp = rawFiles.filter((f) => !compRe.test(f.Path || ""));
+      if (nonComp.length) rawFiles = nonComp;
+      rawFiles = [...rawFiles].sort((a, b) => {
+        const ad = (a.Path || "").includes("/") ? 1 : 0, bd = (b.Path || "").includes("/") ? 1 : 0;
+        if (ad !== bd) return ad - bd;
+        return (Number(b.Size) || 0) - (Number(a.Size) || 0);
+      });
+    }
+    // Only LFS files carry the content SHA256 (small files carry the git blob id), so verify by hash for LFS only.
+    const files = rawFiles.slice(0, 100).map((f) => ({ name: path.posix.basename(f.Path), path: f.Path, size: Number(f.Size) || 0, sha256: f.IsLFS && /^[0-9a-f]{64}$/i.test(f.Sha256 || "") ? String(f.Sha256).toLowerCase() : "", url: MS + "/api/v1/models/" + enc + "/repo?Revision=master&FilePath=" + encodeURIComponent(f.Path) }));
+    let imgs = LC.msCovers(d, msImgExtra, 6);
+    if (!imgs.length) {
+      const cov = (Array.isArray(fr.j?.Data?.Files) ? fr.j.Data.Files : []).filter((f) => f && f.Type !== "tree" && /^_cover_images_\/.+\.(png|jpe?g|webp)$/i.test(f.Path || "")).map((f) => MS + "/models/" + enc + "/resolve/master/" + encPathMs(f.Path));
+      imgs = cov.map((u) => LC.msCoverUrl(u, msImgExtra)).filter(Boolean).slice(0, 6);
+    }
+    if (!imgs.length && q0.readme && d.ReadMeContent) imgs = LC.msReadmeImages(String(d.ReadMeContent).slice(0, 400000), repo, MS, msImgExtra, 6);
+    const muse = d.MuseInfo && typeof d.MuseInfo === "object" ? d.MuseInfo : {};
+    const trig = [...new Set([...msWords(d.TriggerWords), ...(Array.isArray(muse.versions) ? muse.versions : []).flatMap((v) => msWords(v?.modelVersion?.triggerWords))])].slice(0, 30);
+    const readme = String(d.ReadMeContent || "");
+    const desc = /未提供更加详细的模型介绍/.test(readme) ? "" : mdToBlocks(readme, 8000);
+    return {
+      ok: true, repo, kind, files: files.map((f) => ({ ...f, installed: (!!f.sha256 && inst.has(f.sha256)) || (kind === "checkpoint" && instNames.has(f.name.toLowerCase())) })),
+      triggers: trig, base: msBase(d), image: imgs[0] || "", images: imgs, nsfw: false, gated: Number(d.ProtectedMode) > 0,
+      tags: [...new Set([...(Array.isArray(d.Tags) ? d.Tags : [])].map((t) => htmlToText(String(t || ""), 40)).filter(Boolean))].slice(0, 10),
+      description: desc, name: String(muse.model?.showName || d.Name || repo.split("/").pop()).slice(0, 200),
+    };
+  }
+  const encPathMs = (p) => String(p).split("/").map(encodeURIComponent).join("/");
+  async function resolveMs(b, kind = "lora") {
+    const repo = String(b.id || "");
+    const r = await msRepo(repo, { readme: true, kind });
+    if (!r.files.length) throw Object.assign(new Error(kind === "checkpoint" ? "That ModelScope model has no .safetensors or .ckpt file." : "That ModelScope model has no .safetensors file."), { status: 409 });
+    const want = b.hfFile || b.msFile;
+    let f = want ? r.files.find((x) => x.path === String(want)) : r.files.length === 1 ? r.files[0] : null;
+    if (want && !f) throw Object.assign(new Error("That file isn't in the ModelScope model any more."), { status: 404 });
+    if (!f) return { pick: r.files.map((x) => ({ path: x.path, name: x.name, size: x.size })) };
+    const pref = kind === "checkpoint" ? "ckpt:" : "";
+    return {
+      src: "modelscope", key: pref + "modelscope:" + repo + "/" + f.path, ref: pref + "modelscope:" + repo, vid: "", fileName: kind === "checkpoint" ? LC.safeCheckpointName(f.name) : LC.safeLoraName(f.name), url: f.url, sha256: f.sha256 || "", size: f.size || 0, note: "",
+      meta: { name: r.name || repo, base: r.base || LC.normBase(b.base) || "", triggers: r.triggers || [], image: r.image || "", images: r.images || [], url: "https://modelscope.cn/models/" + repo, tags: r.tags || [], categories: [], author: repo.split("/")[0], description: r.description || "", repo },
+    };
+  }
+
   async function browse(q = {}) {
-    const src = q.src === "hf" ? "hf" : "civitai";
+    const src = q.src === "hf" ? "hf" : q.src === "modelscope" || q.src === "ms" ? "modelscope" : "civitai";
     const kind = q.kind === "checkpoint" ? "checkpoint" : "lora";
     if (kind === "checkpoint" && !ckptScan.at) await rescanCkpts().catch(() => {});
     const inst = kind === "checkpoint" ? installedCkptHashes() : installedHashes();
     const instNames = kind === "checkpoint" ? installedCkptNames() : new Set();
+    if (src === "modelscope") return msBrowse(q, kind);
     if (src === "civitai") {
       const u = new URL(CIV + "/api/v1/models");
       u.searchParams.set("types", kind === "checkpoint" ? "Checkpoint" : "LORA"); u.searchParams.set("limit", String(Math.min(40, Number(q.limit) || 24)));
@@ -1255,12 +1424,13 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
   async function download(b = {}) {
     const kind = b.kind === "checkpoint" ? "checkpoint" : "lora";
     const fileName = kind === "checkpoint" ? LC.safeCheckpointName(b.fileName) : LC.safeLoraName(b.fileName);
-    const src = b.src === "hf" ? "hf" : "civitai";
+    const src = b.src === "hf" ? "hf" : b.src === "modelscope" || b.src === "ms" ? "modelscope" : "civitai";
     const url = checkDownloadUrl(b.url, { extraHosts });
     const hfPathRe = kind === "checkpoint" ? /\/resolve\/[^/]+\/.+\.(safetensors|ckpt)$/i : /\/resolve\/[^/]+\/.+\.safetensors$/i;
     if (!extraHosts.includes(url.host)) {
       if (src === "civitai" && !(/(^|\.)civitai\.com$/i.test(url.hostname) && /^\/api\/download\/models\/\d+/.test(url.pathname))) throw Object.assign(new Error("That isn't a Civitai download link."), { status: 400 });
       if (src === "hf" && !(/(^|\.)(huggingface\.co|hf\.co)$/i.test(url.hostname) && hfPathRe.test(url.pathname))) throw Object.assign(new Error("That isn't a Hugging Face file link."), { status: 400 });
+      if (src === "modelscope" && !(/(^|\.)modelscope\.cn$/i.test(url.hostname) && (/^\/api\/v1\/models\/[^/]+\/[^/]+\/repo$/.test(url.pathname) || /^\/models\/[^/]+\/[^/]+\/resolve\//.test(url.pathname)))) throw Object.assign(new Error("That isn't a ModelScope file link."), { status: 400 });
     }
     const d = kind === "checkpoint" ? (ckptScan.dir || (await detectCkptDir()).dir) : (scan.dir || (await detectDir()).dir);
     if (!d) throw Object.assign(new Error(kind === "checkpoint" ? "The helper couldn't find ComfyUI's checkpoints folder. Set it in settings." : "The helper couldn't find ComfyUI's loras folder. Set it in LoRA settings."), { status: 409, fix: "folder" });
@@ -1273,7 +1443,7 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
     const bm = b.meta && typeof b.meta === "object" ? b.meta : {};
     const meta = {
       name: String(bm.name || "").slice(0, 200), base: LC.normBase(bm.base) || "", triggers: (bm.triggers || []).slice(0, 30).map((w) => String(w).slice(0, 120)),
-      image: typeof bm.image === "string" && /^https:\/\//.test(bm.image) ? bm.image : "", url: typeof bm.url === "string" && /^https:\/\/(civitai\.com|huggingface\.co)\//.test(bm.url) ? bm.url : "",
+      image: typeof bm.image === "string" && /^https:\/\//.test(bm.image) ? bm.image : "", url: typeof bm.url === "string" && /^https:\/\/(civitai\.com|huggingface\.co|(www\.)?modelscope\.cn)\//.test(bm.url) ? bm.url : "",
       tags: (bm.tags || []).slice(0, 100).map((t) => String(t).slice(0, 60)), categories: (bm.categories || []).slice(0, 10).map((t) => String(t).slice(0, 40)),
       author: htmlToText(String(bm.author || ""), 80), description: htmlToBlocks(String(bm.description || ""), 8000),
     };
@@ -1369,7 +1539,7 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
   };
   function resumeJob(j) { j.error = ""; j.fix = ""; j.note = ""; j.state = "queued"; j.at = Date.now(); persistJobs(); pushJob(j, true); pump(); }
   async function get(b = {}) {
-    const src = b.src === "hf" ? "hf" : "civitai";
+    const src = b.src === "hf" ? "hf" : b.src === "modelscope" || b.src === "ms" ? "modelscope" : "civitai";
     const kind = b.kind === "checkpoint" ? "checkpoint" : "lora";
     const clientId = /^[\w-]{8,64}$/.test(String(b.clientId || "")) ? String(b.clientId) : "";
     const cats = (Array.isArray(b.categories) ? b.categories : []).slice(0, 10).map((t) => String(t).trim().slice(0, 40)).filter(Boolean);
@@ -1381,7 +1551,7 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
     if (early && byKey(early)) return dup(byKey(early));
     const d = kind === "checkpoint" ? (ckptScan.dir || (await detectCkptDir()).dir) : (scan.dir || (await detectDir()).dir);
     if (!d) throw Object.assign(new Error(kind === "checkpoint" ? "The helper couldn't find ComfyUI's checkpoints folder. Set it in settings." : "The helper couldn't find ComfyUI's loras folder. Set it in LoRA settings."), { status: 409, fix: "folder" });
-    const r = src === "hf" ? await resolveHf(b, kind) : await resolveCivitai(b, kind);
+    const r = src === "hf" ? await resolveHf(b, kind) : src === "modelscope" ? await resolveMs(b, kind) : await resolveCivitai(b, kind);
     if (r.pick) return { ok: true, pick: r.pick };
     const sha = /^[0-9a-f]{64}$/.test(r.sha256 || "") ? r.sha256 : "";
     // Same version/file already in the library: nothing to do (add the category if one was chosen).
@@ -1403,6 +1573,7 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
     if (!extraHosts.includes(url.host)) {
       if (src === "civitai" && !(/(^|\.)civitai\.com$/i.test(url.hostname) && /^\/api\/download\/models\/\d+/.test(url.pathname))) throw Object.assign(new Error("That isn't a Civitai download link."), { status: 400 });
       if (src === "hf" && !(/(^|\.)(huggingface\.co|hf\.co)$/i.test(url.hostname) && hfPathRe.test(url.pathname))) throw Object.assign(new Error("That isn't a Hugging Face file link."), { status: 400 });
+      if (src === "modelscope" && !(/(^|\.)modelscope\.cn$/i.test(url.hostname) && (/^\/api\/v1\/models\/[^/]+\/[^/]+\/repo$/.test(url.pathname) || /^\/models\/[^/]+\/[^/]+\/resolve\//.test(url.pathname)))) throw Object.assign(new Error("That isn't a ModelScope file link."), { status: 400 });
     }
     r.meta.categories = cats;
     const job = { id: crypto.randomBytes(6).toString("hex"), kind, src, key: r.key, ref: r.ref, vid: r.vid, clientId, url: url.toString(), fileName, sha256: sha, size: r.size || 0, verifySize: true, meta: r.meta, civ: r.civ || null, dir: d, state: "queued", got: 0, total: r.size || 0, note: r.note || "", at: Date.now() };
@@ -1429,12 +1600,13 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
         if (/(^|\.)civitai\.com$/i.test(u.hostname) && conf().civitaiKey) h.Authorization = "Bearer " + conf().civitaiKey;
         if (/(^|\.)(huggingface\.co|hf\.co)$/i.test(u.hostname) && u.hostname === origin && conf().hfToken) h.Authorization = "Bearer " + conf().hfToken;
         if (extraHosts.includes(u.host) && conf().civitaiKey && /^\/api\//.test(u.pathname)) h.Authorization = "Bearer " + conf().civitaiKey;
+        if (conf().msToken && /(^|\.)modelscope\.cn$/i.test(u.hostname) && u.origin === new URL(MS).origin) { h.Authorization = "Bearer " + conf().msToken; h.Cookie = "m_session_id=" + conf().msToken; }
         if (have) h.Range = `bytes=${have}-`;
         res = await fetchImpl(u, { headers: h, redirect: "manual", signal: ac.signal });
         if (res.status >= 300 && res.status < 400 && res.headers.get("location")) { u = checkDownloadUrl(new URL(res.headers.get("location"), u).toString(), { extraHosts, redirect: true }); try { await res.body?.cancel(); } catch {} continue; }
         break;
       }
-      if (res.status === 401 || res.status === 403) throw job.src === "civitai" ? withFix(civKeyMsg(!!conf().civitaiKey), "civkey") : withFix("This Hugging Face file is gated. Add a token in the LoRA tab → ⚙ → Hugging Face token.", "hftoken");
+      if (res.status === 401 || res.status === 403) throw job.src === "civitai" ? withFix(civKeyMsg(!!conf().civitaiKey), "civkey") : job.src === "modelscope" ? withFix("ModelScope refused this download (private or access-approval model)." + (conf().msToken ? " The saved ModelScope token doesn't have access." : " Add a ModelScope token in Models → ⚙ settings if you have access."), "mstoken") : withFix("This Hugging Face file is gated. Add a token in the LoRA tab → ⚙ → Hugging Face token.", "hftoken");
       if (res.status === 404) throw Object.assign(new Error("The file isn't on the server any more (404)."), { retry: false });
       if (res.status === 416 && have) { try { await res.body?.cancel(); } catch {} return; } // already complete
       if (!res.ok) throw Object.assign(new Error(`Download failed (${res.status})`), { retry: res.status >= 500 || res.status === 429 || res.status === 408 });
@@ -1505,7 +1677,7 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
       const f = { rel: job.fileName, size: st.size, mtimeMs: Math.round(st.mtimeMs) };
       let it;
       if (isCkpt) {
-        let base = job.meta.base || LC.baseFromName(f.rel) || "", baseSrc = job.meta.base ? (job.src === "civitai" ? "civitai" : "hf") : (base ? "name" : "");
+        let base = job.meta.base || LC.baseFromName(f.rel) || "", baseSrc = job.meta.base ? (job.src === "civitai" ? "civitai" : job.src) : (base ? "name" : "");
         if (/\.safetensors$/i.test(dest)) {
           try { const h0 = await readSafetensorsHeader(dest); const b0 = LC.baseFromMeta(h0.meta, h0.keys); if (b0 && !job.meta.base) { base = b0; baseSrc = "file"; } } catch {}
         }
@@ -1521,7 +1693,7 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
         it.triggers = LC.mergeWords(it.triggers, job.meta.triggers.map((w) => ({ w, on: true, src: job.src === "civitai" ? "civitai" : "user" })));
         if (job.meta.categories?.length) it.categories = [...new Set([...(it.categories || []), ...job.meta.categories])];
         await readMeta(it, dest);
-        if (job.meta.base) { it.base = job.meta.base; it.baseSrc = job.src === "civitai" ? "civitai" : "hf"; } // what the site says beats a guess from tensor names
+        if (job.meta.base) { it.base = job.meta.base; it.baseSrc = job.src === "civitai" ? "civitai" : job.src; } // what the site says beats a guess from tensor names
         if (scan.dir === job.dir && !scan.files.some((x) => x.rel === f.rel)) scan.files.push(f);
       }
       if (job.civ) it.civitai = { found: true, at: Date.now(), infoV: INFO_V, ...job.civ };
@@ -1531,13 +1703,19 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
         await storePreview(it, await fetchImage(u)).catch((e) => log.warn?.(`[loras] preview for ${job.fileName}: ${e.message}`));
       }
       if (job.civ?.images?.length > 1) saveExtraPreviews(it, job.civ.images).catch(() => {});
-      else if (job.src === "hf" && Array.isArray(job.meta.images) && job.meta.images.length > 1 && it.preview) saveExtraPreviews(it, [job.meta.image, ...job.meta.images.filter((u) => u !== job.meta.image)]).catch(() => {});
+      else if ((job.src === "hf" || job.src === "modelscope") && Array.isArray(job.meta.images) && job.meta.images.length > 1 && it.preview) saveExtraPreviews(it, [job.meta.image, ...job.meta.images.filter((u) => u !== job.meta.image)]).catch(() => {});
       if (job.src === "hf") {
         const repo = /^https:\/\/huggingface\.co\/([^/]+\/[^/?#]+)/.exec(job.meta.url || "")?.[1] || "";
         const owner = repo.split("/")[0] || job.meta.author || "";
         it.hf = { ...(it.hf || {}), author: owner, authorUrl: owner ? `https://huggingface.co/${encodeURIComponent(owner)}` : "", name: job.meta.name || repo, url: job.meta.url || (repo ? `https://huggingface.co/${repo}` : ""), tags: job.meta.tags || [], ...(job.meta.description ? { description: job.meta.description } : {}), at: Date.now(), infoV: INFO_V };
         persist();
         if (repo) hfInfoLater(hash, repo);
+      }
+      if (job.src === "modelscope") {
+        const repo = String(job.meta.repo || /^https:\/\/modelscope\.cn\/models\/([^/?#]+\/[^/?#]+)/.exec(job.meta.url || "")?.[1] || "");
+        const owner = repo.split("/")[0] || job.meta.author || "";
+        it.hf = { ...(it.hf || {}), site: "modelscope", author: owner, authorUrl: owner ? "https://modelscope.cn/profile/" + encodeURIComponent(owner) : "", name: job.meta.name || repo, url: repo ? "https://modelscope.cn/models/" + repo : job.meta.url || "", tags: job.meta.tags || [], ...(job.meta.description ? { description: job.meta.description } : {}), at: Date.now(), infoV: INFO_V };
+        persist();
       }
       job.state = "done"; job.note = "";
       persist();
@@ -1589,6 +1767,7 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
       if (p === "/api/loras/jobs" && req.method === "GET") return ok({ ok: true, jobs: jobsView(), hashing: { pending: hashQ.length + (hashing ? 1 : 0) } });
       if (p === "/api/loras/browse" && req.method === "GET") return ok(await browse(Object.fromEntries(url.searchParams)));
       if (p === "/api/loras/hf" && req.method === "GET") return ok(await hfRepo(url.searchParams.get("repo"), { readme: url.searchParams.get("readme") === "1", kind: url.searchParams.get("kind") || "" }));
+      if (p === "/api/loras/ms" && req.method === "GET") return ok(await msRepo(url.searchParams.get("repo"), { readme: url.searchParams.get("readme") === "1", kind: url.searchParams.get("kind") || "" }));
       if (p === "/api/loras/ckpt" && req.method === "GET") return ok(await ckptBase(url.searchParams.get("name")));
       if (p === "/api/loras/checkpoints" && req.method === "GET") { if (url.searchParams.get("rescan") === "1") await rescanCkpts(true); return ok(await listCkpts()); }
       const cim = p.match(/^\/api\/loras\/checkpoints\/item\/(.+)$/);
@@ -1691,5 +1870,5 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
     return walk(d).filter((f) => /\.safetensors$/i.test(f.rel)).map((f) => ({ name: f.rel.split(path.sep).join("/"), size: f.size, full: path.join(d, f.rel) }));
   }
 
-  return { route, boot, rescan, rescanCkpts, importTrained, ckptFiles, ckptDir, loraDir, list, listCkpts, ckptItemDetail, renameCkpt, removeCkpt, lookupCkpt, patch, used, categories, stacks, browse, hfRepo, download, get, onDl, onChange, jobsView, jobAction, ckptBase, lookup, remove, rename, setConfig, itemDetail, _data: () => data, _jobs: jobs, _pump: () => Promise.all([hashing, looking]) };
+  return { route, boot, rescan, rescanCkpts, importTrained, ckptFiles, ckptDir, loraDir, list, listCkpts, ckptItemDetail, renameCkpt, removeCkpt, lookupCkpt, patch, used, categories, stacks, browse, hfRepo, msRepo, download, get, onDl, onChange, jobsView, jobAction, ckptBase, lookup, remove, rename, setConfig, itemDetail, _data: () => data, _jobs: jobs, _pump: () => Promise.all([hashing, looking]) };
 }

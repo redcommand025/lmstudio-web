@@ -86,9 +86,9 @@ window.__startLoras = () => {
   }
   function restoreBrowsePrefs() {
     const b = br(), p = view()[isCkptMode() ? "ckptBrowse" : "browse"]; if (!p || b.restored) return; b.restored = true;
-    if (p.src === "hf" || p.src === "civitai") b.src = p.src;
+    if (p.src === "hf" || p.src === "civitai" || p.src === "modelscope") b.src = p.src;
     if (typeof p.base === "string") b.base = p.base;
-    if (["relevance", "rated", "likes", "downloads", "newest"].includes(p.sort) && !(p.sort === "rated" && b.src === "hf")) { b.sort = p.sort; if (p.sortPicked) b.sortPicked = true; }   // Hugging Face has no "Highest rated"
+    if (["relevance", "rated", "likes", "downloads", "newest"].includes(p.sort) && !(p.sort === "rated" && b.src !== "civitai")) { b.sort = p.sort; if (p.sortPicked) b.sortPicked = true; }   // Hugging Face has no "Highest rated"
     b.nsfw = !!p.nsfw;
   }
   const norm = (n) => String(n || "").replace(/\\/g, "/").toLowerCase();
@@ -350,7 +350,11 @@ window.__startLoras = () => {
   // HF has no thumbnail size in its image links, so the helper fetches the picture and sends back a downscaled JPEG
   // (GET /api/loras/hfimg?u=…&w=…). Blob URLs stay in memory only. An older helper without that route → the picture is
   // loaded straight from Hugging Face instead. A picture that fails everywhere falls back to the initials placeholder.
-  const isHfImg = (u) => { try { const x = new URL(u); return /\/(resolve|blob)\//.test(x.pathname) && !/(^|\.)civitai\.com$/i.test(x.hostname); } catch { return false; } };
+  const isHfImg = (u) => { try { const x = new URL(u); if (/(^|\.)modelscope\.cn$/i.test(x.hostname) || x.hostname === "muse-ai.oss-cn-hangzhou.aliyuncs.com") return /\.(png|jpe?g|webp|gif|avif)$/i.test(x.pathname) || /^\/api\/v1\/models\//.test(x.pathname); return /\/(resolve|blob)\//.test(x.pathname) && !/(^|\.)civitai\.com$/i.test(x.hostname); } catch { return false; } };
+  // 1.7.41: Hugging Face and ModelScope are both "repo" sources: the card lists the repo's files ("Show all files").
+  const isRepoSrc = (s) => s === "hf" || s === "modelscope";
+  const repoRoute = (x) => (x.src === "modelscope" ? "/ms?repo=" : "/hf?repo=");
+  const SRC_NAME = { civitai: "Civitai", hf: "Hugging Face", modelscope: "ModelScope" };
   const hfDead = new Set();
   S.hfpv = new Map(); S.hfDirect = false;
   async function hfThumbUrl(u, w) {
@@ -907,15 +911,15 @@ window.__startLoras = () => {
     const cb = ck ? "" : ckptBase();
     const missingDir = ck ? (S.ckptLib && !S.ckptLib.dir) : (S.lib && !S.lib.dir);
     const tools = `<div class="lp-tools">
-      <div class="lp-seg" role="group" aria-label="Source"><button type="button" data-l="src" data-s="civitai" aria-pressed="${b.src === "civitai"}">Civitai</button><button type="button" data-l="src" data-s="hf" aria-pressed="${b.src === "hf"}">Hugging Face</button></div>
-      <input type="search" class="search lp-q" data-lk="bq" data-enter="1" placeholder="Search ${b.src === "hf" ? "Hugging Face" : "Civitai"} ${noun}" value="${esc(b.q)}" aria-label="Search"/>
+      <div class="lp-seg" role="group" aria-label="Source"><button type="button" data-l="src" data-s="civitai" aria-pressed="${b.src === "civitai"}">Civitai</button><button type="button" data-l="src" data-s="hf" aria-pressed="${b.src === "hf"}">Hugging Face</button><button type="button" data-l="src" data-s="modelscope" aria-pressed="${b.src === "modelscope"}">ModelScope</button></div>
+      <input type="search" class="search lp-q" data-lk="bq" data-enter="1" placeholder="Search ${SRC_NAME[b.src] || "Civitai"} ${noun}" value="${esc(b.q)}" aria-label="Search"/>
       <select data-lb="base" aria-label="Base model"><option value="">Any base model</option>${bases.map((x) => `<option ${b.base === x ? "selected" : ""}>${x}</option>`).join("")}</select>
-      <select data-lb="sort" aria-label="Sort"><option value="relevance" ${b.sort === "relevance" ? "selected" : ""}>Relevance</option><option value="downloads" ${b.sort === "downloads" ? "selected" : ""}>Most downloaded</option><option value="likes" ${b.sort === "likes" ? "selected" : ""}>Most liked</option><option value="newest" ${b.sort === "newest" ? "selected" : ""}>Newest</option>${b.src === "hf" ? "" : `<option value="rated" ${b.sort === "rated" ? "selected" : ""}>Highest rated</option>`}</select>
+      <select data-lb="sort" aria-label="Sort"><option value="relevance" ${b.sort === "relevance" ? "selected" : ""}>Relevance</option><option value="downloads" ${b.sort === "downloads" ? "selected" : ""}>Most downloaded</option><option value="likes" ${b.sort === "likes" ? "selected" : ""}>Most liked</option><option value="newest" ${b.sort === "newest" ? "selected" : ""}>Newest</option>${b.src !== "civitai" ? "" : `<option value="rated" ${b.sort === "rated" ? "selected" : ""}>Highest rated</option>`}</select>
       <label class="row-check small"><input type="checkbox" data-lb="nsfw" ${b.nsfw ? "checked" : ""}/> Include NSFW</label>
       <button type="button" class="btn sm primary" data-l="search">Search</button>
     </div>
     ${cb && !b.base ? `<div class="lp-sub muted small">Your checkpoint is ${esc(cb)}. <a href="#" data-l="basematch">Only show ${esc(cb)} LoRAs</a></div>` : ""}
-    ${b.sort === "relevance" ? `<p class="lp-sub muted small lp-relnote">${String(b.q || "").trim() ? (b.src === "hf" ? "Relevance: Hugging Face's own order for these words." : "Relevance: Civitai's own order for these words.") : (b.src === "hf" ? "Relevance without search words: Hugging Face's default order (trending)." : "Relevance without search words: Civitai's default order (Hot).")}</p>` : ""}
+    ${b.sort === "relevance" ? `<p class="lp-sub muted small lp-relnote">${String(b.q || "").trim() ? (b.src === "hf" ? "Relevance: Hugging Face's own order for these words." : b.src === "modelscope" ? "Relevance: ModelScope's own order for these words." : "Relevance: Civitai's own order for these words.") : (b.src === "hf" ? "Relevance without search words: Hugging Face's default order (trending)." : b.src === "modelscope" ? "Relevance without search words: ModelScope's default order." : "Relevance without search words: Civitai's default order (Hot).")}</p>` : ""}
     ${missingDir ? `<p class="lp-warn bad">The helper couldn't find ComfyUI's ${ck ? "checkpoints" : "loras"} folder. Set it in <a href="#" data-l="tab" data-t="settings">⚙ settings</a> before installing.</p>` : ""}`;
     if (b.err) return tools + `<div class="lp-empty"><p>${esc(b.err)}</p><button type="button" class="btn sm" data-l="search">Try again</button></div>`;
     if (b.loading && !b.items.length) return tools + `<div class="lp-empty"><div class="spinner"></div></div>`;
@@ -945,7 +949,7 @@ window.__startLoras = () => {
         <div class="lp-trig">${words.slice(0, 4).map((w) => `<span class="lp-tw">${esc(w)}</span>`).join("")}</div>
         ${x.description ? `<p class="lp-desc small clamp">${esc(x.description)}</p>` : ""}
         ${versHtml(x, i)}
-        <div class="lp-d-row">${multiVer(x) ? "" : inst ? `<span class="lp-inst">✓ Installed</span>` : dlh ? "" : busy ? `<span class="muted small">Downloading…</span>` : x.src === "hf" ? `<button type="button" class="btn sm primary" data-l="install" data-bi="${i}">⬇ Install</button>` : f ? `<button type="button" class="btn sm primary" data-l="install" data-bi="${i}">⬇ Install${f.size ? " · " + fmtBytes(f.size) : ""}</button>` : `<span class="muted small">No .safetensors file</span>`}${httpsUrl(x.url) ? `<a class="small" href="${esc(httpsUrl(x.url))}" target="_blank" rel="noopener noreferrer">Page ↗</a>` : ""}</div>
+        <div class="lp-d-row">${multiVer(x) ? "" : inst ? `<span class="lp-inst">✓ Installed</span>` : dlh ? "" : busy ? `<span class="muted small">Downloading…</span>` : isRepoSrc(x.src) ? `<button type="button" class="btn sm primary" data-l="install" data-bi="${i}">⬇ Install</button>` : f ? `<button type="button" class="btn sm primary" data-l="install" data-bi="${i}">⬇ Install${f.size ? " · " + fmtBytes(f.size) : ""}</button>` : `<span class="muted small">No .safetensors file</span>`}${httpsUrl(x.url) ? `<a class="small" href="${esc(httpsUrl(x.url))}" target="_blank" rel="noopener noreferrer">Page ↗</a>` : ""}</div>
         ${inst || multiVer(x) ? "" : dlh}
         ${S.hfPick && S.hfPick.id === x.id ? `<div class="lp-ask lp-hfpick" role="group" aria-label="Pick a file"><span>This repo has ${S.hfPick.files.length} files. Pick one:</span>${S.hfPick.files.map((y, k) => `<button type="button" class="btn sm" data-l="hffile" data-bi="${i}" data-k="${k}">${esc(y.path)}${y.size ? " · " + fmtBytes(y.size) : ""}</button>`).join("")}<button type="button" class="btn sm" data-l="hfcancel">Cancel</button></div>` : ""}</div></div>`;
     };
@@ -1004,7 +1008,7 @@ window.__startLoras = () => {
   }
   // ---- 1.7.5 (helper loraDownloads): the Download press is ONE request; the rig does the rest and pushes progress ----
   const uuid = () => (crypto.randomUUID ? crypto.randomUUID() : "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => { const r = (Math.random() * 16) | 0; return (c === "x" ? r : (r & 3) | 8).toString(16); }));
-  const refOf = (x) => `${x.kind === "checkpoint" ? "ckpt:" : ""}${x.src === "hf" ? "hf" : "civitai"}:${x.id}`;
+  const refOf = (x) => `${x.kind === "checkpoint" ? "ckpt:" : ""}${isRepoSrc(x.src) ? x.src : "civitai"}:${x.id}`;
   const ACT = ["queued", "downloading", "verifying"];
   const jobFor = (ref) => (S.jobs || []).find((j) => (j.ref === ref || jobKeyOf(j) === ref) && ACT.includes(j.state)) || null;
   const pendFor = (ref) => (window.LMWOutbox?.loraPending?.() || []).find((p) => p.ref === ref || pendKeyOf(p) === ref) || null;
@@ -1013,14 +1017,14 @@ window.__startLoras = () => {
     const label = { queued: "Waiting for a free download slot", downloading: "Downloading", verifying: "Checking the file…", done: "Installed", error: "Failed", paused: "Paused" };
     return `${label[j.state] || j.state}${j.state === "downloading" ? ` · ${pctOf(j)}%${j.speed ? ` · ${fmtBytes(j.speed)}/s` : ""}` : ""}${j.total && j.state !== "queued" ? ` · ${fmtBytes(j.got)} / ${fmtBytes(j.total)}` : ""}`;
   }
-  const FIXLINK = { civkey: "Open LoRA settings (Civitai API key)", hftoken: "Open LoRA settings (Hugging Face token)", folder: "Open LoRA settings (folder)" };
+  const FIXLINK = { civkey: "Open LoRA settings (Civitai API key)", hftoken: "Open LoRA settings (Hugging Face token)", mstoken: "Open LoRA settings (ModelScope token)", folder: "Open LoRA settings (folder)" };
   // ---- multiple versions of one model (each version/file downloads on its own) ----
   const jobKeyOf = (j) => j.key || (j.vid ? `civitai:v${j.vid}` : "");
   const pendKeyOf = (p) => (p.vkey ? p.vkey : p.versionId ? `civitai:v${p.versionId}` : p.ref);
   const versOf = (x) => {
     const ck = x.kind === "checkpoint";
     const pref = ck ? "ckpt:" : "";
-    if (x.src === "hf") return (x.hfFiles || []).map((f) => ({ k: `${pref}hf:${x.id}/${f.path}`, label: f.path, size: f.size || 0, sha: f.sha256 || "", hfFile: f.path, name: f.name || f.path.split("/").pop() }));
+    if (isRepoSrc(x.src)) return (x.hfFiles || []).map((f) => ({ k: `${pref}${x.src}:${x.id}/${f.path}`, label: f.path, size: f.size || 0, sha: f.sha256 || "", hfFile: f.path, name: f.name || f.path.split("/").pop() }));
     if (ck) {
       const out = [];
       for (const v of x.versions || []) {
@@ -1063,8 +1067,8 @@ window.__startLoras = () => {
     return `<div class="lp-ver" data-vk="${esc(v.k)}"${j ? ` data-jid="${esc(j.id)}" data-job="${esc(j.id)}"` : ""}><div class="lp-ver-r"><span class="lp-ver-n" title="${esc(v.label)}">${esc(v.label)}</span>${v.base ? `<span class="lp-base small">${esc(v.base)}</span>` : ""}<span class="spacer"></span>${right}</div>${prog}${err}</div>`;
   }
   function versHtml(x, i) {
-    if (x.src === "hf" && !x.hfFiles && S.lib?.loraDl) return `<div class="lp-vers"><button type="button" class="lp-linkbtn" data-l="hfvers" data-bi="${i}">Show all files ▾</button></div>`;
-    if (x.src === "hf" && !x.hfFiles) return "";
+    if (isRepoSrc(x.src) && !x.hfFiles && S.lib?.loraDl) return `<div class="lp-vers"><button type="button" class="lp-linkbtn" data-l="hfvers" data-bi="${i}">Show all files ▾</button></div>`;
+    if (isRepoSrc(x.src) && !x.hfFiles) return "";
     const vs = versOf(x);
     if (vs.length < 2) return "";
     const scroll = vs.length > 3;
@@ -1126,7 +1130,7 @@ window.__startLoras = () => {
   }
   window.addEventListener("lmw:dl", (e) => { try { onDl(e.detail || {}); } catch (er) { console.warn("[loras] dl event", er); } });
   function handleStart(x, r) {
-    if (r.pick) { if (S.lib?.loraDl && x.src === "hf") x.hfFiles = r.pick; else S.hfPick = { id: x.id, files: r.pick }; return; }
+    if (r.pick) { if (S.lib?.loraDl && isRepoSrc(x.src)) x.hfFiles = r.pick; else S.hfPick = { id: x.id, files: r.pick }; return; }
     if (r.already) { upsertItem(r.item); if (!multiVer(x)) x.installed = true; toast(`“${x.name || "That LoRA"}” is already in your library`); return; }
     if (r.job) { if (!(L.dlJobs || []).some((j) => j.id === r.job.id)) L.dlPush?.({ type: "dl", jobs: [r.job] }); /* the pushed events may already be ahead of this answer */ toast(r.note || (r.deduped ? "Already downloading." : `Downloading ${x.name || r.job.name} on the rig…`)); }
   }
@@ -1137,8 +1141,8 @@ window.__startLoras = () => {
     if (S.starting.has(ref) || jobFor(ref)) return;
     const ck = x.kind === "checkpoint" || isCkptMode();
     const cats = ck ? [] : (view().cat && view().cat !== "__none" ? [view().cat] : []);
-    const body = { src: x.src === "hf" ? "hf" : "civitai", ...(ck ? { kind: "checkpoint" } : {}), id: String(x.id), ref, ...(ver ? { vkey: ver.k } : {}), ckpt: ck ? "" : (ckptName() || ""), base: ck ? (S.ckptBrowse.base || "") : (ckptBase() || S.browse.base || ""), categories: cats,
-      ...(ver?.versionId ? { versionId: ver.versionId } : !ver && x.src !== "hf" && x.vSel != null && x.versions?.[Number(x.vSel)] ? { versionId: String(x.versions[Number(x.vSel)].id) } : {}),
+    const body = { src: isRepoSrc(x.src) ? x.src : "civitai", ...(ck ? { kind: "checkpoint" } : {}), id: String(x.id), ref, ...(ver ? { vkey: ver.k } : {}), ckpt: ck ? "" : (ckptName() || ""), base: ck ? (S.ckptBrowse.base || "") : (ckptBase() || S.browse.base || ""), categories: cats,
+      ...(ver?.versionId ? { versionId: ver.versionId } : !ver && !isRepoSrc(x.src) && x.vSel != null && x.versions?.[Number(x.vSel)] ? { versionId: String(x.versions[Number(x.vSel)].id) } : {}),
       ...(ver?.fileId ? { fileId: ver.fileId } : {}),
       ...(ver?.hfFile ? { hfFile: ver.hfFile } : !ver && x.hfFile ? { hfFile: x.hfFile } : {}) };
     delete x.hfFile;
@@ -1163,8 +1167,8 @@ window.__startLoras = () => {
     try {
       let f, meta;
       const cats = view().cat && view().cat !== "__none" ? [view().cat] : [];
-      if (x.src === "hf") {
-        const r = await api("/hf?repo=" + encodeURIComponent(x.id), null, { timeout: 30000 });
+      if (isRepoSrc(x.src)) {
+        const r = await api(repoRoute(x) + encodeURIComponent(x.id) + (x.src === "modelscope" && (x.kind === "checkpoint" || isCkptMode()) ? "&kind=checkpoint" : ""), null, { timeout: 30000 });
         if (!r.files.length) return toast("That repo has no .safetensors file", true);
         f = r.files[0];
         if (r.files.length > 1 && !x.hfFile) {
@@ -1276,6 +1280,9 @@ window.__startLoras = () => {
         <p class="muted small">Only needed for gated repos. Kept on the PC like the Civitai key.</p>
         <div class="cf-inline lp-addrow"><input type="password" data-lk="hftok" autocomplete="off" placeholder="${l.hfToken ? "•••••••• (saved)" : "hf_…"}"/><button type="button" class="btn sm" data-l="sethf">Save</button>${l.hfToken ? `<button type="button" class="btn sm danger" data-l="clearhf">Remove</button>` : ""}</div></div>
       ${window.LMWLoraCreate ? window.LMWLoraCreate.bannedHtml() : (ensureCreate(), `<div class="cf-sec"><div class="cf-sec-h">Banned tags (Create LoRA)</div><p class="muted small">Loading…</p></div>`)}
+      ${(S.lib?.modelscope || !S.lib) ? `<div class="cf-sec"><div class="cf-sec-h">ModelScope token ${l.msToken ? `<span class="lp-inst">✓ saved</span>` : ""}</div>
+        <p class="muted small">Optional. Browsing and downloading public ModelScope models works without one; it's only for private models or models that need access approval (modelscope.cn → Access Token). Kept on the PC like the other keys.</p>
+        <div class="cf-inline lp-addrow"><input type="password" data-lk="mstok" autocomplete="off" placeholder="${l.msToken ? "•••••••• (saved)" : "Paste your ModelScope token"}"/><button type="button" class="btn sm" data-l="setms">Save</button>${l.msToken ? `<button type="button" class="btn sm danger" data-l="clearms">Remove</button>` : ""}</div></div>` : ""}
       <div class="cf-sec"><div class="cf-sec-h">Previews</div><p class="muted small">${l.vault ? "🔒 Preview images are encrypted in the image vault on the PC and shown only while it's unlocked." : "Preview images are kept in the helper's private folder (~/.lmstudio-agent/lora-previews), not in ComfyUI. Turn on image protection (⚙ Settings → Privacy) to encrypt them."}</p></div>
     </div>`;
   }
@@ -1406,13 +1413,13 @@ window.__startLoras = () => {
       case "rename": if (it && !it.readonly) { S.ren = { id: it.id, value: it.name, err: "" }; S.ask = null; paintDetail(); const i = S.detail?.el?.querySelector('[data-lk="lorarename"]'); if (i) { i.focus(); try { i.select(); } catch {} } } return;
       case "rencancel": S.ren = null; paintDetail(); return;
       case "rensave": return saveRename(it || byId(S.ren?.id));
-      case "src": { const bb = br(); bb.src = b.dataset.s; bb.items = []; if (bb.src === "hf" && bb.sort === "rated") bb.sort = "downloads"; saveBrowsePrefs(); return search(); }
+      case "src": { const bb = br(); if (!["civitai", "hf", "modelscope"].includes(b.dataset.s)) return; bb.src = b.dataset.s; bb.items = []; if (bb.src !== "civitai" && bb.sort === "rated") bb.sort = "downloads"; saveBrowsePrefs(); return search(); }
       case "search": br().q = val("bq"); useRelevanceForNewWords(); return search();
       case "more": return search(true);
       case "basematch": S.browse.base = ckptBase(); return search();
       case "install": if (bx) { b.disabled = true; await install(bx); } return;
       case "vdl": if (bx) { const v = versOf(bx).find((y) => y.k === b.dataset.vk); if (v) { b.disabled = true; await install(bx, v); } } return;
-      case "hfvers": if (bx) { try { const r = await api("/hf?repo=" + encodeURIComponent(bx.id) + (bx.kind === "checkpoint" || isCkptMode() ? "&kind=checkpoint" : ""), null, { timeout: 30000 }); bx.hfFiles = (r.files || []).map((f) => ({ path: f.path, name: f.name, size: f.size, sha256: f.sha256, installed: f.installed })); } catch (e) { toast(e.message, true); } paint(); if (S.info) paintInfo(); } return;
+      case "hfvers": if (bx) { try { const r = await api(repoRoute(bx) + encodeURIComponent(bx.id) + (bx.kind === "checkpoint" || isCkptMode() ? "&kind=checkpoint" : ""), null, { timeout: 30000 }); bx.hfFiles = (r.files || []).map((f) => ({ path: f.path, name: f.name, size: f.size, sha256: f.sha256, installed: f.installed })); } catch (e) { toast(e.message, true); } paint(); if (S.info) paintInfo(); } return;
       case "hffile": { const x = br().items[Number(b.dataset.bi)]; const f = S.hfPick?.files[Number(b.dataset.k)]; S.hfPick = null; if (x && f) { x.hfFile = f.path; await install(x); } else paint(); return; }
       case "hfcancel": S.hfPick = null; paint(); return;
       case "jcancel": case "jresume": case "jdiscard": try { const r = await api(`/jobs/${job}/${a.slice(1)}`, {}); if (Array.isArray(r.jobs)) { if (S.lib?.loraDl) { if (!L.watchLive) L.dlPush?.({ type: "dl", full: true, jobs: r.jobs }); } else S.jobs = r.jobs; } if (S.lib?.loraDl) S.jobs = (L.dlJobs || []).slice(); paint(); pollJobs(true); } catch (er) { toast(er.message, true); } return;
@@ -1427,6 +1434,7 @@ window.__startLoras = () => {
       case "setdir": case "autodir": try { S.lib = await api("/config", { dir: a === "autodir" ? "" : val("dir") }, { timeout: 30000 }); toast("Folder saved"); CF().loadObj?.(true); paint(); } catch (er) { toast(er.message, true); } return;
       case "setckptdir": case "autockptdir": try { S.lib = await api("/config", { ckptDir: a === "autockptdir" ? "" : val("ckptdir") }, { timeout: 30000 }); await loadCkpts("rescan"); toast("Checkpoints folder saved"); CF().loadObj?.(true); paint(); } catch (er) { toast(er.message, true); } return;
       case "setkey": case "clearkey": try { const k = a === "clearkey" ? "" : val("civkey").trim(); if (a === "setkey" && !k) return toast("Paste the key first", true); S.lib = await api("/config", { civitaiKey: k }, { timeout: 30000 }); toast(k ? "Civitai key saved on the PC" : "Civitai key removed"); paint(); } catch (er) { toast(er.message, true); } return;
+      case "setms": case "clearms": try { const k = a === "clearms" ? "" : val("mstok").trim(); if (a === "setms" && !k) return toast("Paste the token first", true); S.lib = await api("/config", { msToken: k }, { timeout: 30000 }); toast(k ? "Token saved on the PC" : "Token removed"); paint(); } catch (er) { toast(er.message, true); } return;
       case "sethf": case "clearhf": try { const k = a === "clearhf" ? "" : val("hftok").trim(); if (a === "sethf" && !k) return toast("Paste the token first", true); S.lib = await api("/config", { hfToken: k }, { timeout: 30000 }); toast(k ? "Token saved on the PC" : "Token removed"); paint(); } catch (er) { toast(er.message, true); } return;
     }
   }
@@ -1517,10 +1525,11 @@ window.__startLoras = () => {
   // 1.7.37: an HF result whose list entry had no picture: ask the repo (which also reads pictures linked in its model card).
   async function loadHfInfo(bi) {
     const x = br().items[bi];
-    if (!x || x.src !== "hf" || (x.images && x.images.length) || x.image || x.hfInfoTried) return;
+    if (!x || !isRepoSrc(x.src) || (x.images && x.images.length) || x.image || x.hfInfoTried) return;
     x.hfInfoTried = true;
     try {
-      const r = await api("/hf?readme=1&repo=" + encodeURIComponent(x.id), null, { timeout: 30000 });
+      const r = await api(x.src === "modelscope" ? "/ms?readme=1&repo=" + encodeURIComponent(x.id) + (x.kind === "checkpoint" || isCkptMode() ? "&kind=checkpoint" : "") : "/hf?readme=1&repo=" + encodeURIComponent(x.id), null, { timeout: 30000 });
+      if (x.src === "modelscope" && r.description && !x.info) x.info = r.description;
       const imgs = (r.images && r.images.length ? r.images : [r.image]).map(httpsUrl).filter(Boolean);
       if (imgs.length) { x.images = imgs; x.image = imgs[0]; if (S.el) paint(); }
     } catch {}
@@ -1595,7 +1604,7 @@ window.__startLoras = () => {
     const imgs = (x.images && x.images.length ? x.images : [v?.image || x.image]).map(httpsUrl).filter((u) => u && !isVideoUrl(u));   // a video is not a picture: it would leave an empty box
     return {
       kind: "browse", x, title: x.name || "", fileName: "", version: v?.name || "",
-      author: x.creator || (x.src === "hf" ? String(x.id || "").split("/")[0] : ""), authorUrl: httpsUrl(x.authorUrl), authorSrc: x.src,
+      author: x.creator || (isRepoSrc(x.src) ? String(x.id || "").split("/")[0] : ""), authorUrl: httpsUrl(x.authorUrl), authorSrc: x.src,
       description: x.info || x.description || "", tags: x.tags || [], tagsSrc: x.src, trainTags: [],
       previews: imgs.map((u) => ({ url: u })), base: (v?.base || x.base) || "", triggers: (v ? v.triggers : x.triggers) || [], url: httpsUrl(x.url), matched: true, readonly: true,
     };
@@ -1603,13 +1612,13 @@ window.__startLoras = () => {
   function paintInfo() {
     const I = S.info; if (!I) return;
     const d = infoData();
-    const srcLabel = { civitai: "Civitai", hf: "Hugging Face", file: "the file", you: "you" };
+    const srcLabel = { civitai: "Civitai", hf: "Hugging Face", modelscope: "ModelScope", file: "the file", you: "you" };
     const desc = d.description || "";
     const long = plainOf(desc).length > 420;
     const n = d.previews.length;
     I.idx = Math.max(0, Math.min(I.idx, n - 1));
     const authorHtml = d.author
-      ? (d.authorUrl ? `<a href="${esc(d.authorUrl)}" target="_blank" rel="noopener noreferrer">${esc(d.author)}</a>` : esc(d.author)) + (d.authorSrc && d.authorSrc !== "civitai" && d.authorSrc !== "hf" ? ` <span class="muted small">(from ${esc(srcLabel[d.authorSrc] || d.authorSrc)})</span>` : "")
+      ? (d.authorUrl ? `<a href="${esc(d.authorUrl)}" target="_blank" rel="noopener noreferrer">${esc(d.author)}</a>` : esc(d.author)) + (d.authorSrc && d.authorSrc !== "civitai" && d.authorSrc !== "hf" && d.authorSrc !== "modelscope" ? ` <span class="muted small">(from ${esc(srcLabel[d.authorSrc] || d.authorSrc)})</span>` : "")
       : `<span class="muted">Unknown</span>`;
     const snap = snapFields([I.pop]);
     setHtml(I.pop, `<div class="lp-pop-h"><div class="lp-pop-t"><b>${esc(d.title || "LoRA")}</b>${d.version && d.version !== d.title ? `<span class="muted small">${esc(d.version)}</span>` : ""}</div><button type="button" class="icon-btn lp-pop-x" data-i="close" aria-label="Close">✕</button></div>
@@ -1621,7 +1630,7 @@ window.__startLoras = () => {
           <div class="lp-kv"><span class="k">Author</span><span class="v">${authorHtml}</span></div>
           ${d.base ? `<div class="lp-kv"><span class="k">Base model</span><span class="v">${esc(d.base)}</span></div>` : ""}
           ${d.fileName ? `<div class="lp-kv"><span class="k">File</span><span class="v">${esc(d.fileName)}</span></div>` : ""}
-          ${d.url ? `<div class="lp-kv"><span class="k">Source</span><span class="v"><a href="${esc(d.url)}" target="_blank" rel="noopener noreferrer">${/huggingface/.test(d.url) ? "Hugging Face" : "Civitai"} page ↗</a></span></div>` : ""}
+          ${d.url ? `<div class="lp-kv"><span class="k">Source</span><span class="v"><a href="${esc(d.url)}" target="_blank" rel="noopener noreferrer">${/huggingface/.test(d.url) ? "Hugging Face" : /modelscope/.test(d.url) ? "ModelScope" : "Civitai"} page ↗</a></span></div>` : ""}
         </div>
         ${d.triggers.length ? `<div class="lp-pop-sec"><div class="lp-pop-sh">Trigger words</div><div class="lp-words">${d.triggers.map((w) => `<span class="lp-word on"><span class="lbl">${esc(w)}</span></span>`).join("")}</div></div>` : ""}
         <div class="lp-pop-sec"><div class="lp-pop-sh">Description${d.descSrc ? ` <span class="muted small">from ${esc(srcLabel[d.descSrc] || d.descSrc)}</span>` : ""}${d.kind === "lib" && !d.readonly ? `<span class="spacer"></span><button type="button" class="btn sm" data-i="edit">${I.edit ? "Cancel" : "✎ Edit"}</button>` : ""}</div>
