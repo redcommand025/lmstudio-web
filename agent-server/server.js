@@ -37,7 +37,7 @@ import { makePanic, panicArgs } from "./panic.js";
 import { makeLoraCreate } from "./loracreate.js";
 import { makeKeepAwake } from "./keepawake.js";
 
-const VERSION = "1.7.39";
+const VERSION = "1.7.40";
 // 1.6.3: which code is this? A stale npx cache can keep running an older helper. npx github:… unpacks the repo tarball,
 // whose package.json has no commit, so the commit is stamped here on each release (and read from git when run from a clone).
 const RELEASE_COMMIT = "";
@@ -553,7 +553,7 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://x");
   const p = url.pathname.replace(/\/+$/, "") || "/";
   try {
-    if (p === "/health" || p === "/") return send(res, 200, { ok: true, name: "lmstudio-web-agent", version: VERSION, commit: COMMIT, runs: true, stages: true, phases: true, modelJobs: true, effort: true, recover: true, longchat: true, comfyui: true, comfyVault: true, comfyGpu: true, previews: true, sillytavern: true, loras: true, dedupe: true, serverLoops: true, aiImage: true, loraDownloads: true, createLora: true, keepAwake: true, aiImageReady: (imagegen.ready().catch(() => {}), imagegen.lastReady()), tailscale: tailscaleCheck.health() }, cors);
+    if (p === "/health" || p === "/") return send(res, 200, { ok: true, name: "lmstudio-web-agent", version: VERSION, commit: COMMIT, runs: true, stages: true, phases: true, modelJobs: true, effort: true, recover: true, longchat: true, comfyui: true, comfyVault: true, comfyGpu: true, previews: true, sillytavern: true, loras: true, checkpoints: true, dedupe: true, serverLoops: true, aiImage: true, loraDownloads: true, createLora: true, keepAwake: true, aiImageReady: (imagegen.ready().catch(() => {}), imagegen.lastReady()), tailscale: tailscaleCheck.health() }, cors);
     if (p === "/oauth/callback" && req.method === "GET") {
       // Browser redirect from an OAuth provider. Validated by the one-time "state" value, not the helper token.
       const code = url.searchParams.get("code"), state = url.searchParams.get("state"), err = url.searchParams.get("error");

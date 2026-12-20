@@ -187,6 +187,16 @@ export function safeLoraName(name) {
   if (/^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(n)) throw new Error("That file name isn't allowed.");
   return n;
 }
+// A plain file name for the checkpoints folder: no folders, no traversal, .safetensors or .ckpt only.
+export function safeCheckpointName(name) {
+  let n = String(name || "").normalize("NFC").trim();
+  if (!n || /[\\/]/.test(n) || n.includes("\0") || /^\.+/.test(n) || n.includes("..")) throw new Error("That file name isn't allowed.");
+  n = n.replace(/[<>:"|?*\x00-\x1f]/g, "_");
+  if (!/\.(safetensors|ckpt)$/i.test(n)) throw new Error("Only .safetensors or .ckpt checkpoint files can be downloaded.");
+  if (n.length > 180) throw new Error("That file name is too long.");
+  if (/^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(n)) throw new Error("That file name isn't allowed.");
+  return n;
+}
 
 
 // ---------- Hugging Face preview images (1.7.37) ----------

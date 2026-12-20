@@ -1468,7 +1468,7 @@ window.__startComfy = () => {
     let body = "";
     if (tab === "simple") body = `
       <label class="cf-l">Negative prompt<textarea class="cf-f-neg" rows="2" data-k="negative">${esc(p.negative || "")}</textarea></label>
-      <label class="cf-l">Checkpoint <span class="cf-inline"><select class="cf-f-ckpt" data-k="ckpt">${o.checkpoints.length || p.ckpt ? opt(o.checkpoints, p.ckpt) : `<option value="">${C.obj ? "No checkpoints found" : "Loading…"}</option>`}</select><button type="button" class="btn sm" data-p="reloadinfo" title="Reload models from ComfyUI">↻</button></span></label>
+      <label class="cf-l">Checkpoint <span class="cf-inline"><select class="cf-f-ckpt" data-k="ckpt">${o.checkpoints.length || p.ckpt ? opt(o.checkpoints, p.ckpt) : `<option value="">${C.obj ? "No checkpoints found" : "Loading…"}</option>`}</select><button type="button" class="btn sm" data-p="reloadinfo" title="Reload models from ComfyUI">↻</button><button type="button" class="btn sm" data-p="ckptlib" title="View and download checkpoints">Models</button></span></label>
       <div class="cf-grid">
         <label class="cf-l">Size<select class="cf-f-size" data-k="size">${K().SIZE_PRESETS.map((s) => `<option value="${s.w}x${s.h}" ${preset === s ? "selected" : ""}>${esc(s.label)}</option>`).join("")}<option value="custom" ${preset ? "" : "selected"}>Custom</option></select></label>
         <label class="cf-l">Width<input type="number" min="64" max="4096" step="8" data-k="width" value="${esc(p.width)}"/></label>
@@ -1648,6 +1648,7 @@ window.__startComfy = () => {
     else if (a === "addlora") { p.loras.push({ name: "", strength: 1, clipStrength: 1 }); savePrefs(); paintPanel(); C.panel?.pop.querySelector(`.cf-lora[data-i="${p.loras.length - 1}"] select`)?.focus(); }
     else if (a === "lorainfo") { window.LMWLoras?.openInfo?.(b.dataset.name, b); }
     else if (a === "loralib") { closePanel(); window.LMWLoras?.open?.("library"); }
+    else if (a === "ckptlib") { closePanel(); window.LMWLoras?.open?.("library", "checkpoint"); }
     else if (a === "stacksave") { const n = await lmwAskText("Name this LoRA stack", { ok: "Save stack", maxLength: 60 }); if (n && n.trim()) window.LMWLoras?.saveStack(n.trim(), p.loras.filter((l) => l.name)).catch((er) => toast(er.message, true)); }
     else if (a === "dellora") { p.loras.splice(Number(b.closest(".cf-lora").dataset.i), 1); savePrefs(); window.LMWLoras?.isOpen && window.LMWLoras.repaint(); paintPanel(); }
     else if (a === "clearinit") { p.init = null; C.initBlob = null; savePrefs(); paintPanel(); }

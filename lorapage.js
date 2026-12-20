@@ -8,10 +8,12 @@ window.__startLoras = () => {
   const LC = () => window.LMWLoraCore;
   const CF = () => window.LMWComfy;
   const S = {
-    lib: null, err: "", loading: null, old: false, at: 0, helper: null, details: new Map(),
-    tab: "library", el: null, detail: null, q: "",
+    mode: "lora",
+    lib: null, ckptLib: null, ckptErr: "", ckptLoading: null, ckptAt: 0, err: "", loading: null, old: false, at: 0, helper: null, details: new Map(), ckptDetails: new Map(),
+    tab: "library", el: null, detail: null, q: "", ckptQ: "", ckptBaseF: "", ckptSort: "name",
     previews: new Map(), prevMiss: new Set(),
     browse: { src: "civitai", q: "", base: "", sort: "downloads", nsfw: false, items: [], next: "", loading: false, err: "" },
+    ckptBrowse: { src: "civitai", q: "", base: "", sort: "downloads", nsfw: false, items: [], next: "", loading: false, err: "" },
 
     jobs: [], jobsT: null, info: null, xpv: new Map(), ckpt: { name: "", base: "", src: "" }, ckptReq: "",
     ask: null, ren: null, hfPick: null, loadSeq: 0, starting: new Set(),
@@ -71,11 +73,11 @@ window.__startLoras = () => {
   const view = () => (P().loraView ||= { layout: "grid", sort: "name", cat: "", base: "", fav: false });
   const saveView = () => CF().savePrefs();
   // Browse source / base model / sort / NSFW are remembered per account (loraView.browse), so a reload keeps the chosen sort.
-  const saveBrowsePrefs = () => { const b = S.browse; view().browse = { src: b.src, base: b.base, sort: b.sort, nsfw: !!b.nsfw, sortPicked: !!b.sortPicked }; saveView(); };
+  const saveBrowsePrefs = () => { const b = br(); view()[isCkptMode() ? "ckptBrowse" : "browse"] = { src: b.src, base: b.base, sort: b.sort, nsfw: !!b.nsfw, sortPicked: !!b.sortPicked }; saveView(); };
   // 1.7.12: a search with new words uses Relevance (the site's own ranking for the words) unless the user picked a sort themselves.
   // Clearing the words goes back to the order that was used before.
   function useRelevanceForNewWords() {
-    const b = S.browse, q = String(b.q || "").trim();
+    const b = br(), q = String(b.q || "").trim();
     if (b.sortPicked) return;
     if (q && q !== b.lastQ && b.sort !== "relevance") { b.beforeRel = b.sort; b.sort = "relevance"; b.autoRel = true; }
     else if (!q && b.autoRel) { b.sort = b.beforeRel || "downloads"; b.autoRel = false; }
@@ -83,11 +85,11 @@ window.__startLoras = () => {
     saveBrowsePrefs();
   }
   function restoreBrowsePrefs() {
-    const p = view().browse; if (!p || S.browse.restored) return; S.browse.restored = true;
-    if (p.src === "hf" || p.src === "civitai") S.browse.src = p.src;
-    if (typeof p.base === "string") S.browse.base = p.base;
-    if (["relevance", "rated", "likes", "downloads", "newest"].includes(p.sort) && !(p.sort === "rated" && S.browse.src === "hf")) { S.browse.sort = p.sort; if (p.sortPicked) S.browse.sortPicked = true; }   // Hugging Face has no "Highest rated"
-    S.browse.nsfw = !!p.nsfw;
+    const b = br(), p = view()[isCkptMode() ? "ckptBrowse" : "browse"]; if (!p || b.restored) return; b.restored = true;
+    if (p.src === "hf" || p.src === "civitai") b.src = p.src;
+    if (typeof p.base === "string") b.base = p.base;
+    if (["relevance", "rated", "likes", "downloads", "newest"].includes(p.sort) && !(p.sort === "rated" && b.src === "hf")) { b.sort = p.sort; if (p.sortPicked) b.sortPicked = true; }   // Hugging Face has no "Highest rated"
+    b.nsfw = !!p.nsfw;
   }
   const norm = (n) => String(n || "").replace(/\\/g, "/").toLowerCase();
   const fmtBytes = (n) => (n > 1e9 ? (n / 1e9).toFixed(1) + " GB" : n > 1e6 ? (n / 1e6).toFixed(0) + " MB" : Math.round((n || 0) / 1e3) + " KB");
@@ -247,7 +249,25 @@ window.__startLoras = () => {
   const PV = (window.LMWPreviews ||= { ok: null });
   const CARD_W = 450, INFO_W = 768;
   const libLocked = () => !!CF()?.vaultLocked?.();
-  const libKey = (it, n = 0) => "lora:" + (it?.hash || it?.id || "") + ":" + n;
+  const isCkptMode = () => S.mode === "checkpoint";
+  const br = () => (isCkptMode() ? S.ckptBrowse : S.browse);
+  const ckptItems = () => S.ckptLib?.items || [];
+  const ckptById = (id) => ckptItems().find((x) => x.id === id) || null;
+  const ckptByFile = (f) => ckptItems().find((x) => norm(x.file) === norm(f)) || null;
+  async function loadCkpts(force = false) {
+    if (!base() || S.old) return null;
+    if (S.ckptLoading && !force) return S.ckptLoading;
+    if (!force && S.ckptLib && Date.now() - S.ckptAt < 20000) return S.ckptLib;
+    const rescan = force === "rescan";
+    const p = api(rescan ? "/checkpoints?rescan=1" : "/checkpoints", null, { timeout: rescan ? 60000 : 30000 }).then((r) => {
+      if (!Array.isArray(r.items)) r.items = [];
+      S.ckptLib = r; S.ckptErr = ""; S.ckptAt = Date.now();
+      return r;
+    }).catch((e) => { S.ckptErr = e.message; return null; }).finally(() => { if (S.ckptLoading === p) S.ckptLoading = null; });
+    S.ckptLoading = p;
+    return p;
+  }
+  const libKey = (it, n = 0) => (it?.kind === "checkpoint" ? "ckpt:" : "lora:") + (it?.hash || it?.id || "") + ":" + n;
   const civKey = (u) => "loraciv:" + u;
   const ldAllowed = (k) => LD.ok.has(k);
   // Civitai CDN width transform: …/<uuid>/width=NNN/<file> (or original=true). Other hosts are left alone.
@@ -261,23 +281,26 @@ window.__startLoras = () => {
   const civOriginal = (u) => (/^https:\/\/image\.civitai\.com\//.test(u) ? (/\/(width|original)=[^/]*\//.test(u) ? u.replace(/\/(width|original)=[^/]*\//, "/original=true/") : u.replace(/\/([^/]+)$/, "/original=true/$1")) : u);
   // Library preview at a given size. full = the stored original. Returns a blob URL, "locked" or null.
   async function libPreviewW(it, n, w) {
-    if (!it?.hash) return null;
+    const isC = it?.kind === "checkpoint";
+    const pid = isC ? it?.id : it?.hash;
+    if (!pid) return null;
     if (!n && !(it.preview || it.previews || it.info?.previews)) return null;
-    const key = it.hash + "#" + n + "#" + (w || "full");
+    const key = (isC ? "ckpt:" : "") + pid + "#" + n + "#" + (w || "full");
     if (S.xpv.has(key)) return S.xpv.get(key);
-    if (!w && !n && S.previews.has(it.hash) && typeof S.previews.get(it.hash) !== "object") return S.previews.get(it.hash);
+    if (!isC && !w && !n && S.previews.has(it.hash) && typeof S.previews.get(it.hash) !== "object") return S.previews.get(it.hash);
+    const pvPath = isC ? "/api/loras/checkpoints/preview/" + encodeURIComponent(pid) : "/api/loras/preview/" + pid;
     const p = (async () => {
       const slot = n ? "/" + n : "";
       const hdr = { Authorization: "Bearer " + L.helperToken(), ...(vsess() ? { "X-LMW-Vault": vsess() } : {}) };
       let r = null;
       if (w && PV.ok !== false) {
-        r = await fetch(base() + "/api/loras/preview/" + it.hash + slot + "?w=" + w, { headers: hdr }).catch(() => null);
-        if (r && r.status === 404) r = null;   // no such preview, or an older helper: the plain route below answers the same
+        r = await fetch(base() + pvPath + slot + "?w=" + w, { headers: hdr }).catch(() => null);
+        if (r && r.status === 404) r = null;
         else if (r && r.ok) PV.ok = true;
       }
-      if (!r) r = await fetch(base() + "/api/loras/preview/" + it.hash + slot, { headers: hdr });
-      if (r.status === 423) { S.xpv.delete(key); if (!n) S.previews.delete(it.hash); return "locked"; }
-      if (!r.ok) { S.xpv.delete(key); if (!n) S.prevMiss.add(it.hash); return null; }
+      if (!r) r = await fetch(base() + pvPath + slot, { headers: hdr });
+      if (r.status === 423) { S.xpv.delete(key); if (!n && !isC) S.previews.delete(it.hash); return "locked"; }
+      if (!r.ok) { S.xpv.delete(key); if (!n && !isC) S.prevMiss.add(it.hash); return null; }
       return URL.createObjectURL(await r.blob());
     })().catch(() => { S.xpv.delete(key); return null; });
     S.xpv.set(key, p);
@@ -293,8 +316,8 @@ window.__startLoras = () => {
   const ldPh = (btn) => `<span class="ld-ph">${btn ? `<button type="button" class="ld-btn" data-ld="load">Load</button>` : `<span class="ld-btn" data-ld="load" aria-hidden="true">Load</span>`}</span>`;
   function fillPreviews(root) {
     root.querySelectorAll("[data-pv]").forEach(async (box) => {
-      const it = byId(box.dataset.pv); if (!it) return;
-      if (!(it.preview || it.previews || it.info?.previews) || !it.hash) return;
+      const it = box.dataset.pvk === "checkpoint" ? ckptById(box.dataset.pv) : byId(box.dataset.pv); if (!it) return;
+      if (!(it.preview || it.previews || it.info?.previews) || !(it.kind === "checkpoint" ? it.id : it.hash)) return;
       if (libLocked()) { box.innerHTML = `<span class="lp-ph" title="Unlock the gallery to see previews">🔒</span>`; return; }
       const k = libKey(it, 0);
       if (ldOn() && !ldAllowed(k)) { box.querySelectorAll("img").forEach((e) => e.remove()); if (!box.querySelector(".ld-ph")) box.insertAdjacentHTML("beforeend", ldPh(box.tagName !== "BUTTON" && !box.closest("button"))); box.classList.add("ld-held"); return; }
@@ -381,9 +404,9 @@ window.__startLoras = () => {
   function ldAllowEl(ph) {
     const box = ph.closest("[data-pv], .lp-bcard .lp-thumb, [data-img]"); if (!box) return;
     const lib = box.closest("[data-pv]");
-    if (lib) { const it = byId(lib.dataset.pv); if (it) LD.ok.add(libKey(it, 0)); }
+    if (lib) { const it = lib.dataset.pvk === "checkpoint" ? ckptById(lib.dataset.pv) : byId(lib.dataset.pv); if (it) LD.ok.add(libKey(it, 0)); }
     else if (box.matches("[data-img]")) { const d = infoData(); const pv = d.previews[S.info?.idx || 0]; if (pv) LD.ok.add(pvKey(pv)); }
-    else { const c = box.closest("[data-bi]"); const x = S.browse.items[Number(c?.dataset.bi)]; const img = browseImgUrl(x); if (img) LD.ok.add(civKey(img)); }
+    else { const c = box.closest("[data-bi]"); const x = br().items[Number(c?.dataset.bi)]; const img = browseImgUrl(x); if (img) LD.ok.add(civKey(img)); }
   }
   const pvKey = (pv) => (pv?.url ? civKey(pv.url) : libKey(pv.lib, pv.n || 0));
   function ldLoadAll() {
@@ -406,7 +429,9 @@ window.__startLoras = () => {
   }
 
   // ---------- page ----------
-  function open(tab) {
+  function open(tab, mode) {
+    if (mode === "checkpoint" || mode === "lora") S.mode = mode;
+    else if (!mode) S.mode = "lora";
     if (tab) S.tab = tab;
     if (!S.el) {
       const el = document.createElement("div");
@@ -418,15 +443,16 @@ window.__startLoras = () => {
     }
     paint();
     CF().loadObj?.();
-    load(true).then(() => { paint(); if (S.tab === "browse" && !S.browse.items.length && !S.browse.loading) { restoreBrowsePrefs(); search(); } if (S.tab === "downloads") pollJobs(); });
-    if (S.tab === "browse" && !S.browse.items.length && !S.browse.loading && S.lib) { restoreBrowsePrefs(); search(); }
+    load(true).then(() => { if (isCkptMode()) loadCkpts(true).then(paint); else paint(); if (S.tab === "browse" && !br().items.length && !br().loading) { restoreBrowsePrefs(); search(); } if (S.tab === "downloads") pollJobs(); });
+    if (isCkptMode()) loadCkpts(true).then(paint);
+    if (S.tab === "browse" && !br().items.length && !br().loading && S.lib) { restoreBrowsePrefs(); search(); }
   }
   function onKey(e) {
     if (window.LMWLoraCreate?.onKey(e)) { e.stopPropagation(); return; }
     if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); if (S.ren) { S.ren = null; paintDetail(); } else if (S.ask) { S.ask = null; paint(); } else if (S.detail) closeDetail(); else close(); return; }
     if (e.key === "Enter" && e.target.dataset?.enter) {
       e.preventDefault();
-      if (e.target.dataset.lk === "bq") { S.browse.q = e.target.value; useRelevanceForNewWords(); search(); return; }
+      if (e.target.dataset.lk === "bq") { br().q = e.target.value; useRelevanceForNewWords(); search(); return; }
       e.target.closest(".lp-addrow")?.querySelector("button[data-l]")?.click();
     }
   }
@@ -434,8 +460,11 @@ window.__startLoras = () => {
   function tabsHtml() {
     const act = (S.jobs || []).filter((j) => ["queued", "downloading", "verifying"].includes(j.state)).length;
     const lcAct = (window.LMWLoraCreate?.state?.st?.jobs || []).some((j) => ["gathering", "training"].includes(j.state));
-    return [["library", "Library"], ["browse", "Browse"], ["downloads", `Downloads${act ? ` <b>${act}</b>` : ""}`], ["stacks", "Stacks"], ["create", `Create${lcAct ? " <b>●</b>" : ""}`], ["settings", "⚙"]]
-      .map(([k, n]) => `<button type="button" class="as-tab ${S.tab === k ? "active" : ""}" role="tab" aria-selected="${S.tab === k}" data-l="tab" data-t="${k}" ${k === "settings" ? 'aria-label="LoRA settings" title="LoRA settings"' : ""}>${n}</button>`).join("");
+    const tabs = isCkptMode()
+      ? [["library", "Library"], ["browse", "Browse"], ["downloads", `Downloads${act ? ` <b>${act}</b>` : ""}`], ["settings", "⚙"]]
+      : [["library", "Library"], ["browse", "Browse"], ["downloads", `Downloads${act ? ` <b>${act}</b>` : ""}`], ["stacks", "Stacks"], ["create", `Create${lcAct ? " <b>●</b>" : ""}`], ["settings", "⚙"]];
+    return tabs
+      .map(([k, n]) => `<button type="button" class="as-tab ${S.tab === k ? "active" : ""}" role="tab" aria-selected="${S.tab === k}" data-l="tab" data-t="${k}" ${k === "settings" ? 'aria-label="Model settings" title="Model settings"' : ""}>${n}</button>`).join("");
   }
   // ---------- keep what the user typed across re-renders ----------
   // paint() / paintDetail() rebuild their HTML from state. Background answers (checkpoint base, the lazy item details,
@@ -493,11 +522,11 @@ window.__startLoras = () => {
     if (!base()) body = `<div class="lp-empty"><p>Connect the rig helper in Settings to manage LoRAs.</p></div>`;
     else if (S.old) body = `<div class="lp-empty"><p>The LoRA library needs helper <b>1.6.0</b>. Restart the helper on your PC (<code>npx github:redcommand025/lmstudio-web</code>) to get it.</p>${S.tab === "library" ? libraryHtml() : ""}</div>`;
     else if (S.err && !S.lib) body = `<div class="lp-empty"><p>${esc(S.err)}</p><button type="button" class="btn sm" data-l="reload">Try again</button></div>`;
-    else body = S.tab === "browse" ? browseHtml() : S.tab === "downloads" ? downloadsHtml() : S.tab === "stacks" ? stacksHtml() : S.tab === "create" ? createHtml() : S.tab === "settings" ? settingsHtml() : libraryHtml();
+    else body = S.tab === "browse" ? browseHtml() : S.tab === "downloads" ? downloadsHtml() : S.tab === "stacks" ? stacksHtml() : S.tab === "create" ? createHtml() : S.tab === "settings" ? settingsHtml() : (isCkptMode() ? ckptLibraryHtml() : libraryHtml());
     const hv = S.helper?.version || "";
     const older = hv && hv.split(".").map(Number).reduce((a, b, i) => a || (b - ([1, 6, 3][i] || 0)) * Math.pow(1000, 2 - i), 0) < 0;
     const note = older ? `<p class="lp-warn lp-hnotice">Your rig helper is v${esc(hv)}${S.helper.commit ? ` (${esc(S.helper.commit)})` : ""}. This page expects 1.6.3 or newer, which sends a much smaller LoRA list. Restart it on your PC with <code>npx github:redcommand025/lmstudio-web</code>.</p>` : "";
-    setHtml(el, `<div class="lp-head"><button type="button" class="icon-btn lp-back" data-l="close" aria-label="Close LoRA library">←</button><h2>LoRAs</h2><div class="as-tabs lp-tabs" role="tablist">${tabsHtml()}</div></div>${note}<div class="lp-body">${body}</div>`);
+    setHtml(el, `<div class="lp-head"><button type="button" class="icon-btn lp-back" data-l="close" aria-label="Close models library">←</button><div class="lp-seg lp-mode" role="group" aria-label="Model type"><button type="button" data-l="mode" data-m="lora" aria-pressed="${!isCkptMode()}">LoRAs</button><button type="button" data-l="mode" data-m="checkpoint" aria-pressed="${isCkptMode()}">Checkpoints</button></div><div class="as-tabs lp-tabs" role="tablist">${tabsHtml()}</div></div>${note}<div class="lp-body">${body}</div>`);
     const b = el.querySelector(".lp-body"); if (b) b.scrollTop = y;
     fillPreviews(el);
     fillHfThumbs(el);
@@ -648,6 +677,7 @@ window.__startLoras = () => {
   function closeDetail() { S.detail?.el?.remove(); S.detail?.scrim?.remove(); S.detail = null; S.ren = null; }
   function paintDetail() {
     const d = S.detail; if (!d || !S.el) return;
+    if (d.kind === "checkpoint") return paintCkptDetail(d);
     d.id = resolveId(d.id, d.file);
     const it = byId(d.id); if (!it) return closeDetail();
     d.file = it.file || d.file;
@@ -728,14 +758,157 @@ window.__startLoras = () => {
     catch (e) { toast(e.message, true); return false; }
   }
 
+
+  // ----- Checkpoints Library (1.7.40) -----
+  function filteredCkpts() {
+    const q = S.ckptQ.trim().toLowerCase();
+    let list = ckptItems().filter((it) => {
+      if (S.ckptBaseF && (it.base || "") !== (S.ckptBaseF === "__none" ? "" : S.ckptBaseF)) return false;
+      if (q && !(`${it.name} ${it.file} ${it.base || ""} ${it.author || ""} ${it.civitai?.name || ""}`.toLowerCase().includes(q))) return false;
+      return true;
+    });
+    const by = {
+      name: (a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base", numeric: true }),
+      size: (a, b) => (b.size || 0) - (a.size || 0),
+      base: (a, b) => (a.base || "~").localeCompare(b.base || "~"),
+      added: (a, b) => (b.addedAt || 0) - (a.addedAt || 0),
+    }[S.ckptSort] || ((a, b) => a.name.localeCompare(b.name));
+    list.sort((a, b) => by(a, b) || a.name.localeCompare(b.name));
+    return list;
+  }
+  function useCheckpoint(it) {
+    if (!it?.file) return;
+    const o = C().obj;
+    if (o && Array.isArray(o.checkpoints) && !o.checkpoints.includes(it.file)) o.checkpoints.push(it.file);
+    params().ckpt = it.file;
+    CF().savePrefs();
+    CF().paint?.();
+    if (it.base) S.ckpt = { name: it.file, base: it.base, src: it.baseSrc || "file" };
+    toast(`Selected checkpoint “${it.name}”`);
+    paint();
+    if (S.detail) paintDetail();
+  }
+  function ckptLibraryHtml() {
+    if (S.ckptErr && !S.ckptLib) return `<div class="lp-empty"><p>${esc(S.ckptErr)}</p><button type="button" class="btn sm" data-l="crescan">Try again</button></div>`;
+    if (!S.ckptLib) return `<div class="lp-empty"><div class="spinner"></div></div>`;
+    const all = ckptItems(), list = filteredCkpts();
+    const bases = [...new Set(all.map((x) => x.base).filter(Boolean))].sort();
+    const cur = norm(ckptName());
+    const toolbar = `<div class="lp-tools">
+      <input type="search" class="search lp-q" data-lk="cq" placeholder="Search checkpoints…" value="${esc(S.ckptQ)}" aria-label="Search checkpoints"/>
+      <select data-cv="base" aria-label="Base model"><option value="">All base models</option>${bases.map((b) => `<option ${S.ckptBaseF === b ? "selected" : ""}>${esc(b)}</option>`).join("")}<option value="__none" ${S.ckptBaseF === "__none" ? "selected" : ""}>Unknown</option></select>
+      <select data-cv="sort" aria-label="Sort">${[["name", "Name"], ["size", "Size"], ["base", "Base model"], ["added", "Date added"]].map(([k, n]) => `<option value="${k}" ${S.ckptSort === k ? "selected" : ""}>${n}</option>`).join("")}</select>
+      <button type="button" class="btn sm" data-l="crescan" title="Rescan checkpoints folder">↻</button>
+    </div>`;
+    const folderWarn = S.ckptLib && !S.ckptLib.dir ? `<p class="lp-warn bad">The helper couldn't find ComfyUI's checkpoints folder. Set it in <a href="#" data-l="tab" data-t="settings">⚙ settings</a>.</p>` : "";
+    if (!all.length) return toolbar + folderWarn + `<div class="lp-empty"><p class="muted">No checkpoints found in ${S.ckptLib.dir ? `<code>${esc(S.ckptLib.dir)}</code>` : "ComfyUI's checkpoints folder"}.</p><button type="button" class="btn sm primary" data-l="tab" data-t="browse">Browse checkpoints</button></div>`;
+    if (!list.length) return toolbar + folderWarn + `<div class="lp-empty"><p class="muted">No checkpoints match your filter.</p></div>`;
+    const cards = list.map((it) => {
+      const active = cur && norm(it.file) === cur;
+      return `<div class="lp-card ${active ? "on" : ""}" data-cid="${esc(it.id)}">
+        <div class="lp-thumb" data-pv="${esc(it.id)}" data-pvk="checkpoint" data-l="cdetail" role="button" tabindex="0" aria-label="${esc(it.name)}">${phHtml(it)}${active ? `<span class="lp-on">Active</span>` : ""}<button type="button" class="lp-info grid" data-l="cinfo" data-cid="${esc(it.id)}" aria-label="Info: author, preview and description" title="Info: author, preview and description">ⓘ</button></div>
+        <div class="lp-card-b">
+          <button type="button" class="lp-name" data-l="cdetail" data-cid="${esc(it.id)}" title="${esc(it.file)}">${esc(it.name)}</button>
+          <div class="lp-meta">${it.base ? `<span class="lp-base">${esc(it.base)}</span>` : ""}<span class="muted small">${fmtBytes(it.size)}</span></div>
+          <div class="lp-d-row"><button type="button" class="btn sm lp-use ${active ? "on" : ""}" data-l="cuse" data-cid="${esc(it.id)}">${active ? "✓ Active" : "Use"}</button><button type="button" class="btn sm" data-l="cdetail" data-cid="${esc(it.id)}">Details</button></div>
+        </div>
+      </div>`;
+    }).join("");
+    return toolbar + folderWarn + `<div class="lp-ldslot" data-ldslot="ckptlib"></div><div class="lp-grid">${cards}</div>`;
+  }
+  function paintCkptDetail(d) {
+    const it = ckptById(d.id) || ckptByFile(d.file);
+    if (!it) return closeDetail();
+    d.id = it.id; d.file = it.file;
+    if (!d.el) {
+      d.scrim = document.createElement("div"); d.scrim.className = "lp-scrim"; d.scrim.addEventListener("click", closeDetail);
+      d.el = document.createElement("div"); d.el.className = "lp-detail" + (L.isPhoneUi() ? " sheet" : ""); d.el.setAttribute("role", "dialog"); d.el.setAttribute("aria-label", "Checkpoint details");
+      d.el.addEventListener("click", onClick); d.el.addEventListener("input", onInput); d.el.addEventListener("change", onChange);
+      d.el.addEventListener("keydown", onKey);
+      document.body.appendChild(d.scrim); document.body.appendChild(d.el);
+    }
+    const full = S.ckptDetails.get(it.id) || it;
+    const info = full.info || {};
+    const active = norm(it.file) === norm(ckptName());
+    const y = d.el.querySelector(".lp-d-body")?.scrollTop || 0;
+    const snap = snapFields([d.el]);
+    setHtml(d.el, `<div class="lp-d-head"><div class="lp-thumb sm" data-pv="${esc(it.id)}" data-pvk="checkpoint">${phHtml(it)}</div><div class="lp-d-title"><b>${esc(it.name)}</b><span class="muted small">${esc(it.file)}${it.size ? " · " + fmtBytes(it.size) : ""}</span></div><button type="button" class="icon-btn" data-l="dclose" aria-label="Close">✕</button></div>
+      <div class="lp-d-body">
+        ${S.ren && S.ren.id === it.id && S.ren.kind === "checkpoint" ? `<div class="cf-sec lp-ren"><div class="cf-sec-h">Rename this checkpoint</div>
+          <div class="cf-inline lp-addrow"><input type="text" data-lk="lorarename" data-enter="1" value="${esc(S.ren.value ?? it.name)}" maxlength="180" autocomplete="off" spellcheck="false" aria-label="New name for ${esc(it.name)}" ${S.ren.busy ? "disabled" : ""}/><span class="muted small">${esc((/\.(safetensors|pt|ckpt)$/i.exec(it.file || "") || [".safetensors"])[0])}</span><button type="button" class="btn sm primary" data-l="crensave" data-cid="${esc(it.id)}" ${S.ren.busy ? "disabled" : ""}>Save name</button><button type="button" class="btn sm" data-l="rencancel" ${S.ren.busy ? "disabled" : ""}>Cancel</button></div>
+          ${S.ren.err ? `<p class="lp-warn bad" role="alert">${esc(S.ren.err)}</p>` : `<p class="muted small">Renames the checkpoint file on the PC so the new name appears in ComfyUI. Its folder and extension stay the same.</p>`}</div>` : ""}
+        <div class="lp-d-row">
+          <button type="button" class="btn sm lp-use ${active ? "on" : ""}" data-l="cuse" data-cid="${esc(it.id)}">${active ? "✓ Active checkpoint" : "Use in ComfyUI"}</button>
+          <button type="button" class="btn sm" data-l="crename" data-cid="${esc(it.id)}" title="Rename this checkpoint file">✎ Rename</button>
+          <button type="button" class="btn sm" data-l="cinfo" data-cid="${esc(it.id)}">ⓘ Info</button>
+        </div>
+        <div class="cf-sec"><div class="cf-sec-h">Details</div>
+          <p class="small">Base model: <b>${esc(it.base || "Unknown")}</b>${it.baseSrc ? ` <span class="muted">(from ${esc(it.baseSrc)})</span>` : ""}</p>
+          <p class="small">File size: <b>${fmtBytes(it.size)}</b></p>
+          ${info.author || it.author ? `<p class="small">Author: ${httpsUrl(info.authorUrl) ? `<a href="${esc(httpsUrl(info.authorUrl))}" target="_blank" rel="noopener noreferrer">${esc(info.author || it.author)}</a>` : esc(info.author || it.author)}</p>` : ""}
+          ${httpsUrl(info.url || it.url) ? `<p class="small"><a href="${esc(httpsUrl(info.url || it.url))}" target="_blank" rel="noopener noreferrer">Open source page ↗</a></p>` : ""}
+        </div>
+        ${info.description ? `<div class="cf-sec"><div class="cf-sec-h">Description</div><div class="lp-pop-desc small" data-cdesc></div></div>` : ""}
+        <div class="cf-sec lp-d-row"><button type="button" class="btn sm" data-l="clookup" data-cid="${esc(it.id)}">↻ Look up on Civitai</button><span class="spacer"></span><button type="button" class="btn sm danger" data-l="cdelete" data-cid="${esc(it.id)}">🗑 Delete file</button></div>
+        ${asking("ckptdel", it.id) ? askHtml(`Delete ${it.file} from the PC? This removes the checkpoint file from ComfyUI's checkpoints folder and can't be undone.`, "Delete file") : ""}
+      </div>`);
+    const de = d.el.querySelector("[data-cdesc]"); if (de && info.description) de.appendChild(richNodes(info.description));
+    const nb = d.el.querySelector(".lp-d-body"); if (nb) nb.scrollTop = y;
+    fillPreviews(d.el);
+    restoreFields(snap);
+  }
+  async function loadCkptDetail(id, force = false) {
+    if (!id || S.old) return null;
+    const c = S.ckptDetails.get(id);
+    if (c && !force && (c.info || c.err) && Date.now() - (c.at || 0) < 60000) return c;
+    S.ckptDetails.set(id, { ...(c || {}), loading: true });
+    if (S.info) paintInfo();
+    try {
+      const r = await api("/checkpoints/item/" + encodeURIComponent(id), null, { timeout: 30000 });
+      S.ckptDetails.set(id, { ...(r.item || {}), at: Date.now(), loading: false });
+    } catch (e) {
+      S.ckptDetails.set(id, { loading: false, err: e.message, at: Date.now() });
+    }
+    if (S.info && S.info.src.kind === "ckpt" && S.info.src.id === id) paintInfo();
+    if (S.detail && S.detail.kind === "checkpoint" && S.detail.id === id) paintDetail();
+    return S.ckptDetails.get(id);
+  }
+  async function saveCkptRename(it) {
+    const ren = S.ren; if (!ren || !it || ren.busy) return;
+    const inp = S.detail?.el?.querySelector('[data-lk="lorarename"]');
+    const raw = inp ? inp.value : ren.value;
+    ren.value = raw;
+    const c = renCheck(it, raw);
+    if (c.err) { ren.err = c.err; paintDetail(); S.detail?.el?.querySelector('[data-lk="lorarename"]')?.focus(); return; }
+    ren.busy = true; ren.err = ""; paintDetail();
+    const oldFile = it.file;
+    try {
+      const r = await api("/checkpoints/rename", { id: it.id, file: it.file, name: c.name });
+      const newFile = r.file || r.item?.file || oldFile;
+      if (norm(params().ckpt) === norm(oldFile)) { params().ckpt = newFile; CF().savePrefs(); }
+      if (S.detail) { S.detail.file = newFile; if (r.item?.id) S.detail.id = r.item.id; }
+      S.ren = null;
+      dropDraft("lk:lorarename");
+      await loadCkpts(true);
+      await CF().loadObj?.(true);
+      paint(); paintDetail(); CF().paint?.();
+      toast(`Renamed to ${r.item?.name || c.name}`);
+    } catch (er) {
+      if (S.ren === ren) { ren.busy = false; ren.err = er.message; }
+      paintDetail();
+      S.detail?.el?.querySelector('[data-lk="lorarename"]')?.focus();
+    }
+  }
+
   // ----- Browse -----
   function browseHtml() {
-    const b = S.browse;
+    const b = br(), ck = isCkptMode(), noun = ck ? "checkpoints" : "LoRAs";
     const bases = ["SD 1.5", "SDXL", "Pony", "Illustrious", "NoobAI", "Flux", "SD 3.5"];
-    const cb = ckptBase();
+    const cb = ck ? "" : ckptBase();
+    const missingDir = ck ? (S.ckptLib && !S.ckptLib.dir) : (S.lib && !S.lib.dir);
     const tools = `<div class="lp-tools">
       <div class="lp-seg" role="group" aria-label="Source"><button type="button" data-l="src" data-s="civitai" aria-pressed="${b.src === "civitai"}">Civitai</button><button type="button" data-l="src" data-s="hf" aria-pressed="${b.src === "hf"}">Hugging Face</button></div>
-      <input type="search" class="search lp-q" data-lk="bq" data-enter="1" placeholder="Search ${b.src === "hf" ? "Hugging Face" : "Civitai"} LoRAs" value="${esc(b.q)}" aria-label="Search"/>
+      <input type="search" class="search lp-q" data-lk="bq" data-enter="1" placeholder="Search ${b.src === "hf" ? "Hugging Face" : "Civitai"} ${noun}" value="${esc(b.q)}" aria-label="Search"/>
       <select data-lb="base" aria-label="Base model"><option value="">Any base model</option>${bases.map((x) => `<option ${b.base === x ? "selected" : ""}>${x}</option>`).join("")}</select>
       <select data-lb="sort" aria-label="Sort"><option value="relevance" ${b.sort === "relevance" ? "selected" : ""}>Relevance</option><option value="downloads" ${b.sort === "downloads" ? "selected" : ""}>Most downloaded</option><option value="likes" ${b.sort === "likes" ? "selected" : ""}>Most liked</option><option value="newest" ${b.sort === "newest" ? "selected" : ""}>Newest</option>${b.src === "hf" ? "" : `<option value="rated" ${b.sort === "rated" ? "selected" : ""}>Highest rated</option>`}</select>
       <label class="row-check small"><input type="checkbox" data-lb="nsfw" ${b.nsfw ? "checked" : ""}/> Include NSFW</label>
@@ -743,26 +916,27 @@ window.__startLoras = () => {
     </div>
     ${cb && !b.base ? `<div class="lp-sub muted small">Your checkpoint is ${esc(cb)}. <a href="#" data-l="basematch">Only show ${esc(cb)} LoRAs</a></div>` : ""}
     ${b.sort === "relevance" ? `<p class="lp-sub muted small lp-relnote">${String(b.q || "").trim() ? (b.src === "hf" ? "Relevance: Hugging Face's own order for these words." : "Relevance: Civitai's own order for these words.") : (b.src === "hf" ? "Relevance without search words: Hugging Face's default order (trending)." : "Relevance without search words: Civitai's default order (Hot).")}</p>` : ""}
-    ${S.lib && !S.lib.dir ? `<p class="lp-warn bad">The helper couldn't find ComfyUI's loras folder. Set it in <a href="#" data-l="tab" data-t="settings">⚙ settings</a> before installing.</p>` : ""}`;
+    ${missingDir ? `<p class="lp-warn bad">The helper couldn't find ComfyUI's ${ck ? "checkpoints" : "loras"} folder. Set it in <a href="#" data-l="tab" data-t="settings">⚙ settings</a> before installing.</p>` : ""}`;
     if (b.err) return tools + `<div class="lp-empty"><p>${esc(b.err)}</p><button type="button" class="btn sm" data-l="search">Try again</button></div>`;
     if (b.loading && !b.items.length) return tools + `<div class="lp-empty"><div class="spinner"></div></div>`;
-    if (!b.items.length) return tools + `<div class="lp-empty"><p class="muted">${b.searched ? "No LoRAs found." : "Search to find LoRAs."}</p></div>`;
+    if (!b.items.length) return tools + `<div class="lp-empty"><p class="muted">${b.searched ? `No ${noun} found.` : `Search to find ${noun}.`}</p></div>`;
     return tools + `<div class="lp-ldslot" data-ldslot="browse"></div><div class="lp-grid browse">${browseCards(0)}</div>${moreHtml()}`;
   }
   // Browse cards from index `from` on. Card numbers (data-bi) are positions in S.browse.items, which only ever grows at the end, so cards
   // already on screen keep their number, their place and their DOM when Load more appends.
   function browseCards(from) {
-    const b = S.browse, cb = ckptBase();
+    const b = br(), ck = isCkptMode(), cb = ck ? "" : ckptBase();
     const active = new Set((S.jobs || []).filter((j) => ["queued", "downloading", "verifying"].includes(j.state)).map((j) => j.fileName.toLowerCase()));
+    const libList = ck ? ckptItems() : items();
     const card = (x, i) => {
       const ref = refOf(x), dlh = dlCardHtml(ref);
       const vi = Number(x.vSel || 0), v = x.versions?.[vi] || null;
       const files = v ? v.files : x.files || [];
       const f = files.find((y) => y.primary) || files[0];
-      const xb = v?.base || x.base, m = LC().baseMatch(xb, cb);
-      const words = (v ? v.triggers : x.triggers) || [];
+      const xb = v?.base || x.base, m = ck ? "" : LC().baseMatch(xb, cb);
+      const words = ck ? [] : ((v ? v.triggers : x.triggers) || []);
       const busy = !!dlh || (f && active.has(f.name.toLowerCase()));
-      const inst = x.installed || (f?.sha256 && items().some((it) => it.hash && it.hash === f.sha256));
+      const inst = x.installed || (f?.sha256 && libList.some((it) => it.hash && it.hash === f.sha256)) || (ck && f?.name && libList.some((it) => it.file.split("/").pop().toLowerCase() === f.name.toLowerCase()));
       return `<div class="lp-card lp-bcard" data-bi="${i}">
         <div class="lp-thumb">${browseImgHtml(x, i)}${x.nsfw ? `<span class="lp-nsfw">NSFW</span>` : ""}<button type="button" class="lp-info grid" data-l="info" aria-label="Info: author, preview and description" title="Info: author, preview and description">ⓘ</button></div>
         <div class="lp-card-b"><span class="lp-name" title="${esc(x.name)}">${esc(x.name)}</span>
@@ -777,7 +951,7 @@ window.__startLoras = () => {
     };
     return b.items.slice(from).map((x, k) => card(x, from + k)).join("");
   }
-  const moreHtml = () => { const b = S.browse; return b.next ? `<div class="lp-more"><button type="button" class="btn sm" data-l="more" ${b.loading ? "disabled" : ""}>${b.loading ? "Loading…" : "Load more"}</button></div>` : b.items.length > 24 ? `<p class="lp-end muted small">That's everything for this search.</p>` : ""; };
+  const moreHtml = () => { const b = br(); return b.next ? `<div class="lp-more"><button type="button" class="btn sm" data-l="more" ${b.loading ? "disabled" : ""}>${b.loading ? "Loading…" : "Load more"}</button></div>` : b.items.length > 24 ? `<p class="lp-end muted small">That's everything for this search.</p>` : ""; };
   // Load more: touch only what changed. The cards already on screen are not re-rendered or re-sorted (the old code painted the whole page
   // twice and put every loaded card back in order, so a page with a bigger number pushed the cards you were reading around, and replacing
   // the list cancelled a touch scroll that was still gliding). New cards are appended below and the button is swapped in place.
@@ -796,15 +970,14 @@ window.__startLoras = () => {
     return true;
   }
   async function search(more = false) {
-    const b = S.browse;
+    const b = br(), ck = isCkptMode();
     if (!base() || S.old) return;
-    if (more && (b.loading || !b.next || !b.items.length)) return;   // a second tap while the page is on its way would ask for the same cursor again
-    // Every search gets a number; an answer from an older search (slow link, quick sort change) is dropped.
+    if (more && (b.loading || !b.next || !b.items.length)) return;
     const seq = b.seq = (b.seq || 0) + 1;
     b.loading = true; b.err = "";
-    if (more) setMoreBusy(true); else { if (S.info?.src.kind === "browse") closeInfo(); b.items = []; b.next = ""; paint(); }   // the ⓘ view points at a card of the old list
+    if (more) setMoreBusy(true); else { if (S.info?.src.kind === "browse") closeInfo(); b.items = []; b.next = ""; paint(); }
     try {
-      const qs = new URLSearchParams({ src: b.src, q: b.q, base: b.base, sort: b.sort, nsfw: b.nsfw ? "1" : "0", ...(more && b.next ? { cursor: b.next } : {}) });
+      const qs = new URLSearchParams({ src: b.src, ...(ck ? { kind: "checkpoint" } : {}), q: b.q, base: b.base, sort: b.sort, nsfw: b.nsfw ? "1" : "0", ...(more && b.next ? { cursor: b.next } : {}) });
       const r = await api("/browse?" + qs, null, { timeout: 30000 });
       if (seq !== b.seq) return;
       const got = Array.isArray(r.items) ? r.items : [];
@@ -831,7 +1004,7 @@ window.__startLoras = () => {
   }
   // ---- 1.7.5 (helper loraDownloads): the Download press is ONE request; the rig does the rest and pushes progress ----
   const uuid = () => (crypto.randomUUID ? crypto.randomUUID() : "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => { const r = (Math.random() * 16) | 0; return (c === "x" ? r : (r & 3) | 8).toString(16); }));
-  const refOf = (x) => `${x.src === "hf" ? "hf" : "civitai"}:${x.id}`;
+  const refOf = (x) => `${x.kind === "checkpoint" ? "ckpt:" : ""}${x.src === "hf" ? "hf" : "civitai"}:${x.id}`;
   const ACT = ["queued", "downloading", "verifying"];
   const jobFor = (ref) => (S.jobs || []).find((j) => (j.ref === ref || jobKeyOf(j) === ref) && ACT.includes(j.state)) || null;
   const pendFor = (ref) => (window.LMWOutbox?.loraPending?.() || []).find((p) => p.ref === ref || pendKeyOf(p) === ref) || null;
@@ -845,13 +1018,30 @@ window.__startLoras = () => {
   const jobKeyOf = (j) => j.key || (j.vid ? `civitai:v${j.vid}` : "");
   const pendKeyOf = (p) => (p.vkey ? p.vkey : p.versionId ? `civitai:v${p.versionId}` : p.ref);
   const versOf = (x) => {
-    if (x.src === "hf") return (x.hfFiles || []).map((f) => ({ k: `hf:${x.id}/${f.path}`, label: f.path, size: f.size || 0, sha: f.sha256 || "", hfFile: f.path }));
+    const ck = x.kind === "checkpoint";
+    const pref = ck ? "ckpt:" : "";
+    if (x.src === "hf") return (x.hfFiles || []).map((f) => ({ k: `${pref}hf:${x.id}/${f.path}`, label: f.path, size: f.size || 0, sha: f.sha256 || "", hfFile: f.path, name: f.name || f.path.split("/").pop() }));
+    if (ck) {
+      const out = [];
+      for (const v of x.versions || []) {
+        const fs = v.files || [];
+        if (fs.length > 1) {
+          for (const f of fs) out.push({ k: `ckpt:civitai:v${v.id}:f${f.id}`, label: `${v.name || "v" + v.id} · ${f.name}`, base: v.base || "", size: f.size || 0, sha: f.sha256 || "", versionId: String(v.id), fileId: String(f.id), name: f.name });
+        } else {
+          const f = fs[0];
+          out.push({ k: `ckpt:civitai:v${v.id}`, label: v.name || `v${v.id}`, base: v.base || "", size: f?.size || 0, sha: f?.sha256 || "", versionId: String(v.id), fileId: f?.id ? String(f.id) : "", name: f?.name || "", noFile: !f });
+        }
+      }
+      return out;
+    }
     return (x.versions || []).map((v) => { const f = (v.files || []).find((y) => y.primary) || (v.files || [])[0]; return { k: `civitai:v${v.id}`, label: v.name || `v${v.id}`, base: v.base || "", size: f?.size || 0, sha: f?.sha256 || "", versionId: String(v.id), noFile: !f }; });
   };
   const multiVer = (x) => versOf(x).length > 1;
   function verDownloaded(x, v) {
-    const lib = items();
+    const ck = x.kind === "checkpoint";
+    const lib = ck ? ckptItems() : items();
     if (v.sha && lib.some((it) => it.hash && it.hash === v.sha)) return true;
+    if (ck && v.name && lib.some((it) => it.file.split("/").pop().toLowerCase() === v.name.toLowerCase())) return true;
     return (S.jobs || []).some((j) => j.state === "done" && jobKeyOf(j) === v.k);
   }
   function verRowHtml(x, i, v) {
@@ -877,7 +1067,8 @@ window.__startLoras = () => {
     if (x.src === "hf" && !x.hfFiles) return "";
     const vs = versOf(x);
     if (vs.length < 2) return "";
-    return `<div class="lp-vers" role="group" aria-label="Versions">${vs.map((v) => verRowHtml(x, i, v)).join("")}</div>`;
+    const scroll = vs.length > 3;
+    return `<div class="lp-vers-wrap${scroll ? " has-scroll" : ""}">${scroll ? `<div class="lp-vers-hdr muted small">${vs.length} download options · scroll for more</div>` : ""}<div class="lp-vers${scroll ? " scrollable" : ""}" role="group" aria-label="Download options (${vs.length})">${vs.map((v) => verRowHtml(x, i, v)).join("")}</div></div>`;
   }
   function dlCardHtml(ref) {
     const j = jobFor(ref), pend = pendFor(ref);
@@ -896,11 +1087,21 @@ window.__startLoras = () => {
     }
   }
   function upsertItem(it) {
-    if (!it || !S.lib) return;
+    if (!it) return;
+    if (it.kind === "checkpoint") {
+      if (S.ckptLib) {
+        const k = S.ckptLib.items.findIndex((x) => x.id === it.id || x.file === it.file);
+        if (k >= 0) S.ckptLib.items[k] = it; else S.ckptLib.items.push(it);
+      }
+      const o = C().obj; if (o && Array.isArray(o.checkpoints) && !o.checkpoints.includes(it.file)) o.checkpoints.push(it.file);
+      CF().loadObj?.(true);
+      return;
+    }
+    if (!S.lib) return;
     const k = S.lib.items.findIndex((x) => x.id === it.id || x.file === it.file);
     if (k >= 0) S.lib.items[k] = it; else S.lib.items.push(it);
-    S.loadSeq++; // a list request still on its way started before this LoRA existed: drop it
-    const o = C().obj; if (o && Array.isArray(o.loras) && !o.loras.includes(it.file)) o.loras.push(it.file); // ComfyUI already sees the file: no object_info re-download
+    S.loadSeq++;
+    const o = C().obj; if (o && Array.isArray(o.loras) && !o.loras.includes(it.file)) o.loras.push(it.file);
   }
   function onDl(ev) {
     const sig = (j) => `${j.state}|${j.note || ""}|${j.error || ""}`;
@@ -910,9 +1111,10 @@ window.__startLoras = () => {
     for (const e of ev.jobs || []) {
       if (e.state === "done" && e.item) {
         upsertItem(e.item); changed = true;
-        for (const x of S.browse.items) if (e.ref && refOf(x) === e.ref && !multiVer(x)) x.installed = true;
+        for (const list of [S.browse.items, S.ckptBrowse.items]) for (const x of list) if (e.ref && refOf(x) === e.ref && !multiVer(x)) x.installed = true;
         const cur = S.jobs.find((j) => j.id === e.id);
-        toast(cur?.note === "Already in your library" ? `“${cur.name}” was already in your library` : `Installed “${cur?.name || e.name || "LoRA"}”`);
+        const isCk = e.item.kind === "checkpoint" || cur?.kind === "checkpoint";
+        toast(cur?.note === "Already in your library" ? `“${cur.name}” was already in your library` : `Installed ${isCk ? "checkpoint " : ""}“${cur?.name || e.name || (isCk ? "checkpoint" : "LoRA")}”`);
         continue;
       }
       const cur = S.jobs.find((j) => j.id === e.id);
@@ -933,9 +1135,12 @@ window.__startLoras = () => {
     if (!ver && multiVer(x)) return; // several versions: each row has its own Download button
     const ref = ver ? ver.k : refOf(x);
     if (S.starting.has(ref) || jobFor(ref)) return;
-    const cats = view().cat && view().cat !== "__none" ? [view().cat] : [];
-    const body = { src: x.src === "hf" ? "hf" : "civitai", id: String(x.id), ref, ...(ver ? { vkey: ver.k } : {}), ckpt: ckptName() || "", base: ckptBase() || S.browse.base || "", categories: cats,
-      ...(ver?.versionId ? { versionId: ver.versionId } : !ver && x.src !== "hf" && x.vSel != null && x.versions?.[Number(x.vSel)] ? { versionId: String(x.versions[Number(x.vSel)].id) } : {}), ...(ver?.hfFile ? { hfFile: ver.hfFile } : !ver && x.hfFile ? { hfFile: x.hfFile } : {}) };
+    const ck = x.kind === "checkpoint" || isCkptMode();
+    const cats = ck ? [] : (view().cat && view().cat !== "__none" ? [view().cat] : []);
+    const body = { src: x.src === "hf" ? "hf" : "civitai", ...(ck ? { kind: "checkpoint" } : {}), id: String(x.id), ref, ...(ver ? { vkey: ver.k } : {}), ckpt: ck ? "" : (ckptName() || ""), base: ck ? (S.ckptBrowse.base || "") : (ckptBase() || S.browse.base || ""), categories: cats,
+      ...(ver?.versionId ? { versionId: ver.versionId } : !ver && x.src !== "hf" && x.vSel != null && x.versions?.[Number(x.vSel)] ? { versionId: String(x.versions[Number(x.vSel)].id) } : {}),
+      ...(ver?.fileId ? { fileId: ver.fileId } : {}),
+      ...(ver?.hfFile ? { hfFile: ver.hfFile } : !ver && x.hfFile ? { hfFile: x.hfFile } : {}) };
     delete x.hfFile;
     const clientId = uuid();
     S.starting.add(ref); paint();
@@ -950,7 +1155,7 @@ window.__startLoras = () => {
   // Called by the outbox when a press that was waiting for the helper is sent. A network error stays queued.
   async function sendQueued(body) {
     const r = await api("/get", body, { timeout: 20000 });
-    const x = S.browse.items.find((y) => refOf(y) === body.ref) || { id: body.id, src: body.src, name: "" };
+    const x = [...S.browse.items, ...S.ckptBrowse.items].find((y) => refOf(y) === body.ref) || { id: body.id, src: body.src, kind: body.kind || "lora", name: "" };
     handleStart(x, r); paint();
     return r;
   }
@@ -986,11 +1191,11 @@ window.__startLoras = () => {
     const js = S.jobs || [];
     if (!js.length) return `<div class="lp-empty"><p class="muted">No downloads yet. Install LoRAs from the <a href="#" data-l="tab" data-t="browse">Browse</a> tab; they download straight to the rig, even with this page closed.</p></div>`;
     return `<div class="lp-jobs">${js.map((j) => { const pct = pctOf(j); return `<div class="lp-job ${esc(j.state)}" data-job="${esc(j.id)}" data-jid="${esc(j.id)}">
-      <div class="lp-job-h"><b>${esc(j.name || j.fileName)}</b><span class="muted small lp-job-s">${esc(jobText(j))}</span></div>
+      <div class="lp-job-h"><b>${esc(j.name || j.fileName)}${j.kind === "checkpoint" ? ` <span class="lp-base small">Checkpoint</span>` : ""}</b><span class="muted small lp-job-s">${esc(jobText(j))}</span></div>
       <div class="lp-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"><i style="width:${pct}%"></i></div>
       ${j.note && ACT.includes(j.state) ? `<p class="muted small">${esc(j.note)}</p>` : ""}
       ${j.error ? `<p class="lp-warn bad small">${esc(j.error)}</p>` : ""}
-      <div class="lp-d-row">${j.error && FIXLINK[j.fix] ? `<button type="button" class="btn sm" data-l="tab" data-t="settings">${esc(FIXLINK[j.fix])}</button>` : ""}${["downloading", "queued", "verifying"].includes(j.state) ? `<button type="button" class="btn sm" data-l="jcancel">Pause</button><button type="button" class="btn sm danger" data-l="jdiscard">Cancel</button>` : ""}${["paused", "error"].includes(j.state) ? `<button type="button" class="btn sm" data-l="jresume">${j.state === "error" ? "Retry" : "Resume"}</button><button type="button" class="btn sm danger" data-l="jdiscard">Discard</button>` : ""}${j.state === "done" ? `<button type="button" class="btn sm" data-l="jshow" data-f="${esc(j.fileName)}">Show in library</button>` : ""}</div></div>`; }).join("")}</div>`;
+      <div class="lp-d-row">${j.error && FIXLINK[j.fix] ? `<button type="button" class="btn sm" data-l="tab" data-t="settings">${esc(FIXLINK[j.fix])}</button>` : ""}${["downloading", "queued", "verifying"].includes(j.state) ? `<button type="button" class="btn sm" data-l="jcancel">Pause</button><button type="button" class="btn sm danger" data-l="jdiscard">Cancel</button>` : ""}${["paused", "error"].includes(j.state) ? `<button type="button" class="btn sm" data-l="jresume">${j.state === "error" ? "Retry" : "Resume"}</button><button type="button" class="btn sm danger" data-l="jdiscard">Discard</button>` : ""}${j.state === "done" ? `<button type="button" class="btn sm" data-l="jshow" data-f="${esc(j.fileName)}" data-jk="${esc(j.kind || "lora")}">Show in library</button>` : ""}</div></div>`; }).join("")}</div>`;
   }
   async function pollJobs(now = false) {
     clearTimeout(S.jobsT);
@@ -1061,6 +1266,9 @@ window.__startLoras = () => {
       <div class="cf-sec"><div class="cf-sec-h">LoRA folder on the PC</div>
         <p class="small">${l.dir ? `<code>${esc(l.dir)}</code> <span class="muted">(${esc(l.dirSet ? "set by you" : l.dirHow || "found automatically")})</span>` : `<span class="lp-warn bad">Not found.</span> Set ComfyUI's <code>models\\loras</code> folder.`}</p>
         <div class="cf-inline lp-addrow"><input type="text" data-lk="dir" placeholder="C:\\ComfyUI\\models\\loras" value="${esc(l.dirSet ? l.dir : "")}"/><button type="button" class="btn sm" data-l="setdir">Save</button>${l.dirSet ? `<button type="button" class="btn sm" data-l="autodir">Find automatically</button>` : ""}</div></div>
+      <div class="cf-sec"><div class="cf-sec-h">Checkpoints folder on the PC</div>
+        <p class="small">${l.ckptDir ? `<code>${esc(l.ckptDir)}</code> <span class="muted">(${esc(l.ckptDirSet ? "set by you" : l.ckptDirHow || "found automatically")})</span>` : `<span class="lp-warn bad">Not found.</span> Set ComfyUI's <code>models\\checkpoints</code> folder.`}</p>
+        <div class="cf-inline lp-addrow"><input type="text" data-lk="ckptdir" placeholder="C:\\ComfyUI\\models\\checkpoints" value="${esc(l.ckptDirSet ? l.ckptDir : "")}"/><button type="button" class="btn sm" data-l="setckptdir">Save</button>${l.ckptDirSet ? `<button type="button" class="btn sm" data-l="autockptdir">Find automatically</button>` : ""}</div></div>
       <div class="cf-sec"><div class="cf-sec-h">Civitai API key ${l.civitaiKey ? `<span class="lp-inst">✓ saved</span>` : ""}</div>
         <p class="muted small">Some Civitai downloads need one (civitai.com → Account settings → API keys). It's stored in the helper config on your PC and never sent back to this page.</p>
         <div class="cf-inline lp-addrow"><input type="password" data-lk="civkey" autocomplete="off" placeholder="${l.civitaiKey ? "•••••••• (saved)" : "Paste your API key"}"/><button type="button" class="btn sm" data-l="setkey">Save</button>${l.civitaiKey ? `<button type="button" class="btn sm danger" data-l="clearkey">Remove</button>` : ""}</div></div>
@@ -1099,6 +1307,16 @@ window.__startLoras = () => {
       try { await api("/delete", { id: it.id }); use(it, false); closeDetail(); await load(true); CF().loadObj?.(true); paint(); toast("LoRA deleted"); } catch (er) { toast(er.message, true); paintDetail(); }
       return;
     }
+    if (ask.kind === "ckptdel") {
+      const it = ckptById(ask.id);
+      if (!it) { paint(); return; }
+      try {
+        await api("/checkpoints/delete", { id: it.id, file: it.file });
+        if (norm(params().ckpt) === norm(it.file)) { params().ckpt = ""; CF().savePrefs(); }
+        closeDetail(); await loadCkpts(true); await CF().loadObj?.(true); paint(); CF().paint?.(); toast("Checkpoint deleted");
+      } catch (er) { toast(er.message, true); paintDetail(); }
+      return;
+    }
     paint();
   }
   function val2(k, st) { const row = [...(S.el?.querySelectorAll("[data-st]") || [])].find((e) => e.dataset.st === st); return row?.querySelector(`[data-lk="${k}"]`)?.value ?? ""; }
@@ -1114,7 +1332,8 @@ window.__startLoras = () => {
     if (b.tagName === "A") e.preventDefault?.();
     const a = b.dataset.l, v = view();
     const it = byId(b.dataset.id || b.closest("[data-id]")?.dataset.id || (a.startsWith("w") || a.startsWith("c") ? S.detail?.id : ""));
-    const bx = S.browse.items[Number(b.dataset.bi ?? b.closest("[data-bi]")?.dataset.bi)];
+    const bx = br().items[Number(b.dataset.bi ?? b.closest("[data-bi]")?.dataset.bi)];
+    const cit = ckptById(b.dataset.cid || b.closest("[data-cid]")?.dataset.cid || (S.detail?.kind === "checkpoint" ? S.detail.id : ""));
     const stk = (S.lib?.stacks || []).find((s) => s.id === b.closest("[data-st]")?.dataset.st);
     const job = b.closest("[data-job]")?.dataset.job;
     const val = (k) => (S.el.querySelector(`[data-lk="${k}"]`) || S.detail?.el?.querySelector(`[data-lk="${k}"]`))?.value ?? "";
@@ -1122,7 +1341,25 @@ window.__startLoras = () => {
       case "close": return close();
       case "dclose": return closeDetail();
       case "reload": return load(true).then(paint);
-      case "tab": S.tab = b.dataset.t; closeDetail(); paint(); if (S.tab === "browse" && !S.browse.items.length) { restoreBrowsePrefs(); search(); } if (S.tab === "downloads") pollJobs(true); return;
+      case "mode": {
+        const m = b.dataset.m === "checkpoint" ? "checkpoint" : "lora";
+        if (S.mode === m) return;
+        S.mode = m;
+        if (m === "checkpoint" && ["stacks", "create"].includes(S.tab)) S.tab = "library";
+        closeDetail(); closeInfo(); paint();
+        if (m === "checkpoint") loadCkpts().then(paint);
+        if (S.tab === "browse" && !br().items.length && !br().loading) { restoreBrowsePrefs(); search(); }
+        return;
+      }
+      case "tab": S.tab = b.dataset.t; closeDetail(); paint(); if (S.tab === "library" && isCkptMode()) loadCkpts().then(paint); if (S.tab === "browse" && !br().items.length) { restoreBrowsePrefs(); search(); } if (S.tab === "downloads") pollJobs(true); return;
+      case "crescan": toast("Rescanning the checkpoints folder…"); await loadCkpts("rescan"); CF().loadObj?.(true); return paint();
+      case "cuse": if (cit) useCheckpoint(cit); return;
+      case "cdetail": if (cit) { S.detail = { kind: "checkpoint", id: cit.id, file: cit.file }; paintDetail(); loadCkptDetail(cit.id); } return;
+      case "cinfo": if (cit) openInfo({ kind: "ckpt", id: cit.id }, b); return;
+      case "crename": if (cit) { S.ren = { kind: "checkpoint", id: cit.id, value: cit.name, err: "" }; S.ask = null; paintDetail(); const i = S.detail?.el?.querySelector('[data-lk="lorarename"]'); if (i) { i.focus(); try { i.select(); } catch {} } } return;
+      case "crensave": return saveCkptRename(cit || ckptById(S.ren?.id));
+      case "cdelete": if (cit) { S.ask = { kind: "ckptdel", id: cit.id }; paintDetail(); } return;
+      case "clookup": if (cit) { toast("Checking Civitai (hashing checkpoint file)…"); try { const r = await api("/checkpoints/lookup", { id: cit.id, file: cit.file }, { timeout: 120000 }); if (r.item) S.ckptDetails.set(r.item.id, { ...r.item, at: Date.now() }); await loadCkpts(true); paint(); paintDetail(); toast(r.item?.civitai?.found ? "Found on Civitai" : "Not found on Civitai"); } catch (er) { toast(er.message, true); } } return;
       case "fav": v.fav = !v.fav; saveView(); return paint();
       case "inuse": v.inuse = !v.inuse; return paint();
       case "layout": v.layout = v.layout === "list" ? "grid" : "list"; saveView(); return paint();
@@ -1169,18 +1406,18 @@ window.__startLoras = () => {
       case "rename": if (it && !it.readonly) { S.ren = { id: it.id, value: it.name, err: "" }; S.ask = null; paintDetail(); const i = S.detail?.el?.querySelector('[data-lk="lorarename"]'); if (i) { i.focus(); try { i.select(); } catch {} } } return;
       case "rencancel": S.ren = null; paintDetail(); return;
       case "rensave": return saveRename(it || byId(S.ren?.id));
-      case "src": S.browse.src = b.dataset.s; S.browse.items = []; if (S.browse.src === "hf" && S.browse.sort === "rated") S.browse.sort = "downloads"; saveBrowsePrefs(); return search();
-      case "search": S.browse.q = val("bq"); useRelevanceForNewWords(); return search();
+      case "src": { const bb = br(); bb.src = b.dataset.s; bb.items = []; if (bb.src === "hf" && bb.sort === "rated") bb.sort = "downloads"; saveBrowsePrefs(); return search(); }
+      case "search": br().q = val("bq"); useRelevanceForNewWords(); return search();
       case "more": return search(true);
       case "basematch": S.browse.base = ckptBase(); return search();
       case "install": if (bx) { b.disabled = true; await install(bx); } return;
       case "vdl": if (bx) { const v = versOf(bx).find((y) => y.k === b.dataset.vk); if (v) { b.disabled = true; await install(bx, v); } } return;
-      case "hfvers": if (bx) { try { const r = await api("/hf?repo=" + encodeURIComponent(bx.id), null, { timeout: 30000 }); bx.hfFiles = (r.files || []).map((f) => ({ path: f.path, size: f.size, sha256: f.sha256, installed: f.installed })); } catch (e) { toast(e.message, true); } paint(); if (S.info) paintInfo(); } return;
-      case "hffile": { const x = S.browse.items[Number(b.dataset.bi)]; const f = S.hfPick?.files[Number(b.dataset.k)]; S.hfPick = null; if (x && f) { x.hfFile = f.path; await install(x); } else paint(); return; }
+      case "hfvers": if (bx) { try { const r = await api("/hf?repo=" + encodeURIComponent(bx.id) + (bx.kind === "checkpoint" || isCkptMode() ? "&kind=checkpoint" : ""), null, { timeout: 30000 }); bx.hfFiles = (r.files || []).map((f) => ({ path: f.path, name: f.name, size: f.size, sha256: f.sha256, installed: f.installed })); } catch (e) { toast(e.message, true); } paint(); if (S.info) paintInfo(); } return;
+      case "hffile": { const x = br().items[Number(b.dataset.bi)]; const f = S.hfPick?.files[Number(b.dataset.k)]; S.hfPick = null; if (x && f) { x.hfFile = f.path; await install(x); } else paint(); return; }
       case "hfcancel": S.hfPick = null; paint(); return;
       case "jcancel": case "jresume": case "jdiscard": try { const r = await api(`/jobs/${job}/${a.slice(1)}`, {}); if (Array.isArray(r.jobs)) { if (S.lib?.loraDl) { if (!L.watchLive) L.dlPush?.({ type: "dl", full: true, jobs: r.jobs }); } else S.jobs = r.jobs; } if (S.lib?.loraDl) S.jobs = (L.dlJobs || []).slice(); paint(); pollJobs(true); } catch (er) { toast(er.message, true); } return;
       case "pendcancel": window.LMWOutbox?.dropLora?.(b.dataset.pid); paint(); return;
-      case "jshow": S.tab = "library"; S.q = (b.dataset.f || "").replace(/\.safetensors$/i, ""); paint(); return;
+      case "jshow": if (b.dataset.jk === "checkpoint") { S.mode = "checkpoint"; S.tab = "library"; S.ckptQ = (b.dataset.f || "").replace(/\.(safetensors|ckpt)$/i, ""); loadCkpts().then(paint); } else { S.mode = "lora"; S.tab = "library"; S.q = (b.dataset.f || "").replace(/\.safetensors$/i, ""); } paint(); return;
       case "stacksave": { const n = val("stackname").trim(); if (!n) { toast("Give the stack a name", true); S.el.querySelector('[data-lk="stackname"]')?.focus(); return; } try { await saveStack(n, params().loras.filter((l) => l.name)); } catch (er) { toast(er.message, true); } return; }
       case "stackon": if (stk) applyStack(stk, "replace"); return;
       case "stackadd": if (stk) applyStack(stk, "add"); return;
@@ -1188,6 +1425,7 @@ window.__startLoras = () => {
       case "stackren": if (stk) { S.ask = { kind: "stackren", id: stk.id }; paint(); S.el.querySelector(`[data-st="${CSS.escape(stk.id)}"] [data-lk="stackrename"]`)?.focus(); } return;
       case "stackdel": if (stk) { S.ask = { kind: "stackdel", id: stk.id }; paint(); } return;
       case "setdir": case "autodir": try { S.lib = await api("/config", { dir: a === "autodir" ? "" : val("dir") }, { timeout: 30000 }); toast("Folder saved"); CF().loadObj?.(true); paint(); } catch (er) { toast(er.message, true); } return;
+      case "setckptdir": case "autockptdir": try { S.lib = await api("/config", { ckptDir: a === "autockptdir" ? "" : val("ckptdir") }, { timeout: 30000 }); await loadCkpts("rescan"); toast("Checkpoints folder saved"); CF().loadObj?.(true); paint(); } catch (er) { toast(er.message, true); } return;
       case "setkey": case "clearkey": try { const k = a === "clearkey" ? "" : val("civkey").trim(); if (a === "setkey" && !k) return toast("Paste the key first", true); S.lib = await api("/config", { civitaiKey: k }, { timeout: 30000 }); toast(k ? "Civitai key saved on the PC" : "Civitai key removed"); paint(); } catch (er) { toast(er.message, true); } return;
       case "sethf": case "clearhf": try { const k = a === "clearhf" ? "" : val("hftok").trim(); if (a === "sethf" && !k) return toast("Paste the token first", true); S.lib = await api("/config", { hfToken: k }, { timeout: 30000 }); toast(k ? "Token saved on the PC" : "Token removed"); paint(); } catch (er) { toast(er.message, true); } return;
     }
@@ -1197,15 +1435,18 @@ window.__startLoras = () => {
     const t = e.target;
     if (t.dataset?.lk?.startsWith("lc-") && window.LMWLoraCreate) { window.LMWLoraCreate.onInput(e); return; }
     if (t.dataset.lk === "q") { S.q = t.value; clearTimeout(qT); qT = setTimeout(paint, 150); }
-    if (t.dataset.lk === "bq") { const had = String(S.browse.q || "").trim(); S.browse.q = t.value; if (e.inputType === "insertReplacementText" && !had && t.value.trim()) { useRelevanceForNewWords(); search(); } }   // a phone's search-suggestion chip fills the box and searches
+    if (t.dataset.lk === "cq") { S.ckptQ = t.value; clearTimeout(qT); qT = setTimeout(paint, 150); }
+    if (t.dataset.lk === "bq") { const bb = br(), had = String(bb.q || "").trim(); bb.q = t.value; if (e.inputType === "insertReplacementText" && !had && t.value.trim()) { useRelevanceForNewWords(); search(); } }   // a phone's search-suggestion chip fills the box and searches
   }
   async function onChange(e) {
     const t = e.target, v = view();
     if (t.dataset?.lk?.startsWith("lc-") && window.LMWLoraCreate) return window.LMWLoraCreate.onInput(e);
     if (t.dataset.lv) { v[t.dataset.lv] = t.value; saveView(); return paint(); }
-    if (t.dataset.lb === "ver") { const x = S.browse.items[Number(t.dataset.bi)]; if (x) x.vSel = Number(t.value); return paint(); }
-    if (t.dataset.lb === "sort") { S.browse.sort = t.value; S.browse.sortPicked = true; S.browse.autoRel = false; saveBrowsePrefs(); return search(); }
-    if (t.dataset.lb) { S.browse[t.dataset.lb] = t.type === "checkbox" ? t.checked : t.value; saveBrowsePrefs(); return search(); }
+    if (t.dataset.cv === "base") { S.ckptBaseF = t.value; return paint(); }
+    if (t.dataset.cv === "sort") { S.ckptSort = t.value; return paint(); }
+    if (t.dataset.lb === "ver") { const x = br().items[Number(t.dataset.bi)]; if (x) x.vSel = Number(t.value); return paint(); }
+    if (t.dataset.lb === "sort") { const bb = br(); bb.sort = t.value; bb.sortPicked = true; bb.autoRel = false; saveBrowsePrefs(); return search(); }
+    if (t.dataset.lb) { const bb = br(); bb[t.dataset.lb] = t.type === "checkbox" ? t.checked : t.value; saveBrowsePrefs(); return search(); }
     if (t.dataset.d && S.detail) {
       const it = byId(S.detail.id); if (!it) return;
       const k = t.dataset.d;
@@ -1270,11 +1511,12 @@ window.__startLoras = () => {
     paintInfo();
     pop.querySelector(".lp-pop-x")?.focus();
     if (src.kind === "lib") loadDetail(src.id);
+    if (src.kind === "ckpt") loadCkptDetail(src.id);
     if (src.kind === "browse") loadHfInfo(src.bi);
   }
   // 1.7.37: an HF result whose list entry had no picture: ask the repo (which also reads pictures linked in its model card).
   async function loadHfInfo(bi) {
-    const x = S.browse.items[bi];
+    const x = br().items[bi];
     if (!x || x.src !== "hf" || (x.images && x.images.length) || x.image || x.hfInfoTried) return;
     x.hfInfoTried = true;
     try {
@@ -1318,6 +1560,21 @@ window.__startLoras = () => {
   // The data the popover shows, for a library item or a Browse result.
   function infoData() {
     const src = S.info.src;
+    if (src.kind === "ckpt") {
+      const it = ckptById(src.id) || {};
+      const full = S.ckptDetails.get(src.id);
+      const n = full?.info || {};
+      const previews = [];
+      for (let i = 0; i < (n.previews || it.previews || 0); i++) previews.push({ lib: it, n: i });
+      return {
+        kind: "ckpt", it, title: n.modelName || it.name || "", fileName: it.file || "", version: n.versionName || "",
+        author: n.author || it.author || "", authorUrl: httpsUrl(n.authorUrl), authorSrc: n.authorSrc || "", descSrc: n.descSrc || "",
+        description: n.description || "", tags: n.tags || [], tagsSrc: n.tagsSrc || "", trainTags: [],
+        previews, base: it.base || "", triggers: [], url: httpsUrl(n.url || it.url),
+        matched: !!(it.civitai?.found || full?.civitai?.found || it.source === "hf"), readonly: true,
+        loading: !!(full?.loading && !full?.info), detailErr: full?.err || "",
+      };
+    }
     if (src.kind === "lib") {
       const it = byId(src.id) || {};
       const full = S.details.get(src.id);
@@ -1333,7 +1590,7 @@ window.__startLoras = () => {
         loading: !!(full?.loading && !full?.info), detailErr: full?.err || "",
       };
     }
-    const x = S.browse.items[src.bi] || {};
+    const x = br().items[src.bi] || {};
     const vi = Number(x.vSel || 0), v = x.versions?.[vi] || null;
     const imgs = (x.images && x.images.length ? x.images : [v?.image || x.image]).map(httpsUrl).filter((u) => u && !isVideoUrl(u));   // a video is not a picture: it would leave an empty box
     return {
@@ -1373,7 +1630,7 @@ window.__startLoras = () => {
         ${d.tags.length ? `<div class="lp-pop-sec"><div class="lp-pop-sh">Tags <span class="muted small">${d.tags.length}${d.tagsSrc ? " · " + esc(srcLabel[d.tagsSrc] || d.tagsSrc) : ""}</span></div><div class="lp-words">${d.tags.map((t) => `<span class="lp-tag">${esc(t)}</span>`).join("")}</div></div>` : ""}
         ${d.trainTags.length ? `<div class="lp-pop-sec"><button type="button" class="lp-pop-sh lp-collapse" data-i="train" aria-expanded="${I.trainOpen}">${I.trainOpen ? "▾" : "▸"} Training tags <span class="muted small">${d.trainTags.length} · from the file</span></button>
           ${I.trainOpen ? `<input type="search" class="search lp-tq" data-ip="tq" placeholder="Filter tags" value="${esc(I.tq)}" aria-label="Filter training tags"/><div class="lp-words lp-train" data-train></div><p class="muted small">Tap a tag to add it to this LoRA's trigger words; ＋P adds it straight to your prompt.</p>` : ""}</div>` : ""}
-        ${d.kind === "browse" ? versHtml(d.x, S.browse.items.indexOf(d.x)) : ""}
+        ${d.kind === "browse" ? versHtml(d.x, br().items.indexOf(d.x)) : ""}
         <div class="lp-d-row lp-pop-foot">
           ${d.kind === "lib" ? `<button type="button" class="btn sm lp-use ${inUse(d.it) ? "on" : ""}" data-i="use">${inUse(d.it) ? "✓ On for the next image" : "＋ Use in the next image"}</button>` : ""}
           ${d.kind === "lib" && d.it?.hash && !d.readonly ? `<button type="button" class="btn sm" data-i="lookup">↻ Look up again</button>` : ""}
@@ -1475,5 +1732,5 @@ window.__startLoras = () => {
   document.querySelector("#set-datasaver")?.addEventListener("change", () => setTimeout(ldRefresh, 0));
   try { navigator.connection?.addEventListener?.("change", () => setTimeout(ldRefresh, 0)); } catch {}
 
-  window.LMWLoras = { rowEdited, open, close, load, sendQueued, get browseItems() { return S.browse.items; }, repaint: () => paint(), openInfo: (name, anchor) => { const it = byName(name); if (it && !it.readonly) openInfo({ kind: "lib", id: it.id }, anchor); else toast("No info for this LoRA yet", true); }, openInfoId: (id, anchor) => openInfo({ kind: "lib", id }, anchor), ensure: () => (S.lib || S.old ? Promise.resolve(S.lib) : load().catch(() => null)), byName, triggers, removeTrigger, used, ckptBase, matchNote, applyStack, saveStack, get stacks() { return S.lib?.stacks || []; }, get lib() { return S.lib; }, get old() { return S.old; }, onLocked: () => { dropPreviews(); window.LMWLoraCreate?.onLocked(); if (S.el) paint(); }, get isOpen() { return !!S.el; } };
+  window.LMWLoras = { rowEdited, open, close, load, sendQueued, get browseItems() { return br().items; }, repaint: () => paint(), openInfo: (name, anchor) => { const it = byName(name); if (it && !it.readonly) openInfo({ kind: "lib", id: it.id }, anchor); else toast("No info for this LoRA yet", true); }, openInfoId: (id, anchor) => openInfo({ kind: "lib", id }, anchor), ensure: () => (S.lib || S.old ? Promise.resolve(S.lib) : load().catch(() => null)), byName, triggers, removeTrigger, used, ckptBase, matchNote, applyStack, saveStack, get stacks() { return S.lib?.stacks || []; }, get lib() { return S.lib; }, get old() { return S.old; }, onLocked: () => { dropPreviews(); window.LMWLoraCreate?.onLocked(); if (S.el) paint(); }, get isOpen() { return !!S.el; } };
 };

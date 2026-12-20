@@ -133,7 +133,7 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
   function load() {
     let d = {};
     try { d = JSON.parse(fs.readFileSync(FILE, "utf8")) || {}; } catch {}
-    d.v = 1; d.items ||= {}; d.files ||= {}; d.stacks ||= []; d.downloads ||= [];
+    d.v = 1; d.items ||= {}; d.files ||= {}; d.ckptItems ||= {}; d.ckptFiles ||= {}; d.stacks ||= []; d.downloads ||= [];
     if (!Array.isArray(d.categories)) d.categories = [];
     // Starter categories: added once (fresh file or upgrade); deleting one keeps it deleted (d.seeded remembers).
     d.seeded = Array.isArray(d.seeded) ? d.seeded : [];
@@ -155,20 +155,23 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
     const ctrl = new AbortController(); const t = setTimeout(() => ctrl.abort(), timeout);
     try { const r = await fetchImpl(comfyBase() + p, { signal: ctrl.signal }); if (!r.ok) throw new Error(String(r.status)); return await r.json(); } finally { clearTimeout(t); }
   }
-  function yamlLoras(root) {
-    // extra_model_paths.yaml: "<name>:\n  base_path: X\n  loras: models/loras" (tiny parser for this shape only)
+  function yamlPaths(root, key = "loras") {
+    // extra_model_paths.yaml: "<name>:\n  base_path: X\n  <key>: models/<key>" (tiny parser for this shape only)
     const out = [];
     let txt = ""; try { txt = fs.readFileSync(path.join(root, "extra_model_paths.yaml"), "utf8"); } catch { return out; }
     let base = "";
+    const re = new RegExp("^\\s+" + key + ":\\s*[|>]?\\s*[\"']?(.*?)[\"']?\\s*$");
     for (const raw of txt.split(/\r?\n/)) {
       const line = raw.replace(/#.*$/, "");
       if (/^\S/.test(line)) base = "";
       const b = /^\s+base_path:\s*["']?(.+?)["']?\s*$/.exec(line); if (b) base = b[1];
-      const l = /^\s+loras:\s*[|>]?\s*["']?(.*?)["']?\s*$/.exec(line);
+      const l = re.exec(line);
       if (l && l[1]) for (const p of l[1].split(/\s+(?=[A-Za-z]:|\/)/)) out.push(path.isAbsolute(p) ? p : path.join(base || root, p));
     }
     return out;
   }
+  const yamlLoras = (root) => yamlPaths(root, "loras");
+  const yamlCkpts = (root) => yamlPaths(root, "checkpoints");
   async function detectDir(force = false) {
     if (conf().dir) return { dir: path.resolve(conf().dir), how: "set in Settings" };
     if (dirCache && !force && Date.now() - dirCache.at < 120_000) return dirCache;
@@ -199,9 +202,48 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
     dirCache = { dir: best?.dir || "", how: best?.how || "", at: Date.now(), comfyNames: names.length };
     return dirCache;
   }
-  function inside(root, rel) {
+  let ckptDirCache = null;
+  async function detectCkptDir(force = false) {
+    const custom = conf().ckptDir || cfg.checkpoints?.dir || "";
+    if (custom) return { dir: path.resolve(custom), how: "set in Settings" };
+    if (ckptDirCache && !force && Date.now() - ckptDirCache.at < 120_000) return ckptDirCache;
+    const roots = [];
+    const pc = cfg.comfyProc || {};
+    for (const d of [pc.cwd, pc.launch?.cwd, pc.launch?.dir]) if (typeof d === "string" && d) roots.push(d, path.join(d, "ComfyUI"));
+    let names = [];
+    try {
+      const s0 = await comfyJson("/system_stats");
+      const argv = Array.isArray(s0.system?.argv) ? s0.system.argv : [];
+      const flag = (n) => { const i = argv.findIndex((a) => a === n || a.startsWith(n + "=")); if (i < 0) return ""; return argv[i].includes("=") ? argv[i].split("=").slice(1).join("=") : argv[i + 1] || ""; };
+      if (flag("--base-directory")) roots.unshift(flag("--base-directory"));
+      const main = argv.find((a) => /main\.py$/i.test(a)); if (main && path.isAbsolute(main)) roots.unshift(path.dirname(main));
+    } catch {}
+    try { const j = await comfyJson("/models/checkpoints"); if (Array.isArray(j)) names = j; } catch {}
+    const home = os.homedir();
+    roots.push(path.join(home, "Documents", "ComfyUI"), path.join(home, "ComfyUI"), "C:\\ComfyUI_windows_portable\\ComfyUI", "D:\\ComfyUI_windows_portable\\ComfyUI", path.join(home, "Desktop", "ComfyUI_windows_portable", "ComfyUI"), path.join(home, "Downloads", "ComfyUI_windows_portable", "ComfyUI"));
+    const cands = [];
+    const ld = scan.dir || (await detectDir(force)).dir;
+    if (ld) cands.push({ dir: path.join(path.dirname(ld), "checkpoints"), how: "ComfyUI's models/checkpoints" });
+    for (const r of roots) { cands.push({ dir: path.join(r, "models", "checkpoints"), how: "ComfyUI's models/checkpoints" }); for (const y of yamlCkpts(r)) cands.push({ dir: y, how: "extra_model_paths.yaml" }); }
+    const seen = new Set(); let best = null;
+    for (const c of cands) {
+      const p = path.resolve(c.dir);
+      if (seen.has(p)) continue; seen.add(p);
+      let ok = false; try { ok = fs.statSync(p).isDirectory(); } catch {}
+      if (!ok) continue;
+      let score = 1;
+      if (names.length) {
+        const files = walk(p).map((f) => f.rel.replace(/\\/g, "/"));
+        score += names.filter((n) => files.includes(String(n).replace(/\\/g, "/"))).length * 10;
+      }
+      if (!best || score > best.score) best = { dir: p, how: c.how, score };
+    }
+    ckptDirCache = best ? { dir: best.dir, how: best.how, at: Date.now() } : { dir: "", how: "", at: Date.now() };
+    return ckptDirCache;
+  }
+  function inside(root, rel, label = "loras") {
     const f = path.resolve(root, rel);
-    if (f !== root && !f.startsWith(root.endsWith(path.sep) ? root : root + path.sep)) throw Object.assign(new Error("That file isn't in the loras folder."), { status: 400 });
+    if (f !== root && !f.startsWith(root.endsWith(path.sep) ? root : root + path.sep)) throw Object.assign(new Error(`That file isn't in the ${label} folder.`), { status: 400 });
     return f;
   }
   function walk(root, sub = "", out = [], depth = 0) {
@@ -440,7 +482,7 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
   }
 
   async function hfInfo(hash, repo) {
-    const it = data.items[hash]; if (!it) return;
+    const it = data.items[hash] || data.ckptItems[hash]; if (!it) return;
     let readme = "";
     try {
       const ctrl = new AbortController(); const t = setTimeout(() => ctrl.abort(), 15000);
@@ -494,7 +536,7 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
   let migrating = null;
   function migratePlain() {
     if (!vault?.active?.() || migrating) return migrating || Promise.resolve();
-    const todo = Object.values(data.items).filter((it) => it.preview?.file || (it.more || []).some((r) => r?.file));
+    const todo = [...Object.values(data.items), ...Object.values(data.ckptItems)].filter((it) => it.preview?.file || (it.more || []).some((r) => r?.file));
     if (!todo.length) return Promise.resolve();
     migrating = (async () => {
       for (const it of todo) {
@@ -551,7 +593,7 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
     await migratePlain();
     const items = scan.files.map((f) => { const h = data.files[f.rel]?.hash; const it = (h && data.items[h]) || data.items["f:" + f.rel] || {}; return view(h ? { ...it, hash: h } : it, f); });
     return {
-      ok: true, helper: helperInfo(), loraDl: true, dir: scan.dir, dirHow: scan.how, dirSet: !!conf().dir, items, categories: data.categories, stacks: data.stacks,
+      ok: true, helper: helperInfo(), loraDl: true, checkpoints: true, dir: scan.dir, dirHow: scan.how, dirSet: !!conf().dir, ckptDir: ckptScan.dir || conf().ckptDir || "", ckptDirHow: ckptScan.how || "", ckptDirSet: !!conf().ckptDir, items, categories: data.categories, stacks: data.stacks,
       hashing: { pending: hashQ.length + (hashing ? 1 : 0), total: hashTotal }, looking: lookQ.length + (looking ? 1 : 0),
       civitaiKey: !!conf().civitaiKey, hfToken: !!conf().hfToken, jobs: jobsView(), vault: !!vault?.active?.(),
     };
@@ -750,12 +792,19 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
       const d = String(b.dir || "").trim();
       if (d) { let ok = false; try { ok = fs.statSync(path.resolve(d)).isDirectory(); } catch {} if (!ok) throw Object.assign(new Error("That folder doesn't exist on the PC."), { status: 400 }); c.dir = path.resolve(d); }
       else delete c.dir;
-      dirCache = null;
+      dirCache = null; ckptDirCache = null;
+    }
+    if ("ckptDir" in b) {
+      const d = String(b.ckptDir || "").trim();
+      if (d) { let ok = false; try { ok = fs.statSync(path.resolve(d)).isDirectory(); } catch {} if (!ok) throw Object.assign(new Error("That checkpoints folder doesn't exist on the PC."), { status: 400 }); c.ckptDir = path.resolve(d); }
+      else delete c.ckptDir;
+      ckptDirCache = null;
     }
     if ("civitaiKey" in b) { const k = String(b.civitaiKey || "").trim(); if (k && !/^[\w-]{10,200}$/.test(k)) throw Object.assign(new Error("That doesn't look like a Civitai API key."), { status: 400 }); if (k) c.civitaiKey = k; else delete c.civitaiKey; }
     if ("hfToken" in b) { const k = String(b.hfToken || "").trim(); if (k && !/^hf_[\w]{10,200}$/.test(k)) throw Object.assign(new Error("Hugging Face tokens start with hf_."), { status: 400 }); if (k) c.hfToken = k; else delete c.hfToken; }
     save();
     await rescan(true);
+    await rescanCkpts(true).catch(() => {});
     return list();
   }
   async function ckptBase(name) {
@@ -777,19 +826,249 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
     return { base: guess, src: guess ? "name" : "" };
   }
 
+
+  // ---------- Checkpoints library (1.7.40) ----------
+  let ckptScan = { files: [], dir: "", how: "", at: 0 };
+  const slPath = (v) => String(v || "").replace(/\\/g, "/");
+  const installedCkptHashes = () => new Set(ckptScan.files.map((f) => String(data.ckptFiles[f.rel]?.hash || "").toLowerCase()).filter(Boolean));
+  const installedCkptNames = () => new Set(ckptScan.files.map((f) => path.basename(f.rel).toLowerCase()));
+  function sidecarPreviewOf(root, rel) {
+    if (!root || !rel) return "";
+    const full = inside(root, rel, "checkpoints");
+    const stem = full.replace(EXT, "");
+    for (const sfx of [".preview.png", ".preview.jpg", ".preview.jpeg", ".preview.webp", ".png", ".jpg", ".jpeg", ".webp"]) {
+      const cand = stem + sfx;
+      try { if (fs.statSync(cand).isFile()) return cand; } catch {}
+    }
+    return "";
+  }
+  function ckptItemFor(f) {
+    const cf = data.ckptFiles[f.rel] || {};
+    const h = cf.hash || "";
+    const key = h || "c:" + slPath(f.rel);
+    return { key, hash: h, it: (h && data.ckptItems[h]) || data.ckptItems["c:" + slPath(f.rel)] || {}, cf };
+  }
+  async function rescanCkpts(force = false) {
+    const d = await detectCkptDir(force);
+    ckptScan = { files: d.dir ? walk(d.dir) : [], dir: d.dir || "", how: d.how || "", at: Date.now() };
+    let changed = false;
+    for (const f of ckptScan.files) {
+      const prev = data.ckptFiles[f.rel];
+      if (prev && prev.size === f.size && prev.mtimeMs === f.mtimeMs && prev.metaRead) continue;
+      const full = path.join(ckptScan.dir, f.rel);
+      const guess = LC.baseFromName(f.rel);
+      let base = guess, baseSrc = guess ? "name" : "", fileAuthor = "", fileDescription = "";
+      if (/\.safetensors$/i.test(f.rel)) {
+        try {
+          const { meta, keys } = await readSafetensorsHeader(full);
+          const b = LC.baseFromMeta(meta, keys);
+          const nb = LC.normBase(guess);
+          if (b) { base = ["Pony", "Illustrious", "NoobAI"].includes(nb) && LC.familyOf(b) === "sdxl" ? nb : b; baseSrc = "file"; }
+          fileAuthor = String(meta["modelspec.author"] || meta.ss_author || "").trim().slice(0, 120);
+          fileDescription = htmlToText(meta["modelspec.description"] || "", 3000);
+        } catch {}
+      }
+      data.ckptFiles[f.rel] = { ...(prev || {}), size: f.size, mtimeMs: f.mtimeMs, base, baseSrc, ...(fileAuthor ? { fileAuthor } : {}), ...(fileDescription ? { fileDescription } : {}), metaRead: true };
+      changed = true;
+    }
+    if (changed) persist();
+    return ckptScan;
+  }
+  function ckptView(it, f, full = false) {
+    const cf = data.ckptFiles[f.rel] || {};
+    const hash = it.hash || cf.hash || "";
+    const id = hash || "c:" + slPath(f.rel);
+    const name = path.basename(f.rel).replace(EXT, "");
+    const civ = it.civitai?.found ? it.civitai : null;
+    const hf = it.hf || null;
+    const side = ckptScan.dir ? sidecarPreviewOf(ckptScan.dir, f.rel) : "";
+    const pCount = it.preview ? previewCount(it) : side ? 1 : 0;
+    const base = it.base || cf.base || LC.baseFromName(f.rel) || "";
+    const baseSrc = it.base ? (it.baseSrc || "") : (cf.baseSrc || (base ? "name" : ""));
+    const author = it.userAuthor || civ?.author || hf?.author || cf.fileAuthor || "";
+    const authorUrl = civ?.authorUrl || hf?.authorUrl || "";
+    const url = civ?.url || hf?.url || "";
+    const desc = it.userDescription || civ?.info || civ?.description || hf?.description || cf.fileDescription || "";
+    const tags = civ?.tags || hf?.tags || [];
+    const baseObj = {
+      id, kind: "checkpoint", file: slPath(f.rel), name, size: f.size, mtimeMs: f.mtimeMs,
+      base, baseSrc, hash, addedAt: it.addedAt || f.mtimeMs || 0, source: it.source || "",
+      preview: pCount > 0, previews: pCount, author, url,
+      civitai: civ ? { found: true, name: civ.name, version: civ.version, url: civ.url, nsfw: !!civ.nsfw } : it.civitai ? { found: false } : null,
+      hf: hf ? { name: hf.name, url: hf.url, author: hf.author } : null,
+    };
+    if (!full) return baseObj;
+    return {
+      ...baseObj,
+      info: {
+        modelName: civ?.name || hf?.name || name, versionName: civ?.version || "",
+        author, authorUrl, authorSrc: civ?.author ? "civitai" : hf?.author ? "hf" : cf.fileAuthor ? "file" : "",
+        description: desc, descSrc: civ?.info || civ?.description ? "civitai" : hf?.description ? "hf" : cf.fileDescription ? "file" : "",
+        tags, tagsSrc: civ?.tags?.length ? "civitai" : hf?.tags?.length ? "hf" : "",
+        previews: pCount, url,
+      },
+    };
+  }
+  async function listCkpts() {
+    if (!ckptScan.at || Date.now() - ckptScan.at > 30_000) await rescanCkpts();
+    await migratePlain();
+    const items = ckptScan.files.map((f) => {
+      const { it, hash } = ckptItemFor(f);
+      return ckptView(hash ? { ...it, hash } : it, f);
+    });
+    return { ok: true, dir: ckptScan.dir, dirHow: ckptScan.how, dirSet: !!conf().ckptDir, items, jobs: jobsView() };
+  }
+  function findCkptFile(id, wantFile = "") {
+    const idStr = String(id || "");
+    const sl = slPath(wantFile);
+    if (sl) {
+      const hit = ckptScan.files.find((x) => slPath(x.rel) === sl);
+      if (hit) return hit;
+    }
+    return ckptScan.files.find((x) => data.ckptFiles[x.rel]?.hash === idStr || "c:" + slPath(x.rel) === idStr || slPath(x.rel) === idStr) || null;
+  }
+  async function ckptItemDetail(id) {
+    if (!ckptScan.at) await rescanCkpts();
+    const f = findCkptFile(id);
+    if (!f) throw Object.assign(new Error("That checkpoint wasn't found."), { status: 404 });
+    const { it, hash } = ckptItemFor(f);
+    return { ok: true, item: ckptView(hash ? { ...it, hash } : it, f, true) };
+  }
+  function ckptItemViewByHash(h) {
+    const f = ckptScan.files.find((x) => data.ckptFiles[x.rel]?.hash === h);
+    const it = data.ckptItems[h];
+    return f && it ? ckptView({ ...it, hash: h }, f) : null;
+  }
+  async function readCkptPreviewN(id, n, sid) {
+    if (!ckptScan.at) await rescanCkpts();
+    const f = findCkptFile(id);
+    const it = data.ckptItems[id] || (f ? ckptItemFor(f).it : null);
+    if (it?.preview) {
+      if (!n) {
+        const p = it.preview;
+        if (p.vault) { const x = await vault.readItem(p.vault, sid); return { body: x.image, mime: x.meta.mime || "image/jpeg" }; }
+        if (vault?.active?.()) { await migratePlain(); if (it.preview?.vault) { const x = await vault.readItem(it.preview.vault, sid); return { body: x.image, mime: x.meta.mime || "image/jpeg" }; } }
+        const buf = fs.readFileSync(path.join(PDIR, path.basename(p.file)));
+        const mime = sniff(buf) || "application/octet-stream";
+        return { body: buf, mime };
+      }
+      const ref = it.more?.[n - 1];
+      if (!ref) throw Object.assign(new Error("No preview"), { status: 404 });
+      const r = await readRef(ref, sid);
+      return { body: r.body, mime: r.mime || sniff(r.body) || "application/octet-stream" };
+    }
+    if (!n && f && ckptScan.dir) {
+      const side = sidecarPreviewOf(ckptScan.dir, f.rel);
+      if (side) {
+        const st = fs.statSync(side);
+        if (st.size > MAX_PREVIEW) throw Object.assign(new Error("preview too big"), { status: 413 });
+        const buf = fs.readFileSync(side);
+        const mime = sniff(buf);
+        if (!mime) throw Object.assign(new Error("not an image"), { status: 415 });
+        return { body: buf, mime };
+      }
+    }
+    throw Object.assign(new Error("No preview"), { status: 404 });
+  }
+  async function renameCkpt(id, rawName, wantFile = "") {
+    if (!ckptScan.at || !ckptScan.dir) await rescanCkpts();
+    const f = findCkptFile(id, wantFile);
+    if (!f || !ckptScan.dir) throw Object.assign(new Error("That checkpoint file wasn't found."), { status: 404 });
+    const oldFull = inside(ckptScan.dir, f.rel, "checkpoints");
+    const oldBase = path.basename(f.rel);
+    const ext = (EXT.exec(oldBase) || [".safetensors"])[0];
+    const stem = cleanRename(rawName, ext);
+    const newBase = stem + ext;
+    if (newBase === oldBase) throw Object.assign(new Error("That's already this checkpoint's name."), { status: 400 });
+    const sub = path.dirname(f.rel);
+    const newRel = sub === "." ? newBase : path.join(sub, newBase);
+    const newFull = inside(ckptScan.dir, newRel, "checkpoints");
+    if (path.dirname(newFull) !== path.dirname(oldFull)) throw Object.assign(new Error("That name isn't allowed."), { status: 400 });
+    if ([...jobs.values()].some((j) => ACTIVE_DL.includes(j.state) && j.kind === "checkpoint" && [oldBase.toLowerCase(), newBase.toLowerCase()].includes(j.fileName.toLowerCase()))) {
+      throw Object.assign(new Error("Wait for that checkpoint's download to finish before renaming it."), { status: 409 });
+    }
+    const caseOnly = oldBase.toLowerCase() === newBase.toLowerCase();
+    if (!caseOnly && await existsNoFollow(newFull)) throw Object.assign(new Error(`A checkpoint named "${newBase}" already exists in that folder.`), { status: 409 });
+    await fsp.rename(oldFull, newFull);
+    // Move matching sidecar files (preview images, .civitai.info, .json)
+    const oldStem = oldFull.slice(0, -ext.length), newStem = newFull.slice(0, -ext.length);
+    for (const sfx of [".preview.png", ".preview.jpg", ".preview.jpeg", ".preview.webp", ".png", ".jpg", ".jpeg", ".webp", ".civitai.info", ".json", ".txt"]) {
+      const a = oldStem + sfx, b = newStem + sfx;
+      if (await existsNoFollow(a) && !(await existsNoFollow(b))) { try { await fsp.rename(a, b); } catch {} }
+    }
+    const oldRel = f.rel;
+    const oldCf = data.ckptFiles[oldRel];
+    if (oldCf) { data.ckptFiles[newRel] = oldCf; delete data.ckptFiles[oldRel]; }
+    const oldKey = "c:" + slPath(oldRel), newKey = "c:" + slPath(newRel);
+    if (data.ckptItems[oldKey]) { data.ckptItems[newKey] = { ...data.ckptItems[oldKey], file: newRel }; delete data.ckptItems[oldKey]; }
+    if (oldCf?.hash && data.ckptItems[oldCf.hash]) data.ckptItems[oldCf.hash].file = newRel;
+    f.rel = newRel;
+    persist(true); emitChange();
+    const { it, hash } = ckptItemFor(f);
+    return { ok: true, from: slPath(oldRel), file: slPath(newRel), item: ckptView(hash ? { ...it, hash } : it, f, true) };
+  }
+  async function removeCkpt(id, sid, wantFile = "") {
+    if (!ckptScan.at || !ckptScan.dir) await rescanCkpts();
+    const f = findCkptFile(id, wantFile);
+    if (!f || !ckptScan.dir) throw Object.assign(new Error("That checkpoint file wasn't found."), { status: 404 });
+    const oldBase = path.basename(f.rel);
+    if ([...jobs.values()].some((j) => ACTIVE_DL.includes(j.state) && j.kind === "checkpoint" && j.fileName.toLowerCase() === oldBase.toLowerCase())) {
+      throw Object.assign(new Error("Cancel this checkpoint's download before deleting it."), { status: 409 });
+    }
+    const full = inside(ckptScan.dir, f.rel, "checkpoints");
+    await fsp.unlink(full);
+    const { key, it } = ckptItemFor(f);
+    if (it && data.ckptItems[key]) { await dropPreview(data.ckptItems[key], sid); delete data.ckptItems[key]; }
+    delete data.ckptFiles[f.rel];
+    ckptScan.files = ckptScan.files.filter((x) => x !== f);
+    persist(true); emitChange();
+    return { ok: true };
+  }
+  async function lookupCkpt(id, wantFile = "") {
+    if (!ckptScan.at || !ckptScan.dir) await rescanCkpts();
+    const f = findCkptFile(id, wantFile);
+    if (!f || !ckptScan.dir) throw Object.assign(new Error("That checkpoint file wasn't found."), { status: 404 });
+    const full = inside(ckptScan.dir, f.rel, "checkpoints");
+    const cf = (data.ckptFiles[f.rel] ||= { size: f.size, mtimeMs: f.mtimeMs });
+    if (!cf.hash) cf.hash = await sha256File(full);
+    const hash = cf.hash;
+    const oldKey = "c:" + slPath(f.rel);
+    const it = (data.ckptItems[hash] ||= { ...(data.ckptItems[oldKey] || {}), hash, file: f.rel, addedAt: Date.now() });
+    if (data.ckptItems[oldKey]) delete data.ckptItems[oldKey];
+    const r = await getJson(`${CIV}/api/v1/model-versions/by-hash/${hash}`, civHeaders());
+    if (r.status === 404 || (r.ok && !r.j?.id)) { it.civitai = { found: false, at: Date.now(), infoV: INFO_V }; persist(); return ckptView(it, f, true); }
+    if (!r.ok) throw Object.assign(new Error(`Civitai answered ${r.status}`), { status: 502 });
+    const v = r.j;
+    let tags = [], desc = v.description || "", nsfw = !!v.model?.nsfw, creator = v.creator?.username || "";
+    if (v.modelId) { try { const m = await getJson(`${CIV}/api/v1/models/${v.modelId}`, civHeaders()); if (m.ok && m.j) { tags = tagList(m.j.tags); desc = m.j.description || desc; nsfw = nsfw || !!m.j.nsfw; creator = creator || m.j.creator?.username || ""; } } catch {} }
+    creator = htmlToText(String(creator || ""), 80);
+    it.civitai = { found: true, at: Date.now(), infoV: INFO_V, modelId: v.modelId, versionId: v.id, name: htmlToText(String(v.model?.name || ""), 200), version: htmlToText(String(v.name || ""), 120), url: v.modelId ? `https://civitai.com/models/${v.modelId}?modelVersionId=${v.id}` : "", tags, nsfw, description: htmlToText(desc, 1500), info: htmlToBlocks(desc, 8000), author: creator, authorUrl: creator ? `https://civitai.com/user/${encodeURIComponent(creator)}` : "", images: imageList(v.images || []), baseModel: String(v.baseModel || "") };
+    const b = LC.normBase(v.baseModel);
+    if (b) { it.base = b; it.baseSrc = "civitai"; }
+    if (!it.preview) await savePreviewFrom(it, v.images || []).catch(() => {});
+    await saveExtraPreviews(it, it.civitai.images).catch(() => {});
+    persist();
+    return ckptView(it, f, true);
+  }
+
   // ---------- Browse ----------
   const CIV_SORT = { rated: "Highest Rated", likes: "Most Liked", downloads: "Most Downloaded", newest: "Newest" };
   const CIV_BASES = { "SD 1.5": "SD 1.5", SDXL: "SDXL 1.0", Pony: "Pony", Illustrious: "Illustrious", NoobAI: "NoobAI", Flux: "Flux.1 D", "SD 3.5": "SD 3.5", "SD 3": "SD 3", "SD 2.x": "SD 2.1" };
   const installedHashes = () => new Set(scan.files.map((f) => String(data.files[f.rel]?.hash || "").toLowerCase()).filter(Boolean));
-  function civFile(f) {
-    return { id: f.id, name: String(f.name || ""), size: Math.round((Number(f.sizeKB) || 0) * 1024), sha256: String(f.hashes?.SHA256 || "").toLowerCase(), url: String(f.downloadUrl || ""), primary: !!f.primary, ok: /\.safetensors$/i.test(String(f.name || "")) };
+  function civFile(f, kind = "lora") {
+    const nm = String(f.name || "");
+    const ok = kind === "checkpoint" ? /\.(safetensors|ckpt)$/i.test(nm) : /\.safetensors$/i.test(nm);
+    return { id: f.id, name: nm, size: Math.round((Number(f.sizeKB) || 0) * 1024), sha256: String(f.hashes?.SHA256 || "").toLowerCase(), url: String(f.downloadUrl || ""), primary: !!f.primary, ok };
   }
   async function browse(q = {}) {
     const src = q.src === "hf" ? "hf" : "civitai";
-    const inst = installedHashes();
+    const kind = q.kind === "checkpoint" ? "checkpoint" : "lora";
+    if (kind === "checkpoint" && !ckptScan.at) await rescanCkpts().catch(() => {});
+    const inst = kind === "checkpoint" ? installedCkptHashes() : installedHashes();
+    const instNames = kind === "checkpoint" ? installedCkptNames() : new Set();
     if (src === "civitai") {
       const u = new URL(CIV + "/api/v1/models");
-      u.searchParams.set("types", "LORA"); u.searchParams.set("limit", String(Math.min(40, Number(q.limit) || 24)));
+      u.searchParams.set("types", kind === "checkpoint" ? "Checkpoint" : "LORA"); u.searchParams.set("limit", String(Math.min(40, Number(q.limit) || 24)));
       if (q.q) u.searchParams.set("query", String(q.q).slice(0, 100));
       // 1.7.12 Relevance: Civitai's REST API has no "Relevancy" sort (400), but with `sort` left out a search comes back in Civitai's own
       // ranking (the same order as sort=Hot). So relevance sends no sort and no period; with no search words that is Civitai's default order.
@@ -803,10 +1082,10 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
       const r = await getJson(u.toString(), civHeaders(), 20000);
       if (!r.ok) throw Object.assign(new Error(r.j?.error || `Civitai answered ${r.status}`), { status: 502 });
       const items = (r.j?.items || []).map((m) => {
-        const versions = (m.modelVersions || []).slice(0, 6).map((v) => ({ id: v.id, name: String(v.name || "").slice(0, 120), base: LC.normBase(v.baseModel) || String(v.baseModel || ""), baseModel: String(v.baseModel || ""), triggers: (v.trainedWords || []).flatMap((w) => LC.splitWords(w)).slice(0, 20), files: (v.files || []).map(civFile).filter((f) => f.ok), image: pickImage(v.images || [])?.url || "" }));
+        const versions = (m.modelVersions || []).slice(0, 100).map((v) => ({ id: v.id, name: String(v.name || "").slice(0, 120), base: LC.normBase(v.baseModel) || String(v.baseModel || ""), baseModel: String(v.baseModel || ""), triggers: (v.trainedWords || []).flatMap((w) => LC.splitWords(w)).slice(0, 20), files: (v.files || []).map((f) => civFile(f, kind)).filter((f) => f.ok), image: pickImage(v.images || [])?.url || "" }));
         const v0 = versions[0] || {};
         return {
-          src: "civitai", id: String(m.id), name: String(m.name || "").slice(0, 200), creator: String(m.creator?.username || "").slice(0, 80), nsfw: !!m.nsfw,
+          src: "civitai", kind, id: String(m.id), name: String(m.name || "").slice(0, 200), creator: String(m.creator?.username || "").slice(0, 80), nsfw: !!m.nsfw,
           tags: (m.tags || []).map((t) => (typeof t === "string" ? t : t?.name)).filter(Boolean).slice(0, 12).map((t) => String(t).slice(0, 40)),
           published: String((m.modelVersions || []).map((v) => v?.publishedAt || "").filter(Boolean).sort().pop() || ""),
           downloads: Number(m.stats?.downloadCount) || 0, rating: Number(m.stats?.rating) || 0, ratingCount: Number(m.stats?.ratingCount) || 0, likes: Number(m.stats?.thumbsUpCount) || 0,
@@ -814,13 +1093,15 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
           base: v0.base || "", triggers: v0.triggers || [], image: /^https:\/\//.test(v0.image || "") ? v0.image : "", versions,
           info: htmlToBlocks(m.description, 8000), authorUrl: m.creator?.username ? `https://civitai.com/user/${encodeURIComponent(String(m.creator.username))}` : "",
           images: [...new Set((m.modelVersions || []).slice(0, 3).flatMap((v) => imageList(v.images || [])))].slice(0, 6),
-          installed: versions.some((v) => v.files.some((f) => f.sha256 && inst.has(f.sha256))),
+          installed: versions.some((v) => v.files.some((f) => (f.sha256 && inst.has(f.sha256)) || (kind === "checkpoint" && f.name && instNames.has(f.name.toLowerCase())))),
         };
       });
-      return { ok: true, src, items, next: r.j?.metadata?.nextCursor ? String(r.j.metadata.nextCursor) : "" };
+      return { ok: true, src, kind, items, next: r.j?.metadata?.nextCursor ? String(r.j.metadata.nextCursor) : "" };
     }
     const u = new URL(HF + "/api/models");
-    u.searchParams.set("filter", "lora"); u.searchParams.set("limit", String(Math.min(40, Number(q.limit) || 24)));
+    if (kind === "checkpoint") u.searchParams.set("pipeline_tag", "text-to-image");
+    else u.searchParams.set("filter", "lora");
+    u.searchParams.set("limit", String(Math.min(40, Number(q.limit) || 24)));
     // 1.7.37: expand[] instead of full=true. full=true never includes cardData (the model card's thumbnail / widget
     // sample pictures); asking for cardData + siblings (+ the fields the cards show) is about the same size on the wire.
     for (const k of ["cardData", "siblings", "tags", "author", "lastModified"]) u.searchParams.append("expand[]", k);
@@ -834,24 +1115,40 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
     let items = (Array.isArray(r.j) ? r.j : []).map((m) => {
       const tags = (m.tags || []).map(String);
       const bm = tags.find((t) => t.startsWith("base_model:") && !t.startsWith("base_model:adapter:")) || tags.find((t) => t.startsWith("base_model:")) || "";
-      const x0 = { src: "hf", id: String(m.id || m.modelId || ""), name: String(m.id || "").split("/").pop().slice(0, 200), creator: String(m.author || String(m.id || "").split("/")[0]).slice(0, 80), nsfw: tags.includes("not-for-all-audiences"), tags: tags.filter((t) => !/[:/]/.test(t)).slice(0, 10), downloads: Number(m.downloads) || 0, likes: Number(m.likes) || 0, rating: 0, lastModified: String(m.lastModified || ""), url: `https://huggingface.co/${m.id}`, authorUrl: `https://huggingface.co/${encodeURIComponent(String(m.author || String(m.id || "").split("/")[0]))}`, info: "", base: LC.normBase(bm.replace(/^base_model:(adapter:)?/, "")) || "", triggers: [], image: "", images: [], description: "", installed: false };
+      const x0 = { src: "hf", kind, id: String(m.id || m.modelId || ""), name: String(m.id || "").split("/").pop().slice(0, 200), creator: String(m.author || String(m.id || "").split("/")[0]).slice(0, 80), nsfw: tags.includes("not-for-all-audiences"), tags: tags.filter((t) => !/[:/]/.test(t)).slice(0, 10), downloads: Number(m.downloads) || 0, likes: Number(m.likes) || 0, rating: 0, lastModified: String(m.lastModified || ""), url: `https://huggingface.co/${m.id}`, authorUrl: `https://huggingface.co/${encodeURIComponent(String(m.author || String(m.id || "").split("/")[0]))}`, info: "", base: LC.normBase(bm.replace(/^base_model:(adapter:)?/, "")) || "", triggers: [], image: "", images: [], description: "", installed: false };
       const imgs = LC.hfPreviewList(m, x0.id, hfImgOpts);
       x0.images = imgs; x0.image = imgs[0] || "";
       return x0;
     });
+    if (kind === "checkpoint") items = items.filter((x) => !(x.tags || []).some((t) => /^(lora|lycoris|textual-inversion|controlnet)$/i.test(t)));
     if (q.base) items = items.filter((x) => !x.base || x.base === q.base);
     if (q.nsfw !== "1") items = items.filter((x) => !x.nsfw);
     const nx = /<([^>]+)>;\s*rel="next"/.exec(r.link || "");
     let next = ""; try { next = nx ? new URL(nx[1]).searchParams.get("cursor") || "" : ""; } catch {}
-    return { ok: true, src, items, next };
+    return { ok: true, src, kind, items, next };
   }
   async function hfRepo(repo, q0 = {}) {
     if (!/^[\w.-]{1,96}\/[\w.-]{1,96}$/.test(String(repo || ""))) throw Object.assign(new Error("That isn't a Hugging Face repo id."), { status: 400 });
     const r = await getJson(`${HF}/api/models/${repo}?blobs=true`, conf().hfToken ? { Authorization: "Bearer " + conf().hfToken } : {}, 20000);
     if (!r.ok) throw Object.assign(new Error(r.status === 401 || r.status === 403 ? "This repo is gated. Add a Hugging Face token in LoRA settings." : `Hugging Face answered ${r.status}`), { status: 502 });
     const m = r.j || {}, card = m.cardData || {};
-    const inst = installedHashes();
-    const files = (m.siblings || []).filter((s) => /\.safetensors$/i.test(s.rfilename || "")).slice(0, 40).map((s) => ({ name: path.posix.basename(s.rfilename), path: s.rfilename, size: Number(s.lfs?.size || s.size) || 0, sha256: String(s.lfs?.sha256 || "").toLowerCase(), url: `${HF}/${repo}/resolve/main/${s.rfilename.split("/").map(encodeURIComponent).join("/")}` }));
+    const kind = q0.kind === "checkpoint" ? "checkpoint" : "lora";
+    if (kind === "checkpoint" && !ckptScan.at) await rescanCkpts().catch(() => {});
+    const inst = kind === "checkpoint" ? installedCkptHashes() : installedHashes();
+    const instNames = kind === "checkpoint" ? installedCkptNames() : new Set();
+    const fileRe = kind === "checkpoint" ? /\.(safetensors|ckpt)$/i : /\.safetensors$/i;
+    const compRe = /^(text_encoder\d*|vae[^/]*|tokenizer\d*|scheduler|safety_checker|feature_extractor|image_encoder)\//i;
+    let rawFiles = (m.siblings || []).filter((s) => fileRe.test(s.rfilename || ""));
+    if (kind === "checkpoint") {
+      const nonComp = rawFiles.filter((s) => !compRe.test(s.rfilename || ""));
+      if (nonComp.length) rawFiles = nonComp;
+      rawFiles = [...rawFiles].sort((a, b) => {
+        const ad = (a.rfilename || "").includes("/") ? 1 : 0, bd = (b.rfilename || "").includes("/") ? 1 : 0;
+        if (ad !== bd) return ad - bd;
+        return (Number(b.lfs?.size || b.size) || 0) - (Number(a.lfs?.size || a.size) || 0);
+      });
+    }
+    const files = rawFiles.slice(0, 100).map((s) => ({ name: path.posix.basename(s.rfilename), path: s.rfilename, size: Number(s.lfs?.size || s.size) || 0, sha256: String(s.lfs?.sha256 || "").toLowerCase(), url: `${HF}/${repo}/resolve/main/${s.rfilename.split("/").map(encodeURIComponent).join("/")}` }));
     let imgs = LC.hfPreviewList(m, repo, hfImgOpts);
     if (!imgs.length && q0.readme) {
       // 1.7.37: detail view only (the page asks with readme=1): pictures linked from the model card.
@@ -865,7 +1162,7 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
     const words = LC.splitWords([card.instance_prompt, ...(Array.isArray(card.widget) ? [] : [])].filter(Boolean).join(","));
     const tags = (m.tags || []).map(String);
     const bm = card.base_model ? (Array.isArray(card.base_model) ? card.base_model[0] : card.base_model) : "";
-    return { ok: true, repo, files: files.map((f) => ({ ...f, installed: !!f.sha256 && inst.has(f.sha256) })), triggers: words, base: LC.normBase(bm) || "", image: imgs[0] || "", images: imgs, nsfw: tags.includes("not-for-all-audiences"), gated: !!m.gated, tags: tags.filter((t) => !/[:/]/.test(t)).slice(0, 10) };
+    return { ok: true, repo, kind, files: files.map((f) => ({ ...f, installed: (!!f.sha256 && inst.has(f.sha256)) || (kind === "checkpoint" && instNames.has(f.name.toLowerCase())) })), triggers: words, base: LC.normBase(bm) || "", image: imgs[0] || "", images: imgs, nsfw: tags.includes("not-for-all-audiences"), gated: !!m.gated, tags: tags.filter((t) => !/[:/]/.test(t)).slice(0, 10) };
   }
 
   // ---------- downloads ----------
@@ -882,7 +1179,7 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
   const ACTIVE = ["queued", "downloading", "verifying"];
   const jobs = new Map();
   for (const d of data.downloads) if (d && d.id && d.fileName) jobs.set(d.id, { ...d, state: d.state === "done" ? "done" : d.state === "error" ? "error" : "paused", speed: 0 });
-  const toView = (j) => ({ id: j.id, fileName: j.fileName, name: j.meta?.name || j.fileName, src: j.src, ref: j.ref || "", vid: j.vid || "", key: j.key || "", state: j.state, got: j.got || 0, total: j.total || 0, speed: Math.round(j.speed || 0), error: j.error || "", fix: j.fix || "", note: j.note || "", at: j.at, hash: j.hash || "" });
+  const toView = (j) => ({ id: j.id, kind: j.kind || "lora", fileName: j.fileName, name: j.meta?.name || j.fileName, src: j.src, ref: j.ref || "", vid: j.vid || "", key: j.key || "", state: j.state, got: j.got || 0, total: j.total || 0, speed: Math.round(j.speed || 0), error: j.error || "", fix: j.fix || "", note: j.note || "", at: j.at, hash: j.hash || "" });
   function jobsView(limit = 30) { return [...jobs.values()].sort((a, b) => b.at - a.at).slice(0, limit).map(toView); }
   const persistable = ({ ctrl, speed, running, ...j }) => Object.fromEntries(Object.entries(j).filter(([k]) => !k.startsWith("_")));
   function persistJobs() { data.downloads = [...jobs.values()].filter((j) => j.state !== "done" || Date.now() - j.at < 86400_000).slice(-30).map(persistable); persist(); }
@@ -906,7 +1203,7 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
     if (j.state === "discarded") return emitDl({ type: "dl", jobs: [{ id: j.id, state: "cancelled" }] });
     const v = toView(j);
     const out = stateChanged || force ? v : { id: v.id, state: v.state, got: v.got, total: v.total, speed: v.speed };
-    if (j.state === "done" && j.hash) { const item = itemViewByHash(j.hash); if (item) out.item = item; }
+    if (j.state === "done" && j.hash) { const item = j.kind === "checkpoint" ? ckptItemViewByHash(j.hash) : itemViewByHash(j.hash); if (item) out.item = item; }
     emitDl({ type: "dl", jobs: [out] });
   }
   function itemViewByHash(h) {
@@ -933,8 +1230,9 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
   // Plain-language errors for disk / permission trouble; everything else keeps its own (already plain) message.
   function plainError(e, job) {
     const c = e?.code;
-    if (c === "ENOSPC") return withFix("The PC's disk is full, so the file couldn't be saved. Free some space (or pick another loras folder in LoRA settings) and press Download again.", "disk");
-    if (c === "EACCES" || c === "EPERM" || c === "EROFS" || c === "EBUSY") return withFix(`The helper isn't allowed to write to the loras folder${job?.dir ? " (" + job.dir + ")" : ""}. Check the folder's permissions, or choose another folder in LoRA settings.`, "folder");
+    const what = job?.kind === "checkpoint" ? "checkpoints" : "loras";
+    if (c === "ENOSPC") return withFix(`The PC's disk is full, so the file couldn't be saved. Free some space (or pick another ${what} folder in settings) and press Download again.`, "disk");
+    if (c === "EACCES" || c === "EPERM" || c === "EROFS" || c === "EBUSY") return withFix(`The helper isn't allowed to write to the ${what} folder${job?.dir ? " (" + job.dir + ")" : ""}. Check the folder's permissions, or choose another folder in settings.`, "folder");
     return e;
   }
   const NET_CODES = /^(ECONNRESET|ETIMEDOUT|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EPIPE|ENETUNREACH|EHOSTUNREACH|UND_ERR_.*)$/;
@@ -955,20 +1253,23 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
 
   // ----- old explicit download (the page resolved everything) -----
   async function download(b = {}) {
-    const fileName = LC.safeLoraName(b.fileName);
+    const kind = b.kind === "checkpoint" ? "checkpoint" : "lora";
+    const fileName = kind === "checkpoint" ? LC.safeCheckpointName(b.fileName) : LC.safeLoraName(b.fileName);
     const src = b.src === "hf" ? "hf" : "civitai";
     const url = checkDownloadUrl(b.url, { extraHosts });
+    const hfPathRe = kind === "checkpoint" ? /\/resolve\/[^/]+\/.+\.(safetensors|ckpt)$/i : /\/resolve\/[^/]+\/.+\.safetensors$/i;
     if (!extraHosts.includes(url.host)) {
       if (src === "civitai" && !(/(^|\.)civitai\.com$/i.test(url.hostname) && /^\/api\/download\/models\/\d+/.test(url.pathname))) throw Object.assign(new Error("That isn't a Civitai download link."), { status: 400 });
-      if (src === "hf" && !(/(^|\.)(huggingface\.co|hf\.co)$/i.test(url.hostname) && /\/resolve\/[^/]+\/.+\.safetensors$/i.test(url.pathname))) throw Object.assign(new Error("That isn't a Hugging Face file link."), { status: 400 });
+      if (src === "hf" && !(/(^|\.)(huggingface\.co|hf\.co)$/i.test(url.hostname) && hfPathRe.test(url.pathname))) throw Object.assign(new Error("That isn't a Hugging Face file link."), { status: 400 });
     }
-    const d = scan.dir || (await detectDir()).dir;
-    if (!d) throw Object.assign(new Error("The helper couldn't find ComfyUI's loras folder. Set it in LoRA settings."), { status: 409 });
+    const d = kind === "checkpoint" ? (ckptScan.dir || (await detectCkptDir()).dir) : (scan.dir || (await detectDir()).dir);
+    if (!d) throw Object.assign(new Error(kind === "checkpoint" ? "The helper couldn't find ComfyUI's checkpoints folder. Set it in settings." : "The helper couldn't find ComfyUI's loras folder. Set it in LoRA settings."), { status: 409, fix: "folder" });
     const sha = String(b.sha256 || "").toLowerCase();
     if (sha && !/^[0-9a-f]{64}$/.test(sha)) throw Object.assign(new Error("Bad SHA256"), { status: 400 });
-    if (sha && installedHashes().has(sha)) throw Object.assign(new Error("You already have this LoRA."), { status: 409 });
-    if ([...jobs.values()].some((j) => j.fileName.toLowerCase() === fileName.toLowerCase() && ACTIVE.includes(j.state))) throw Object.assign(new Error("That file is already downloading."), { status: 409 });
-    if (fs.existsSync(path.join(d, fileName))) throw Object.assign(new Error(`${fileName} is already in the loras folder.`), { status: 409 });
+    const inst = kind === "checkpoint" ? installedCkptHashes() : installedHashes();
+    if (sha && inst.has(sha)) throw Object.assign(new Error(kind === "checkpoint" ? "You already have this checkpoint." : "You already have this LoRA."), { status: 409 });
+    if ([...jobs.values()].some((j) => (j.kind || "lora") === kind && j.fileName.toLowerCase() === fileName.toLowerCase() && ACTIVE.includes(j.state))) throw Object.assign(new Error("That file is already downloading."), { status: 409 });
+    if (fs.existsSync(path.join(d, fileName))) throw Object.assign(new Error(`${fileName} is already in the ${kind === "checkpoint" ? "checkpoints" : "loras"} folder.`), { status: 409 });
     const bm = b.meta && typeof b.meta === "object" ? b.meta : {};
     const meta = {
       name: String(bm.name || "").slice(0, 200), base: LC.normBase(bm.base) || "", triggers: (bm.triggers || []).slice(0, 30).map((w) => String(w).slice(0, 120)),
@@ -977,7 +1278,7 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
       author: htmlToText(String(bm.author || ""), 80), description: htmlToBlocks(String(bm.description || ""), 8000),
     };
     const key = keyOfUrl(src, url);
-    const job = { id: crypto.randomBytes(6).toString("hex"), src, key, url: url.toString(), fileName, sha256: sha, size: Number(b.size) || 0, meta, dir: d, state: "queued", got: 0, total: Number(b.size) || 0, at: Date.now() };
+    const job = { id: crypto.randomBytes(6).toString("hex"), kind, src, key, url: url.toString(), fileName, sha256: sha, size: Number(b.size) || 0, meta, dir: d, state: "queued", got: 0, total: Number(b.size) || 0, at: Date.now() };
     queueJob(job);
     return { ok: true, job: toView(job) };
   }
@@ -991,9 +1292,10 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
     for (const v of versions.slice(1)) { const r = rank[LC.baseMatch(LC.normBase(v.baseModel), target)] ?? 1; if (r > br) { best = v; br = r; } }
     return best;
   };
-  async function resolveCivitai(b) {
+  async function resolveCivitai(b, kind = "lora") {
     let modelId = /^\d{1,10}$/.test(String(b.id || "")) ? String(b.id) : "";
     const versionId = /^\d{1,10}$/.test(String(b.versionId || "")) ? String(b.versionId) : "";
+    const fileId = /^\d{1,12}$/.test(String(b.fileId || "")) ? String(b.fileId) : "";
     if (!modelId && !versionId) throw Object.assign(new Error("Say which Civitai model to download."), { status: 400 });
     if (!modelId) {
       const rv = await getJson(`${CIV}/api/v1/model-versions/${versionId}`, civHeaders());
@@ -1007,8 +1309,9 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
     if (!r.ok || !r.j) throw Object.assign(new Error(r.j?.error || `Civitai answered ${r.status}`), { status: 502 });
     const m = r.j;
     const vers = (m.modelVersions || []).filter((v) => v && v.id);
-    const withFile = vers.filter((v) => (v.files || []).some((f) => /\.safetensors$/i.test(String(f.name || ""))));
-    if (!withFile.length) throw Object.assign(new Error("That model has no .safetensors file to download."), { status: 409 });
+    const okRe = kind === "checkpoint" ? /\.(safetensors|ckpt)$/i : /\.safetensors$/i;
+    const withFile = vers.filter((v) => (v.files || []).some((f) => okRe.test(String(f.name || ""))));
+    if (!withFile.length) throw Object.assign(new Error(kind === "checkpoint" ? "That checkpoint has no .safetensors or .ckpt file to download." : "That model has no .safetensors file to download."), { status: 409 });
     let v = versionId ? vers.find((x) => String(x.id) === versionId) : null;
     if (versionId && !v) throw Object.assign(new Error("That version isn't on Civitai any more."), { status: 404 });
     let fit = "";
@@ -1019,18 +1322,20 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
       v = bestFit(withFile, target);
       if (target && withFile.length > 1) fit = `Picked ${String(v.name || "").slice(0, 60)} (${LC.normBase(v.baseModel) || v.baseModel || "?"}) for ${target}`;
     }
-    const files = (v.files || []).map(civFile).filter((f) => f.ok);
-    const f = files.find((x) => x.primary) || files[0];
-    if (!f) throw Object.assign(new Error("That version has no .safetensors file to download."), { status: 409 });
-    const fileName = LC.safeLoraName(f.name);
+    const files = (v.files || []).map((x) => civFile(x, kind)).filter((f) => f.ok);
+    const f = (fileId && files.find((x) => String(x.id) === fileId)) || files.find((x) => x.primary) || files[0];
+    if (!f) throw Object.assign(new Error(kind === "checkpoint" ? "That version has no .safetensors or .ckpt file to download." : "That version has no .safetensors file to download."), { status: 409 });
+    const fileName = kind === "checkpoint" ? LC.safeCheckpointName(f.name) : LC.safeLoraName(f.name);
     const dl = f.url || `${CIV}/api/download/models/${v.id}`;
     const img = pickImage(v.images || [])?.url || "";
     const creator = htmlToText(String(m.creator?.username || ""), 80);
     const tags = tagList(m.tags);
     const triggers = (v.trainedWords || []).flatMap((w) => LC.splitWords(w)).slice(0, 30).map((w) => String(w).slice(0, 120));
     const baseModel = String(v.baseModel || "");
+    const key = kind === "checkpoint" ? (fileId ? `ckpt:civitai:v${v.id}:f${f.id}` : `ckpt:civitai:v${v.id}`) : `civitai:v${v.id}`;
+    const ref = kind === "checkpoint" ? `ckpt:civitai:${m.id}` : `civitai:${m.id}`;
     return {
-      src: "civitai", key: `civitai:v${v.id}`, ref: `civitai:${m.id}`, vid: String(v.id), fileName, url: dl, sha256: f.sha256, size: f.size,
+      src: "civitai", key, ref, vid: String(v.id), fileName, url: dl, sha256: f.sha256, size: f.size,
       note: fit,
       meta: { name: htmlToText(String(m.name || ""), 200), base: LC.normBase(baseModel) || "", triggers, image: /^https:\/\//.test(img) || extraHosts.includes(safeHost(img)) ? img : "", url: `https://civitai.com/models/${m.id}`, tags, categories: [], author: creator, description: "" },
       civ: {
@@ -1041,22 +1346,23 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
     };
   }
   const safeHost = (u) => { try { return new URL(u).host; } catch { return ""; } };
-  async function resolveHf(b) {
+  async function resolveHf(b, kind = "lora") {
     const repo = String(b.id || "");
-    const r = await hfRepo(repo, { readme: true });
-    if (!r.files.length) throw Object.assign(new Error("That repo has no .safetensors file."), { status: 409 });
+    const r = await hfRepo(repo, { readme: true, kind });
+    if (!r.files.length) throw Object.assign(new Error(kind === "checkpoint" ? "That repo has no .safetensors or .ckpt file." : "That repo has no .safetensors file."), { status: 409 });
     let f = b.hfFile ? r.files.find((x) => x.path === String(b.hfFile)) : r.files.length === 1 ? r.files[0] : null;
     if (b.hfFile && !f) throw Object.assign(new Error("That file isn't in the repo any more."), { status: 404 });
     if (!f) return { pick: r.files.map((x) => ({ path: x.path, name: x.name, size: x.size })) };
+    const pref = kind === "checkpoint" ? "ckpt:" : "";
     return {
-      src: "hf", key: `hf:${repo}/${f.path}`, ref: `hf:${repo}`, vid: "", fileName: LC.safeLoraName(f.name), url: f.url, sha256: f.sha256 || "", size: f.size || 0, note: "",
+      src: "hf", key: `${pref}hf:${repo}/${f.path}`, ref: `${pref}hf:${repo}`, vid: "", fileName: kind === "checkpoint" ? LC.safeCheckpointName(f.name) : LC.safeLoraName(f.name), url: f.url, sha256: f.sha256 || "", size: f.size || 0, note: "",
       meta: { name: repo, base: r.base || LC.normBase(b.base) || "", triggers: r.triggers || [], image: r.image || "", images: r.images || [], url: `https://huggingface.co/${repo}`, tags: r.tags || [], categories: [], author: "", description: "" },
     };
   }
   const uniqueName = (d, name, vid) => {
-    const taken = (n) => fs.existsSync(path.join(d, n)) || [...jobs.values()].some((j) => ACTIVE.includes(j.state) && j.fileName.toLowerCase() === n.toLowerCase());
+    const taken = (n) => fs.existsSync(path.join(d, n)) || [...jobs.values()].some((j) => ACTIVE.includes(j.state) && j.dir === d && j.fileName.toLowerCase() === n.toLowerCase());
     if (!taken(name)) return name;
-    const m = /^(.*?)(\.safetensors)$/i.exec(name); const stem = m ? m[1] : name, ext = m ? m[2] : ".safetensors";
+    const m = /^(.*?)(\.(?:safetensors|ckpt))$/i.exec(name); const stem = m ? m[1] : name, ext = m ? m[2] : ".safetensors";
     let n = `${stem}${vid ? "_v" + vid : ""}${ext}`;
     for (let i = 2; taken(n); i++) n = `${stem}${vid ? "_v" + vid : ""}_${i}${ext}`;
     return n;
@@ -1064,21 +1370,24 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
   function resumeJob(j) { j.error = ""; j.fix = ""; j.note = ""; j.state = "queued"; j.at = Date.now(); persistJobs(); pushJob(j, true); pump(); }
   async function get(b = {}) {
     const src = b.src === "hf" ? "hf" : "civitai";
+    const kind = b.kind === "checkpoint" ? "checkpoint" : "lora";
     const clientId = /^[\w-]{8,64}$/.test(String(b.clientId || "")) ? String(b.clientId) : "";
     const cats = (Array.isArray(b.categories) ? b.categories : []).slice(0, 10).map((t) => String(t).trim().slice(0, 40)).filter(Boolean);
     // A repeated press (same page retry, or the outbox re-sending) is answered before any network call.
     const dup = (j) => ({ ok: true, deduped: true, job: toView(j) });
     if (clientId) { const j = [...jobs.values()].find((x) => x.clientId === clientId); if (j) return dup(j); }
-    const early = src === "civitai" && /^\d{1,10}$/.test(String(b.versionId || "")) ? `civitai:v${b.versionId}` : "";
+    const early = src === "civitai" && /^\d{1,10}$/.test(String(b.versionId || "")) ? (kind === "checkpoint" ? (b.fileId ? `ckpt:civitai:v${b.versionId}:f${b.fileId}` : `ckpt:civitai:v${b.versionId}`) : `civitai:v${b.versionId}`) : "";
     const byKey = (key) => [...jobs.values()].find((x) => x.key === key && ACTIVE.includes(x.state));
     if (early && byKey(early)) return dup(byKey(early));
-    const d = scan.dir || (await detectDir()).dir;
-    if (!d) throw Object.assign(new Error("The helper couldn't find ComfyUI's loras folder. Set it in LoRA settings."), { status: 409, fix: "folder" });
-    const r = src === "hf" ? await resolveHf(b) : await resolveCivitai(b);
+    const d = kind === "checkpoint" ? (ckptScan.dir || (await detectCkptDir()).dir) : (scan.dir || (await detectDir()).dir);
+    if (!d) throw Object.assign(new Error(kind === "checkpoint" ? "The helper couldn't find ComfyUI's checkpoints folder. Set it in settings." : "The helper couldn't find ComfyUI's loras folder. Set it in LoRA settings."), { status: 409, fix: "folder" });
+    const r = src === "hf" ? await resolveHf(b, kind) : await resolveCivitai(b, kind);
     if (r.pick) return { ok: true, pick: r.pick };
     const sha = /^[0-9a-f]{64}$/.test(r.sha256 || "") ? r.sha256 : "";
     // Same version/file already in the library: nothing to do (add the category if one was chosen).
-    if (sha && installedHashes().has(sha)) {
+    const inst = kind === "checkpoint" ? installedCkptHashes() : installedHashes();
+    if (sha && inst.has(sha)) {
+      if (kind === "checkpoint") return { ok: true, already: true, item: ckptItemViewByHash(sha) };
       const hit = itemViewByHash(sha);
       const it = data.items[sha];
       if (it && cats.length) { it.categories = [...new Set([...(it.categories || []), ...cats])]; persist(); }
@@ -1088,16 +1397,17 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
     if (same) { const was = same.state; if (["paused", "error"].includes(was)) resumeJob(same); if (clientId && !same.clientId) same.clientId = clientId; return { ok: true, deduped: true, resumed: ["paused", "error"].includes(was), job: toView(same) }; }
     const fileName = uniqueName(d, r.fileName, r.vid);
     const free = await freeBytes(d);
-    if (free != null && r.size && free < r.size + MIN_FREE) throw withFix(`There isn't enough free space on the PC: this needs ${fmtB(r.size)} and the loras drive has ${fmtB(Math.max(0, free))} free. Free some space and press Download again.`, "disk", 409);
+    if (free != null && r.size && free < r.size + MIN_FREE) throw withFix(`There isn't enough free space on the PC: this needs ${fmtB(r.size)} and the ${kind === "checkpoint" ? "checkpoints" : "loras"} drive has ${fmtB(Math.max(0, free))} free. Free some space and press Download again.`, "disk", 409);
     const url = checkDownloadUrl(r.url, { extraHosts });
+    const hfPathRe = kind === "checkpoint" ? /\/resolve\/[^/]+\/.+\.(safetensors|ckpt)$/i : /\/resolve\/[^/]+\/.+\.safetensors$/i;
     if (!extraHosts.includes(url.host)) {
       if (src === "civitai" && !(/(^|\.)civitai\.com$/i.test(url.hostname) && /^\/api\/download\/models\/\d+/.test(url.pathname))) throw Object.assign(new Error("That isn't a Civitai download link."), { status: 400 });
-      if (src === "hf" && !(/(^|\.)(huggingface\.co|hf\.co)$/i.test(url.hostname) && /\/resolve\/[^/]+\/.+\.safetensors$/i.test(url.pathname))) throw Object.assign(new Error("That isn't a Hugging Face file link."), { status: 400 });
+      if (src === "hf" && !(/(^|\.)(huggingface\.co|hf\.co)$/i.test(url.hostname) && hfPathRe.test(url.pathname))) throw Object.assign(new Error("That isn't a Hugging Face file link."), { status: 400 });
     }
     r.meta.categories = cats;
-    const job = { id: crypto.randomBytes(6).toString("hex"), src, key: r.key, ref: r.ref, vid: r.vid, clientId, url: url.toString(), fileName, sha256: sha, size: r.size || 0, verifySize: true, meta: r.meta, civ: r.civ || null, dir: d, state: "queued", got: 0, total: r.size || 0, note: r.note || "", at: Date.now() };
+    const job = { id: crypto.randomBytes(6).toString("hex"), kind, src, key: r.key, ref: r.ref, vid: r.vid, clientId, url: url.toString(), fileName, sha256: sha, size: r.size || 0, verifySize: true, meta: r.meta, civ: r.civ || null, dir: d, state: "queued", got: 0, total: r.size || 0, note: r.note || "", at: Date.now() };
     queueJob(job);
-    log.info?.(`[loras] queued ${fileName}`);
+    log.info?.(`[loras] queued ${kind === "checkpoint" ? "checkpoint " : ""}${fileName}`);
     return { ok: true, job: toView(job), ...(r.note ? { note: r.note } : {}) };
   }
 
@@ -1135,7 +1445,7 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
       job.total = len ? len + have : job.total; job.got = have;
       const free = await freeBytes(job.dir);
       const need = job.total ? job.total - have : 0;
-      if (free != null && need > 0 && free < need + MIN_FREE) { try { await res.body?.cancel(); } catch {} throw withFix(`There isn't enough free space on the PC: this needs ${fmtB(need)} more and the loras drive has ${fmtB(Math.max(0, free))} free. Free some space and press Download again.`, "disk"); }
+      if (free != null && need > 0 && free < need + MIN_FREE) { try { await res.body?.cancel(); } catch {} throw withFix(`There isn't enough free space on the PC: this needs ${fmtB(need)} more and the ${job.kind === "checkpoint" ? "checkpoints" : "loras"} drive has ${fmtB(Math.max(0, free))} free. Free some space and press Download again.`, "disk"); }
       fh = await fsp.open(part, append ? "a" : "w", 0o600);
       let t0 = Date.now(), g0 = have;
       for await (const c of res.body) {
@@ -1143,7 +1453,7 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
         await fh.write(c);
         job.got += c.length;
         const dt = Date.now() - t0; if (dt > 1000) { job.speed = ((job.got - g0) * 1000) / dt; t0 = Date.now(); g0 = job.got; }
-        if (job.got > 20 * 1024 ** 3) throw Object.assign(new Error("That file is too big."), { retry: false });
+        if (job.got > 30 * 1024 ** 3) throw Object.assign(new Error("That file is too big."), { retry: false });
         pushJob(job);
       }
       if (job.total && job.got < job.total) throw Object.assign(new Error("The connection ended early"), { retry: true });
@@ -1175,27 +1485,47 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
         }
       }
       job.state = "verifying"; job.speed = 0; pushJob(job, true);
-      await readSafetensorsHeader(part).catch(() => { throw Object.assign(new Error("The downloaded file isn't a valid .safetensors file."), { retry: false }); });
+      if (/\.safetensors$/i.test(job.fileName)) {
+        await readSafetensorsHeader(part).catch(() => { throw Object.assign(new Error("The downloaded file isn't a valid .safetensors file."), { retry: false }); });
+      } else {
+        const sz0 = fs.statSync(part).size;
+        if (sz0 < 16) throw Object.assign(new Error("The downloaded checkpoint file is empty."), { retry: false });
+      }
       if (job.verifySize && job.size) { const sz = fs.statSync(part).size; if (Math.abs(sz - job.size) > Math.max(2048, job.size * 0.001)) { try { fs.unlinkSync(part); } catch {} throw new Error(`The file size (${fmtB(sz)}) doesn't match what the site lists (${fmtB(job.size)}), so it was deleted. Press Download again.`); } }
       const hash = await sha256File(part, job.ctrl.signal);
       if (job.sha256 && hash !== job.sha256) { try { fs.unlinkSync(part); } catch {} throw new Error("The file's SHA256 didn't match, so it was deleted. Press Download again."); }
-      if (installedHashes().has(hash)) { try { fs.unlinkSync(part); } catch {} job.hash = hash; job.state = "done"; job.note = "Already in your library"; job.got = job.total = job.total || job.got; log.info?.(`[loras] ${job.fileName}: already in the library`); return; }
+      const isCkpt = job.kind === "checkpoint";
+      const instSet = isCkpt ? installedCkptHashes() : installedHashes();
+      if (instSet.has(hash)) { try { fs.unlinkSync(part); } catch {} job.hash = hash; job.state = "done"; job.note = "Already in your library"; job.got = job.total = job.total || job.got; log.info?.(`[loras] ${job.fileName}: already in the library`); return; }
       const dest = path.join(job.dir, job.fileName);
-      if (fs.existsSync(dest)) throw new Error(`${job.fileName} is already in the loras folder.`);
+      if (fs.existsSync(dest)) throw new Error(`${job.fileName} is already in the ${isCkpt ? "checkpoints" : "loras"} folder.`);
       await fsp.rename(part, dest);
       job.hash = hash; job.got = job.total = fs.statSync(dest).size;
       const st = fs.statSync(dest);
       const f = { rel: job.fileName, size: st.size, mtimeMs: Math.round(st.mtimeMs) };
-      data.files[f.rel] = { size: f.size, mtimeMs: f.mtimeMs, hash };
-      const it = ensureItem(hash, f);
-      it.source = job.src; it.addedAt = Date.now();
-      it.triggers = LC.mergeWords(it.triggers, job.meta.triggers.map((w) => ({ w, on: true, src: job.src === "civitai" ? "civitai" : "user" })));
-      if (job.meta.categories?.length) it.categories = [...new Set([...(it.categories || []), ...job.meta.categories])];
-      await readMeta(it, dest);
-      if (job.meta.base) { it.base = job.meta.base; it.baseSrc = job.src === "civitai" ? "civitai" : "hf"; } // what the site says beats a guess from tensor names
-      if (scan.dir === job.dir && !scan.files.some((x) => x.rel === f.rel)) scan.files.push(f);
+      let it;
+      if (isCkpt) {
+        let base = job.meta.base || LC.baseFromName(f.rel) || "", baseSrc = job.meta.base ? (job.src === "civitai" ? "civitai" : "hf") : (base ? "name" : "");
+        if (/\.safetensors$/i.test(dest)) {
+          try { const h0 = await readSafetensorsHeader(dest); const b0 = LC.baseFromMeta(h0.meta, h0.keys); if (b0 && !job.meta.base) { base = b0; baseSrc = "file"; } } catch {}
+        }
+        data.ckptFiles[f.rel] = { size: f.size, mtimeMs: f.mtimeMs, hash, base, baseSrc, metaRead: true };
+        it = (data.ckptItems[hash] ||= { hash, file: f.rel, addedAt: Date.now() });
+        it.file = f.rel; it.size = f.size; it.source = job.src; it.addedAt = Date.now();
+        if (base) { it.base = base; it.baseSrc = baseSrc; }
+        if (ckptScan.dir === job.dir && !ckptScan.files.some((x) => x.rel === f.rel)) ckptScan.files.push(f);
+      } else {
+        data.files[f.rel] = { size: f.size, mtimeMs: f.mtimeMs, hash };
+        it = ensureItem(hash, f);
+        it.source = job.src; it.addedAt = Date.now();
+        it.triggers = LC.mergeWords(it.triggers, job.meta.triggers.map((w) => ({ w, on: true, src: job.src === "civitai" ? "civitai" : "user" })));
+        if (job.meta.categories?.length) it.categories = [...new Set([...(it.categories || []), ...job.meta.categories])];
+        await readMeta(it, dest);
+        if (job.meta.base) { it.base = job.meta.base; it.baseSrc = job.src === "civitai" ? "civitai" : "hf"; } // what the site says beats a guess from tensor names
+        if (scan.dir === job.dir && !scan.files.some((x) => x.rel === f.rel)) scan.files.push(f);
+      }
       if (job.civ) it.civitai = { found: true, at: Date.now(), infoV: INFO_V, ...job.civ };
-      if (job.src === "civitai" && !job.civ) queueLookup(hash);
+      if (!isCkpt && job.src === "civitai" && !job.civ) queueLookup(hash);
       else if (job.meta.image) {
         let u = job.meta.image; if (/image\.civitai\.com/.test(u)) u = u.replace(/\/(width|original)=[^/]*\//, "/width=450/");
         await storePreview(it, await fetchImage(u)).catch((e) => log.warn?.(`[loras] preview for ${job.fileName}: ${e.message}`));
@@ -1211,7 +1541,7 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
       }
       job.state = "done"; job.note = "";
       persist();
-      log.info?.(`[loras] downloaded ${job.fileName}`);
+      log.info?.(`[loras] downloaded ${isCkpt ? "checkpoint " : ""}${job.fileName}`);
     } catch (e0) {
       const e = plainError(e0, job);
       if (job.ctrl?.signal.aborted) { job.state = job.discard ? "discarded" : "paused"; job.error = ""; job.note = ""; }
@@ -1258,8 +1588,27 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
       if (p === "/api/loras" && req.method === "GET") { if (url.searchParams.get("rescan") === "1") await rescan(true); return ok(await list()); }
       if (p === "/api/loras/jobs" && req.method === "GET") return ok({ ok: true, jobs: jobsView(), hashing: { pending: hashQ.length + (hashing ? 1 : 0) } });
       if (p === "/api/loras/browse" && req.method === "GET") return ok(await browse(Object.fromEntries(url.searchParams)));
-      if (p === "/api/loras/hf" && req.method === "GET") return ok(await hfRepo(url.searchParams.get("repo"), { readme: url.searchParams.get("readme") === "1" }));
+      if (p === "/api/loras/hf" && req.method === "GET") return ok(await hfRepo(url.searchParams.get("repo"), { readme: url.searchParams.get("readme") === "1", kind: url.searchParams.get("kind") || "" }));
       if (p === "/api/loras/ckpt" && req.method === "GET") return ok(await ckptBase(url.searchParams.get("name")));
+      if (p === "/api/loras/checkpoints" && req.method === "GET") { if (url.searchParams.get("rescan") === "1") await rescanCkpts(true); return ok(await listCkpts()); }
+      const cim = p.match(/^\/api\/loras\/checkpoints\/item\/(.+)$/);
+      if (cim && req.method === "GET") return ok(await ckptItemDetail(decodeURIComponent(cim[1])));
+      const cpm = p.match(/^\/api\/loras\/checkpoints\/preview\/([^/]+?)(?:\/([1-5]))?$/);
+      if (cpm && req.method === "GET") {
+        const cid = decodeURIComponent(cpm[1]);
+        const r = await readCkptPreviewN(cid, Number(cpm[2] || 0), sid);
+        const wq = url.searchParams.get("w");
+        if (wq && previews) {
+          const w = previewWidth(wq);
+          const pv = await previews.get(`ckpt:${cid}:${cpm[2] || 0}:${crypto.createHash("sha1").update(r.body).digest("hex").slice(0, 16)}`, w, async () => r.body, { memoryOnly: true });
+          if (!pv.original) {
+            res.writeHead(200, { ...nc, "Content-Type": "image/jpeg", "Content-Length": pv.buf.length, "X-Content-Type-Options": "nosniff", "X-LMW-Preview": "1" });
+            return res.end(pv.buf);
+          }
+        }
+        res.writeHead(200, { ...Object.fromEntries(Object.entries(nc).filter(([k]) => k.toLowerCase() !== "content-type")), "Content-Type": r.mime, "Content-Length": r.body.length, "X-Content-Type-Options": "nosniff" });
+        return res.end(r.body);
+      }
       const im = p.match(/^\/api\/loras\/item\/(.+)$/);
       if (im && req.method === "GET") return ok(itemDetail(im[1]));
       if (p === "/api/loras/hfimg" && req.method === "GET") {
@@ -1295,6 +1644,10 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
       if (p === "/api/loras/categories") return ok(categories(b));
       if (p === "/api/loras/stacks") return ok(stacks(b));
       if (p === "/api/loras/config") return ok(await setConfig(b));
+      if (p === "/api/loras/checkpoints/rescan") { await rescanCkpts(true); return ok(await listCkpts()); }
+      if (p === "/api/loras/checkpoints/rename") return ok(await renameCkpt(String(b.id || ""), b.name, b.file));
+      if (p === "/api/loras/checkpoints/delete") return ok(await removeCkpt(String(b.id || ""), sid, b.file));
+      if (p === "/api/loras/checkpoints/lookup") return ok({ ok: true, item: await lookupCkpt(String(b.id || ""), b.file) });
       if (p === "/api/loras/download") return ok(await download(b));
       if (p === "/api/loras/get") return ok(await get(b));
       const jm = p.match(/^\/api\/loras\/jobs\/([0-9a-f]{12})\/(cancel|resume|discard)$/);
@@ -1330,13 +1683,13 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
     persist(true); emitChange();
     return { file: name, hash };
   }
-  // Checkpoints next to the loras folder (models/checkpoints): the base model to train on.
+  // Checkpoints folder (models/checkpoints): the base model to train on or generate with.
+  async function ckptDir() { const d = ckptScan.dir || (await detectCkptDir()).dir; if (!d) throw Object.assign(new Error("The helper couldn't find ComfyUI's checkpoints folder. Set it in settings."), { status: 409, fix: "folder" }); return d; }
   async function ckptFiles() {
-    const d = await loraDir().catch(() => "");
+    const d = (await detectCkptDir().catch(() => ({ dir: "" }))).dir || (await loraDir().then((l) => path.join(path.dirname(l), "checkpoints")).catch(() => ""));
     if (!d) return [];
-    const root = path.join(path.dirname(d), "checkpoints");
-    return walk(root).filter((f) => /\.safetensors$/i.test(f.rel)).map((f) => ({ name: f.rel.split(path.sep).join("/"), size: f.size, full: path.join(root, f.rel) }));
+    return walk(d).filter((f) => /\.safetensors$/i.test(f.rel)).map((f) => ({ name: f.rel.split(path.sep).join("/"), size: f.size, full: path.join(d, f.rel) }));
   }
 
-  return { route, boot, rescan, importTrained, ckptFiles, loraDir, list, patch, used, categories, stacks, browse, hfRepo, download, get, onDl, onChange, jobsView, jobAction, ckptBase, lookup, remove, rename, setConfig, itemDetail, _data: () => data, _jobs: jobs, _pump: () => Promise.all([hashing, looking]) };
+  return { route, boot, rescan, rescanCkpts, importTrained, ckptFiles, ckptDir, loraDir, list, listCkpts, ckptItemDetail, renameCkpt, removeCkpt, lookupCkpt, patch, used, categories, stacks, browse, hfRepo, download, get, onDl, onChange, jobsView, jobAction, ckptBase, lookup, remove, rename, setConfig, itemDetail, _data: () => data, _jobs: jobs, _pump: () => Promise.all([hashing, looking]) };
 }

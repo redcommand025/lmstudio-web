@@ -480,6 +480,10 @@ While the helper has real work (LoRA training or image gathering in Create LoRA,
 - **Errors you can read:** Python prints chained errors ("The above exception was the direct cause of the following exception"); the message now shows the root cause and the last error, and a **Show trainer log** button on the job shows the last 60 trainer lines (kept in memory only, fetched on demand).
 - Tests: `node agent-server/test/trainerenv.mjs` and `node agent-server/test/loracreate.mjs` (fake venv python with pip that reproduces the bug).
 
+### 1.7.40 — Checkpoint browser & downloads, scrollable Browse download lists
+- **Checkpoints (Library + Browse + Download):** Switch between **LoRAs** and **Checkpoints** in the Models drawer (or tap **Models** next to the Checkpoint picker in ComfyUI Settings) to view installed checkpoints (base model detection, file sizes, previews, active selection, in-page rename/delete) and browse/download checkpoints from Civitai and Hugging Face directly into `models/checkpoints`.
+- **Scrollable Browse download options (no 6-option cap):** Browse cards and `ⓘ` detail views now allow more than 6 versions/files (up to 100) and display 3 download buttons at a time with a clear scrollbar when more than 3 options exist.
+
 ### 🎚 Start step / End at step on Advanced samplers (v1.7.39)
 
 - **Advanced workflows:** imported workflows with Advanced samplers (such as `KSamplerAdvanced`, or any node with literal `start_at_step` / `end_at_step` inputs) now show **Start step** and **End at step** number boxes (whole numbers, 0–10000 or the node's own `object_info` limits). When several samplers share a title, each label adds its node id, e.g. `Start step (KSampler (Advanced), node 2)`.
