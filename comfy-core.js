@@ -64,6 +64,215 @@ export function defaultWorkflow(p = {}) {
 }
 export const usesImg2img = (wf) => Object.values(wf || {}).some((n) => n.class_type === "LoadImage");
 
+// ---------- video mode & outputs (1.8.0) ----------
+export const VIDEO_EXT = /\.(mp4|webm|mov|mkv|m4v)$/i;
+export const ANIM_EXT = /\.(gif|webp|apng)$/i;
+const MIME_BY_EXT = { mp4: "video/mp4", m4v: "video/mp4", webm: "video/webm", mov: "video/quicktime", mkv: "video/x-matroska", gif: "image/gif", webp: "image/webp", apng: "image/apng", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg" };
+export function mimeForOutput(im) {
+  if (!im || typeof im !== "object") return "application/octet-stream";
+  if (typeof im.mime === "string" && im.mime) return im.mime;
+  const fmt = String(im.format || "").toLowerCase();
+  if (fmt.startsWith("video/")) return fmt.includes("mp4") ? "video/mp4" : fmt.includes("webm") ? "video/webm" : fmt.includes("quicktime") || fmt.includes("mov") ? "video/quicktime" : "video/mp4";
+  if (fmt.startsWith("image/")) return fmt;
+  const m = String(im.filename || "").match(/\.([a-z0-9]+)$/i);
+  return (m && MIME_BY_EXT[m[1].toLowerCase()]) || "application/octet-stream";
+}
+export function isVideoOutput(im) {
+  if (!im || typeof im !== "object") return false;
+  if (im.media === "video") return true;
+  const mime = mimeForOutput(im);
+  return mime.startsWith("video/") || VIDEO_EXT.test(String(im.filename || ""));
+}
+export function isAnimatedOutput(im) {
+  if (!im || typeof im !== "object") return false;
+  const mime = mimeForOutput(im);
+  return mime === "image/gif" || mime === "image/apng" || (mime === "image/webp" && (im.animated || im.media === "animated")) || ANIM_EXT.test(String(im.filename || ""));
+}
+export const mediaKind = (im) => (isVideoOutput(im) ? "video" : isAnimatedOutput(im) ? "animated" : "image");
+
+export const VIDEO_SIZE_PRESETS = [
+  { label: "Square 480", w: 480, h: 480 }, { label: "Square 512", w: 512, h: 512 },
+  { label: "Wide 832×480 (Wan)", w: 832, h: 480 }, { label: "Tall 480×832 (Wan)", w: 480, h: 832 },
+  { label: "Landscape 768×512 (LTX)", w: 768, h: 512 }, { label: "Portrait 512×768 (LTX)", w: 512, h: 768 },
+  { label: "Wide 1024×576 (SVD)", w: 1024, h: 576 }, { label: "HD 1280×720", w: 1280, h: 720 },
+];
+export const DEFAULT_VIDEO_PARAMS = Object.freeze({
+  positive: "", negative: "blurry, low quality, watermark, text, static, distorted",
+  engine: "auto", ckpt: "", unet: "", clip: "", vae: "", adeModel: "",
+  sampler: "euler", scheduler: "normal", steps: 20, cfg: 6, seed: -1, seedMode: "random",
+  width: 832, height: 480, frames: 33, fps: 16, init: null, prefix: "LMStudioWeb_vid",
+});
+
+export function parseVideoObjectInfo(info = {}) {
+  const req = (n) => info[n]?.input?.required || {};
+  const opt = (n) => info[n]?.input?.optional || {};
+  const ks = req("KSampler");
+  const checkpoints = list(req("CheckpointLoaderSimple").ckpt_name);
+  const unets = list(req("UNETLoader").unet_name);
+  const clips = list(req("CLIPLoader").clip_name);
+  const vaes = list(req("VAELoader").vae_name);
+  const svdCkpts = list(req("ImageOnlyCheckpointLoader").ckpt_name);
+  const adeModels = list(req("ADE_LoadAnimateDiffModel").model_name || req("ADE_AnimateDiffLoaderWithContext").model_name);
+  const saveNodes = [];
+  if (info.VHS_VideoCombine) saveNodes.push("VHS_VideoCombine");
+  if (info.SaveVideo && info.CreateVideo) saveNodes.push("SaveVideo");
+  if (info.SaveWEBM) saveNodes.push("SaveWEBM");
+  if (info.SaveAnimatedWEBP) saveNodes.push("SaveAnimatedWEBP");
+  if (info.SaveAnimatedPNG) saveNodes.push("SaveAnimatedPNG");
+  const engines = [];
+  const hasWanLatent = !!(info.EmptyHunyuanLatentVideo || info.EmptyWanLatentVideo);
+  if (info.UNETLoader && info.CLIPLoader && info.VAELoader && hasWanLatent && unets.length && clips.length && vaes.length) {
+    engines.push({ id: "wan", label: info.EmptyWanLatentVideo ? "Wan / HunyuanVideo (UNET)" : "HunyuanVideo / Wan (UNET)", latentNode: info.EmptyWanLatentVideo ? "EmptyWanLatentVideo" : "EmptyHunyuanLatentVideo", i2vNode: info.WanImageToVideo ? "WanImageToVideo" : null });
+  }
+  if (info.EmptyLTXVLatentVideo && info.LTXVConditioning && ((info.CheckpointLoaderSimple && checkpoints.length) || (info.UNETLoader && info.CLIPLoader && info.VAELoader && unets.length && clips.length && vaes.length))) {
+    engines.push({ id: "ltx", label: "LTX-Video", useCkpt: !!(info.CheckpointLoaderSimple && checkpoints.length), i2vNode: info.LTXVImgToVideo ? "LTXVImgToVideo" : null });
+  }
+  if (info.ImageOnlyCheckpointLoader && info.SVD_img2vid_Conditioning && info.LoadImage && svdCkpts.length) {
+    engines.push({ id: "svd", label: "Stable Video Diffusion (I2V)", requiresInit: true });
+  }
+  if ((info.ADE_LoadAnimateDiffModel || info.ADE_AnimateDiffLoaderWithContext) && info.CheckpointLoaderSimple && checkpoints.length && adeModels.length) {
+    engines.push({ id: "animatediff", label: "AnimateDiff", loaderNode: info.ADE_AnimateDiffLoaderWithContext ? "ADE_AnimateDiffLoaderWithContext" : "ADE_LoadAnimateDiffModel" });
+  }
+  const missing = [];
+  if (!saveNodes.length) missing.push("a video save node (SaveVideo + CreateVideo, SaveWEBM, SaveAnimatedWEBP, or VHS_VideoCombine)");
+  if (!engines.length) missing.push("a supported video model setup (Wan/HunyuanVideo UNET+CLIP+VAE, LTX-Video, SVD, or AnimateDiff)");
+  const bestEngine = engines[0]?.id || "";
+  const bestSave = saveNodes[0] || "";
+  const hasI2V = engines.some((e) => e.i2vNode || e.requiresInit);
+  return {
+    ready: !!(bestEngine && bestSave),
+    engines, saveNodes, bestEngine, bestSave, missing, hasI2V,
+    checkpoints, svdCkpts, unets, clips, vaes, adeModels,
+    samplers: list(ks.sampler_name), schedulers: list(ks.scheduler),
+    nodeCount: Object.keys(info).length,
+    saveSpecs: { vhs: !!opt("VHS_VideoCombine") },
+  };
+}
+
+export function sanitizeVideoParams(src = {}, vobj = null, fb = DEFAULT_VIDEO_PARAMS) {
+  const s = src && typeof src === "object" ? src : {}, f = { ...DEFAULT_VIDEO_PARAMS, ...(fb || {}) }, notes = [];
+  const out = {};
+  out.negative = typeof s.negative === "string" ? s.negative : f.negative;
+  const engIds = vobj?.engines?.map((e) => e.id) || [];
+  out.engine = s.engine && s.engine !== "auto" && (!engIds.length || engIds.includes(s.engine)) ? s.engine : (vobj?.bestEngine || f.engine || "auto");
+  out.ckpt = pick(s.ckpt || "", out.engine === "svd" ? vobj?.svdCkpts : vobj?.checkpoints, f.ckpt, "Checkpoint", notes);
+  out.unet = pick(s.unet || "", vobj?.unets, f.unet, "Diffusion model", notes);
+  out.clip = pick(s.clip || "", vobj?.clips, f.clip, "CLIP", notes);
+  out.vae = pick(s.vae || "", vobj?.vaes, f.vae, "VAE", notes);
+  out.adeModel = pick(s.adeModel || "", vobj?.adeModels, f.adeModel, "AnimateDiff model", notes);
+  out.sampler = pick(s.sampler || "", vobj?.samplers, f.sampler, "Sampler", notes) || f.sampler;
+  out.scheduler = pick(s.scheduler || "", vobj?.schedulers, f.scheduler, "Scheduler", notes) || f.scheduler;
+  out.steps = numIn(s.steps, numIn(f.steps, 20, 1, 200, true), 1, 200, true);
+  out.cfg = numIn(s.cfg, numIn(f.cfg, 6, 0, 50), 0, 50);
+  out.width = numIn(s.width, numIn(f.width, 832, 64, 4096, true), 64, 4096, true);
+  out.height = numIn(s.height, numIn(f.height, 480, 64, 4096, true), 64, 4096, true);
+  out.frames = numIn(s.frames, numIn(f.frames, 33, 1, 1024, true), 1, 1024, true);
+  out.fps = numIn(s.fps, numIn(f.fps, 16, 1, 120), 1, 120);
+  const sd = typeof s.seed === "string" ? (s.seed.trim() === "" ? NaN : Number(s.seed)) : s.seed;
+  const okSeed = typeof sd === "number" && Number.isFinite(sd) && sd >= 0;
+  out.seed = okSeed ? Math.floor(sd) : -1;
+  out.seedMode = s.seedMode === "fixed" && okSeed ? "fixed" : s.seedMode === "random" || !okSeed ? "random" : "fixed";
+  return { params: out, notes };
+}
+
+function attachVideoSave(wf, imagesLink, p, saveNode) {
+  const fps = Math.max(1, Number(p.fps) || 16);
+  const prefix = p.prefix || "LMStudioWeb_vid";
+  if (saveNode === "VHS_VideoCombine") {
+    wf["90"] = { class_type: "VHS_VideoCombine", inputs: { images: imagesLink, frame_rate: fps, loop_count: 0, filename_prefix: prefix, format: "video/h264-mp4", pingpong: false, save_output: true }, _meta: { title: "Save Video (VHS)" } };
+  } else if (saveNode === "SaveVideo") {
+    wf["89"] = { class_type: "CreateVideo", inputs: { images: imagesLink, fps }, _meta: { title: "Create Video" } };
+    wf["90"] = { class_type: "SaveVideo", inputs: { video: ["89", 0], filename_prefix: prefix, format: "mp4", codec: "auto" }, _meta: { title: "Save Video" } };
+  } else if (saveNode === "SaveWEBM") {
+    wf["90"] = { class_type: "SaveWEBM", inputs: { images: imagesLink, filename_prefix: prefix, codec: "vp9", fps, crf: 32 }, _meta: { title: "Save WEBM" } };
+  } else if (saveNode === "SaveAnimatedWEBP") {
+    wf["90"] = { class_type: "SaveAnimatedWEBP", inputs: { images: imagesLink, filename_prefix: prefix, fps, lossless: false, quality: 80, method: "default" }, _meta: { title: "Save Animated WEBP" } };
+  } else {
+    wf["90"] = { class_type: "SaveAnimatedPNG", inputs: { images: imagesLink, filename_prefix: prefix, fps, compress_level: 4 }, _meta: { title: "Save Animated PNG" } };
+  }
+}
+
+export function defaultVideoWorkflow(p = {}, vobj = null) {
+  p = { ...DEFAULT_VIDEO_PARAMS, ...p };
+  const cap = vobj || {};
+  const engId = p.engine && p.engine !== "auto" ? p.engine : (cap.bestEngine || "wan");
+  const eng = (cap.engines || []).find((e) => e.id === engId) || { id: engId };
+  const saveNode = cap.bestSave || "SaveVideo";
+  const seed = Number(p.seed) >= 0 ? Math.floor(Number(p.seed)) : randomSeed();
+  const width = Math.max(64, Math.round(Number(p.width) || 832));
+  const height = Math.max(64, Math.round(Number(p.height) || 480));
+  const frames = Math.max(1, Math.round(Number(p.frames) || 33));
+  const fps = Math.max(1, Number(p.fps) || 16);
+  const steps = Math.max(1, Math.round(Number(p.steps) || 20));
+  const cfg = Number(p.cfg ?? 6);
+  const wf = {};
+  if (eng.id === "svd") {
+    const initPath = p.init?.name ? (p.init.subfolder ? `${p.init.subfolder}/${p.init.name}` : p.init.name) : "";
+    wf["4"] = { class_type: "ImageOnlyCheckpointLoader", inputs: { ckpt_name: p.ckpt }, _meta: { title: "Load SVD Checkpoint" } };
+    wf["12"] = { class_type: "LoadImage", inputs: initPath ? { image: initPath } : {}, _meta: { title: "Start Image" } };
+    wf["5"] = { class_type: "SVD_img2vid_Conditioning", inputs: { clip_vision: ["4", 1], init_image: ["12", 0], vae: ["4", 2], width, height, video_frames: frames, motion_bucket_id: 127, fps: Math.round(fps), augmentation_level: 0 }, _meta: { title: "SVD Conditioning" } };
+    wf["3"] = { class_type: "KSampler", inputs: { seed, steps, cfg, sampler_name: p.sampler, scheduler: p.scheduler, denoise: 1, model: ["4", 0], positive: ["5", 0], negative: ["5", 1], latent_image: ["5", 2] }, _meta: { title: "KSampler" } };
+    wf["8"] = { class_type: "VAEDecode", inputs: { samples: ["3", 0], vae: ["4", 2] }, _meta: { title: "VAE Decode" } };
+    attachVideoSave(wf, ["8", 0], p, saveNode);
+    return { workflow: wf, seed, engine: "svd", saveNode };
+  }
+  if (eng.id === "ltx") {
+    let model, clip, vae;
+    if (eng.useCkpt !== false && p.ckpt) {
+      wf["4"] = { class_type: "CheckpointLoaderSimple", inputs: { ckpt_name: p.ckpt }, _meta: { title: "Load LTX Checkpoint" } };
+      model = ["4", 0]; clip = ["4", 1]; vae = ["4", 2];
+    } else {
+      wf["4"] = { class_type: "UNETLoader", inputs: { unet_name: p.unet, weight_dtype: "default" }, _meta: { title: "Load Diffusion Model" } };
+      wf["10"] = { class_type: "CLIPLoader", inputs: { clip_name: p.clip, type: "ltxv" }, _meta: { title: "Load CLIP" } };
+      wf["11"] = { class_type: "VAELoader", inputs: { vae_name: p.vae }, _meta: { title: "Load VAE" } };
+      model = ["4", 0]; clip = ["10", 0]; vae = ["11", 0];
+    }
+    wf["6"] = { class_type: "CLIPTextEncode", inputs: { text: p.positive, clip }, _meta: { title: "Positive prompt" } };
+    wf["7"] = { class_type: "CLIPTextEncode", inputs: { text: p.negative || "", clip }, _meta: { title: "Negative prompt" } };
+    wf["15"] = { class_type: "LTXVConditioning", inputs: { positive: ["6", 0], negative: ["7", 0], frame_rate: fps }, _meta: { title: "LTXV Conditioning" } };
+    if (p.init?.name && eng.i2vNode === "LTXVImgToVideo") {
+      wf["12"] = { class_type: "LoadImage", inputs: { image: p.init.subfolder ? `${p.init.subfolder}/${p.init.name}` : p.init.name }, _meta: { title: "Start Image" } };
+      wf["5"] = { class_type: "LTXVImgToVideo", inputs: { positive: ["15", 0], negative: ["15", 1], vae, image: ["12", 0], width, height, length: frames, batch_size: 1 }, _meta: { title: "LTXV Image to Video" } };
+      wf["3"] = { class_type: "KSampler", inputs: { seed, steps, cfg, sampler_name: p.sampler, scheduler: p.scheduler, denoise: 1, model, positive: ["5", 0], negative: ["5", 1], latent_image: ["5", 2] }, _meta: { title: "KSampler" } };
+    } else {
+      wf["5"] = { class_type: "EmptyLTXVLatentVideo", inputs: { width, height, length: frames, batch_size: 1 }, _meta: { title: "Empty LTXV Latent Video" } };
+      wf["3"] = { class_type: "KSampler", inputs: { seed, steps, cfg, sampler_name: p.sampler, scheduler: p.scheduler, denoise: 1, model, positive: ["15", 0], negative: ["15", 1], latent_image: ["5", 0] }, _meta: { title: "KSampler" } };
+    }
+    wf["8"] = { class_type: "VAEDecode", inputs: { samples: ["3", 0], vae }, _meta: { title: "VAE Decode" } };
+    attachVideoSave(wf, ["8", 0], p, saveNode);
+    return { workflow: wf, seed, engine: "ltx", saveNode };
+  }
+  if (eng.id === "animatediff") {
+    wf["4"] = { class_type: "CheckpointLoaderSimple", inputs: { ckpt_name: p.ckpt }, _meta: { title: "Load Checkpoint" } };
+    wf["14"] = { class_type: eng.loaderNode || "ADE_AnimateDiffLoaderWithContext", inputs: { model: ["4", 0], model_name: p.adeModel, beta_schedule: "autoselect" }, _meta: { title: "AnimateDiff Loader" } };
+    wf["6"] = { class_type: "CLIPTextEncode", inputs: { text: p.positive, clip: ["4", 1] }, _meta: { title: "Positive prompt" } };
+    wf["7"] = { class_type: "CLIPTextEncode", inputs: { text: p.negative || "", clip: ["4", 1] }, _meta: { title: "Negative prompt" } };
+    wf["5"] = { class_type: "EmptyLatentImage", inputs: { width, height, batch_size: frames }, _meta: { title: "Video Frames Latent" } };
+    wf["3"] = { class_type: "KSampler", inputs: { seed, steps, cfg, sampler_name: p.sampler, scheduler: p.scheduler, denoise: 1, model: ["14", 0], positive: ["6", 0], negative: ["7", 0], latent_image: ["5", 0] }, _meta: { title: "KSampler" } };
+    wf["8"] = { class_type: "VAEDecode", inputs: { samples: ["3", 0], vae: ["4", 2] }, _meta: { title: "VAE Decode" } };
+    attachVideoSave(wf, ["8", 0], p, saveNode);
+    return { workflow: wf, seed, engine: "animatediff", saveNode };
+  }
+  // Default: Wan / HunyuanVideo (UNET + CLIP + VAE)
+  wf["4"] = { class_type: "UNETLoader", inputs: { unet_name: p.unet, weight_dtype: "default" }, _meta: { title: "Load Diffusion Model" } };
+  wf["10"] = { class_type: "CLIPLoader", inputs: { clip_name: p.clip, type: "wan" }, _meta: { title: "Load CLIP" } };
+  wf["11"] = { class_type: "VAELoader", inputs: { vae_name: p.vae }, _meta: { title: "Load VAE" } };
+  wf["6"] = { class_type: "CLIPTextEncode", inputs: { text: p.positive, clip: ["10", 0] }, _meta: { title: "Positive prompt" } };
+  wf["7"] = { class_type: "CLIPTextEncode", inputs: { text: p.negative || "", clip: ["10", 0] }, _meta: { title: "Negative prompt" } };
+  if (p.init?.name && eng.i2vNode === "WanImageToVideo") {
+    wf["12"] = { class_type: "LoadImage", inputs: { image: p.init.subfolder ? `${p.init.subfolder}/${p.init.name}` : p.init.name }, _meta: { title: "Start Image" } };
+    wf["5"] = { class_type: "WanImageToVideo", inputs: { positive: ["6", 0], negative: ["7", 0], vae: ["11", 0], start_image: ["12", 0], width, height, length: frames, batch_size: 1 }, _meta: { title: "Wan Image to Video" } };
+    wf["3"] = { class_type: "KSampler", inputs: { seed, steps, cfg, sampler_name: p.sampler, scheduler: p.scheduler, denoise: 1, model: ["4", 0], positive: ["5", 0], negative: ["5", 1], latent_image: ["5", 2] }, _meta: { title: "KSampler" } };
+  } else {
+    wf["5"] = { class_type: eng.latentNode || "EmptyHunyuanLatentVideo", inputs: { width, height, length: frames, batch_size: 1 }, _meta: { title: "Empty Latent Video" } };
+    wf["3"] = { class_type: "KSampler", inputs: { seed, steps, cfg, sampler_name: p.sampler, scheduler: p.scheduler, denoise: 1, model: ["4", 0], positive: ["6", 0], negative: ["7", 0], latent_image: ["5", 0] }, _meta: { title: "KSampler" } };
+  }
+  wf["8"] = { class_type: "VAEDecode", inputs: { samples: ["3", 0], vae: ["11", 0] }, _meta: { title: "VAE Decode" } };
+  attachVideoSave(wf, ["8", 0], p, saveNode);
+  return { workflow: wf, seed, engine: "wan", saveNode };
+}
+
+
 // ---------- imported workflows ----------
 // ---------- restoring / checking saved settings (Reuse settings, and a last check before every send) ----------
 const numIn = (v, d, lo, hi, int = false) => { const n = typeof v === "string" ? (v.trim() === "" ? NaN : Number(v)) : typeof v === "number" ? v : NaN; if (!Number.isFinite(n)) return d; const c = Math.min(hi, Math.max(lo, n)); return int ? Math.round(c) : c; };
@@ -179,9 +388,13 @@ export function detectFields(wf, info = null) {
     }
     if (n.class_type === "CFGGuider" && typeof inp.cfg === "number") fields.push({ key: `${id}.cfg`, node: id, input: "cfg", kind: "cfg", label: `CFG (${t})`, value: inp.cfg });
     if (typeof inp.image === "string" && isImageInputNode(n, info)) fields.push({ key: `${id}.image`, node: id, input: "image", kind: "image", label: `Image (${t})`, value: inp.image });
-    if (/EmptyLatentImage|EmptySD3LatentImage|EmptyHunyuanLatent/.test(n.class_type)) {
+    if (/EmptyLatentImage|EmptySD3LatentImage|EmptyHunyuanLatent|EmptyLTXVLatentVideo|EmptyWanLatentVideo|EmptyMochiLatentVideo|EmptyCogVideoLatent|EmptyCosmosLatentVideo|WanImageToVideo|WanFirstLastFrameToVideo|SVD_img2vid_Conditioning|LTXVImgToVideo|HunyuanImageToVideo/i.test(n.class_type)) {
       for (const k of ["width", "height", "batch_size"]) if (typeof inp[k] === "number") fields.push({ key: `${id}.${k}`, node: id, input: k, kind: k === "batch_size" ? "batch" : k, label: `${k === "batch_size" ? "Batch size" : k[0].toUpperCase() + k.slice(1)} (${t})`, value: inp[k] });
+      for (const k of ["length", "video_frames", "frame_count", "num_frames"]) if (typeof inp[k] === "number") fields.push({ key: `${id}.${k}`, node: id, input: k, kind: "frames", label: `Frames (${t})`, value: inp[k] });
+    } else {
+      for (const k of ["video_frames", "frame_count", "num_frames"]) if (typeof inp[k] === "number") fields.push({ key: `${id}.${k}`, node: id, input: k, kind: "frames", label: `Frames (${t})`, value: inp[k] });
     }
+    for (const k of ["fps", "frame_rate"]) if (typeof inp[k] === "number") fields.push({ key: `${id}.${k}`, node: id, input: k, kind: "fps", label: `FPS (${t})`, value: inp[k] });
     if (typeof inp.ckpt_name === "string") fields.push({ key: `${id}.ckpt_name`, node: id, input: "ckpt_name", kind: "ckpt", label: `Checkpoint (${t})`, value: inp.ckpt_name });
     if (typeof inp.lora_name === "string") fields.push({ key: `${id}.lora_name`, node: id, input: "lora_name", kind: "lora", label: `LoRA (${t})`, value: inp.lora_name });
   }
@@ -246,6 +459,18 @@ export function workflowNeedsPrompt(wf, info = null) {
 // Nodes that save a finished picture (SaveImage, SaveImageAdvanced, SaveImageKJ, Save Image With Metadata…). PreviewImage
 // writes temp previews and isn't one of them.
 export const isSaveImageNode = (n) => /^SaveImage/i.test(String(n?.class_type || "")) || (/^Save Image/i.test(String(n?._meta?.title || "")) && !/preview/i.test(String(n?.class_type || "")));
+// Nodes that save a finished video or animation (SaveVideo, SaveWEBM, SaveAnimatedWEBP, SaveAnimatedPNG, VHS_VideoCombine…).
+export const isSaveVideoNode = (n) => /^(SaveVideo|SaveWEBM|SaveAnimatedWEBP|SaveAnimatedPNG|VHS_VideoCombine)/i.test(String(n?.class_type || "")) || (/^Save\s*Video/i.test(String(n?._meta?.title || "")) && !/preview/i.test(String(n?.class_type || "")));
+export const isSaveOutputNode = (n) => isSaveImageNode(n) || isSaveVideoNode(n);
+// Append a per-run suffix to filename_prefix on all output save nodes so ComfyUI's cache doesn't skip repeat runs.
+export function bustOutputPrefixes(wf, tag = Date.now().toString(36)) {
+  for (const n of Object.values(wf || {})) {
+    if (isSaveOutputNode(n) && typeof n?.inputs?.filename_prefix === "string") {
+      n.inputs.filename_prefix = `${n.inputs.filename_prefix || "LMStudioWeb"}_${tag}`;
+    }
+  }
+  return wf;
+}
 
 // Denoise inputs of an Advanced workflow that can be edited: a literal denoise on a sampler, or an Int/Float primitive feeding one.
 export function denoiseFields(wf, info = null) {
@@ -469,7 +694,7 @@ export function applyFields(wf, values = {}, { randomizeSeeds = false, rng = Mat
 export function summarizeWorkflow(wf) {
   const f = (() => { try { return detectFields(wf); } catch { return []; } })();
   const get = (kind) => f.find((x) => x.kind === kind)?.value;
-  return { positive: f.find((x) => x.role === "positive")?.value ?? get("text") ?? "", negative: f.find((x) => x.role === "negative")?.value ?? "", seed: get("seed"), steps: get("steps"), cfg: get("cfg"), sampler: get("sampler"), scheduler: get("scheduler"), ckpt: get("ckpt"), width: get("width"), height: get("height") };
+  return { positive: f.find((x) => x.role === "positive")?.value ?? get("text") ?? "", negative: f.find((x) => x.role === "negative")?.value ?? "", seed: get("seed"), steps: get("steps"), cfg: get("cfg"), sampler: get("sampler"), scheduler: get("scheduler"), ckpt: get("ckpt"), width: get("width"), height: get("height"), frames: get("frames"), fps: get("fps") };
 }
 
 // ---------- progress ----------
@@ -479,10 +704,10 @@ export function phaseForNode(classType, title = "") {
   if (SAMPLERS.test(c) || /Sampler/.test(c)) return { kind: "sampling", label: "Sampling", detail: "" };
   if (/VAEDecode/.test(c)) return { kind: "decoding", label: "Decoding", detail: "VAE decode" };
   if (/VAEEncode/.test(c)) return { kind: "prompt", label: "Encoding image", detail: "" };
-  if (/SaveImage|PreviewImage|SaveAnimated|VHS_VideoCombine/.test(c)) return { kind: "saving", label: "Saving", detail: "" };
+  if (/SaveImage|PreviewImage|SaveVideo|SaveWEBM|CreateVideo|SaveAnimated|VHS_VideoCombine/.test(c)) return { kind: "saving", label: "Saving", detail: "" };
   if (/CLIPTextEncode|TextEncode/.test(c)) return { kind: "prompt", label: "Encoding prompt", detail: "" };
   if (/LoadImage/.test(c)) return { kind: "prompt", label: "Loading image", detail: "" };
-  if (/EmptyLatentImage|EmptySD3LatentImage|EmptyHunyuanLatent|RepeatLatentBatch/.test(c)) return { kind: "prompt", label: "Preparing latent", detail: "" };
+  if (/EmptyLatentImage|EmptySD3LatentImage|EmptyHunyuanLatent|EmptyLTXVLatentVideo|EmptyWanLatentVideo|EmptyMochiLatentVideo|EmptyCogVideoLatent|EmptyCosmosLatentVideo|WanImageToVideo|LTXVImgToVideo|SVD_img2vid_Conditioning|RepeatLatentBatch/.test(c)) return { kind: "prompt", label: "Preparing latent", detail: "" };
   if (/Upscale/.test(c)) return { kind: "sampling", label: "Upscaling", detail: "" };
   return { kind: "tool", label: "Running " + (title || c || "node"), detail: "" };
 }
@@ -511,7 +736,19 @@ export function finalImages(images) {
 export function parseHistoryEntry(h) {
   if (!h) return { status: "pending", images: [] };
   const images = [];
-  for (const [node, o] of Object.entries(h.outputs || {})) for (const im of o.images || o.gifs || []) if (im && im.filename) images.push({ filename: im.filename, subfolder: im.subfolder || "", type: im.type || "output", node });
+  const seen = new Set();
+  for (const [node, o] of Object.entries(h.outputs || {})) {
+    const bucket = [...(o?.videos || []), ...(o?.gifs || []), ...(o?.images || [])];
+    for (const im of bucket) {
+      if (!im || !im.filename) continue;
+      const key = `${node}\0${im.type || "output"}\0${im.subfolder || ""}\0${im.filename}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const mime = mimeForOutput(im);
+      const media = mediaKind({ ...im, mime });
+      images.push({ filename: im.filename, subfolder: im.subfolder || "", type: im.type || "output", node, ...(im.format ? { format: im.format } : {}), ...(mime !== "application/octet-stream" ? { mime } : {}), ...(media !== "image" ? { media } : {}) });
+    }
+  }
   if (!historyFinished(h)) return { status: "pending", images: [] };
   const st = h.status || {};
   const msgs = st.messages || [];

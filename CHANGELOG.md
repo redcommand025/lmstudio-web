@@ -4,6 +4,16 @@ All notable changes to [LM Studio Web](README.md). Newest first.
 
 Entries from 1.6.1 to 1.7.42 are the detailed release notes that used to live in the README, kept word for word. Earlier versions had no separate release notes: the next part keeps the feature descriptions the old README carried for them (also word for word), and the last part lists every commit from the git history.
 
+## 1.8.0: ComfyUI Video generation mode
+
+- **Dedicated Video mode (Mode menu):** Added **Video** (🎬) right beside **ComfyUI** (Images) in the header Mode menu, mobile mode sheet, and sidebar filter. Video settings, active workflows, and saved video workflows persist per account independently of Image mode, while sharing the same ComfyUI connection, GPU handoff, and Privacy Vault unlock state.
+- **Simple Video mode & Advanced Video workflows:**
+  - **Simple mode:** Inspects ComfyUI's `/object_info` to detect available video engines (Wan / HunyuanVideo UNET+CLIP+VAE, LTX-Video, SVD I2V, AnimateDiff) and save nodes (`VHS_VideoCombine`, `SaveVideo` + `CreateVideo`, `SaveWEBM`, `SaveAnimatedWEBP`, `SaveAnimatedPNG`), with controls for resolution presets, width, height, frames, FPS, steps, CFG, seed, negative prompt, and optional start image (I2V). If required nodes/models aren't installed, shows a clear notice listing what's missing and pointing straight to **Advanced → Import workflow JSON**.
+  - **Advanced mode:** Import any ComfyUI API-format video workflow JSON (Wan 2.1/2.2, LTX-Video, HunyuanVideo, CogVideoX, AnimateDiff, SVD, VHS_VideoCombine…) with automatic controls for **Frames / Length**, **FPS / Frame rate**, **Width & Height**, **LoadImage** (I2V), promptless video workflows, and repeat-run `filename_prefix` cache-busting across all video save nodes.
+- **In-app playback, Low Data, Gallery, and Reuse settings:** Video outputs (`.mp4`, `.webm`, `.mov`, `.mkv`) render with `<video controls playsinline loop preload="metadata">` (and `.gif`/`.webp` animations as `<img>`), with **Download**, **Reuse settings**, **Again**, and **Delete**. In **Low Data mode**, videos show a tap-to-load placeholder with a **Load video** button instead of auto-downloading.
+- **Privacy Vault for videos + HTTP Range support:** Generated `.mp4` / `.webm` / `.mov` / `.mkv` / `.gif` files are encrypted into the Privacy Vault and wiped from ComfyUI's output folder when Privacy Lock is on, hidden immediately on lock, and served with proper video `Content-Type` headers, `HEAD`, and HTTP `Range` (206 Partial Content) support for scrubbing.
+- Needs a page refresh and a helper restart.
+
 ## 1.7.42: Upscale and other workflows without a prompt
 
 - **Generate with an empty message box:** an imported (Advanced) workflow that has no prompt input, such as an upscale workflow (Load Image → upscale → Save Image), can now be run. The 🎨 Generate button stays enabled while the message box is empty, pressing it (or Enter) sends the workflow, and the box says "No prompt needed for this workflow". Workflows that do have a prompt still need text, and Simple mode is unchanged.

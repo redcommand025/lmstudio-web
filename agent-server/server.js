@@ -37,7 +37,7 @@ import { makePanic, panicArgs } from "./panic.js";
 import { makeLoraCreate } from "./loracreate.js";
 import { makeKeepAwake } from "./keepawake.js";
 
-const VERSION = "1.7.42";
+const VERSION = "1.8.0";
 // 1.6.3: which code is this? A stale npx cache can keep running an older helper. npx github:… unpacks the repo tarball,
 // whose package.json has no commit, so the commit is stamped here on each release (and read from git when run from a clone).
 const RELEASE_COMMIT = "";
@@ -337,20 +337,46 @@ async function vaultRoute(req, res, cors, p, url) {
     const sub = p.slice("/api/comfyui/vault".length) || "/";
     if (sub === "/lock" && req.method === "POST") previews.clearMemory();
     if (sub === "/" && req.method === "GET") return send(res, 200, vault.status(sid), nc);
-    if (req.method === "GET") {
+    if (req.method === "GET" || req.method === "HEAD") {
       const m = sub.match(/^\/img\/([A-Za-z0-9_-]{16})$/);
       if (m) {
         const it = await vault.readItem(m[1], sid);
-        if (url.searchParams.get("w")) {   // 1.7.1: downscaled preview (memory cache only; readItem already checked the session)
+        const mime = it.meta.mime || "application/octet-stream";
+        const isVid = mime.startsWith("video/");
+        const isAnim = mime === "image/gif" || mime === "image/apng";
+        if (url.searchParams.get("w") && !isVid && !isAnim) {   // 1.7.1: downscaled preview (memory cache only; readItem already checked the session)
           const pv = await previews.get("vault:" + m[1], previewWidth(url.searchParams.get("w")), async () => it.image, { memoryOnly: true });
-          const ph = { ...nc, "Content-Type": pv.original ? (it.meta.mime || "application/octet-stream") : "image/jpeg", "Content-Length": pv.buf.length, "X-Content-Type-Options": "nosniff", "X-LMW-Preview": pv.original ? "original" : "1" };
-          res.writeHead(200, ph); return res.end(pv.buf);
+          const ph = { ...nc, "Content-Type": pv.original ? mime : "image/jpeg", "Content-Length": pv.buf.length, "X-Content-Type-Options": "nosniff", "X-LMW-Preview": pv.original ? "original" : "1" };
+          res.writeHead(200, ph); return res.end(req.method === "HEAD" ? undefined : pv.buf);
         }
         const thumb = url.searchParams.get("size") === "thumb" && it.thumb;
         const body = thumb ? it.thumb : it.image;
-        const h = { ...nc, "Content-Type": thumb ? (it.meta.thumbMime || "image/png") : (it.meta.mime || "application/octet-stream"), "Content-Length": body.length, "X-Content-Type-Options": "nosniff" };
-        if (url.searchParams.get("download")) h["Content-Disposition"] = `attachment; filename="image-${m[1].slice(0, 8)}.${/jpeg/.test(it.meta.mime) ? "jpg" : /webp/.test(it.meta.mime) ? "webp" : "png"}"`;
-        res.writeHead(200, h); return res.end(body);
+        const ct = thumb ? (it.meta.thumbMime || "image/png") : mime;
+        const h = { ...nc, "Content-Type": ct, "Accept-Ranges": "bytes", "X-Content-Type-Options": "nosniff" };
+        if (url.searchParams.get("download")) {
+          const ext = /mp4/.test(ct) ? "mp4" : /webm/.test(ct) ? "webm" : /quicktime/.test(ct) ? "mov" : /matroska/.test(ct) ? "mkv" : /gif/.test(ct) ? "gif" : /jpeg/.test(ct) ? "jpg" : /webp/.test(ct) ? "webp" : "png";
+          h["Content-Disposition"] = `attachment; filename="${isVid ? "video" : "image"}-${m[1].slice(0, 8)}.${ext}"`;
+        }
+        const range = req.headers.range;
+        if (range && typeof range === "string" && /^bytes=/i.test(range)) {
+          const rm = range.match(/^bytes=(\d*)-(\d*)$/i);
+          const total = body.length;
+          if (!rm || (!rm[1] && !rm[2]) || total === 0) {
+            res.writeHead(416, { ...h, "Content-Range": `bytes */${total}`, "Content-Length": 0 });
+            return res.end();
+          }
+          let start = rm[1] ? Number(rm[1]) : Math.max(0, total - Number(rm[2]));
+          let end = rm[1] ? (rm[2] ? Math.min(total - 1, Number(rm[2])) : total - 1) : total - 1;
+          if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= total || start > end) {
+            res.writeHead(416, { ...h, "Content-Range": `bytes */${total}`, "Content-Length": 0 });
+            return res.end();
+          }
+          const slice = body.subarray(start, end + 1);
+          res.writeHead(206, { ...h, "Content-Range": `bytes ${start}-${end}/${total}`, "Content-Length": slice.length });
+          return res.end(req.method === "HEAD" ? undefined : slice);
+        }
+        h["Content-Length"] = body.length;
+        res.writeHead(200, h); return res.end(req.method === "HEAD" ? undefined : body);
       }
       const pm = sub.match(/^\/prompt\/([^/]+)$/);
       if (pm) {

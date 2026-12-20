@@ -23,7 +23,7 @@ import { spawn } from "node:child_process";
 import * as V from "./vault-crypto.js";
 
 const ID_RE = /^[A-Za-z0-9_-]{16}$/;
-const IMG_EXT = /\.(png|jpe?g|webp|gif)$/i;
+const IMG_EXT = /\.(png|jpe?g|webp|gif|mp4|webm|mov|mkv|m4v|apng)$/i;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const err = (status, message, extra = {}) => Object.assign(new Error(message), { status, ...extra });
 
@@ -380,7 +380,7 @@ export function makeVault({ cfg, save, dir, comfyBase, log = console }) {
   async function storeImage(buf, meta) {
     const c = conf();
     const id = crypto.randomBytes(12).toString("base64url");
-    const mime = V.sniffMime(buf);
+    const mime = V.sniffMime(buf, meta?.filename || "");
     let thumb = null, w = null, h = null;
     if (mime === "image/png") {
       try { const t = V.pngThumb(buf, 320); if (t) { thumb = t.png; w = t.w; h = t.h; } } catch {}
@@ -392,8 +392,8 @@ export function makeVault({ cfg, save, dir, comfyBase, log = console }) {
     const f = path.join(dir, id + ".bin"), tmp = f + ".tmp";
     await fsp.writeFile(tmp, sealed, { mode: 0o600 });
     await fsp.rename(tmp, f);
-    index.items[id] = { at: Date.now(), w, h, out: !!meta.out, size: sealed.length, ...(meta.st ? { st: 1 } : {}), ...(meta.lora ? { lora: 1 } : {}) };
-    return { id, w, h, out: !!meta.out };
+    index.items[id] = { at: Date.now(), w, h, out: !!meta.out, size: sealed.length, ...(mime && mime !== "application/octet-stream" ? { mime } : {}), ...(meta.st ? { st: 1 } : {}), ...(meta.lora ? { lora: 1 } : {}) };
+    return { id, w, h, out: !!meta.out, mime, size: sealed.length };
   }
   // SillyTavern images (st-vault.js): same keys, same envelope.
   // LoRA library previews (loras.js): same keys, same envelope, not counted as gallery images.
@@ -423,7 +423,7 @@ export function makeVault({ cfg, save, dir, comfyBase, log = console }) {
   }
   const resultOf = (pid) => {
     const p = index.prompts[pid];
-    return { state: "done", status: p.status, error: p.error || null, images: (p.ids || []).filter((id) => index.items[id]).map((id) => ({ vault: id, w: index.items[id].w, h: index.items[id].h, out: index.items[id].out })) };
+    return { state: "done", status: p.status, error: p.error || null, images: (p.ids || []).filter((id) => index.items[id]).map((id) => ({ vault: id, w: index.items[id].w, h: index.items[id].h, out: index.items[id].out, ...(index.items[id].mime ? { mime: index.items[id].mime } : {}), ...(index.items[id].size ? { size: index.items[id].size } : {}) })) };
   };
   const inflight = new Map();
   function processPrompt(pid, opts = {}) {
@@ -460,7 +460,14 @@ export function makeVault({ cfg, save, dir, comfyBase, log = console }) {
     const ours = !!tracked || vaultOld || (started && started >= (conf().enabledAt || Infinity));
     const d = dirs();
     const images = [];
-    for (const [node, o] of Object.entries(e.outputs || {})) for (const im of [...(o.images || []), ...(o.gifs || [])]) if (im?.filename) images.push({ ...im, node });
+    const seenOut = new Set();
+    for (const [node, o] of Object.entries(e.outputs || {})) for (const im of [...(o.videos || []), ...(o.gifs || []), ...(o.images || [])]) {
+      if (!im?.filename) continue;
+      const k = `${node}\0${im.type || "output"}\0${im.subfolder || ""}\0${im.filename}`;
+      if (seenOut.has(k)) continue;
+      seenOut.add(k);
+      images.push({ ...im, node });
+    }
     if (!ours) { await deleteHistory([pid]); return { state: "plain", old: true }; }
     if (!d.output) { lastError = "Set ComfyUI's output folder in Privacy so the helper can protect new images."; return { state: "plain", reason: "no-output-dir" }; }
     const subs = new Set(tracked?.sub || []);

@@ -8,6 +8,9 @@ window.__startComfy = () => {
   const L = window.LMW;
   const { state, esc, toast, $, sb } = L;
   const K = () => window.LMWComfyCore;
+  const isVideo = () => state.mode === "video";
+  const isComfyAny = () => state.mode === "comfy" || state.mode === "video";
+  const scope = () => (isVideo() ? prefs().video : prefs());
   const HELPER_CMD = "npx github:redcommand025/lmstudio-web";
   const START_CMD = "python main.py --listen 127.0.0.1 --port 8188";
   const PENDING = ["queued", "running"];
@@ -130,7 +133,7 @@ window.__startComfy = () => {
     try { L.renderSidebar(); } catch {}   // sidebar titles: the prompt while open, "Private image" while locked
     if (C.queuePop) refreshQueue().catch(() => {});
     for (const g of C.gens.values()) if (g.el?.isConnected) paintCard(g);
-    if (G.tab === "gallery" && state.mode === "comfy") galRender();
+    if (G.tab === "gallery" && isComfyAny()) galRender();
     if (G.lb) G.lb.repaint?.();
     paintStrip();
     if (C.panel) paintPanel();
@@ -139,14 +142,15 @@ window.__startComfy = () => {
   // vault, show the chat's first prompt instead (decrypted in memory only; the saved title stays "Private image").
   const privTitles = new Map();   // conversation id → first prompt
   let titlesP = null, titlesAt = 0;
+  const isPrivTitle = (c) => c && (c.title === "Private image" || c.title === "Private video") && (c.mode === "comfy" || c.mode === "video");
   function convTitle(c) {
-    if (!c || c.title !== "Private image" || (c.mode || "") !== "comfy" || !vaultOpen()) return null;
+    if (!isPrivTitle(c) || !vaultOpen()) return null;
     return privTitles.get(c.id) || null;
   }
   function loadTitles(force = false) {
-    if (!vaultOpen() || !state.conversations.some((c) => c.title === "Private image" && c.mode === "comfy")) return Promise.resolve();
+    if (!vaultOpen() || !state.conversations.some(isPrivTitle)) return Promise.resolve();
     if (titlesP) return titlesP;
-    const missing = state.conversations.some((c) => c.title === "Private image" && c.mode === "comfy" && !privTitles.has(c.id));
+    const missing = state.conversations.some((c) => isPrivTitle(c) && !privTitles.has(c.id));
     if (!force && (!missing || Date.now() - titlesAt < 60000)) return Promise.resolve();
     titlesP = (async () => {
       const ep = openEpoch;
@@ -201,7 +205,7 @@ window.__startComfy = () => {
     }, 60);
   }
   const imKey = (im) => (im && im.vault ? "vault:" + im.vault : K().viewQuery(im || {}));
-  const outImages = (list) => { const a = (list || []).filter((x) => x.out); return (a.length ? a : list || []).map((x) => ({ vault: x.vault, w: x.w, h: x.h })); };
+  const outImages = (list) => { const a = (list || []).filter((x) => x.out); return (a.length ? a : list || []).map((x) => { const m = x.mime ? K().mediaKind({ mime: x.mime }) : "image"; return { vault: x.vault, w: x.w, h: x.h, ...(x.mime ? { mime: x.mime } : {}), ...(x.size ? { size: x.size } : {}), ...(m !== "image" ? { media: m } : {}) }; }); };
   async function sealParams(params, workflow) {
     const r = await vapi("/seal", { texts: [JSON.stringify({ positive: params.positive || "", negative: params.negative || "", workflow: workflow || null })] });
     return { ...params, positive: "", negative: "", sealed: r.sealed[0] };
@@ -212,7 +216,8 @@ window.__startComfy = () => {
   function prefs() {
     if (!C.prefs) {
       const p = state.settings.comfy_prefs || {};
-      C.prefs = { params: { ...K().DEFAULT_PARAMS, ...(p.params || {}) }, useAdvanced: !!p.useAdvanced, advanced: p.advanced || null, helper: p.helper !== false, galleryTab: p.galleryTab === "gallery" ? "gallery" : "chats", expandModel: p.expandModel || "", expandSys: typeof p.expandSys === "string" ? p.expandSys : "", expandNeg: !!p.expandNeg, loraView: p.loraView && typeof p.loraView === "object" ? { ...p.loraView } : null, loraCreate: p.loraCreate && typeof p.loraCreate === "object" ? { form: { ...(p.loraCreate.form || {}) }, userBanned: Array.isArray(p.loraCreate.userBanned) ? p.loraCreate.userBanned.slice(0, 2000) : [] } : null };
+      const vp = p.video && typeof p.video === "object" ? p.video : {};
+      C.prefs = { params: { ...K().DEFAULT_PARAMS, ...(p.params || {}) }, useAdvanced: !!p.useAdvanced, advanced: p.advanced || null, video: { params: { ...K().DEFAULT_VIDEO_PARAMS, ...(vp.params || {}) }, useAdvanced: !!vp.useAdvanced, advanced: vp.advanced || null }, videoWorkflowIds: Array.isArray(p.videoWorkflowIds) ? p.videoWorkflowIds.slice(0, 500) : [], helper: p.helper !== false, galleryTab: p.galleryTab === "gallery" ? "gallery" : "chats", expandModel: p.expandModel || "", expandSys: typeof p.expandSys === "string" ? p.expandSys : "", expandNeg: !!p.expandNeg, loraView: p.loraView && typeof p.loraView === "object" ? { ...p.loraView } : null, loraCreate: p.loraCreate && typeof p.loraCreate === "object" ? { form: { ...(p.loraCreate.form || {}) }, userBanned: Array.isArray(p.loraCreate.userBanned) ? p.loraCreate.userBanned.slice(0, 2000) : [] } : null };
       C.prefs.params.loras = Array.isArray(C.prefs.params.loras) ? C.prefs.params.loras : [];
     }
     return C.prefs;
@@ -220,9 +225,9 @@ window.__startComfy = () => {
   let saveT = null;
   function savePrefs() {
     clearTimeout(saveT);
-    saveT = setTimeout(() => { const p = prefs(); L.saveSettings({ comfy_prefs: { params: { ...p.params, positive: "", init: protOn() ? null : p.params.init }, useAdvanced: p.useAdvanced, advanced: p.advanced, helper: p.helper, galleryTab: p.galleryTab || "chats", expandModel: p.expandModel || "", expandSys: p.expandSys || "", expandNeg: !!p.expandNeg, ...(p.loraView ? { loraView: { layout: p.loraView.layout, sort: p.loraView.sort, cat: p.loraView.cat, base: p.loraView.base, fav: !!p.loraView.fav, ...(p.loraView.browse ? { browse: p.loraView.browse } : {}) } } : {}), ...(p.loraCreate ? { loraCreate: { form: p.loraCreate.form || {}, userBanned: p.loraCreate.userBanned || [] } } : {}) } }).catch((e) => console.warn("ComfyUI prefs:", e)); }, 700);
+    saveT = setTimeout(() => { const p = prefs(); const vp = p.video || { params: {}, useAdvanced: false, advanced: null }; L.saveSettings({ comfy_prefs: { params: { ...p.params, positive: "", init: protOn() ? null : p.params.init }, useAdvanced: p.useAdvanced, advanced: p.advanced, video: { params: { ...vp.params, positive: "", init: protOn() ? null : vp.params?.init }, useAdvanced: !!vp.useAdvanced, advanced: vp.advanced || null }, videoWorkflowIds: p.videoWorkflowIds || [], helper: p.helper, galleryTab: p.galleryTab || "chats", expandModel: p.expandModel || "", expandSys: p.expandSys || "", expandNeg: !!p.expandNeg, ...(p.loraView ? { loraView: { layout: p.loraView.layout, sort: p.loraView.sort, cat: p.loraView.cat, base: p.loraView.base, fav: !!p.loraView.fav, ...(p.loraView.browse ? { browse: p.loraView.browse } : {}) } } : {}), ...(p.loraCreate ? { loraCreate: { form: p.loraCreate.form || {}, userBanned: p.loraCreate.userBanned || [] } } : {}) } }).catch((e) => console.warn("ComfyUI prefs:", e)); }, 700);
     paintStrip();
-    if (state.mode === "comfy") L.updateSend?.();
+    if (isComfyAny()) L.updateSend?.();
   }
 
   // ---------- detection ----------
@@ -237,6 +242,7 @@ window.__startComfy = () => {
     if (n && s) s = { cls: "green pulse", text: `${n} image job${n === 1 ? "" : "s"} running` };
     else if (s && C.info?.ok) { const gm = window.LMWGpu?.summary?.(); if (gm && gm.cls) s = { ...s, text: gm.text + (window.LMWGpu.menuText?.() || "") }; }
     L.setModeStatus("comfy", s);
+    L.setModeStatus("video", s);
     galUpdateNote();
   }
   async function probe(force = false) {
@@ -250,7 +256,7 @@ window.__startComfy = () => {
       C.infoAt = Date.now(); C.probing = null;
       menuStatus(); L.renderBar();
       if (C.info?.ok) { connectWs(); loadObjectInfo(); reconcile(); }
-      if (state.mode === "comfy") { paintStrip(); if (!C.conv) paintEmpty(); }
+      if (isComfyAny()) { paintStrip(); if (!C.conv) paintEmpty(); }
       return C.info;
     })();
     return C.probing;
@@ -261,11 +267,22 @@ window.__startComfy = () => {
     C.objLoading = (async () => {
       try {
         const raw = await cjson("/object_info", { timeout: 30000 });
-        C.obj = K().parseObjectInfo(raw); C.objInfo = raw; C.objAt = Date.now();
+        C.obj = K().parseObjectInfo(raw); C.vobj = K().parseVideoObjectInfo(raw); C.objInfo = raw; C.objAt = Date.now();
         const p = prefs().params;
         if (!p.ckpt || (C.obj.checkpoints.length && !C.obj.checkpoints.includes(p.ckpt))) { p.ckpt = C.obj.checkpoints[0] || ""; }
         if (C.obj.samplers.length && !C.obj.samplers.includes(p.sampler)) p.sampler = C.obj.samplers[0];
         if (C.obj.schedulers.length && !C.obj.schedulers.includes(p.scheduler)) p.scheduler = C.obj.schedulers[0];
+        const vp = prefs().video.params;
+        if (C.vobj) {
+          if (!vp.engine || vp.engine === "auto" || (C.vobj.engines.length && !C.vobj.engines.some((e) => e.id === vp.engine))) vp.engine = C.vobj.bestEngine || "auto";
+          if (!vp.ckpt && C.vobj.checkpoints.length) vp.ckpt = C.vobj.checkpoints[0];
+          if (!vp.unet && C.vobj.unets.length) vp.unet = C.vobj.unets[0];
+          if (!vp.clip && C.vobj.clips.length) vp.clip = C.vobj.clips[0];
+          if (!vp.vae && C.vobj.vaes.length) vp.vae = C.vobj.vaes[0];
+          if (!vp.adeModel && C.vobj.adeModels.length) vp.adeModel = C.vobj.adeModels[0];
+          if (C.vobj.samplers.length && !C.vobj.samplers.includes(vp.sampler)) vp.sampler = C.vobj.samplers[0];
+          if (C.vobj.schedulers.length && !C.vobj.schedulers.includes(vp.scheduler)) vp.scheduler = C.vobj.schedulers[0];
+        }
       } catch (e) { console.warn("object_info:", e); }
       C.objLoading = null;
       paintStrip(); if (C.panel) paintPanel();
@@ -294,7 +311,7 @@ window.__startComfy = () => {
       const pending = [...C.gens.values()].some((g) => PENDING.includes(g.status));
       if (!state.user) return;
       clearTimeout(C.wsTimer);
-      C.wsTimer = setTimeout(() => { if (pending || state.mode === "comfy") probe(true); }, Math.min(30000, 1000 * 2 ** C.wsTries++));
+      C.wsTimer = setTimeout(() => { if (pending || isComfyAny()) probe(true); }, Math.min(30000, 1000 * 2 ** C.wsTries++));
     };
   }
   const waitWs = (ms = 3000) => new Promise((res) => { const t0 = Date.now(); const tick = () => (C.wsOpen || Date.now() - t0 > ms ? res(C.wsOpen) : setTimeout(tick, 100)); tick(); });
@@ -413,7 +430,8 @@ window.__startComfy = () => {
   function runFor(convId) {
     let r = C.runs.get(convId);
     if (!r) {
-      r = { id: convId, kind: "comfy", remote: true, status: null, pane: null, stop: () => interruptConv(convId) };
+      const convObj = state.conversations.find((x) => x.id === convId);
+      r = { id: convId, kind: L.convMode(convObj) === "video" || (!convObj && isVideo()) ? "video" : "comfy", remote: true, status: null, pane: null, stop: () => interruptConv(convId) };
       C.runs.set(convId, r);
     }
     if (C.conv?.id === convId && C.pane) r.pane = C.pane;
@@ -535,6 +553,7 @@ window.__startComfy = () => {
   // thumb: false → preview for showing, "full" → the original file, true → small gallery preview, "display" → chat copy.
   async function imageUrl(im, thumb = false) {
     const mk0 = imKey(im);
+    if (K().isVideoOutput(im) || K().isAnimatedOutput(im)) thumb = "full";
     if (thumb === false) thumb = "pv";
     if (thumb === "display") {
       if (C.blobs.has(mk0 + "#pv") || C.blobs.has(mk0)) return C.blobs.get(mk0 + "#pv") || C.blobs.get(mk0);
@@ -567,8 +586,14 @@ window.__startComfy = () => {
     return u;
   }
   const thumbOf = (g) => (vLocked() ? null : g?.thumb || null);
-  const fileNameOf = (im) => im.filename || `image-${String(im.vault || "x").slice(0, 8)}.png`;
+  const fileNameOf = (im) => {
+    if (im?.filename) return im.filename;
+    const mime = K().mimeForOutput(im);
+    const ext = /mp4/.test(mime) ? "mp4" : /webm/.test(mime) ? "webm" : /quicktime/.test(mime) ? "mov" : /matroska/.test(mime) ? "mkv" : /gif/.test(mime) ? "gif" : /webp/.test(mime) ? "webp" : /jpeg/.test(mime) ? "jpg" : "png";
+    return `${mime.startsWith("video/") ? "video" : "image"}-${String(im?.vault || "x").slice(0, 8)}.${ext}`;
+  };
   async function makeThumb(im) {
+    if (K().isVideoOutput(im)) return null;
     const u = await imageUrl(im);
     const img = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = u; });
     const s = Math.min(1, 320 / Math.max(img.naturalWidth, img.naturalHeight));
@@ -602,12 +627,12 @@ window.__startComfy = () => {
   // image-input nodes. The file name goes into adv.values[key]. Protected: the picture stays in this tab (C.fupBlobs) and is
   // uploaded fresh for each run; the preview is kept in memory only (C.i2iPv), never saved to the account.
   C.i2iPv = C.i2iPv || new Map();
-  const advOn = () => { const P = prefs(); return !!(P.useAdvanced && P.advanced?.workflow); };
-  const advInputs = () => { const P = prefs(); return advOn() ? K().imageInputs(P.advanced.workflow, C.objInfo) : []; };
+  const advOn = () => { const S = scope(); return !!(S.useAdvanced && S.advanced?.workflow); };
+  const advInputs = () => { const S = scope(); return advOn() ? K().imageInputs(S.advanced.workflow, C.objInfo) : []; };
   const i2iOf = (adv, key) => { const m = adv?.i2i?.[key]; if (!m) return null; const pv = C.i2iPv.get(key); return pv && !m.preview ? { ...m, preview: pv } : m; };
   const NO_INPUT_MSG = "This workflow has no image input (a Load Image node), so it can't use a start image. Add a Load Image node in ComfyUI, export it again with Workflow → Export (API), and import it here.";
   async function setAdvInit(blob, name, onlyKey = null) {
-    const P = prefs(), adv = P.advanced;
+    const P = scope(), adv = P.advanced;
     const ins = K().imageInputs(adv.workflow, C.objInfo);
     if (!ins.length) { adv.i2iMsg = NO_INPUT_MSG; savePrefs(); openPanel("advanced"); paintPanel(); toast(NO_INPUT_MSG, true); return false; }
     delete adv.i2iMsg;
@@ -636,7 +661,7 @@ window.__startComfy = () => {
     } catch (e) { toast(e.message || String(e), true); return false; }
   }
   function clearAdvInit(key) {
-    const adv = prefs().advanced; if (!adv) return;
+    const adv = scope().advanced; if (!adv) return;
     const inp = K().imageInputs(adv.workflow, C.objInfo).find((x) => x.key === key);
     if (adv.i2i) delete adv.i2i[key];
     if (adv.values) { if (inp) adv.values[key] = inp.value; else delete adv.values[key]; }
@@ -685,7 +710,7 @@ window.__startComfy = () => {
       const up = protOn() ? { name: "(start image)", subfolder: "" } : (toast("Uploading image to ComfyUI…"), await uploadImage(blob, name));
       const pv = await smallPreview(blob).catch(() => null);
       C.initBlob = protOn() ? blob : null;
-      const p = prefs().params;
+      const p = scope().params;
       p.init = { name: up.name, subfolder: up.subfolder || "", preview: pv?.data || "", w: pv?.w, h: pv?.h };
       if (prefs().useAdvanced) prefs().useAdvanced = false;
       savePrefs(); if (C.panel) paintPanel();
@@ -698,7 +723,9 @@ window.__startComfy = () => {
     const bits = [];
     if (p.mode === "advanced") bits.push("🧩 " + (p.workflowName || "custom workflow"));
     if (p.ckpt) bits.push(String(p.ckpt).replace(/\.(safetensors|ckpt|pt)$/i, ""));
-    if (p.width && p.height && !p.init) bits.push(`${p.width}×${p.height}`);
+    if (p.width && p.height && (!p.init || p.media === "video")) bits.push(`${p.width}×${p.height}`);
+    if (p.frames) bits.push(`${p.frames}f`);
+    if (p.fps) bits.push(`${p.fps} fps`);
     if (p.init) bits.push(`img2img ${Number(p.denoise).toFixed(2)}`);
     if (p.steps) bits.push(`${p.steps} steps`);
     if (p.cfg != null) bits.push(`CFG ${p.cfg}`);
@@ -726,14 +753,15 @@ window.__startComfy = () => {
     return out;
   }
   function build(text) {
-    const P = prefs();
+    const vid = isVideo();
+    const P = scope();
     if (P.useAdvanced && P.advanced?.workflow) {
       const adv = P.advanced;
       const fields = K().detectFields(adv.workflow, C.objInfo);
       const vals = K().sanitizeWorkflowValues(adv.workflow, adv.values || {}, C.objInfo).values;
       const pos = fields.find((f) => f.role === "positive") || fields.find((f) => f.kind === "text");
       // LoRAs from the library / Simple tab chained into the imported workflow, with their trigger words.
-      const extra = adv.applyLoras ? P.params.loras.filter((l) => l.name && l.on !== false) : [];
+      const extra = !vid && adv.applyLoras ? (prefs().params.loras || []).filter((l) => l.name && l.on !== false) : [];
       if (extra.length) text = LCore().withTriggers(text, window.LMWLoras?.triggers?.() || []);
       if (pos) vals[pos.key] = text;
       let { workflow, usedSeeds } = K().applyFields(adv.workflow, vals, { randomizeSeeds: adv.seedMode !== "fixed", info: C.objInfo });
@@ -742,9 +770,15 @@ window.__startComfy = () => {
       const usedStrength = adv.strength && typeof adv.strength === "object" ? K().applyStrengths(workflow, adv.strength, C.objInfo) : {};
       const sm = K().summarizeWorkflow(workflow);
       const seed = Object.values(usedSeeds)[0];
-      return { workflow, params: { mode: "advanced", workflowName: adv.name || "", positive: text, negative: sm.negative, ckpt: sm.ckpt, steps: sm.steps, cfg: sm.cfg, sampler: sm.sampler, scheduler: sm.scheduler, width: sm.width, height: sm.height, seed, seeds: usedSeeds, wfValues: K().primitiveValues(workflow, C.objInfo), ...(Object.keys(runSteps).length ? { advSteps: runSteps } : {}), ...advI2iParams(adv, workflow), ...(Object.keys(usedStrength).length ? { advStrength: Object.fromEntries(Object.keys(usedStrength).map((n) => [n, Number(adv.strength[n])])), advStartSteps: usedStrength } : {}), ...(extra.length ? { loras: extra.map(loraRow) } : {}) } };
+      return { workflow, params: { mode: "advanced", ...(vid ? { media: "video" } : {}), workflowName: adv.name || "", positive: text, negative: sm.negative, ckpt: sm.ckpt, steps: sm.steps, cfg: sm.cfg, sampler: sm.sampler, scheduler: sm.scheduler, width: sm.width, height: sm.height, ...(sm.frames != null ? { frames: sm.frames } : {}), ...(sm.fps != null ? { fps: sm.fps } : {}), seed, seeds: usedSeeds, wfValues: K().primitiveValues(workflow, C.objInfo), ...(Object.keys(runSteps).length ? { advSteps: runSteps } : {}), ...advI2iParams(adv, workflow), ...(Object.keys(usedStrength).length ? { advStrength: Object.fromEntries(Object.keys(usedStrength).map((n) => [n, Number(adv.strength[n])])), advStartSteps: usedStrength } : {}), ...(extra.length ? { loras: extra.map(loraRow) } : {}) } };
     }
-    const on = P.params.loras.filter((l) => l.name && l.on !== false);
+    if (vid) {
+      const p = { ...P.params, positive: text };
+      const { workflow, seed, engine, saveNode } = K().defaultVideoWorkflow({ ...p, seed: p.seedMode === "fixed" ? p.seed : -1 }, C.vobj);
+      const params = { mode: "simple", media: "video", engine, saveNode, positive: text, negative: p.negative, ckpt: p.ckpt, unet: p.unet, clip: p.clip, vae: p.vae, adeModel: p.adeModel, sampler: p.sampler, scheduler: p.scheduler, steps: p.steps, cfg: p.cfg, width: p.width, height: p.height, frames: p.frames, fps: p.fps, seed, seedMode: p.seedMode, init: p.init ? { name: p.init.name, subfolder: p.init.subfolder, preview: p.init.preview } : null };
+      return { workflow, params };
+    }
+    const on = (P.params.loras || []).filter((l) => l.name && l.on !== false);
     if (on.length && LCore()) text = LCore().withTriggers(text, window.LMWLoras?.triggers?.() || []);
     const p = { ...P.params, positive: text, loras: on };
     const { workflow, seed } = K().defaultWorkflow({ ...p, seed: p.seedMode === "fixed" ? p.seed : -1 });
@@ -759,7 +793,7 @@ window.__startComfy = () => {
   // Before an Advanced run: a protected start image must still be in this tab, and an unprotected one restored by Reuse
   // must still be in ComfyUI's input folder. Otherwise say so instead of letting ComfyUI refuse the prompt.
   async function advI2iCheck() {
-    const adv = prefs().advanced;
+    const adv = scope().advanced;
     {
       // 1.7.33: an image input with no file (LoadImage exported with nothing selected, and no start image picked) would make ComfyUI reject the prompt.
       let eff = null;
@@ -802,23 +836,37 @@ window.__startComfy = () => {
     }
     if (!info?.ok) { toast(C.infoKind === "old" ? "Restart the helper to version 1.3.0 for ComfyUI" : "ComfyUI isn't reachable. See the steps on screen.", true); paintEmpty(true); return false; }
     await loadObjectInfo();
-    const P = prefs();
-    if (!(P.useAdvanced && P.advanced?.workflow) && C.obj) {
-      // Values restored from an older image (Reuse settings) can name a model, sampler or LoRA this ComfyUI no longer has: swap them now and say so.
-      const fix = K().sanitizeParams(P.params, C.obj, K().DEFAULT_PARAMS);
-      if (fix.notes.length) { Object.assign(P.params, fix.params); savePrefs(); toast(fix.notes.join(" "), true); }
+    const vid = isVideo();
+    const P = scope();
+    if (!(P.useAdvanced && P.advanced?.workflow)) {
+      if (vid) {
+        if (!C.vobj?.ready) {
+          const miss = C.vobj?.missing?.length ? "Missing: " + C.vobj.missing.join(" and ") + "." : "No supported Simple video nodes detected.";
+          toast("Simple video mode needs " + miss + " Import a ComfyUI video workflow JSON in Settings → Advanced.", true);
+          openPanel("simple");
+          return false;
+        }
+        const fix = K().sanitizeVideoParams(P.params, C.vobj, K().DEFAULT_VIDEO_PARAMS);
+        if (fix.notes.length) { Object.assign(P.params, fix.params); savePrefs(); toast(fix.notes.join(" "), true); }
+        const eng = (C.vobj.engines || []).find((e) => e.id === P.params.engine);
+        if (eng?.requiresInit && !P.params.init) { toast("SVD requires a start image (I2V). Upload one in Settings → Simple.", true); openPanel("simple"); return false; }
+      } else if (C.obj) {
+        // Values restored from an older image (Reuse settings) can name a model, sampler or LoRA this ComfyUI no longer has: swap them now and say so.
+        const fix = K().sanitizeParams(P.params, C.obj, K().DEFAULT_PARAMS);
+        if (fix.notes.length) { Object.assign(P.params, fix.params); savePrefs(); toast(fix.notes.join(" "), true); }
+      }
     }
     if (!(P.useAdvanced && P.advanced?.workflow) && !protOn() && !opts.built && P.params.init?.name) {
       // A start image restored by Reuse settings may have been cleaned out of ComfyUI's input folder since: ComfyUI would refuse the prompt.
       let gone = false;
       try { gone = (await cfetch("/view?" + new URLSearchParams({ filename: P.params.init.name, subfolder: P.params.init.subfolder || "", type: "input" }), { method: "HEAD", timeout: 8000 })).status === 404; } catch {}
-      if (gone) { P.params.init = null; savePrefs(); toast("The img2img start image is no longer in ComfyUI's input folder, so it was removed. Pick it again to use img2img.", true); }
+      if (gone) { P.params.init = null; savePrefs(); toast("The start image is no longer in ComfyUI's input folder, so it was removed. Pick it again to use it.", true); }
     }
     if (advOn() && !opts.built) {
       const bad = await advI2iCheck();
       if (bad) return false;
     }
-    if (!(P.useAdvanced && P.advanced?.workflow) && !P.params.ckpt) { toast("ComfyUI has no checkpoints. Put a model in ComfyUI/models/checkpoints and press ↻ in ⚙ Settings.", true); return false; }
+    if (!vid && !(P.useAdvanced && P.advanced?.workflow) && !P.params.ckpt) { toast("ComfyUI has no checkpoints. Put a model in ComfyUI/models/checkpoints and press ↻ in ⚙ Settings.", true); return false; }
     if (protOn()) {
       // Protected inputs are wiped after each prompt, so upload the start image(s) fresh for every run.
       try {
@@ -829,16 +877,16 @@ window.__startComfy = () => {
         if (P.useAdvanced && P.advanced) { const validKeys = new Set(K().imageInputs(P.advanced.workflow, C.objInfo).map((x) => x.key)); for (const [k, b] of C.fupBlobs) { if (!validKeys.has(k)) continue; const up = await uploadImage(b, "init.png"); P.advanced.values = { ...(P.advanced.values || {}), [k]: up.subfolder ? `${up.subfolder}/${up.name}` : up.name }; } }
       } catch (e) { toast(e.message || String(e), true); return false; }
     }
-    if (!opts.built && P.params.loras.some((l) => l.name)) await window.LMWLoras?.ensure?.();
+    if (!vid && !opts.built && P.params.loras?.some((l) => l.name)) await window.LMWLoras?.ensure?.();
     let built;
     try { built = opts.built || build(text); } catch (e) { toast(e.message || String(e), true); return false; }
     let rowParams = built.params, rowWf = built.workflow;
     if (protOn()) rowParams = { ...rowParams, init: stripInit(rowParams.init) };
     if (hidePrompts()) { try { rowParams = await sealParams(rowParams, built.workflow); rowWf = null; } catch (e) { toast("Couldn't hide the prompt: " + (e.message || e), true); return false; } }
     let convId = state.currentId;
-    if (!convId || L.convMode(state.conversations.find((c) => c.id === convId)) !== "comfy") {
+    if (!convId || L.convMode(state.conversations.find((c) => c.id === convId)) !== state.mode) {
       try {
-        const c = await L.createConversation(hidePrompts() ? "Private image" : text.replace(/\s+/g, " ").slice(0, 60) || "Image", state.model || null, "comfy");
+        const c = await L.createConversation(hidePrompts() ? (vid ? "Private video" : "Private image") : text.replace(/\s+/g, " ").slice(0, 60) || (vid ? "Video" : "Image"), vid ? "comfy:video" : (state.model || null), "comfy");
         convId = c.id; state.currentId = c.id;
         C.conv = c; runFor(c.id).pane = C.pane;
         L.renderSidebar();
@@ -858,7 +906,7 @@ window.__startComfy = () => {
     // The same prompt + seed + settings sent twice (Reuse settings keeps the seed) would be skipped by ComfyUI's cache and make no new image: give the repeat's file its own name so the save step runs again (the sampler stays cached, so it is quick).
     try {
       const sig = JSON.stringify(built.workflow), seen = (C.sentSigs ||= new Set());
-      if (seen.has(sig)) for (const n of Object.values(built.workflow)) if (n && K().isSaveImageNode(n) && n.inputs && typeof n.inputs.filename_prefix === "string") n.inputs.filename_prefix = String(n.inputs.filename_prefix || "ComfyUI") + "-" + Date.now().toString(36);
+      if (seen.has(sig)) K().bustOutputPrefixes(built.workflow, Date.now().toString(36));
       if (seen.size > 60) seen.clear(); seen.add(sig);
     } catch {}
     try {
@@ -928,10 +976,10 @@ window.__startComfy = () => {
     return `<div class="cf-ready"><div class="logo big cf-logo">🎨</div><h1>What should we make?</h1>
       <p class="muted">ComfyUI ${esc(C.info.version || "")} is ready${dev ? " on " + esc(dev) : ""}. ${o ? `${o.checkpoints.length} checkpoint${o.checkpoints.length === 1 ? "" : "s"}${o.hasLora ? `, ${o.loras.length} LoRA${o.loras.length === 1 ? "" : "s"}` : ""}.` : ""}</p>
       ${o && !o.checkpoints.length ? `<p class="msg error">No checkpoints found. Put a model (.safetensors) in <code>ComfyUI/models/checkpoints</code>, then press ↻ in ⚙ Settings.</p>` : ""}
-      <p class="muted small">Describe an image below and press 🎨. ${P.helper ? "✨ turns a short idea into a detailed prompt with your LM Studio model. " : ""}Jobs keep running in ComfyUI if you close this tab.</p></div>`;
+      <p class="muted small">Describe ${isVideo() ? "a video below and press 🎬" : "an image below and press 🎨"}. ${P.helper ? "✨ turns a short idea into a detailed prompt with your LM Studio model. " : ""}Jobs keep running in ComfyUI if you close this tab.</p></div>`;
   }
   function paintEmpty(force = false) {
-    if (!C.pane || !C.pane.isConnected || state.mode !== "comfy") return;
+    if (!C.pane || !C.pane.isConnected || !isComfyAny()) return;
     if (C.conv && !force) return;
     let box = C.pane.querySelector(".cf-empty");
     if (C.conv && C.pane.querySelector(".cf-card") && !(C.info && !C.info.ok)) { box?.remove(); return; }
@@ -1016,19 +1064,40 @@ window.__startComfy = () => {
       ${pending ? `<div class="cf-live"><img class="cf-preview hidden" alt="Live preview"/><div class="cf-live-row"><span class="spinner sm"></span><span class="cf-live-label"></span><button type="button" class="btn sm" data-a="interrupt">${g.status === "running" ? "Interrupt" : "Cancel"}</button></div><div class="cf-prog"><i></i></div></div>` : ""}
       ${g.status === "error" ? `<div class="msg error cf-err">${esc(g.error || "Something went wrong")}</div>` : ""}
       ${g.status === "interrupted" ? `<div class="cf-note muted">Stopped.</div>` : ""}
-      ${locked ? `<div class="cf-locked">${LOCK_SVG}<span>${imgs.length} protected image${imgs.length === 1 ? "" : "s"}</span><button type="button" class="btn sm primary" data-a="unlock">Unlock</button></div>` : ""}
-      ${imgs.length && !locked ? `<div class="cf-images n${Math.min(imgs.length, 4)}">${imgs.map((im, i) => { const held = ldHeld(im) && !ldCached(im), ar = held ? ldDims(im, g) : ""; return `<figure class="cf-fig${held ? " ld-held" : ""}" data-i="${i}"><button type="button" class="cf-imgbtn" data-a="view" aria-label="Open image ${i + 1}"${ar ? ` style="aspect-ratio:${ar}"` : ""}><img alt="${esc((p.positive || "").slice(0, 80))}" ${!held && thumbOf(g) && i === 0 ? `src="${esc(thumbOf(g))}"` : ""}/></button>${held ? ldPhHtml(im, g, true, "chat") : ""}
-        <div class="cf-img-acts"><button type="button" class="ma-btn" data-a="download" title="Download">⤓</button><button type="button" class="ma-btn" data-a="toimg2img" title="Use as start image (img2img)">↺</button></div></figure>`; }).join("")}</div>` : ""}
+      ${locked ? `<div class="cf-locked">${LOCK_SVG}<span>${imgs.length} protected ${imgs.some((im) => K().isVideoOutput(im)) ? (imgs.length === 1 ? "video" : "videos") : (imgs.length === 1 ? "image" : "images")}</span><button type="button" class="btn sm primary" data-a="unlock">Unlock</button></div>` : ""}
+      ${imgs.length && !locked ? `<div class="cf-images n${Math.min(imgs.length, 4)}">${imgs.map((im, i) => {
+        const vidOut = K().isVideoOutput(im);
+        const held = ldHeld(im) && !ldCached(im), ar = held ? ldDims(im, g) : "";
+        if (vidOut) {
+          const size = ldSize(im, g), fname = im.filename || (K().mimeForOutput(im).replace("video/", "").toUpperCase() + " video");
+          return `<figure class="cf-fig is-video${held ? " ld-held" : ""}" data-i="${i}">${held
+            ? `<div class="cf-vid-ph"><span class="cf-vid-ph-ic" aria-hidden="true">🎬</span><span class="cf-vid-ph-meta">${esc(fname)}${size ? " · " + esc(size) : ""}</span><button type="button" class="ld-btn" data-ld="load" aria-label="Load video${size ? " (" + size + ")" : ""}">Load video</button></div>`
+            : `<video class="cf-video" controls playsinline loop preload="metadata" aria-label="${esc((p.positive || "Generated video").slice(0, 80))}"></video>`}
+            <div class="cf-img-acts"><button type="button" class="ma-btn" data-a="view" title="Open viewer">⤢</button><button type="button" class="ma-btn" data-a="download" title="Download">⤓</button></div></figure>`;
+        }
+        return `<figure class="cf-fig${held ? " ld-held" : ""}" data-i="${i}"><button type="button" class="cf-imgbtn" data-a="view" aria-label="Open image ${i + 1}"${ar ? ` style="aspect-ratio:${ar}"` : ""}><img alt="${esc((p.positive || "").slice(0, 80))}" ${!held && thumbOf(g) && i === 0 ? `src="${esc(thumbOf(g))}"` : ""}/></button>${held ? ldPhHtml(im, g, true, "chat") : ""}
+        <div class="cf-img-acts"><button type="button" class="ma-btn" data-a="download" title="Download">⤓</button><button type="button" class="ma-btn" data-a="toimg2img" title="Use as start image (img2img)">↺</button></div></figure>`;
+      }).join("")}</div>` : ""}
       ${pending ? "" : `<div class="cf-acts">
         ${p.seed != null ? `<button type="button" class="ma-btn" data-a="seed" title="Copy seed">🌱 ${esc(String(p.seed))}</button>` : ""}
         <button type="button" class="ma-btn" data-a="reuse" title="Load these settings and prompt">⟲ Reuse settings</button>
         <button type="button" class="ma-btn" data-a="again" title="Run again with a new seed">↻ Again</button>
         <button type="button" class="ma-btn" data-a="delete" title="Delete">🗑</button></div>`}`;
     if (pending) paintLive(g);
-    // Full images from ComfyUI (thumbnail from the database first, so it shows even when ComfyUI is off).
+    // Full images & videos from ComfyUI (thumbnail from the database first for images).
     if (!locked) imgs.forEach((im, i) => {
+      if (ldHeld(im) && !ldCached(im)) return;
+      const vidEl = el.querySelector(`.cf-fig[data-i="${i}"] video`);
+      if (vidEl) {
+        whenNear(vidEl, () => imageUrl(im, "full").then((u) => { if (vidEl.isConnected || !el.isConnected) vidEl.src = u; }).catch((err) => {
+          const fig = vidEl.closest(".cf-fig");
+          fig?.classList.add(err?.missing ? "missing" : "offline");
+          if (err?.missing) fig.title = "Missing on PC";
+        }));
+        return;
+      }
       const img = el.querySelector(`.cf-fig[data-i="${i}"] img`);
-      if (!img || (ldHeld(im) && !ldCached(im))) return;
+      if (!img) return;
       // Only images near the screen are fetched, as the light "display" copy.
       whenNear(img, () => imageUrl(im, "display").then((u) => { if (img.isConnected || !el.isConnected) img.src = u; }).catch((err) => {
         const fig = img.closest(".cf-fig");
@@ -1069,7 +1138,7 @@ window.__startComfy = () => {
       if (a === "interrupt") cancelGen(g);
       else if (a === "seed") L.copyText(String(g.params.seed)).then((ok) => toast(ok ? "Seed copied" : "Couldn't copy", !ok));
       else if (a === "reuse") reuse(g);
-      else if (a === "again") { const P = prefs(), gp = prm(g); if (gp.hidden) return toast("Unlock first to run it again", true); if (gp.mode === "simple") { const keep = { ...P.params }; reuse(g, true); P.params.seedMode = "random"; await submit(gp.positive); P.params = keep; savePrefs(); } else await submit(gp.positive); }
+      else if (a === "again") { const P = scope(), gp = prm(g); if (gp.hidden) return toast("Unlock first to run it again", true); if (gp.mode === "simple") { const keep = { ...P.params }; reuse(g, true); P.params.seedMode = "random"; await submit(gp.positive); P.params = keep; savePrefs(); } else await submit(gp.positive); }
       else if (a === "delete") delGen(g);
       else if (a === "download" && im) { try { const u = await imageUrl(im, "full"); const x = document.createElement("a"); x.href = u; x.download = fileNameOf(im); document.body.appendChild(x); x.click(); x.remove(); } catch (err) { toast(err.message, true); } }
       else if (a === "toimg2img" && im) { try { const blob = await (await fetch(await imageUrl(im, "full"))).blob(); await setInit(blob, fileNameOf(im)); } catch (err) { toast(err.message, true); } }
@@ -1084,7 +1153,7 @@ window.__startComfy = () => {
     catch (err) { console.warn("Reuse settings:", err); if (!quiet) toast("Couldn't load these settings: " + (err?.message || err), true); }
   }
   function reuseNow(g, quiet) {
-    const p = prm(g), P = prefs();
+    const p = prm(g), vid = p.media === "video" || (typeof state !== "undefined" && state?.mode === "video"), P = vid && prefs().video ? prefs().video : prefs();
     if (p.hidden && !quiet) { toast("Unlock first to reuse this prompt", true); openUnlock(); return; }
     const notes = [];
     const hasAdv = !!P.advanced?.workflow;
@@ -1130,17 +1199,26 @@ window.__startComfy = () => {
       P.advanced.values = vals; P.advanced.seedMode = "fixed"; P.useAdvanced = true;
     } else {
       if (p.mode === "advanced") notes.push(hasAdv ? "It used a different imported workflow, so its settings went into Simple." : "It used an imported workflow that isn't loaded, so its settings went into Simple.");
-      const s = K().sanitizeParams({ ...p, seed: p.seed, seedMode: "fixed" }, C.obj, P.params);
-      const keepInit = !protOn() && p.init && typeof p.init.name === "string" && p.init.name;
-      Object.assign(P.params, s.params, { init: keepInit ? { name: p.init.name, subfolder: p.init.subfolder || "", preview: p.init.preview || "" } : null });
-      if (!keepInit) P.params.denoise = s.params.denoise;
-      if (s.params.seedMode !== "fixed") notes.push("This image has no saved seed, so the seed is random.");
-      notes.push(...s.notes);
+      if (vid) {
+        const s = K().sanitizeVideoParams({ ...p, seed: p.seed, seedMode: "fixed" }, C.vobj, P.params);
+        const keepInit = !protOn() && p.init && typeof p.init.name === "string" && p.init.name;
+        Object.assign(P.params, s.params, { init: keepInit ? { name: p.init.name, subfolder: p.init.subfolder || "", preview: p.init.preview || "" } : null });
+        if (s.params.seedMode !== "fixed") notes.push("This video has no saved seed, so the seed is random.");
+        notes.push(...s.notes);
+      } else {
+        const s = K().sanitizeParams({ ...p, seed: p.seed, seedMode: "fixed" }, C.obj, P.params);
+        const keepInit = !protOn() && p.init && typeof p.init.name === "string" && p.init.name;
+        Object.assign(P.params, s.params, { init: keepInit ? { name: p.init.name, subfolder: p.init.subfolder || "", preview: p.init.preview || "" } : null });
+        if (!keepInit) P.params.denoise = s.params.denoise;
+        if (s.params.seedMode !== "fixed") notes.push("This image has no saved seed, so the seed is random.");
+        notes.push(...s.notes);
+      }
       P.useAdvanced = false;
     }
     if (!quiet) {
       const inp = $("#input"); inp.value = typeof p.positive === "string" ? p.positive : ""; L.autosize(); inp.focus();
-      toast(notes.length ? "Settings loaded. " + notes.join(" ") : advOk || P.params.seedMode === "fixed" ? "Settings loaded (seed fixed). Press 🎨 to run." : "Settings loaded. Press 🎨 to run.", notes.length > 0);
+      const ic = vid ? "🎬" : "🎨";
+      toast(notes.length ? "Settings loaded. " + notes.join(" ") : advOk || P.params.seedMode === "fixed" ? `Settings loaded (seed fixed). Press ${ic} to run.` : `Settings loaded. Press ${ic} to run.`, notes.length > 0);
     }
     savePrefs(); if (C.panel) paintPanel();
   }
@@ -1175,15 +1253,26 @@ window.__startComfy = () => {
   function paintStripNow() {
     const el = $("#comfy-strip");
     if (!el) return;
-    if (state.mode !== "comfy") { el.innerHTML = ""; return; }
-    const P = prefs(), p = P.params;
+    if (!isComfyAny()) { el.innerHTML = ""; return; }
+    const vid = isVideo();
+    const rootP = prefs(), P = scope(), p = P.params;
     const nq = [...C.gens.values()].filter((g) => PENDING.includes(g.status)).length;
     const chip = (a, html, title, cls = "") => `<button type="button" class="cf-chip ${cls}" data-a="${a}" title="${esc(title)}">${html}</button>`;
     const parts = [];
     if (P.useAdvanced && P.advanced?.workflow) {
-      parts.push(chip("panel-advanced", `🧩 ${esc(P.advanced.name || "Workflow")}`, "Imported workflow (Advanced)", "wide"));
+      parts.push(chip("panel-advanced", `${vid ? "🎬" : "🧩"} ${esc(P.advanced.name || "Workflow")}`, "Imported workflow (Advanced)", "wide"));
       const used = K().imageInputs(P.advanced.workflow, C.objInfo).map((x) => i2iOf(P.advanced, x.key)).filter(Boolean);
-      if (used.length && !vLocked()) parts.push(chip("panel-advanced", `${used[0].preview && !ldOn() ? `<img src="${esc(used[0].preview)}" alt=""/>` : "🖼"} img2img${used.length > 1 ? ` ×${used.length}` : ""}`, "Image to image (Advanced)"));
+      if (used.length && !vLocked()) parts.push(chip("panel-advanced", `${used[0].preview && !ldOn() ? `<img src="${esc(used[0].preview)}" alt=""/>` : "🖼"} ${vid ? "I2V" : "img2img"}${used.length > 1 ? ` ×${used.length}` : ""}`, vid ? "Start image (I2V)" : "Image to image (Advanced)"));
+    }
+    else if (vid) {
+      const vo = C.vobj;
+      const engObj = vo?.engines?.find((e) => e.id === p.engine);
+      const modelLabel = !vo ? "Video…" : !vo.ready ? "Import workflow →" : engObj?.label || p.engine || "Video";
+      parts.push(chip(vo && !vo.ready ? "panel-advanced" : "panel-simple", `🎬 ${esc(modelLabel)}`, "Video engine", "wide"));
+      parts.push(chip("panel-size", `⬚ ${p.width}×${p.height} · ${p.frames}f @ ${p.fps}fps`, "Size, frames and FPS"));
+      parts.push(chip("panel-steps", `${p.steps} steps · CFG ${p.cfg}`, "Steps and CFG"));
+      parts.push(chip("panel-seed", p.seedMode === "fixed" ? `🌱 ${p.seed}` : "🎲 Random", "Seed"));
+      if (p.init) parts.push(chip("panel-img2img", `${p.init.preview && !vLocked() && !ldOn() ? `<img src="${esc(p.init.preview)}" alt=""/>` : "🖼"} I2V`, "Start image (I2V)"));
     }
     else {
       parts.push(chip("panel-ckpt", `🖼 ${esc((p.ckpt || (C.obj ? "No checkpoint" : "Checkpoint…")).replace(/\.(safetensors|ckpt|pt)$/i, ""))}`, "Checkpoint", "wide"));
@@ -1193,16 +1282,16 @@ window.__startComfy = () => {
       if (p.batch > 1) parts.push(chip("panel-batch", `×${p.batch}`, "Batch"));
     }
     const trigChips = [];
-    {
-      const on = p.loras.filter((l) => l.name && l.on !== false), LW = window.LMWLoras;
+    if (!vid) {
+      const on = (p.loras || []).filter((l) => l.name && l.on !== false), LW = window.LMWLoras;
       const show = !(P.useAdvanced && P.advanced?.workflow) || P.advanced.applyLoras;
       const bad = show && LW ? on.some((l) => { const it = LW.byName(l.name); return it && LW.matchNote(it)?.cls === "bad"; }) : false;
       parts.push(chip("loras", show && on.length ? `${bad ? "⚠ " : "🧬 "}LoRA ×${on.length}` : "🧬 LoRAs", bad ? "A LoRA doesn't match your checkpoint. Open the LoRA library" : "LoRA library", bad ? "warn" : ""));
       if (show && on.length && LW) for (const t of LW.triggers()) trigChips.push(`<span class="cf-chip cf-trig" title="Trigger word for ${esc(t.lora)}, added to your prompt"><span>${esc(t.w)}</span><button type="button" data-a="trig" data-w="${esc(t.w)}" data-l="${esc(t.lora)}" aria-label="Don't add ${esc(t.w)}">✕</button></span>`);
     }
     { const gc = window.LMWGpu?.chipHtml?.(); if (gc) parts.push(gc); }
-    parts.push(chip("panel", "⚙ Settings", "All image settings"));
-    if (P.helper) parts.push(C.expanding
+    parts.push(chip("panel", "⚙ Settings", vid ? "All video settings" : "All image settings"));
+    if (rootP.helper) parts.push(C.expanding
       ? `<button type="button" class="cf-chip" disabled aria-busy="true">✨ Writing…</button>`
       : chip("expand", "✨ Expand idea", "Turn a short idea into a detailed prompt with your LM Studio model"));
     parts.push(chip("queue", `Queue${nq ? ` <b>${nq}</b>` : ""}`, "ComfyUI's queue"));
@@ -1463,11 +1552,46 @@ window.__startComfy = () => {
   function paintPanel() { if (window.LMWUI) window.LMWUI.defer("comfy-panel", paintPanelNow); else paintPanelNow(); }
   function paintPanelNow() {
     const pn = C.panel; if (!pn) return;
-    const P = prefs(), p = P.params, o = C.obj || { checkpoints: [], samplers: [], schedulers: [], loras: [], hasLora: false };
+    const vid = isVideo();
+    const rootP = prefs(), P = scope(), p = P.params, o = C.obj || { checkpoints: [], samplers: [], schedulers: [], loras: [], hasLora: false };
+    const vo = C.vobj || { ready: false, engines: [], saveNodes: [], missing: [], checkpoints: o.checkpoints, svdCkpts: [], unets: [], clips: [], vaes: [], adeModels: [], samplers: o.samplers, schedulers: o.schedulers };
     const tab = pn.tab;
-    const preset = K().SIZE_PRESETS.find((s) => s.w === Number(p.width) && s.h === Number(p.height));
+    const presets = vid ? K().VIDEO_SIZE_PRESETS : K().SIZE_PRESETS;
+    const preset = presets.find((s) => s.w === Number(p.width) && s.h === Number(p.height));
     let body = "";
-    if (tab === "simple") body = `
+    if (tab === "simple" && vid) {
+      const eng = vo.engines.find((e) => e.id === p.engine) || vo.engines[0] || null;
+      const needsUnet = !eng || eng.id === "wan" || (eng.id === "ltx" && !eng.useCkpt);
+      const ckptList = eng?.id === "svd" ? vo.svdCkpts : vo.checkpoints;
+      body = `
+      ${!vo.ready ? `<div class="cf-vid-notice"><p><b>Simple video mode isn't ready on this ComfyUI yet.</b></p><p class="muted">Missing ${esc(vo.missing.join(" and ") || "supported video nodes/models")}. You can still run any ComfyUI video workflow (Wan, LTX, HunyuanVideo, SVD, AnimateDiff, VHS…) by importing its API JSON.</p><button type="button" class="btn sm primary" data-p="goadv">Switch to Advanced → Import workflow JSON</button></div>` : ""}
+      ${vo.engines.length > 1 ? `<label class="cf-l">Video engine<select data-k="engine">${vo.engines.map((e) => `<option value="${esc(e.id)}" ${e.id === p.engine ? "selected" : ""}>${esc(e.label)}</option>`).join("")}</select></label>` : ""}
+      <label class="cf-l">Negative prompt<textarea class="cf-f-neg" rows="2" data-k="negative">${esc(p.negative || "")}</textarea></label>
+      ${needsUnet
+        ? `<label class="cf-l">Diffusion model (UNET)<span class="cf-inline"><select data-k="unet">${vo.unets.length || p.unet ? opt(vo.unets, p.unet) : `<option value="">${C.vobj ? "No UNET models found" : "Loading…"}</option>`}</select><button type="button" class="btn sm" data-p="reloadinfo" title="Reload models from ComfyUI">↻</button></span></label>
+           <div class="cf-grid">
+             <label class="cf-l">CLIP<select data-k="clip">${vo.clips.length || p.clip ? opt(vo.clips, p.clip) : `<option value="">None found</option>`}</select></label>
+             <label class="cf-l">VAE<select data-k="vae">${vo.vaes.length || p.vae ? opt(vo.vaes, p.vae) : `<option value="">None found</option>`}</select></label>
+           </div>`
+        : `<label class="cf-l">Checkpoint<span class="cf-inline"><select class="cf-f-ckpt" data-k="ckpt">${ckptList.length || p.ckpt ? opt(ckptList, p.ckpt) : `<option value="">${C.vobj ? "No checkpoints found" : "Loading…"}</option>`}</select><button type="button" class="btn sm" data-p="reloadinfo" title="Reload models from ComfyUI">↻</button><button type="button" class="btn sm" data-p="ckptlib" title="View and download checkpoints">Models</button></span></label>`}
+      ${eng?.id === "animatediff" ? `<label class="cf-l">AnimateDiff motion model<select data-k="adeModel">${opt(vo.adeModels, p.adeModel)}</select></label>` : ""}
+      <div class="cf-grid">
+        <label class="cf-l">Size<select class="cf-f-size" data-k="size">${presets.map((s) => `<option value="${s.w}x${s.h}" ${preset === s ? "selected" : ""}>${esc(s.label)}</option>`).join("")}<option value="custom" ${preset ? "" : "selected"}>Custom</option></select></label>
+        <label class="cf-l">Width<input type="number" min="64" max="4096" step="8" data-k="width" value="${esc(p.width)}"/></label>
+        <label class="cf-l">Height<input type="number" min="64" max="4096" step="8" data-k="height" value="${esc(p.height)}"/></label>
+        <label class="cf-l">Frames<input type="number" min="1" max="1024" step="1" data-k="frames" value="${esc(p.frames)}"/></label>
+        <label class="cf-l">FPS<input type="number" min="1" max="120" step="1" data-k="fps" value="${esc(p.fps)}"/></label>
+        <label class="cf-l">Steps<input class="cf-f-steps" type="number" min="1" max="150" data-k="steps" value="${esc(p.steps)}"/></label>
+        <label class="cf-l">CFG<input type="number" min="0" max="30" step="0.5" data-k="cfg" value="${esc(p.cfg)}"/></label>
+        <label class="cf-l">Sampler<select data-k="sampler">${opt(vo.samplers, p.sampler)}</select></label>
+        <label class="cf-l">Scheduler<select data-k="scheduler">${opt(vo.schedulers, p.scheduler)}</select></label>
+        <label class="cf-l">Seed<span class="cf-inline"><select class="cf-f-seedmode" data-k="seedMode"><option value="random" ${p.seedMode !== "fixed" ? "selected" : ""}>Random</option><option value="fixed" ${p.seedMode === "fixed" ? "selected" : ""}>Fixed</option></select><input type="number" min="0" data-k="seed" value="${p.seed >= 0 ? esc(p.seed) : ""}" placeholder="random" ${p.seedMode === "fixed" ? "" : "disabled"}/><button type="button" class="btn sm" data-p="dice" title="New random seed">🎲</button></span></label>
+      </div>
+      <div class="cf-sec"><div class="cf-sec-h">Start image (Image-to-Video)</div>
+        ${p.init ? `<div class="cf-init-row">${p.init.preview && !vLocked() ? `<img src="${esc(p.init.preview)}" alt="Start image"/>` : ""}<div><div class="small">${esc(p.init.name)}${p.init.w ? ` · ${p.init.w}×${p.init.h}` : ""}</div><span class="muted small">Used when the video engine supports Image-to-Video (Wan I2V, LTX I2V, SVD).</span></div><button type="button" class="icon-btn" data-p="clearinit" aria-label="Remove start image">✕</button></div>`
+          : `<label class="btn sm cf-upload">Upload a start image…<input type="file" accept="image/*" data-p="initfile" hidden/></label><span class="muted small"> optional (required for SVD)</span>`}
+      </div>`;
+    } else if (tab === "simple") body = `
       <label class="cf-l">Negative prompt<textarea class="cf-f-neg" rows="2" data-k="negative">${esc(p.negative || "")}</textarea></label>
       <label class="cf-l">Checkpoint <span class="cf-inline"><select class="cf-f-ckpt" data-k="ckpt">${o.checkpoints.length || p.ckpt ? opt(o.checkpoints, p.ckpt) : `<option value="">${C.obj ? "No checkpoints found" : "Loading…"}</option>`}</select><button type="button" class="btn sm" data-p="reloadinfo" title="Reload models from ComfyUI">↻</button><button type="button" class="btn sm" data-p="ckptlib" title="View and download checkpoints">Models</button></span></label>
       <div class="cf-grid">
@@ -1510,20 +1634,23 @@ window.__startComfy = () => {
         if (f.kind === "ckpt" && C.obj) return `<label class="cf-l">${esc(f.label)}<select data-fk="${esc(f.key)}">${opt(o.checkpoints, v)}</select></label>`;
         if (f.kind === "lora" && C.obj) return `<label class="cf-l">${esc(f.label)}<select data-fk="${esc(f.key)}">${opt(o.loras, v)}</select></label>`;
         if (f.kind === "image") return ""; // shown in the Image to image section (1.7.32)
+        if (f.kind === "frames") return `<label class="cf-l">${esc(f.label)}<input type="number" min="1" max="1024" step="1" data-fk="${esc(f.key)}" value="${esc(v)}"/></label>`;
+        if (f.kind === "fps") return `<label class="cf-l">${esc(f.label)}<input type="number" min="1" max="120" step="1" data-fk="${esc(f.key)}" value="${esc(v)}"/></label>`;
         return `<label class="cf-l">${esc(f.label)}<input type="number" step="any" data-fk="${esc(f.key)}" value="${esc(v)}"/></label>`;
       };
-      const saved = C.workflows || [];
+      const vidIds = new Set(rootP.videoWorkflowIds || []);
+      const saved = (C.workflows || []).filter((w) => (vid ? vidIds.has(w.id) : !vidIds.has(w.id)));
       body = `
         <p class="muted small">Run any ComfyUI workflow: in ComfyUI use <b>Workflow → Export (API)</b>, then import the .json here. Its prompt, seed, steps and other inputs show up below.</p>
         <div class="row-btns"><label class="btn sm">Import workflow JSON…<input type="file" accept=".json,application/json" data-p="wffile" hidden/></label><button type="button" class="btn sm" data-p="wfpaste">Paste JSON…</button>${saved.length ? `<select class="cf-wf-saved" aria-label="Saved workflows"><option value="">Saved workflows…</option>${saved.map((w) => `<option value="${esc(w.id)}">${esc(w.name)}</option>`).join("")}</select>` : ""}</div>
         ${adv?.workflow ? `<div class="cf-sec"><div class="cf-sec-h">${esc(adv.name || "Imported workflow")} <span class="muted small">${Object.keys(adv.workflow).length} nodes</span></div>
-          <label class="row-check"><input type="checkbox" data-p="useadv" ${P.useAdvanced ? "checked" : ""}/> Use this workflow for new images</label>
+          <label class="row-check"><input type="checkbox" data-p="useadv" ${P.useAdvanced ? "checked" : ""}/> Use this workflow for new ${vid ? "videos" : "images"}</label>
           ${advI2iHtml(adv, fields)}
           <label class="cf-l">Seed<select data-p="advseed"><option value="random" ${adv.seedMode !== "fixed" ? "selected" : ""}>Random each run</option><option value="fixed" ${adv.seedMode === "fixed" ? "selected" : ""}>Fixed</option></select></label>
           ${(() => { const base = fields.filter((f) => !f.prim), extra = fields.filter((f) => f.prim); const main = base.length || !extra.length ? base.map(fieldHtml).join("") : ""; if (extra.length > 4) return `${main}<details class="cf-wfvals" data-wfvals ${C.wfValsOpen ? "open" : ""}><summary>Workflow values (${extra.length})</summary>${extra.map(fieldHtml).join("")}</details>`; return main + extra.map(fieldHtml).join(""); })() || `<p class="muted">No editable inputs found; it runs as is.</p>`}
-          ${pos ? "" : `<p class="muted small cf-noprompt">This workflow has no prompt input, so the message box isn't needed: pick the image it should use, set its values, and press 🎨 Generate with the message box empty.</p>`}
-          <div class="cf-sec"><label class="row-check"><input type="checkbox" data-p="advloras" ${adv.applyLoras ? "checked" : ""}/> Add my LoRAs to this workflow (${p.loras.filter((l) => l.name && l.on !== false).length} on, with their trigger words)</label>
-          ${adv.applyLoras ? loraSecHtml(p, o) : `<p class="muted small">LoRA nodes are chained after the workflow's model loader. LoRAs it already loads aren't added twice.</p>`}</div>
+          ${pos ? "" : `<p class="muted small cf-noprompt">This workflow has no prompt input, so the message box isn't needed: pick the image it should use, set its values, and press ${vid ? "🎬" : "🎨"} Generate with the message box empty.</p>`}
+          ${vid ? "" : `<div class="cf-sec"><label class="row-check"><input type="checkbox" data-p="advloras" ${adv.applyLoras ? "checked" : ""}/> Add my LoRAs to this workflow (${(p.loras || []).filter((l) => l.name && l.on !== false).length} on, with their trigger words)</label>
+          ${adv.applyLoras ? loraSecHtml(p, o) : `<p class="muted small">LoRA nodes are chained after the workflow's model loader. LoRAs it already loads aren't added twice.</p>`}</div>`}
           <div class="row-btns"><input type="text" class="cf-wf-name" placeholder="Name" value="${esc(adv.name || "")}"/><button type="button" class="btn sm" data-p="wfsave">Save to my workflows</button>${adv.savedId ? `<button type="button" class="btn sm" data-p="wfdel">Delete saved</button>` : ""}<button type="button" class="btn sm" data-p="wfclear">Remove</button></div></div>` : ""}`;
     } else if (tab === "gpu") {
       body = window.LMWGpu ? window.LMWGpu.panelHtml() : "";
@@ -1534,12 +1661,12 @@ window.__startComfy = () => {
         <p class="small">${C.info?.ok ? `✓ Connected · ComfyUI ${esc(C.info.version || "")}${C.info.devices?.[0]?.name ? " · " + esc(String(C.info.devices[0].name).replace(/^cuda:\d+\s*/, "").replace(/\s*:.*$/, "")) : ""}` : `✗ ${esc(C.info?.error || C.infoErr || "Not detected")}`}</p>
         <p class="muted small">Start ComfyUI with <code>${START_CMD}</code>. The helper reaches it on your PC and proxies it to this site, signed in with your helper token.</p>
         <div class="cf-sec"><div class="cf-sec-h">✨ Expand idea</div>
-        <label class="row-check"><input type="checkbox" data-p="helpertoggle" ${P.helper ? "checked" : ""}/> Show ✨ Expand idea (uses your LM Studio model)</label>
-        <p class="muted small">Turns a short idea in the message box into a detailed image prompt. Thinking models (Qwen3, gpt-oss) have thinking turned down so the prompt isn't eaten by reasoning.</p>
-        <label class="cf-l">Prompt model<select data-p="expandmodel"><option value="" ${!P.expandModel ? "selected" : ""}>Auto — currently loaded or last used chat model</option>${state.models.filter((m) => m.type !== "embedding").map((m) => `<option value="${esc(m.key)}" ${P.expandModel === m.key ? "selected" : ""}>${esc(m.name || m.key)}${m.loaded ? " (loaded)" : ""}</option>`).join("")}</select></label>
-        <label class="cf-l">Instruction<textarea rows="5" data-p="expandsys" placeholder="${esc(K().DEFAULT_EXPAND_SYS)}">${esc(P.expandSys || K().DEFAULT_EXPAND_SYS)}</textarea></label>
+        <label class="row-check"><input type="checkbox" data-p="helpertoggle" ${rootP.helper ? "checked" : ""}/> Show ✨ Expand idea (uses your LM Studio model)</label>
+        <p class="muted small">Turns a short idea in the message box into a detailed prompt. Thinking models (Qwen3, gpt-oss) have thinking turned down so the prompt isn't eaten by reasoning.</p>
+        <label class="cf-l">Prompt model<select data-p="expandmodel"><option value="" ${!rootP.expandModel ? "selected" : ""}>Auto — currently loaded or last used chat model</option>${state.models.filter((m) => m.type !== "embedding").map((m) => `<option value="${esc(m.key)}" ${rootP.expandModel === m.key ? "selected" : ""}>${esc(m.name || m.key)}${m.loaded ? " (loaded)" : ""}</option>`).join("")}</select></label>
+        <label class="cf-l">Instruction<textarea rows="5" data-p="expandsys" placeholder="${esc(K().DEFAULT_EXPAND_SYS)}">${esc(rootP.expandSys || K().DEFAULT_EXPAND_SYS)}</textarea></label>
         <div class="row-btns"><button type="button" class="btn sm" data-p="expandreset">Reset instruction</button></div>
-        <label class="row-check"><input type="checkbox" data-p="expandneg" ${P.expandNeg ? "checked" : ""}/> Also suggest a negative prompt</label>
+        <label class="row-check"><input type="checkbox" data-p="expandneg" ${rootP.expandNeg ? "checked" : ""}/> Also suggest a negative prompt</label>
         </div>`;
     }
     setHtml(pn.pop, `<div class="cf-panel-head"><div class="as-tabs cf-tabs" role="tablist">${[["simple", "Simple"], ["advanced", "Advanced"], ["conn", "Connection"], ["gpu", "GPU"], ["privacy", protOn() ? "🔒 Privacy" : "Privacy"]].map(([k, n]) => `<button type="button" class="as-tab ${tab === k ? "active" : ""}" role="tab" aria-selected="${tab === k}" data-p="tab" data-t="${k}">${n}</button>`).join("")}</div><button type="button" class="icon-btn" data-p="close" aria-label="Close">✕</button></div>
@@ -1555,13 +1682,15 @@ window.__startComfy = () => {
     pn.pop.style.bottom = Math.max(8, innerHeight - r.top + 8) + "px";
   }
   async function onPanelInput(e) {
-    const t = e.target, P = prefs(), p = P.params;
+    const t = e.target, rootP = prefs(), P = scope(), p = P.params;
     if (t.dataset.k) {
       const k = t.dataset.k;
+      const presets = isVideo() ? K().VIDEO_SIZE_PRESETS : K().SIZE_PRESETS;
       if (k === "size") { if (t.value !== "custom") { const [w, h] = t.value.split("x").map(Number); p.width = w; p.height = h; if (e.type === "change") paintPanel(); } }
-      else if (["width", "height", "steps", "batch", "seed"].includes(k)) { const v = parseInt(t.value, 10); if (Number.isFinite(v)) p[k] = k === "batch" ? Math.max(1, Math.min(8, v)) : v; if (k === "width" || k === "height") { const s = C.panel.pop.querySelector(".cf-f-size"); if (s) s.value = K().SIZE_PRESETS.some((x) => x.w === p.width && x.h === p.height) ? `${p.width}x${p.height}` : "custom"; } }
-      else if (k === "cfg" || k === "denoise") { const v = parseFloat(t.value); if (Number.isFinite(v)) p[k] = v; const dn = C.panel.pop.querySelector(".cf-dn"); if (dn && k === "denoise") dn.textContent = v.toFixed(2); }
+      else if (["width", "height", "steps", "batch", "seed", "frames"].includes(k)) { const v = parseInt(t.value, 10); if (Number.isFinite(v)) p[k] = k === "batch" ? Math.max(1, Math.min(8, v)) : k === "frames" ? Math.max(1, Math.min(1024, v)) : v; if (k === "width" || k === "height") { const s = C.panel.pop.querySelector(".cf-f-size"); if (s) s.value = presets.some((x) => x.w === p.width && x.h === p.height) ? `${p.width}x${p.height}` : "custom"; } }
+      else if (k === "cfg" || k === "denoise" || k === "fps") { const v = parseFloat(t.value); if (Number.isFinite(v)) p[k] = k === "fps" ? Math.max(1, Math.min(120, v)) : v; const dn = C.panel.pop.querySelector(".cf-dn"); if (dn && k === "denoise") dn.textContent = v.toFixed(2); }
       else if (k === "seedMode") { p.seedMode = t.value; if (p.seedMode === "fixed" && !(p.seed >= 0)) p.seed = K().randomSeed(); paintPanel(); }
+      else if (k === "engine") { p.engine = t.value; if (e.type === "change") paintPanel(); }
       else p[k] = t.value;
       return savePrefs();
     }
@@ -1598,10 +1727,10 @@ window.__startComfy = () => {
       else { const sl = C.panel.pop.querySelector(".cf-f-advdn" + sel); if (sl) { sl.value = t.value; show(sl); } }
       return savePrefs();
     }
-    if (t.dataset.p === "expandsys") { P.expandSys = t.value; return savePrefs(); }
+    if (t.dataset.p === "expandsys") { rootP.expandSys = t.value; return savePrefs(); }
     if (e.type !== "change") return;
-    if (t.dataset.p === "expandmodel") { P.expandModel = t.value; return savePrefs(); }
-    if (t.dataset.p === "expandneg") { P.expandNeg = t.checked; return savePrefs(); }
+    if (t.dataset.p === "expandmodel") { rootP.expandModel = t.value; return savePrefs(); }
+    if (t.dataset.p === "expandneg") { rootP.expandNeg = t.checked; return savePrefs(); }
     if (t.dataset.p === "advloras") { P.advanced.applyLoras = t.checked; savePrefs(); return paintPanel(); }
     if (t.dataset.p === "stackpick" && t.value) { const st = (window.LMWLoras?.stacks || []).find((x) => x.id === t.value); if (st) window.LMWLoras.applyStack(st, "replace"); return; }
     if (t.dataset.p === "vchoice") { C.pv = { ...(C.pv || {}), choice: t.value }; return paintPanel(); }
@@ -1617,7 +1746,7 @@ window.__startComfy = () => {
     else if (t.dataset.p === "useadv") { P.useAdvanced = t.checked; savePrefs(); paintPanel(); }
     else if (t.dataset.p === "i2itarget") { P.advanced.i2iTarget = t.value || ""; savePrefs(); }
     else if (t.dataset.p === "advseed") { P.advanced.seedMode = t.value; savePrefs(); paintPanel(); }
-    else if (t.dataset.p === "helpertoggle") { P.helper = t.checked; savePrefs(); }
+    else if (t.dataset.p === "helpertoggle") { rootP.helper = t.checked; savePrefs(); }
     else if (t.classList.contains("cf-wf-saved") && t.value) { const w = (C.workflows || []).find((x) => x.id === t.value); if (w) { C.fupBlobs.clear(); C.i2iPv.clear(); C.i2iPending = null; const fl = K().detectFields(w.workflow, C.objInfo); P.advanced = { name: w.name, workflow: w.workflow, fields: fl, values: {}, seedMode: K().seedModeFromFields?.(fl) || "random", savedId: w.id }; P.useAdvanced = true; savePrefs(); paintPanel(); toast(`Workflow “${w.name}” loaded`); } }
   }
   function importWorkflow(text, name) {
@@ -1626,7 +1755,7 @@ window.__startComfy = () => {
     if (wf && wf.prompt && K().isApiWorkflow(wf.prompt)) wf = wf.prompt;
     try {
       const fields = K().detectFields(wf, C.objInfo);
-      const P = prefs();
+      const P = scope();
       C.fupBlobs.clear(); C.i2iPv.clear(); C.i2iPending = null;
       P.advanced = { name: name || "Imported workflow", workflow: wf, fields, values: {}, seedMode: K().seedModeFromFields?.(fields) || "random" };
       P.useAdvanced = true;
@@ -1640,10 +1769,11 @@ window.__startComfy = () => {
   }
   async function onPanelClick(e) {
     const b = e.target.closest("[data-p]"); if (!b || b.tagName === "INPUT" || b.tagName === "SELECT") return;
-    const P = prefs(), p = P.params, a = b.dataset.p;
+    const rootP = prefs(), P = scope(), p = P.params, a = b.dataset.p;
     if (a === "close") { closePanel(); return; }
+    if (a === "goadv") { C.panel.tab = "advanced"; if (!C.workflows) loadWorkflows(); paintPanel(); return; }
     if (a === "tab") { C.panel.tab = b.dataset.t; if (b.dataset.t === "advanced" && !C.workflows) loadWorkflows(); if (b.dataset.t === "privacy") loadVault().then(() => C.panel && paintPanel()); paintPanel(); return; }
-    if (a === "expandreset") { P.expandSys = ""; savePrefs(); paintPanel(); toast("Instruction reset to the default"); return; }
+    if (a === "expandreset") { rootP.expandSys = ""; savePrefs(); paintPanel(); toast("Instruction reset to the default"); return; }
     if (a.startsWith("v")) return privacyClick(a, b);
     if (a === "dice") { p.seed = K().randomSeed(); p.seedMode = "fixed"; savePrefs(); paintPanel(); }
     else if (a === "addlora") { p.loras.push({ name: "", strength: 1, clipStrength: 1 }); savePrefs(); paintPanel(); C.panel?.pop.querySelector(`.cf-lora[data-i="${p.loras.length - 1}"] select`)?.focus(); }
@@ -1670,8 +1800,10 @@ window.__startComfy = () => {
       const q = P.advanced.savedId ? sb.from("comfy_workflows").update(row).eq("id", P.advanced.savedId).select().single() : sb.from("comfy_workflows").insert(row).select().single();
       const { data, error } = await q;
       if (error) return toast(error.message, true);
-      P.advanced.name = name; P.advanced.savedId = data.id; savePrefs(); await loadWorkflows(); paintPanel(); toast("Workflow saved");
-    } else if (a === "wfdel") { if (!(await lmwAsk("Delete this saved workflow?", { ok: "Delete", danger: true }))) return; await sb.from("comfy_workflows").delete().eq("id", P.advanced.savedId); delete P.advanced.savedId; savePrefs(); await loadWorkflows(); paintPanel(); }
+      P.advanced.name = name; P.advanced.savedId = data.id;
+      if (isVideo() && !rootP.videoWorkflowIds.includes(data.id)) rootP.videoWorkflowIds.push(data.id);
+      savePrefs(); await loadWorkflows(); paintPanel(); toast("Workflow saved");
+    } else if (a === "wfdel") { if (!(await lmwAsk("Delete this saved workflow?", { ok: "Delete", danger: true }))) return; const delId = P.advanced.savedId; await sb.from("comfy_workflows").delete().eq("id", delId); rootP.videoWorkflowIds = (rootP.videoWorkflowIds || []).filter((x) => x !== delId); delete P.advanced.savedId; savePrefs(); await loadWorkflows(); paintPanel(); }
   }
 
   // ---------- privacy (image vault) ----------
@@ -2233,11 +2365,13 @@ window.__startComfy = () => {
     const pct = pending && g.live?.kind === "sampling" && g.live.pct != null ? g.live.pct : (pending && g.status === "running" ? 4 : 0);
     const held = !pending && !locked && !!im && ldHeld(im) && !ldCached(im);
     if (held) cls.push("ld-held");
+    const vidOut = !pending && im && K().isVideoOutput(im);
+    if (vidOut) cls.push("is-video");
     const src = held ? "" : pending && g.live?.preview && !ldOn() ? g.live.preview : (i === 0 && thumbOf(g) ? thumbOf(g) : "");
     const n = (g.images || []).length;
-    if (locked) return `<button type="button" class="${cls.join(" ")}" data-k="${esc(k)}" data-id="${esc(g.id)}" data-i="${i}" title="Locked" aria-label="Locked image"><div class="gal-lock">${LOCK_SVG}</div>${g.favorited ? `<span class="gal-star" title="Favorite">★</span>` : ""}<span class="gal-check" aria-hidden="true">✓</span></button>`;
+    if (locked) return `<button type="button" class="${cls.join(" ")}" data-k="${esc(k)}" data-id="${esc(g.id)}" data-i="${i}" title="Locked" aria-label="Locked"><div class="gal-lock">${LOCK_SVG}</div>${g.favorited ? `<span class="gal-star" title="Favorite">★</span>` : ""}<span class="gal-check" aria-hidden="true">✓</span></button>`;
     return `<button type="button" class="${cls.join(" ")}" data-k="${esc(k)}" data-id="${esc(g.id)}" data-i="${i}" title="${alt}" aria-label="${held ? alt + " (not loaded, Load)" : alt}">
-      ${held ? ldPhHtml(im, g, false) : src ? `<img alt="${alt}" src="${esc(src)}" ${src.startsWith("data:") || src.startsWith("blob:") ? "" : `data-fill="1"`} loading="lazy"/>` : (im ? `<img alt="${alt}" data-fill="1" loading="lazy"/>` : "")}
+      ${held ? ldPhHtml(im, g, false) : vidOut ? `<div class="gal-vid-thumb"><span aria-hidden="true">🎬</span>${esc((im.filename || "Video").slice(0, 22))}</div>` : src ? `<img alt="${alt}" src="${esc(src)}" ${src.startsWith("data:") || src.startsWith("blob:") ? "" : `data-fill="1"`} loading="lazy"/>` : (im ? `<img alt="${alt}" data-fill="1" loading="lazy"/>` : "")}
       ${pending ? `<div class="gal-pending">${g.live?.preview ? "" : `<span class="spinner sm"></span>`}<span class="gal-pl">${esc(live)}</span></div><div class="gal-prog"><i style="width:${pct}%"></i></div>` : ""}
       ${!pending && im && G.missing.has(imKey(im)) ? `<div class="gal-miss">Missing on PC</div>` : ""}
       ${g.favorited ? `<span class="gal-star" title="Favorite">★</span>` : ""}
@@ -2505,10 +2639,21 @@ window.__startComfy = () => {
       }
       const key = imKey(im);
       const offline = imgOffline(im);
+      const oldVid = stage.querySelector("video.lb-video");
+      if (oldVid) oldVid.remove();
       try {
         if (G.missing.has(key)) throw Object.assign(new Error("missing on PC"), { missing: true });
         if (offline) throw Object.assign(new Error("offline"), { offline: true });
-        img.src = await imageUrl(im);
+        if (K().isVideoOutput(im)) {
+          img.classList.add("hidden");
+          const v = document.createElement("video");
+          v.className = "lb-video";
+          v.controls = true; v.autoplay = true; v.playsInline = true; v.loop = true; v.preload = "metadata";
+          v.src = await imageUrl(im, "full");
+          stage.appendChild(v);
+        } else {
+          img.src = await imageUrl(im);
+        }
       } catch (e) {
         if (e.locked) { img.classList.add("hidden"); miss.classList.remove("hidden"); miss.innerHTML = `${LOCK_SVG}<span>Locked</span><button type="button" class="btn sm primary" data-lb="unlock">Unlock</button>`; }
         else if (e.missing) {
@@ -2816,15 +2961,17 @@ window.__startComfy = () => {
     async reuseRecord(rec, convId = null) { const g = await genFromRecord(rec, convId); if (prm(g).hidden) { toast("Unlock first to reuse this prompt", true); openUnlock(); return false; } reuse(g); return true; },
     get current() { const id = state.currentId; const r = id && C.runs.get(id); return r || null; },
     idleMeta() {
-      if (!C.info) return !base() ? "ComfyUI · connect your helper in Settings" : C.infoKind === "old" ? "ComfyUI · restart the helper to get v1.3.0" : C.infoKind ? "ComfyUI · helper not reachable" : "ComfyUI · checking…";
+      const label = isVideo() ? "ComfyUI Video" : "ComfyUI";
+      if (!C.info) return !base() ? `${label} · connect your helper in Settings` : C.infoKind === "old" ? `${label} · restart the helper to get v1.3.0` : C.infoKind ? `${label} · helper not reachable` : `${label} · checking…`;
       if (!C.info.ok) return "ComfyUI not detected";
-      const P = prefs();
-      if (P.useAdvanced && P.advanced?.workflow) return `ComfyUI ${C.info.version || ""} · ${P.advanced.name || "workflow"}`;
-      return `ComfyUI ${C.info.version || ""} · ${(P.params.ckpt || "no checkpoint").replace(/\.(safetensors|ckpt|pt)$/i, "")}`;
+      const P = scope();
+      if (P.useAdvanced && P.advanced?.workflow) return `${label} ${C.info.version || ""} · ${P.advanced.name || "workflow"}`;
+      if (isVideo()) return `${label} ${C.info.version || ""} · ${P.params.width}×${P.params.height} · ${P.params.frames}f`;
+      return `${label} ${C.info.version || ""} · ${(P.params.ckpt || "no checkpoint").replace(/\.(safetensors|ckpt|pt)$/i, "")}`;
     },
-    activate() { prefs(); paintStrip(); probe(true); $("#empty")?.classList.add("hidden"); galActivate(); window.LMWLoras?.load?.().then(() => paintStrip()).catch(() => {}); },
+    activate() { closePanel(); prefs(); paintStrip(); probe(true); $("#empty")?.classList.add("hidden"); galActivate(); window.LMWLoras?.load?.().then(() => paintStrip()).catch(() => {}); },
     // 1.7.42: true when the Advanced workflow in use has no prompt input, so an empty message box can still Generate.
-    promptless() { try { const P = prefs(); return !!(P.useAdvanced && P.advanced?.workflow && !K().workflowNeedsPrompt(P.advanced.workflow, C.objInfo)); } catch { return false; } },
+    promptless() { try { const P = scope(); return !!(P.useAdvanced && P.advanced?.workflow && !K().workflowNeedsPrompt(P.advanced.workflow, C.objInfo)); } catch { return false; } },
     deactivate() { closePanel(); closeQueue(); closeLightbox(); window.LMWLoras?.close?.(); paintStrip(); galDeactivate(); },
     reset, open, submit, probe: () => probe(false), convId: () => C.conv?.id || null, helperDown: () => C.infoKind === "down",
     // GPU memory (comfygpu.js): what to warm up, and repaint hooks.
@@ -2845,14 +2992,14 @@ window.__startComfy = () => {
     loadObj: (f) => loadObjectInfo(f),
     gpuChanged() {
       menuStatus();
-      if (state.mode === "comfy") paintStrip();
+      if (isComfyAny()) paintStrip();
       if (C.panel?.tab === "gpu") { const b = C.panel.pop.querySelector(".cf-panel-body"), y = b ? b.scrollTop : 0, ae = document.activeElement; const key = ae?.dataset?.gxk; paintPanel(); const nb = C.panel?.pop.querySelector(".cf-panel-body"); if (nb) nb.scrollTop = y; if (key) C.panel?.pop.querySelector(`[data-gxk="${key}"]`)?.focus?.(); }
     },
     onSidebar: galOnSidebar, goToGen: galGoTo,
     // LoRA library page (lorapage.js)
     prefs: () => prefs(), savePrefs: () => savePrefs(),
     paint() { paintStrip(); if (C.panel && C.panel.tab !== "gpu") paintPanel(); },
-    lorasChanged() { if (state.mode === "comfy") paintStrip(); if (C.panel && (C.panel.tab === "simple" || C.panel.tab === "advanced")) paintPanel(); },
+    lorasChanged() { if (isComfyAny()) paintStrip(); if (C.panel && (C.panel.tab === "simple" || C.panel.tab === "advanced")) paintPanel(); },
     get state() { return C; },
   };
   // Pick up jobs that finished while every tab was closed, even before the user opens ComfyUI mode (for the sidebar dots).

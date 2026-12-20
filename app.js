@@ -140,8 +140,10 @@ function startApp() {
     agent: { icon: "⚡", name: "Agent", desc: "Tasks with files, terminal and tools on your PC" },
     st: { icon: "🎭", name: "SillyTavern", short: "Tavern", desc: "The real SillyTavern app, run by your helper" },
     comfy: { icon: "🎨", name: "ComfyUI", desc: "Make images with ComfyUI on your PC" },
+    video: { icon: "🎬", name: "Video", desc: "Make videos with ComfyUI on your PC" },
   };
-  const MODE_ORDER = ["chat", "agent", "st", "comfy"];
+  const MODE_ORDER = ["chat", "agent", "st", "comfy", "video"];
+  const isComfyMode = (m = state.mode) => m === "comfy" || m === "video";
   const modeStatus = {};
   const state = {
     user: null,
@@ -158,7 +160,7 @@ function startApp() {
     pane: null, // DOM container for the current view's messages
     authMode: "signin",
     search: "",
-    mode: ["agent", "comfy", "st"].includes(safeStorage.getItem("lmw-mode")) ? safeStorage.getItem("lmw-mode") : "chat",
+    mode: ["agent", "comfy", "video", "st"].includes(safeStorage.getItem("lmw-mode")) ? safeStorage.getItem("lmw-mode") : "chat",
     convFilter: null, // sidebar filter: null = follow the current mode, "all", or a mode id
   };
 
@@ -761,7 +763,7 @@ function startApp() {
       const d = convDot(c.id);
       if (d) out.push({ mode: convMode(c), d, active: d === RUN_DOT.running || d === RUN_DOT.waiting });
     }
-    for (const r of runs.values()) if (!seen.has(r.id)) { const d = runDot(r); if (d) out.push({ mode: r.kind === "agent" ? "agent" : r.kind === "comfy" ? "comfy" : "chat", d, active: isActive(r) }); }
+    for (const r of runs.values()) if (!seen.has(r.id)) { const d = runDot(r); if (d) out.push({ mode: r.kind === "agent" ? "agent" : r.kind === "video" ? "video" : r.kind === "comfy" ? "comfy" : "chat", d, active: isActive(r) }); }
     return out;
   }
   const BASE_TITLE = document.title;
@@ -1165,7 +1167,7 @@ function startApp() {
     } else {
       const mk = state.model, name = modelLabel(mk);
       meta = name || mk || (state.models.length ? "pick a model to start" : "connect your rig in Settings");
-      if (state.mode === "comfy") meta = window.LMWComfy?.idleMeta?.() || "ComfyUI";
+      if (isComfyMode()) meta = window.LMWComfy?.idleMeta?.() || (state.mode === "video" ? "ComfyUI Video" : "ComfyUI");
       if (state.mode === "chat") {
         const la = [...(state.messages || [])].reverse().find((m) => m.role === "assistant" && m.meta?.tokens);
         if (la) meta += ` · last reply ${la.meta.est ? "~" : ""}${Number(la.meta.tokens).toLocaleString("en-US")} tokens${la.meta.tps ? ` · ${la.meta.tps} tok/s` : ""}`;
@@ -1175,7 +1177,7 @@ function startApp() {
     const set = (n, v) => { if (n.textContent !== v) n.textContent = v; };
     const show2 = (n, on) => n.classList.toggle("hidden", !on);
     el.dataset.state = st;
-    const comfyBar = state.mode === "comfy";
+    const comfyBar = isComfyMode();
     if (el._pipMode !== comfyBar) { el._pipMode = comfyBar; const names = comfyBar ? ["Preparing", "Sampling", "Finishing"] : ["Thinking", "Working", "Reviewing"]; el.querySelectorAll(".rb-pips li span").forEach((sp, i) => (sp.textContent = names[i])); }
     set(q(".rb-label"), label);
     set(q(".rb-meta"), meta);
@@ -1240,7 +1242,7 @@ function startApp() {
     else if (r) r.unseen = false;
     state.chatRun = null;
   }
-  function currentRun() { return state.mode === "agent" ? window.Agent?.current : state.mode === "comfy" ? window.LMWComfy?.current : state.mode === "st" ? null : state.chatRun; }
+  function currentRun() { return state.mode === "agent" ? window.Agent?.current : isComfyMode() ? window.LMWComfy?.current : state.mode === "st" ? null : state.chatRun; }
 
   // ---------- Rig-side runs (helper 1.2.0+) ----------
   // With a new enough helper, chat replies and agent tasks run ON THE RIG: closing the tab, sleeping the laptop or
@@ -1803,7 +1805,7 @@ function startApp() {
     if (net.slow() && !busy) d *= 2;
     return d;
   }
-  document.addEventListener("visibilitychange", () => { if (!document.hidden && state.user && (state.mode === "comfy" || state.mode === "st")) window.LMWGpu?.refresh?.(true); });
+  document.addEventListener("visibilitychange", () => { if (!document.hidden && state.user && (isComfyMode() || state.mode === "st")) window.LMWGpu?.refresh?.(true); });
   document.addEventListener("visibilitychange", () => { if (!document.hidden && state.user) pollSoon(); });
   window.addEventListener("online", () => { if (state.user) pollSoon(); });
 
@@ -1828,7 +1830,7 @@ function startApp() {
     paintFilter(f);
     const convs = state.conversations.filter((c) => (f === "all" || convMode(c) === f) && (!q || (c.title || "").toLowerCase().includes(q)));
     if (!convs.length) {
-      list.innerHTML = `<div class="conv-empty">${q ? "No matches." : f === "agent" ? "No agent tasks yet. Start one!" : f === "comfy" ? "No image sessions yet. Describe an image to start one!" : f === "all" ? "Nothing here yet." : "No chats yet. Start one!"}</div>`;
+      list.innerHTML = `<div class="conv-empty">${q ? "No matches." : f === "agent" ? "No agent tasks yet. Start one!" : f === "comfy" ? "No image sessions yet. Describe an image to start one!" : f === "video" ? "No video sessions yet. Describe a video to start one!" : f === "all" ? "Nothing here yet." : "No chats yet. Start one!"}</div>`;
       return;
     }
     let lastGroup = "";
@@ -1902,7 +1904,7 @@ function startApp() {
     state.messages = [];
     const pane = mountPane(newPane());
     if (state.mode === "agent") window.Agent?.reset(pane);
-    else if (state.mode === "comfy") window.LMWComfy?.reset(pane);
+    else if (isComfyMode()) window.LMWComfy?.reset(pane);
     else if (state.mode === "st") window.LMWST?.mount(pane);
     else renderMessages();
     setUsage(0, false);
@@ -1927,7 +1929,7 @@ function startApp() {
     markSeen(id);
     renderSidebar();
     closeSidebar();
-    if (convMode(c) === "comfy") { await window.LMWComfy?.open(c, r?.pane || mountPane(newPane())); updateSend(); return; }
+    if (isComfyMode(convMode(c))) { await window.LMWComfy?.open(c, r?.pane || mountPane(newPane())); updateSend(); return; }
     const known = rig.known.get(id);
     if ((!r || !r.pane) && known && ACTIVE_ST(known.status) && rigRunsUsable()) {
       // Still running on the rig (started before a reload, or on another device): re-attach live.
@@ -2025,7 +2027,7 @@ function startApp() {
     const pane = state.pane && state.pane.isConnected ? state.pane : mountPane(newPane());
     pane.replaceChildren();
     if (state.mode === "agent") return window.Agent?.reset(pane);
-    if (state.mode === "comfy") return window.LMWComfy?.reset(pane, true);
+    if (isComfyMode()) return window.LMWComfy?.reset(pane, true);
     if (state.mode === "st") return window.LMWST?.mount(pane);
     show("#empty", state.messages.length === 0);
     for (const m of state.messages) if (m.role !== "system") pane.appendChild(messageRow(m));
@@ -2068,12 +2070,12 @@ function startApp() {
   function updateSend() {
     const btn = $("#send");
     document.body.classList.toggle("run-active", isActive(currentRun()));
-    if (isActive(currentRun()) && !(state.mode === "comfy" && (input.value.trim() || comfyPromptless()))) { btn.textContent = "■"; btn.classList.add("stop"); btn.disabled = false; btn.title = "Stop"; }
-    else if (state.mode === "comfy") { btn.textContent = "🎨"; btn.classList.remove("stop"); btn.disabled = !input.value.trim() && !comfyPromptless(); btn.title = "Generate"; input.placeholder = comfyPromptless() ? "No prompt needed for this workflow: press 🎨 to run it" : "Describe the image you want…"; }
+    if (isActive(currentRun()) && !(isComfyMode() && (input.value.trim() || comfyPromptless()))) { btn.textContent = "■"; btn.classList.add("stop"); btn.disabled = false; btn.title = "Stop"; }
+    else if (isComfyMode()) { const ic = state.mode === "video" ? "🎬" : "🎨"; btn.textContent = ic; btn.classList.remove("stop"); btn.disabled = !input.value.trim() && !comfyPromptless(); btn.title = state.mode === "video" ? "Generate video" : "Generate"; input.placeholder = comfyPromptless() ? `No prompt needed for this workflow: press ${ic} to run it` : state.mode === "video" ? "Describe the video you want…" : "Describe the image you want…"; }
     else { btn.textContent = "↑"; btn.classList.remove("stop"); btn.disabled = !input.value.trim(); btn.title = "Send"; }
   }
   async function submitPrompt(text) {
-    if (state.mode === "comfy") return window.LMWComfy?.submit(text);
+    if (isComfyMode()) return window.LMWComfy?.submit(text);
     if (state.mode === "st") return false;
     if (state.mode === "agent") {
       if (!state.model) { toast("Pick a model first", true); openModelMenu(); return false; }
@@ -2089,11 +2091,11 @@ function startApp() {
     e.preventDefault();
     const cur = currentRun();
     // ComfyUI queues more jobs while one runs: the button stops only when the box is empty.
-    if (isActive(cur) && !(state.mode === "comfy" && (input.value.trim() || comfyPromptless()))) { cur.stop(); return; }
+    if (isActive(cur) && !(isComfyMode() && (input.value.trim() || comfyPromptless()))) { cur.stop(); return; }
     const text = input.value.trim();
-    if (!text && !(state.mode === "comfy" && comfyPromptless())) return;
+    if (!text && !(isComfyMode() && comfyPromptless())) return;
     if (state.mode === "st") return;
-    if (state.mode === "comfy") { if (await window.LMWComfy?.submit(text)) { input.value = ""; autosize(); } return; }
+    if (isComfyMode()) { if (await window.LMWComfy?.submit(text)) { input.value = ""; autosize(); } return; }
     if (state.mode === "agent") {
       if (!state.model) { toast("Pick a model first", true); openModelMenu(); return; }
       input.value = ""; autosize();
@@ -2621,7 +2623,7 @@ function startApp() {
   })();
 
   // ---------- Modes: Chat / Agent / SillyTavern / ComfyUI ----------
-  function convMode(c) { const m = c?.mode || "chat"; return MODES[m] && m !== "st" ? m : "chat"; }
+  function convMode(c) { if (c?.mode === "video" || (c?.mode === "comfy" && c?.model === "comfy:video")) return "video"; const m = c?.mode || "chat"; return MODES[m] && m !== "st" ? m : "chat"; }
   // Status of a mode for the menu: { cls, text } (cls is a dot colour), filled by the mode modules.
   function setModeStatus(mode, st) { modeStatus[mode] = st; paintModeActivity(); }
   function sideFilter() { const f = state.convFilter; if (f) return f; return state.mode === "st" ? "all" : state.mode; }
@@ -2661,7 +2663,7 @@ function startApp() {
       o.classList.toggle("current", m === state.mode);
       const st = o.querySelector(".mo-status");
       st.innerHTML = l ? `<span class="run-dot sm ${esc(l.cls || "")}"></span>${esc(l.text || "")}` : "";
-      const slot = o.querySelector(".mo-act-slot"); if (slot) slot.innerHTML = m === "comfy" ? (window.LMWGpu?.menuAction?.() || "") : "";
+      const slot = o.querySelector(".mo-act-slot"); if (slot) slot.innerHTML = (m === "comfy" || m === "video") ? (window.LMWGpu?.menuAction?.() || "") : "";
     });
   }
   const isPhoneUi = () => window.matchMedia("(max-width: 820px)").matches;
@@ -2705,7 +2707,7 @@ function startApp() {
     else if (e.key === "End") go(opts.length - 1);
     else if (e.key === "Enter" || e.key === " ") { e.preventDefault(); if (i >= 0) pickMode(opts[i].dataset.mode, true); }
     else if (e.key === "Escape" || e.key === "Tab") { if (e.key === "Escape") e.preventDefault(); closeModeMenu(e.key === "Escape"); }
-    else if (/^[1-4]$/.test(e.key)) { e.preventDefault(); pickMode(MODE_ORDER[Number(e.key) - 1], true); }
+    else if (/^[1-5]$/.test(e.key)) { e.preventDefault(); pickMode(MODE_ORDER[Number(e.key) - 1], true); }
   }
   function pickMode(m, focusBtn = false) {
     closeModeMenu(focusBtn);
@@ -2728,7 +2730,7 @@ function startApp() {
     }
   }
   // Modes whose code is loaded on demand (see "Lazy feature code" below).
-  const MODE_GROUP = { agent: "agent", comfy: "comfy", st: "st" };
+  const MODE_GROUP = { agent: "agent", comfy: "comfy", video: "comfy", st: "st" };
   let modeTok = 0;
   function setMode(mode, opts = {}) {
     if (!MODES[mode]) mode = "chat";
@@ -2751,7 +2753,7 @@ function startApp() {
     queueMicrotask(renderBar);
     const prev = state.mode;
     leaveCurrent();
-    if (prev === "comfy" && mode !== "comfy") window.LMWComfy?.deactivate?.();
+    if (isComfyMode(prev) && !isComfyMode(mode)) window.LMWComfy?.deactivate?.();
     if (prev === "st" && mode !== "st") window.LMWST?.deactivate?.();
     state.mode = mode;
     if (!opts.keepFilter) state.convFilter = null;
@@ -2760,16 +2762,16 @@ function startApp() {
     document.body.classList.toggle("agent-mode", mode === "agent");
     const mb = $("#mode-btn");
     if (mb) { mb.querySelector(".mb-ic").textContent = MODES[mode].icon; mb.querySelector(".mb-name").textContent = MODES[mode].name; mb.querySelector(".mb-short").textContent = MODES[mode].short || MODES[mode].name; mb.title = `Mode: ${MODES[mode].name} (click to switch)`; mb.setAttribute("aria-label", `Mode: ${MODES[mode].name}. Switch mode`); }
-    $("#new-chat").innerHTML = `<span>＋</span> ${mode === "agent" ? "New task" : mode === "comfy" ? "New image session" : "New chat"}`;
+    $("#new-chat").innerHTML = `<span>＋</span> ${mode === "agent" ? "New task" : mode === "comfy" ? "New image session" : mode === "video" ? "New video session" : "New chat"}`;
     $("#chat-search").placeholder = mode === "agent" ? "Search tasks" : "Search chats";
-    input.placeholder = mode === "agent" ? "Describe a task for the agent…" : mode === "comfy" ? "Describe the image you want…" : "Message your model…";
+    input.placeholder = mode === "agent" ? "Describe a task for the agent…" : mode === "comfy" ? "Describe the image you want…" : mode === "video" ? "Describe the video you want…" : "Message your model…";
     state.currentId = null;
     state.messages = [];
     mountPane(newPane());
     renderSidebar();
     renderMessages();
     if (mode === "agent") window.Agent?.activate();
-    else if (mode === "comfy") window.LMWComfy?.activate?.();
+    else if (isComfyMode(mode)) window.LMWComfy?.activate?.();
     else if (mode === "st") window.LMWST?.activate?.();
     else { $("#empty h1").textContent = "What can I help with?"; $("#empty-hint").textContent = "Pick a model above and start chatting."; setModel(state.model, false); }
     setUsage(0, false);

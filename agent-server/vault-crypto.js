@@ -156,11 +156,24 @@ export function pngSize(buf) {
   if (!Buffer.isBuffer(buf) || buf.length < 24 || !buf.subarray(0, 8).equals(PNG_SIG)) return null;
   return { w: buf.readUInt32BE(16), h: buf.readUInt32BE(20) };
 }
-export function sniffMime(buf) {
-  if (buf.subarray(0, 8).equals(PNG_SIG)) return "image/png";
-  if (buf[0] === 0xff && buf[1] === 0xd8) return "image/jpeg";
-  if (buf.subarray(0, 4).toString("latin1") === "RIFF" && buf.subarray(8, 12).toString("latin1") === "WEBP") return "image/webp";
-  if (buf.subarray(0, 3).toString("latin1") === "GIF") return "image/gif";
+const EXT_MIME = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", webp: "image/webp", gif: "image/gif", apng: "image/apng", mp4: "video/mp4", m4v: "video/mp4", webm: "video/webm", mov: "video/quicktime", mkv: "video/x-matroska" };
+export function sniffMime(buf, filename = "") {
+  if (Buffer.isBuffer(buf)) {
+    if (buf.length >= 8 && buf.subarray(0, 8).equals(PNG_SIG)) return "image/png";
+    if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xd8) return "image/jpeg";
+    if (buf.length >= 12 && buf.subarray(0, 4).toString("latin1") === "RIFF" && buf.subarray(8, 12).toString("latin1") === "WEBP") return "image/webp";
+    if (buf.length >= 3 && buf.subarray(0, 3).toString("latin1") === "GIF") return "image/gif";
+    if (buf.length >= 12 && buf.subarray(4, 8).toString("latin1") === "ftyp") {
+      const brand = buf.subarray(8, 12).toString("latin1");
+      return brand === "qt  " ? "video/quicktime" : "video/mp4";
+    }
+    if (buf.length >= 4 && buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) {
+      const head = buf.subarray(0, Math.min(64, buf.length)).toString("latin1").toLowerCase();
+      return head.includes("matroska") && !head.includes("webm") ? "video/x-matroska" : "video/webm";
+    }
+  }
+  const m = String(filename || "").match(/\.([a-z0-9]+)$/i);
+  if (m && EXT_MIME[m[1].toLowerCase()]) return EXT_MIME[m[1].toLowerCase()];
   return "application/octet-stream";
 }
 // Decode an 8-bit, non-interlaced PNG (grey, grey+alpha, RGB, RGBA) → { px, w, h, ch } (px = unfiltered samples).
