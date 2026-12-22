@@ -1910,28 +1910,29 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
   async function route(req, res, url, { send, readJson, cors }) {
     const p = url.pathname.replace(/\/+$/, "");
     const nc = { ...cors, "Cache-Control": "private, no-store" };
+    const cc = { ...cors, "Cache-Control": "private, no-cache" };
     const sid = String(req.headers["x-lmw-vault"] || "");
     // 1.6.2: a successful answer is always a JSON object, and lists the page reads (items, jobs, …) are always arrays.
     const LISTS = ["items", "jobs", "categories", "stacks", "files"];
-    const ok = (body) => {
+    const ok = (body, { etag = false } = {}) => {
       if (!body || typeof body !== "object" || Array.isArray(body)) {
         log.warn?.(`[loras] ${req.method} ${p} produced ${body === null ? "null" : Array.isArray(body) ? "a list" : typeof body} instead of an object; sending an empty library answer`);
         body = { ok: true, items: [], jobs: [], categories: data.categories || [], stacks: data.stacks || [] };
       }
       for (const k of LISTS) if (k in body && !Array.isArray(body[k])) { log.warn?.(`[loras] ${req.method} ${p}: "${k}" wasn't a list; sent []`); body[k] = []; }
       if ((p === "/api/loras" || p === "/api/loras/jobs") && !Array.isArray(body.jobs)) body.jobs = [];
-      return send(res, 200, body, nc);
+      return send(res, 200, body, etag ? cc : nc, etag ? { etag: true } : undefined);
     };
     try {
-      if (p === "/api/loras" && req.method === "GET") { if (url.searchParams.get("rescan") === "1") await rescan(true); return ok(await list()); }
+      if (p === "/api/loras" && req.method === "GET") { if (url.searchParams.get("rescan") === "1") await rescan(true); return ok(await list(), { etag: true }); }
       if (p === "/api/loras/jobs" && req.method === "GET") return ok({ ok: true, jobs: jobsView(), hashing: { pending: hashQ.length + (hashing ? 1 : 0) } });
-      if (p === "/api/loras/browse" && req.method === "GET") return ok(await browse(Object.fromEntries(url.searchParams)));
+      if (p === "/api/loras/browse" && req.method === "GET") return ok(await browse(Object.fromEntries(url.searchParams)), { etag: true });
       if (p === "/api/loras/hf" && req.method === "GET") return ok(await hfRepo(url.searchParams.get("repo"), { readme: url.searchParams.get("readme") === "1", kind: url.searchParams.get("kind") || "" }));
       if (p === "/api/loras/ms" && req.method === "GET") return ok(await msRepo(url.searchParams.get("repo"), { readme: url.searchParams.get("readme") === "1", kind: url.searchParams.get("kind") || "" }));
       if (p === "/api/loras/ckpt" && req.method === "GET") return ok(await ckptBase(url.searchParams.get("name")));
-      if (p === "/api/loras/checkpoints" && req.method === "GET") { if (url.searchParams.get("rescan") === "1") await rescanCkpts(true); return ok(await listCkpts()); }
+      if (p === "/api/loras/checkpoints" && req.method === "GET") { if (url.searchParams.get("rescan") === "1") await rescanCkpts(true); return ok(await listCkpts(), { etag: true }); }
       const cim = p.match(/^\/api\/loras\/checkpoints\/item\/(.+)$/);
-      if (cim && req.method === "GET") return ok(await ckptItemDetail(decodeURIComponent(cim[1])));
+      if (cim && req.method === "GET") return ok(await ckptItemDetail(decodeURIComponent(cim[1])), { etag: true });
       const cpm = p.match(/^\/api\/loras\/checkpoints\/preview\/([^/]+?)(?:\/([1-5]))?$/);
       if (cpm && req.method === "GET") {
         const cid = decodeURIComponent(cpm[1]);
@@ -1949,7 +1950,7 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
         return res.end(r.body);
       }
       const im = p.match(/^\/api\/loras\/item\/(.+)$/);
-      if (im && req.method === "GET") return ok(itemDetail(im[1]));
+      if (im && req.method === "GET") return ok(itemDetail(im[1]), { etag: true });
       if (p === "/api/loras/hfimg" && req.method === "GET") {
         const r = await hfImage(url.searchParams.get("u"), url.searchParams.get("w"));
         res.writeHead(200, { ...Object.fromEntries(Object.entries(nc).filter(([k]) => k.toLowerCase() !== "content-type")), "Content-Type": r.mime, "Content-Length": r.body.length, "X-Content-Type-Options": "nosniff", "Cache-Control": "private, max-age=3600" });

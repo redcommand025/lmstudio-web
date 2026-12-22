@@ -10,6 +10,7 @@ import https from "node:https";
 import net from "node:net";
 import tls from "node:tls";
 import crypto from "node:crypto";
+import zlib from "node:zlib";
 
 export const DEFAULT_COMFY_URL = "http://127.0.0.1:8188";
 export const START_HINT = "Start ComfyUI on the rig with:  python main.py --listen 127.0.0.1 --port 8188  (or the ComfyUI desktop app), then set its address in Settings → ComfyUI.";
@@ -22,6 +23,53 @@ export function normComfyUrl(u) {
   const url = new URL(s);
   if (!/^https?:$/.test(url.protocol)) throw new Error("ComfyUI URL must start with http:// or https://");
   return url.origin + url.pathname.replace(/\/+$/, "");
+}
+
+
+// 1.9.5: ComfyUI node classes needed by Simple Image / Video / Music modes.
+// Used by GET /comfyui/object_info?slim=1 (&extra=ClassA,ClassB for Advanced workflows) to shrink a 3-10 MB
+// /object_info response down to ~15-40 KB (~3-8 KB brotli/gzipped, or 0 bytes on 304 Not Modified).
+export const SLIM_OBJECT_INFO_NODES = new Set([
+  // Simple Image & shared loaders/samplers
+  "CheckpointLoaderSimple", "CLIPTextEncode", "KSampler", "KSamplerAdvanced",
+  "VAEDecode", "VAEEncode", "SaveImage", "LoadImage", "EmptyLatentImage", "RepeatLatentBatch",
+  "LoraLoader", "LoraLoaderModelOnly", "UNETLoader", "CLIPLoader", "VAELoader", "ModelSamplingSD3",
+  // Simple Video
+  "ImageOnlyCheckpointLoader", "SVD_img2vid_Conditioning",
+  "ADE_LoadAnimateDiffModel", "ADE_AnimateDiffLoaderWithContext",
+  "EmptyHunyuanLatentVideo", "EmptyWanLatentVideo", "WanImageToVideo",
+  "EmptyLTXVLatentVideo", "LTXVConditioning", "LTXVImgToVideo",
+  "VHS_VideoCombine", "SaveVideo", "CreateVideo", "SaveWEBM", "SaveAnimatedWEBP", "SaveAnimatedPNG",
+  // Simple Music
+  "EmptyAceStepLatentAudio", "TextEncodeAceStepAudio", "ConditioningZeroOut",
+  "EmptyLatentAudio", "ConditioningStableAudio", "VAEDecodeAudio", "LoadAudio",
+  "SaveAudio", "SaveAudioMP3", "SaveAudioOpus", "SaveAudioFLAC", "SaveAudioWAV",
+]);
+
+export function filterSlimObjectInfo(fullObj, extra = []) {
+  if (!fullObj || typeof fullObj !== "object") return {};
+  const out = {};
+  for (const name of SLIM_OBJECT_INFO_NODES) {
+    if (Object.prototype.hasOwnProperty.call(fullObj, name)) out[name] = fullObj[name];
+  }
+  for (const raw of extra || []) {
+    const name = String(raw || "").trim();
+    if (name && Object.prototype.hasOwnProperty.call(fullObj, name)) out[name] = fullObj[name];
+  }
+  return out;
+}
+
+const COMPRESSIBLE_CT = /^(application\/json|text\/(?!event-stream)|application\/javascript|image\/svg\+xml)/i;
+function etagMatches(inm, etag) {
+  if (!inm || !etag) return false;
+  const norm = (s) => String(s || "").trim().replace(/^W\//i, "");
+  const target = norm(etag);
+  return String(inm).split(",").some((part) => { const p = part.trim(); return p === "*" || norm(p) === target; });
+}
+function mergeVary(existing, token) {
+  const parts = String(existing || "").split(",").map((s) => s.trim()).filter(Boolean);
+  if (!parts.some((p) => p.toLowerCase() === token.toLowerCase())) parts.push(token);
+  return parts.join(", ");
 }
 
 const HOP = new Set(["connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade", "host", "authorization", "origin", "referer", "cookie"]);
@@ -83,8 +131,70 @@ export function makeComfy({ cfg, save, corsHeaders, tokenOk, vault = null, keepA
     } finally { clearTimeout(t); }
   }
 
+  const OBJ_CACHE_TTL_MS = 45_000;
+  let objCache = null; // { raw: Buffer, parsed: object, at: number }
+  let objInflight = null;
+  function invalidateObjectInfo() { objCache = null; }
+
+  async function fetchObjectInfo(fresh = false) {
+    if (!fresh && objCache && Date.now() - objCache.at < OBJ_CACHE_TTL_MS) return objCache;
+    if (!fresh && objInflight) return objInflight;
+    const p = (async () => {
+      const r = await fetch(base() + "/object_info", { signal: AbortSignal.timeout(30_000) });
+      if (!r.ok) {
+        const err = new Error(`ComfyUI at ${base()} answered ${r.status} for /object_info.`);
+        err.status = r.status;
+        throw err;
+      }
+      const raw = Buffer.from(await r.arrayBuffer());
+      const parsed = JSON.parse(raw.toString("utf8"));
+      const entry = { raw, parsed, at: Date.now() };
+      objCache = entry;
+      return entry;
+    })().finally(() => { if (objInflight === p) objInflight = null; });
+    if (!fresh) objInflight = p;
+    return p;
+  }
+
+  async function serveObjectInfo(req, res, cors, rest) {
+    try {
+      const u = new URL("http://x/" + String(rest || "").replace(/^\/+/, ""));
+      const fresh = u.searchParams.get("fresh") === "1";
+      const slim = u.searchParams.get("slim") === "1";
+      const extra = (u.searchParams.get("extra") || "").split(",").map((s) => s.trim()).filter(Boolean);
+      const entry = await fetchObjectInfo(fresh);
+      const rawBuf = slim ? Buffer.from(JSON.stringify(filterSlimObjectInfo(entry.parsed, extra)), "utf8") : entry.raw;
+      const etag = 'W/"' + crypto.createHash("sha1").update(rawBuf).digest("hex").slice(0, 20) + '"';
+      const vary = mergeVary(cors.Vary, "Accept-Encoding");
+      if (etagMatches(req.headers["if-none-match"], etag)) {
+        res.writeHead(304, { ...cors, ETag: etag, "Cache-Control": "private, no-cache", Vary: vary });
+        return res.end();
+      }
+      let out = rawBuf;
+      const h = { ...cors, "Content-Type": "application/json; charset=utf-8", ETag: etag, "Cache-Control": "private, no-cache", Vary: vary };
+      const ae = String(req.headers["accept-encoding"] || "");
+      if (rawBuf.length >= 1024 && req.method !== "HEAD") {
+        try {
+          if (/\bbr\b/.test(ae)) { out = zlib.brotliCompressSync(rawBuf, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 } }); h["Content-Encoding"] = "br"; }
+          else if (/\bgzip\b/.test(ae)) { out = zlib.gzipSync(rawBuf, { level: 6 }); h["Content-Encoding"] = "gzip"; }
+        } catch { out = rawBuf; delete h["Content-Encoding"]; }
+      }
+      h["Content-Length"] = out.length;
+      res.writeHead(200, h);
+      return res.end(req.method === "HEAD" ? undefined : out);
+    } catch (e) {
+      const code = e.cause?.code || e.code || e.message;
+      const st = e.status && e.status >= 400 && e.status < 600 ? e.status : 502;
+      if (!res.headersSent) {
+        res.writeHead(st, { "Content-Type": "application/json", ...cors });
+        res.end(JSON.stringify({ error: st === 502 ? `The helper couldn't reach ComfyUI at ${base()} (${code}). ${START_HINT}` : e.message, comfyDown: st === 502 }));
+      } else { try { res.end(); } catch {} }
+    }
+  }
+
   async function setUrl(u) {
     cfg.comfyuiUrl = normComfyUrl(u);
+    invalidateObjectInfo();
     save();
     return health();
   }
@@ -132,6 +242,9 @@ export function makeComfy({ cfg, save, corsHeaders, tokenOk, vault = null, keepA
     return proxyNow(req, res, cors, rest, rel);
   }
   function proxyNow(req, res, cors, rest, rel) {
+    if ((req.method === "GET" || req.method === "HEAD") && rel === "object_info") {
+      return serveObjectInfo(req, res, cors, rest);
+    }
     if (vault?.active() && req.method === "POST" && (rel === "prompt" || rel === "upload/image")) {
       const t = new URL(base() + "/" + rel); return hooked(req, res, cors, rel, t);
     }
@@ -145,13 +258,27 @@ export function makeComfy({ cfg, save, corsHeaders, tokenOk, vault = null, keepA
       const out = { ...cors };
       for (const [k, v] of Object.entries(ur.headers)) if (!HOP.has(k.toLowerCase()) && !/^access-control-/i.test(k) && k.toLowerCase() !== "set-cookie") out[k] = v;
       out["cache-control"] = out["cache-control"] || "no-cache";
+      const ct = String(ur.headers["content-type"] || "");
+      const cl = Number(ur.headers["content-length"] || 0);
+      const ae = String(req.headers["accept-encoding"] || "");
+      const canCompress = req.method !== "HEAD" && (ur.statusCode === 200) && !ur.headers["content-encoding"] && !ur.headers["content-range"] && COMPRESSIBLE_CT.test(ct) && (!cl || cl >= 1024);
+      const enc = canCompress ? (/\bbr\b/.test(ae) ? "br" : /\bgzip\b/.test(ae) ? "gzip" : "") : "";
+      if (enc) {
+        delete out["content-length"];
+        out["content-encoding"] = enc;
+        out["Vary"] = mergeVary(out["Vary"] || out["vary"], "Accept-Encoding");
+        delete out["vary"];
+      }
       res.writeHead(ur.statusCode || 502, out);
       if (req.method === "POST" && rel === "prompt" && ur.statusCode === 200) { // a queued prompt: keep the PC awake until it leaves ComfyUI's queue
         const parts = []; let n = 0;
         ur.on("data", (c) => { if ((n += c.length) < 65536) parts.push(c); });
         ur.on("end", () => { try { prompts.track(JSON.parse(Buffer.concat(parts).toString("utf8")).prompt_id); } catch {} });
       }
-      ur.pipe(res);
+      if (enc) {
+        const z = enc === "br" ? zlib.createBrotliCompress({ params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 } }) : zlib.createGzip({ level: 6 });
+        ur.pipe(z).pipe(res);
+      } else ur.pipe(res);
     });
     up.on("error", (e) => {
       const code = e.code || e.message;
@@ -196,5 +323,5 @@ export function makeComfy({ cfg, save, corsHeaders, tokenOk, vault = null, keepA
     return true;
   }
 
-  return { health, setUrl, proxy, upgrade, base, setGpu, prompts };
+  return { health, setUrl, proxy, upgrade, base, setGpu, prompts, invalidateObjectInfo };
 }

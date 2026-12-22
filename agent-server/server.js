@@ -37,7 +37,7 @@ import { makePanic, panicArgs } from "./panic.js";
 import { makeLoraCreate } from "./loracreate.js";
 import { makeKeepAwake } from "./keepawake.js";
 
-const VERSION = "1.9.4";
+const VERSION = "1.9.5";
 // 1.6.3: which code is this? A stale npx cache can keep running an older helper. npx github:… unpacks the repo tarball,
 // whose package.json has no commit, so the commit is stamped here on each release (and read from git when run from a clone).
 const RELEASE_COMMIT = "";
@@ -181,13 +181,20 @@ function corsHeaders(req) {
   return {
     "Access-Control-Allow-Origin": origin,
     "Vary": "Origin",
-    "Access-Control-Allow-Headers": "Authorization, Content-Type, Accept, Last-Event-ID, X-LMW-Vault",
+    "Access-Control-Allow-Headers": "Authorization, Content-Type, Accept, Last-Event-ID, X-LMW-Vault, If-None-Match",
+    "Access-Control-Expose-Headers": "ETag",
     "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
     "Access-Control-Allow-Private-Network": "true",
-    "Access-Control-Max-Age": "7200", // 1.7.4: fewer preflight round trips on a slow link (Chrome caps at 2 h)
+    "Access-Control-Max-Age": "86400", // 1.9.5: cache CORS preflights (browsers cap at their own max)
   };
 }
-function send(res, status, body, headers = {}) {
+function etagMatches(inm, etag) {
+  if (!inm || !etag) return false;
+  const norm = (s) => String(s || "").trim().replace(/^W\//i, "");
+  const target = norm(etag);
+  return String(inm).split(",").some((part) => { const p = part.trim(); return p === "*" || norm(p) === target; });
+}
+function send(res, status, body, headers = {}, opts = {}) {
   // 1.6.2: encode BEFORE writing the status. Before, a body JSON.stringify couldn't encode (circular, BigInt) wrote
   // "200 OK" and then failed, so the browser got a 200 with an empty body. Now that becomes a 500 JSON error, logged here.
   let text;
@@ -205,7 +212,17 @@ function send(res, status, body, headers = {}) {
   const raw = out.length;
   const ae = String(res.req?.headers?.["accept-encoding"] || "");
   const h = { "Content-Type": "application/json; charset=utf-8", ...headers, Vary: headers.Vary ? headers.Vary + ", Accept-Encoding" : "Accept-Encoding" };
-  if (raw > 1024 && res.req?.method !== "HEAD") {
+  if (opts?.etag && status === 200 && (res.req?.method === "GET" || res.req?.method === "HEAD")) {
+    const etag = 'W/"' + crypto.createHash("sha1").update(out).digest("hex").slice(0, 20) + '"';
+    h["ETag"] = etag;
+    if (etagMatches(res.req?.headers?.["if-none-match"], etag)) {
+      const h304 = { ...headers, ETag: etag, Vary: h.Vary };
+      delete h304["Content-Type"]; delete h304["Content-Length"];
+      res.writeHead(304, h304);
+      return res.end();
+    }
+  }
+  if (raw >= 1024 && res.req?.method !== "HEAD") {
     try {
       if (/\bbr\b/.test(ae)) { out = zlib.brotliCompressSync(out, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 } }); h["Content-Encoding"] = "br"; }
       else if (/\bgzip\b/.test(ae)) { out = zlib.gzipSync(out, { level: 6 }); h["Content-Encoding"] = "gzip"; }
@@ -253,6 +270,7 @@ const vault = makeVault({ cfg, save, dir: path.join(path.dirname(CONFIG_FILE), "
 const comfy = makeComfy({ cfg, save, corsHeaders, tokenOk, vault, keepAwake, log: { info: (m) => console.log(m), warn: (m) => console.warn(m) } });
 // LoRA library (1.6.0): ~/.lmstudio-agent/loras.json, previews in the vault, downloads from Civitai / Hugging Face.
 const loras = makeLoras({ cfg, save, dir: path.dirname(CONFIG_FILE), vault, keepAwake, helperInfo, comfyBase: () => comfy.base(), log: { info: (m) => console.log(m), warn: (m) => console.warn(m) }, previews });
+loras.onChange(() => comfy.invalidateObjectInfo?.());
 
 const tailscaleCheck = makeTailscaleCheck({ ...tailscaleOptionsFromArgs(), helperPort: cfg.port, stGatewayPort: cfg.sillytavern?.gatewayPort || 8766, stPublicPort: cfg.sillytavern?.publicPort || 8443 });
 const sillyTavern = makeSillyTavern({ cfg, save, configDir: path.dirname(CONFIG_FILE), corsHeaders, keepAwake, log: { info: (m) => console.log(m), warn: (m) => console.warn(m) } });

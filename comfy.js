@@ -39,11 +39,32 @@ window.__startComfy = () => {
     try { return await fetch(base() + "/comfyui" + path, { ...rest, signal: ctrl.signal, headers: { Authorization: "Bearer " + tok(), ...(rest.headers || {}) } }); }
     finally { clearTimeout(t); }
   }
+  const cEtagCache = new Map();
+  const cInflight = new Map();
   async function cjson(path, opts = {}) {
-    const r = await cfetch(path, opts);
-    let j = null; try { j = await r.json(); } catch {}
-    if (!r.ok) { const e = new Error((j && (j.error?.message || j.error)) || `ComfyUI error ${r.status}`); e.status = r.status; e.body = j; throw e; }
-    return j;
+    const method = (opts.method || "GET").toUpperCase();
+    const key = method === "GET" ? `${base()}|${path}` : "";
+    if (key && cInflight.has(key)) return cInflight.get(key);
+    const run = (async () => {
+      const cached = key ? cEtagCache.get(key) : null;
+      const headers = { ...(opts.headers || {}) };
+      if (cached?.etag && !headers["If-None-Match"]) headers["If-None-Match"] = cached.etag;
+      const r = await cfetch(path, { ...opts, headers });
+      if (r.status === 304 && cached) return cached.data;
+      let j = null; try { j = await r.json(); } catch {}
+      if (!r.ok) { const e = new Error((j && (j.error?.message || j.error)) || `ComfyUI error ${r.status}`); e.status = r.status; e.body = j; throw e; }
+      const etag = key ? r.headers.get("etag") : null;
+      if (key && etag && r.status === 200) {
+        cEtagCache.set(key, { etag, data: j });
+        if (cEtagCache.size > 24) cEtagCache.delete(cEtagCache.keys().next().value);
+      }
+      return j;
+    })();
+    if (key) {
+      cInflight.set(key, run);
+      run.finally(() => { if (cInflight.get(key) === run) cInflight.delete(key); }).catch(() => {});
+    }
+    return run;
   }
 
   // ---------- image vault (helper 1.4.0) ----------
@@ -92,6 +113,8 @@ window.__startComfy = () => {
     }
     C.i2iPv?.clear?.(); C.fupBlobs?.clear?.(); C.i2iPending = null; C.initBlob = null;
     C.open.clear();
+    cEtagCache.clear();
+    L.clearRigCache?.();
     try { window.LMWAiImage?.onLocked?.(); } catch {} // the AI's images in chats are protected too
   }
   function onLocked() {
@@ -266,12 +289,35 @@ window.__startComfy = () => {
     })();
     return C.probing;
   }
+  function workflowNodeClasses(...wfs) {
+    const set = new Set();
+    for (const wf of wfs) {
+      if (!wf || typeof wf !== "object") continue;
+      for (const n of Object.values(wf)) if (n && typeof n.class_type === "string" && n.class_type) set.add(n.class_type);
+    }
+    return [...set];
+  }
+  async function ensureObjectInfoNodes(wf) {
+    if (!wf || !C.objInfo || !base()) return;
+    const missing = workflowNodeClasses(wf).filter((ct) => !(ct in C.objInfo));
+    if (!missing.length) return;
+    try {
+      const qs = new URLSearchParams({ slim: "1", extra: missing.join(",") });
+      const more = await cjson("/object_info?" + qs.toString(), { timeout: 20000 });
+      if (more && typeof more === "object") Object.assign(C.objInfo, more);
+    } catch {}
+  }
   async function loadObjectInfo(force = false) {
     if (C.objLoading) return C.objLoading;
     if (C.obj && !force && Date.now() - C.objAt < 5 * 60_000) return C.obj;
     C.objLoading = (async () => {
       try {
-        const raw = await cjson("/object_info", { timeout: 30000 });
+        const P = prefs();
+        const extra = workflowNodeClasses(P.advanced?.workflow, P.video?.advanced?.workflow, P.music?.advanced?.workflow);
+        const qs = new URLSearchParams({ slim: "1" });
+        if (extra.length) qs.set("extra", extra.join(","));
+        if (force) qs.set("fresh", "1");
+        const raw = await cjson("/object_info?" + qs.toString(), { timeout: 30000 });
         C.obj = K().parseObjectInfo(raw); C.vobj = K().parseVideoObjectInfo(raw); C.mobj = K().parseMusicObjectInfo(raw); C.objInfo = raw; C.objAt = Date.now();
         const p = prefs().params;
         if (!p.ckpt || (C.obj.checkpoints.length && !C.obj.checkpoints.includes(p.ckpt))) { p.ckpt = C.obj.checkpoints[0] || ""; }
@@ -333,10 +379,13 @@ window.__startComfy = () => {
   const waitWs = (ms = 3000) => new Promise((res) => { const t0 = Date.now(); const tick = () => (C.wsOpen || Date.now() - t0 > ms ? res(C.wsOpen) : setTimeout(tick, 100)); tick(); });
   function onWs(data) {
     if (typeof data !== "string") {
-      if (vLocked() || ldOn()) return;
-      const f = K().parsePreviewFrame(data);
+      if (vLocked() || ldOn() || document.hidden) return;
       const g = C.executing && C.byPrompt.get(C.executing);
-      if (f && g) { const old = g.live.preview; g.live.preview = URL.createObjectURL(new Blob([f.bytes], { type: f.mime })); if (old) setTimeout(() => URL.revokeObjectURL(old), 2000); paintLive(g); }
+      if (!g) return;
+      const now = Date.now(), minGap = saver() ? 750 : 350;
+      if (g.live.pvAt && now - g.live.pvAt < minGap) return;
+      const f = K().parsePreviewFrame(data);
+      if (f) { g.live.pvAt = now; const old = g.live.preview; g.live.preview = URL.createObjectURL(new Blob([f.bytes], { type: f.mime })); if (old) setTimeout(() => URL.revokeObjectURL(old), 2000); paintLive(g); }
       return;
     }
     const m = JSON.parse(data), d = m.data || {};
@@ -416,13 +465,20 @@ window.__startComfy = () => {
     clearTimeout(C.pollTimer);
     const pend = [...C.gens.values()].filter((g) => PENDING.includes(g.status) && g.prompt_id);
     if (!pend.length) return;
+    const delay = document.hidden ? 16000 : saver() ? 6000 : 4000;
     C.pollTimer = setTimeout(async () => {
-      if (!C.wsOpen) connectWs();
+      if (!C.wsOpen && !document.hidden) connectWs();
       for (const g of pend) if (Date.now() - (g.live.at || 0) > 6000) await checkHistory(g);
       await refreshQueue();
       schedulePoll();
-    }, 4000);
+    }, delay);
   }
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && [...C.gens.values()].some((g) => PENDING.includes(g.status) && g.prompt_id)) {
+      if (!C.wsOpen) connectWs();
+      schedulePoll();
+    }
+  });
   async function checkHistory(g) {
     if (!g.prompt_id || g.finishing) return;
     if (C.vault) {
@@ -800,7 +856,7 @@ window.__startComfy = () => {
     const P = scope();
     if (P.useAdvanced && P.advanced?.workflow) {
       const adv = P.advanced;
-      const fields = K().detectFields(adv.workflow, C.objInfo);
+      ensureObjectInfoNodes(adv.workflow); const fields = K().detectFields(adv.workflow, C.objInfo);
       const vals = K().sanitizeWorkflowValues(adv.workflow, adv.values || {}, C.objInfo).values;
       const pos = fields.find((f) => f.role === "positive") || fields.find((f) => f.kind === "text");
       // LoRAs from the library / Simple tab chained into the imported workflow, with their trigger words.
@@ -3211,7 +3267,7 @@ window.__startComfy = () => {
       if (isVideo()) return `${label} ${C.info.version || ""} · ${P.params.width}×${P.params.height} · ${P.params.frames}f`;
       return `${label} ${C.info.version || ""} · ${(P.params.ckpt || "no checkpoint").replace(/\.(safetensors|ckpt|pt)$/i, "")}`;
     },
-    activate() { closePanel(); prefs(); paintStrip(); probe(true); $("#empty")?.classList.add("hidden"); galActivate(); window.LMWLoras?.load?.().then(() => paintStrip()).catch(() => {}); },
+    activate() { closePanel(); const P = prefs(); paintStrip(); probe(true); $("#empty")?.classList.add("hidden"); galActivate(); const hasLoras = (scope()?.params?.loras || []).some((l) => l && l.name); if ((window.LMWLazy?.ready?.("loras") || !window.LMWLoras?.__lazy || hasLoras) && window.LMWLoras?.load) window.LMWLoras.load().then(() => paintStrip()).catch(() => {}); },
     // 1.7.42: true when the Advanced workflow in use has no prompt input, so an empty message box can still Generate.
     promptless() { try { const P = scope(); return !!(P.useAdvanced && P.advanced?.workflow && !K().workflowNeedsPrompt(P.advanced.workflow, C.objInfo)); } catch { return false; } },
     deactivate() { closePanel(); closeQueue(); closeLightbox(); window.LMWLoras?.close?.(); paintStrip(); galDeactivate(); },

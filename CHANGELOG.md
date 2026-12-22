@@ -4,6 +4,14 @@ All notable changes to [LM Studio Web](README.md). Newest first.
 
 Entries from 1.6.1 to 1.7.42 are the detailed release notes that used to live in the README, kept word for word. Earlier versions had no separate release notes: the next part keeps the feature descriptions the old README carried for them (also word for word), and the last part lists every commit from the git history.
 
+## 1.9.5: Site & rig-helper communication optimizations for slow internet
+
+- **On-demand Models/LoRAs bundle:** Split `lorapage.js` (~111 KB minified) and `lora-core.js` (~13 KB minified) out of the ComfyUI bundle into their own lazy `loras` group with a transparent `window.LMWLoras` stub, saving ~124 KB minified when entering Image, Video, or Music mode until Models/LoRAs is opened or used.
+- **Slim & cached `/comfyui/object_info`:** Added a 45 s in-memory cache (auto-invalidated on model changes and bypassed with `?fresh=1`), `?slim=1` (+ `&extra=...` for Advanced workflow node classes), `ETag` / `If-None-Match` → `304 Not Modified`, and `br` / `gzip` compression on `/comfyui/object_info` and other large proxied ComfyUI JSON responses (skipping binary media, `Range` `206`, and SSE).
+- **CORS preflight caching & ETag/304 across helper endpoints:** Raised `Access-Control-Max-Age` to `86400`, allowed `If-None-Match` and exposed `ETag` in CORS headers, and added `ETag` / `304 Not Modified` (`Cache-Control: private, no-cache`) on `/api/loras`, `/api/loras/checkpoints`, `/api/loras/browse`, and item detail routes while keeping `Cache-Control: private, no-store` on all Privacy Vault media.
+- **Client-side dedup, ETag cache, polling & rendering:** Added in-flight `GET` deduplication and a bounded in-memory `ETag` cache in `rigApi` and `cjson` (works even in no-storage Chrome, cleared on vault lock), visibility-aware ComfyUI polling backoff (`16s` when hidden), WebSocket binary preview throttling (`350ms` / `750ms` in Data saver), and `content-visibility: auto` on chat rows, ComfyUI cards, gallery tiles, and model cards.
+- Needs a page refresh and a helper restart.
+
 ## 1.9.4: High-Noise + Low-Noise (2-stage) support in Simple Video mode
 
 - **High-Noise + Low-Noise in Simple Video:** Added a **High-Noise + Low-Noise (2-stage, e.g. Wan 2.2)** toggle for UNET video engines (Wan/Hunyuan, LTX UNET). Turning it on auto-picks matching `high_noise` / `low_noise` UNETs, relabels the main picker **High-Noise Model (UNET)** and adds a **Low-Noise Model (UNET)** picker (each with its **Models** button), plus **Split step** (blank = auto half, with a live `High: 0→N · Low: N→steps` hint), optional **Low-Noise CFG**, and **Shift** (`ModelSamplingSD3` on both models, e.g. 5 or 8 for Wan 2.2).

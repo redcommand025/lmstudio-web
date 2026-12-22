@@ -1991,3 +1991,9 @@ span.gal-lb-full { align-self: center; padding: 0 4px; }
 .cf-lora select.cf-lora-stage { flex: none; width: auto; min-width: 58px; padding: 6px 4px; }
 .cf-split-hint { display: block; margin-top: 2px; }
 @media (max-width: 820px) { .cf-lora { flex-wrap: wrap; } .cf-lora select[data-lk="name"] { flex: 1 1 40%; } }
+
+/* 1.9.5: skip off-screen layout & paint for long chats, galleries and model grids */
+.row { content-visibility: auto; contain-intrinsic-size: auto 120px; }
+.cf-card { content-visibility: auto; contain-intrinsic-size: auto 240px; }
+.gal-tile { content-visibility: auto; contain-intrinsic-size: auto 140px; }
+.lp-card { content-visibility: auto; contain-intrinsic-size: auto 260px; }

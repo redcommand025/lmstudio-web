@@ -1264,28 +1264,55 @@ function startApp() {
   // Helper API call. The timeout covers the wait for the first byte; after that the body may take as long as it keeps
   // arriving (a big list over a slow link), and only 25 s without progress counts as a stall. A body that ends early is
   // an error, never an empty answer. GETs are retried once after a network error or timeout.
-  async function rigApi(path, opts = {}) {
-    const method = opts.method || "GET";
-    const tries = method === "GET" && opts.retry !== false ? 2 : 1;
-    for (let i = 0; ; i++) {
-      try { return await rigApiOnce(path, opts, method); }
-      catch (e) {
-        if (i + 1 >= tries || e.status || e.partial === false || e.name === "AbortError") throw e;
-        await new Promise((r) => setTimeout(r, 1500));
-      }
-    }
+  const rigInflight = new Map();
+  const rigEtagCache = new Map();
+  function clearRigCache(prefix = "") {
+    if (!prefix) { rigEtagCache.clear(); return; }
+    for (const k of [...rigEtagCache.keys()]) if (k.includes(prefix)) rigEtagCache.delete(k);
   }
-  async function rigApiOnce(path, opts, method) {
+  async function rigApi(path, opts = {}) {
+    const method = (opts.method || "GET").toUpperCase();
+    const base = helperBase();
+    const vaultHdr = opts.headers?.["X-LMW-Vault"] || opts.headers?.["x-lmw-vault"] || "";
+    const dedupKey = method === "GET" && !opts.signal && opts.dedup !== false ? `${base}|${path}|${vaultHdr}` : "";
+    if (dedupKey && rigInflight.has(dedupKey)) return rigInflight.get(dedupKey);
+    if (method !== "GET" && method !== "HEAD") {
+      const pfx = String(path || "").split("?")[0].split("/").slice(0, 3).join("/");
+      if (pfx) clearRigCache("|" + pfx);
+    }
+    const run = (async () => {
+      const tries = method === "GET" && opts.retry !== false ? 2 : 1;
+      for (let i = 0; ; i++) {
+        try { return await rigApiOnce(path, opts, method, base, vaultHdr); }
+        catch (e) {
+          if (i + 1 >= tries || e.status || e.partial === false || e.name === "AbortError") throw e;
+          await new Promise((r) => setTimeout(r, 1500));
+        }
+      }
+    })();
+    if (dedupKey) {
+      rigInflight.set(dedupKey, run);
+      run.finally(() => { if (rigInflight.get(dedupKey) === run) rigInflight.delete(dedupKey); }).catch(() => {});
+    }
+    return run;
+  }
+  async function rigApiOnce(path, opts, method, base, vaultHdr) {
     const ms = (opts.timeout || 15000) * (net.slow() ? 2 : 1);
     const ctrl = new AbortController();
     if (opts.signal) { if (opts.signal.aborted) ctrl.abort(); else opts.signal.addEventListener("abort", () => ctrl.abort(), { once: true }); }
+    const cacheKey = method === "GET" ? `${base}|${path}|${vaultHdr}` : "";
+    const cached = cacheKey ? rigEtagCache.get(cacheKey) : null;
     let why = "";
     let t = setTimeout(() => { why = "first"; ctrl.abort(); }, ms);
     let res, text = "";
     try {
-      res = await fetch(helperBase() + path, { method, body: opts.body, signal: ctrl.signal, headers: { "Content-Type": "application/json", Authorization: "Bearer " + helperToken(), ...(opts.headers || {}) } });
+      const hdrs = { Authorization: "Bearer " + helperToken(), ...(opts.headers || {}) };
+      if ((opts.body != null || (method !== "GET" && method !== "HEAD")) && !hdrs["Content-Type"] && !hdrs["content-type"]) hdrs["Content-Type"] = "application/json";
+      if (cached?.etag && !hdrs["If-None-Match"] && !hdrs["if-none-match"]) hdrs["If-None-Match"] = cached.etag;
+      res = await fetch(base + path, { method, body: opts.body, signal: ctrl.signal, headers: hdrs });
       clearTimeout(t);
       window.LMWOutbox?.seen(true);
+      if (res.status === 304 && cached) return cached.data;
       const idle = () => { clearTimeout(t); t = setTimeout(() => { why = "idle"; ctrl.abort(); }, 25000); };
       idle();
       if (res.body && res.body.getReader) {
@@ -1306,7 +1333,13 @@ function startApp() {
     if (text.trim()) { try { j = JSON.parse(text); } catch { j = null; } }
     if (!res.ok) { const e = new Error(j?.error || `Helper error ${res.status}`); e.status = res.status; throw e; }
     if (j === null && text.trim() && looksJson) { const e = new Error(`The helper's answer was cut off (${Math.round(text.length / 1024)} KB arrived). Slow connection? Try again.`); e.partial = true; throw e; }
-    return j && typeof j === "object" ? j : {};
+    const out = j && typeof j === "object" ? j : {};
+    const etag = cacheKey ? res.headers.get("etag") : null;
+    if (cacheKey && etag && res.status === 200) {
+      rigEtagCache.set(cacheKey, { etag, data: out });
+      if (rigEtagCache.size > 40) rigEtagCache.delete(rigEtagCache.keys().next().value);
+    }
+    return out;
   }
   async function detectRigRuns(force = false) {
     const base = helperBase();
@@ -2787,7 +2820,7 @@ function startApp() {
     runs, isActive, setRunStatus, registerRun, updateRunIndicators, mountPane, newPane, isShown,
     noteRunEvent, setProgress, paintStage, hideStage, initProg, toolProgressLabel, notePrompt, renderBar, pushPhase,
     get serverLoops() { return !!(rig.serverLoops && rigRunsUsable()); }, get watchLive() { return watch.live; }, get dlJobs() { return dl.jobs; }, dlPush: applyDl,
-    renderModelList, setModel, loadModelPlain: loadModel, rigRunsUsable, detectRigRuns, rigApi, rigRunSettled, addRetryButton, sessionPayload, attachRunStream, markSeen, pollSoon,
+    renderModelList, setModel, loadModelPlain: loadModel, rigRunsUsable, detectRigRuns, rigApi, clearRigCache, rigRunSettled, addRetryButton, sessionPayload, attachRunStream, markSeen, pollSoon,
     send, submitPrompt, renderMessages, get rigLongchat() { return !!rig.longchat; }, get rigImage() { return { cap: !!rig.aiImage, ready: !!rig.aiImageReady }; }, get lazy() { return lazy; }, get currentRun() { return currentRun(); }, openConversation, loadMessages, copyText, downloadText, decorateCode, messageRow, replyMeta, estTok, CONTINUE_PROMPT,
     get rigBase() { return helperBase(); }, get rigPhases() { return !!rig.phases; }, helperToken, MODES, setMode, setModeStatus, convMode, closeModeMenu, isPhoneUi, leaveCurrent, autosize, newChat,
     get currentModel() { return state.models.find((m) => m.key === state.model) || null; },
@@ -2861,7 +2894,8 @@ function startApp() {
   const lazy = (() => {
     const GROUPS = {
       agent: { files: ["mcp-catalog.js", "skills-catalog.js", "agent.js"], start: ["__startAgent"] },
-      comfy: { mods: [["comfy-core.js", "LMWComfyCore"], ["agent-server/lora-core.js", "LMWLoraCore"]], files: ["comfy.js", "comfygpu.js", "lorapage.js"], start: ["__startComfy", "__startGpu", "__startLoras"] },
+      comfy: { mods: [["comfy-core.js", "LMWComfyCore"]], files: ["comfy.js", "comfygpu.js"], start: ["__startComfy", "__startGpu"] },
+      loras: { mods: [["agent-server/lora-core.js", "LMWLoraCore"]], files: ["lorapage.js"], start: ["__startLoras"] },
       st: { files: ["comfygpu.js", "sillytavern.js"], start: ["__startGpu", "__startST"] },
       aiimg: { files: ["aiimage.js"], start: ["__startAiImage"] },
     };
@@ -2925,6 +2959,21 @@ function startApp() {
     return { need, ready: (g) => done.has(g), started: (n) => started.has(n), startFn, GROUPS };
   })();
   window.LMWLazy = lazy;
+  // 1.9.5: transparent stub so lorapage.js (111 KB min) + lora-core.js (13 KB min) only download when Models/LoRAs is opened or used.
+  if (!window.LMWLoras) {
+    const loadLoras = () => lazy.need("loras").then(() => window.LMWLoras);
+    const fwd = (fn) => (...a) => loadLoras().then((m) => (m && m !== stub && typeof m[fn] === "function" ? m[fn](...a) : undefined));
+    const stub = {
+      __lazy: true,
+      open: fwd("open"), openInfo: fwd("openInfo"), openInfoId: fwd("openInfoId"),
+      load: fwd("load"), ensure: fwd("ensure"), saveStack: fwd("saveStack"), applyStack: fwd("applyStack"),
+      rowEdited: fwd("rowEdited"), used: fwd("used"), sendQueued: fwd("sendQueued"), removeTrigger: fwd("removeTrigger"),
+      close: () => {}, repaint: () => {}, onLocked: () => {},
+      byName: () => null, triggers: () => [], ckptBase: () => "", matchNote: () => "",
+      get browseItems() { return []; }, get stacks() { return []; }, get lib() { return null; }, get old() { return false; }, get isOpen() { return false; },
+    };
+    window.LMWLoras = stub;
+  }
   // After sign-in, once the screen is up: the agent code (helper status, tools) always, the image / Tavern code only on a
   // good connection with Data saver off (otherwise it waits until it's needed).
   function prefetchFeatures() {
