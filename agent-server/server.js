@@ -22,7 +22,7 @@ import { makeGpuMeter, fixtureRunner } from "./gpumem.js";
 import { makeVault } from "./vault.js";
 import { makeLoras } from "./loras.js";
 import { makeImageGen, packResult } from "./imagegen.js";
-import { makePreviewStore, previewWidth } from "./previews.js";
+import { makePreviewStore, previewWidth, previewQuality, isProgressiveFmt } from "./previews.js";
 import * as VC from "./vault-crypto.js";
 import { makeSillyTavern } from "./sillytavern.js";
 import { makeStVault } from "./st-vault.js";
@@ -37,7 +37,7 @@ import { makePanic, panicArgs } from "./panic.js";
 import { makeLoraCreate } from "./loracreate.js";
 import { makeKeepAwake } from "./keepawake.js";
 
-const VERSION = "1.9.5";
+const VERSION = "1.9.6";
 // 1.6.3: which code is this? A stale npx cache can keep running an older helper. npx github:… unpacks the repo tarball,
 // whose package.json has no commit, so the commit is stamped here on each release (and read from git when run from a clone).
 const RELEASE_COMMIT = "";
@@ -326,7 +326,10 @@ async function previewRoute(req, res, cors, url) {
   const filename = q.get("filename") || "";
   if (!filename || /[\\/]/.test(filename) || /(^|[\\/])\.\.([\\/]|$)/.test(q.get("subfolder") || "")) return send(res, 400, { error: "Bad filename" }, cors);
   const vq = new URLSearchParams({ filename, subfolder: q.get("subfolder") || "", type: q.get("type") || "output" });
-  const w = previewWidth(q.get("w"));
+  const wq = q.get("w");
+  const w = q.get("full") === "1" && !wq ? 0 : previewWidth(wq);
+  const quality = previewQuality(q.get("q"));
+  const progressive = isProgressiveFmt(q.get("fmt"));
   try {
     let stamp = "", gone = false;
     try { const f = vault.fileOf?.({ filename, subfolder: q.get("subfolder") || "", type: q.get("type") || "output" }); if (f) { try { const st = await fs.promises.stat(f); stamp = `${st.mtimeMs}:${st.size}`; } catch (e) { gone = e.code === "ENOENT"; } } } catch {}
@@ -338,8 +341,8 @@ async function previewRoute(req, res, cors, url) {
       if (r.status === 404) throw Object.assign(new Error("Not found"), { status: 404 });
       if (!r.ok) throw Object.assign(new Error("ComfyUI answered " + r.status), { status: 502 });
       return Buffer.from(await r.arrayBuffer());
-    }, { memoryOnly: guarded });
-    res.writeHead(200, { ...cors, "Content-Type": pv.original ? (VC.sniffMime(pv.buf) || "application/octet-stream") : "image/jpeg", "Content-Length": pv.buf.length, "Cache-Control": guarded ? "private, no-store" : "private, max-age=86400", "X-Content-Type-Options": "nosniff", "X-LMW-Preview": pv.original ? "original" : "1" });
+    }, { memoryOnly: guarded, quality, progressive });
+    res.writeHead(200, { ...cors, "Content-Type": pv.original ? (VC.sniffMime(pv.buf) || "application/octet-stream") : "image/jpeg", "Content-Length": pv.buf.length, "Cache-Control": guarded ? "private, no-store" : "private, max-age=86400", "X-Content-Type-Options": "nosniff", "X-LMW-Preview": pv.original ? "original" : "1", ...(progressive && !pv.original ? { "X-LMW-Progressive": "1" } : {}) });
     return res.end(pv.buf);
   } catch (e) {
     if (e.status === 404) return send(res, 404, { error: "Not found" }, cors);
@@ -363,9 +366,14 @@ async function vaultRoute(req, res, cors, p, url) {
         const isVid = mime.startsWith("video/");
         const isAud = mime.startsWith("audio/");
         const isAnim = mime === "image/gif" || mime === "image/apng";
-        if (url.searchParams.get("w") && !isVid && !isAud && !isAnim) {   // 1.7.1: downscaled preview (memory cache only; readItem already checked the session)
-          const pv = await previews.get("vault:" + m[1], previewWidth(url.searchParams.get("w")), async () => it.image, { memoryOnly: true });
-          const ph = { ...nc, "Content-Type": pv.original ? mime : "image/jpeg", "Content-Length": pv.buf.length, "X-Content-Type-Options": "nosniff", "X-LMW-Preview": pv.original ? "original" : "1" };
+        const vWq = url.searchParams.get("w");
+        const vProg = isProgressiveFmt(url.searchParams.get("fmt"));
+        const vDl = url.searchParams.get("download") === "1";
+        if (((vWq || vProg) && !vDl) && !isVid && !isAud && !isAnim) {   // 1.7.1+ / 1.9.5+: downscaled or progressive JPEG preview (memory cache only; readItem already checked the session)
+          const w = vWq ? previewWidth(vWq) : 0;
+          const quality = previewQuality(url.searchParams.get("q"));
+          const pv = await previews.get("vault:" + m[1], w, async () => it.image, { memoryOnly: true, quality, progressive: vProg });
+          const ph = { ...nc, "Content-Type": pv.original ? mime : "image/jpeg", "Content-Length": pv.buf.length, "X-Content-Type-Options": "nosniff", "X-LMW-Preview": pv.original ? "original" : "1", ...(vProg && !pv.original ? { "X-LMW-Progressive": "1" } : {}) };
           res.writeHead(200, ph); return res.end(req.method === "HEAD" ? undefined : pv.buf);
         }
         const thumb = url.searchParams.get("size") === "thumb" && it.thumb;

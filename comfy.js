@@ -337,7 +337,7 @@ window.__startComfy = () => {
         const mp = prefs().music.params;
         if (C.mobj) {
           if (!mp.engine || mp.engine === "auto" || (C.mobj.engines.length && !C.mobj.engines.some((e) => e.id === mp.engine))) mp.engine = C.mobj.bestEngine || "auto";
-          if (!mp.saveNode || mp.saveNode === "auto" || (C.mobj.saveNodes.length && !C.mobj.saveNodes.includes(mp.saveNode))) mp.saveNode = C.mobj.bestSave || "auto";
+          if (!mp.saveNode || mp.saveNode === "auto" || (C.mobj.saveNodes.length && !C.mobj.saveNodes.includes(mp.saveNode))) mp.saveNode = (C.mobj.saveNodes.length ? K().bestAudioSaveNode(C.mobj.saveNodes, isUltra()) : C.mobj.bestSave) || "auto";
           if (!mp.ckpt && C.mobj.checkpoints.length) mp.ckpt = C.mobj.checkpoints[0];
           if (!mp.unet && C.mobj.unets.length) mp.unet = C.mobj.unets[0];
           if (!mp.clip && C.mobj.clips.length) mp.clip = C.mobj.clips[0];
@@ -361,7 +361,7 @@ window.__startComfy = () => {
     // Ask for a ticket unless we know the helper predates 1.4.0 (vault endpoint 404 → C.vault === null); C.vault can still be
     // undefined (not read yet) on the first connect, which used to put the main token in the URL.
     if (C.vault !== null) { C.wsConnecting = true; try { const r = await L.rigApi("/api/comfyui/ws-ticket", { method: "POST", body: "{}", timeout: 8000 }); if (r.ticket) auth = "&ticket=" + encodeURIComponent(r.ticket); } catch {} C.wsConnecting = false; if (C.ws && C.ws.readyState <= 1) return; }
-    const url = base().replace(/^http/i, "ws") + "/comfyui/ws?clientId=" + encodeURIComponent(clientId) + auth;
+    const url = base().replace(/^http/i, "ws") + "/comfyui/ws?clientId=" + encodeURIComponent(clientId) + auth + (isUltra() || ldOn() ? "&previews=0" : "");
     let ws;
     try { ws = new WebSocket(url); } catch (e) { console.warn("ComfyUI ws:", e); return; }
     ws.binaryType = "arraybuffer";
@@ -600,10 +600,12 @@ window.__startComfy = () => {
   // The saved thumbnail in the account (a data URL) is left out of the queries too, so it isn't downloaded either.
   const LD = (window.LMWLowData ||= { ok: new Set() });
   const ldOn = () => !!window.LMWNet?.slow?.();
+  const isUltra = () => !!window.LMWNet?.ultra?.();
+  const netMode = () => window.LMWNet?.mode?.() || (ldOn() ? "low" : "off");
   const ldId = (im) => (!im ? "" : im.vault ? "v:" + im.vault : `${im.type || "output"}|${im.subfolder || ""}|${im.filename || ""}`);
   const ldHeld = (im) => ldOn() && !!im && !LD.ok.has(ldId(im));
   const ldAllow = (im) => { if (im) LD.ok.add(ldId(im)); };
-  const ldCached = (im) => { const k = imKey(im); return C.blobs.has(k) || C.blobs.has(k + "#thumb") || C.blobs.has(k + "#disp") || C.blobs.has(k + "#pv"); };
+  const ldCached = (im) => { const k = imKey(im); return C.blobs.has(k) || C.blobs.has(k + "#thumb") || C.blobs.has(k + "#disp") || C.blobs.has(k + "#pv") || C.blobs.has(k + "#p360") || C.blobs.has(k + "#p768") || C.blobs.has(k + "#pfull"); };
   const GEN_COLS = "id,conversation_id,client_id,prompt_id,status,params,images,thumb,error,favorited,created_at,updated_at";
   const genCols = (extra = "") => (ldOn() ? GEN_COLS.replace(",thumb", "") : GEN_COLS) + extra;
   const ldFmt = (n) => (!n ? "" : n < 1024 * 1024 ? `${Math.max(1, Math.round(n / 1024))} KB` : `${(n / 1048576).toFixed(1)} MB`);
@@ -623,40 +625,110 @@ window.__startComfy = () => {
   // Helper 1.7.1+ makes downscaled previews. Unknown until the ComfyUI probe answers; a 404 from the preview route means older.
   const PV = (window.LMWPreviews ||= { ok: null });
   const previewsOn = () => { if (PV.ok == null && C.info && "previews" in C.info) PV.ok = !!C.info.previews; return PV.ok !== false; };
-  // thumb: false → preview for showing, "full" → the original file, true → small gallery preview, "display" → chat copy.
+  // Progressive image loading helpers:
+  //   Stage 1: tiny blur-up placeholder (w=96, q=35, fmt=pjpg — ~2-4 KB)
+  //   Stage 2: progressive JPEG preview (ultra: w=360&q=55; low: w=768&q=70; off: w=768&q=75)
+  //   Full upgrade ("pfull"): full-res progressive JPEG (full=1&q=85&fmt=pjpg) without blank flash
+  //   Download / img2img ("full"): exact lossless original file
+  const canProgressive = (im) => !!im && previewsOn() && !vLocked() && !K().isAudioOutput(im) && !K().isVideoOutput(im) && !K().isAnimatedOutput(im);
+  function pvSpecFor(thumb) {
+    const pp = K().progressivePreviewParams(netMode());
+    if (thumb === "p1") return { tag: "#p96", ...pp.stage1 };
+    if (thumb === "pfull") return { tag: "#pfull", ...pp.full };
+    if (thumb === "pv" || thumb === "display" || thumb === false || thumb === true) {
+      const s2 = pp.stage2;
+      return { tag: s2.w === 360 ? "#p360" : "#p768", ...s2 };
+    }
+    return null;
+  }
   async function imageUrl(im, thumb = false) {
     const mk0 = imKey(im);
     if (K().isAudioOutput(im) || K().isVideoOutput(im) || K().isAnimatedOutput(im)) thumb = "full";
     if (thumb === false) thumb = "pv";
-    if (thumb === "display") {
-      if (C.blobs.has(mk0 + "#pv") || C.blobs.has(mk0)) return C.blobs.get(mk0 + "#pv") || C.blobs.get(mk0);
-      thumb = "pv";
+    const spec = (thumb !== "full" && previewsOn()) ? pvSpecFor(thumb) : null;
+    const mk = mk0;
+    const key = thumb === "full" ? mk : (spec ? mk + spec.tag : mk + (thumb === true ? "#thumb" : "#pv"));
+    if (thumb !== "full" && thumb !== "p1" && !C.blobs.has(key)) {
+      if (C.blobs.has(mk)) return C.blobs.get(mk);
+      if (thumb !== "pfull" && C.blobs.has(mk + "#pfull")) return C.blobs.get(mk + "#pfull");
+      if (spec?.tag === "#p360" && C.blobs.has(mk + "#p768")) return C.blobs.get(mk + "#p768");
     }
-    if (thumb === true && previewsOn()) thumb = "pv";
-    const mk = mk0, key = mk + (thumb === "full" ? "" : thumb === true ? "#thumb" : thumb === "pv" ? "#pv" : "");
-    if (thumb === "pv" && !C.blobs.has(key) && C.blobs.has(mk)) return C.blobs.get(mk);   // the original is already here
     if (C.blobs.has(key)) return C.blobs.get(key);
     if (G.missing.has(mk)) { const e = new Error("missing on PC"); e.missing = true; throw e; }
     if (vLocked()) throw lockedErr();
     let r;
+    const qsOf = (s) => (s.full ? "full=1" : "w=" + s.w) + "&q=" + s.q + (s.fmt ? "&fmt=" + s.fmt : "");
     if (im.vault) {
-      r = await vraw("/img/" + encodeURIComponent(im.vault) + (thumb === true ? "?size=thumb" : thumb === "pv" && previewsOn() ? "?w=" + PV_W : ""), { timeout: 60000 });
+      const vq = thumb === "full" ? "?download=1" : (spec ? "?" + qsOf(spec) : thumb === true ? "?size=thumb" : "");
+      r = await vraw("/img/" + encodeURIComponent(im.vault) + vq, { timeout: 60000 });
       if (r.status === 423) { onLocked(); throw lockedErr(); }
       if (r.status === 404) { G.missing.add(mk); const e = new Error("missing from the vault"); e.missing = true; throw e; }
       if (!r.ok) throw new Error("The helper couldn't open the image (" + r.status + ")");
     } else {
-      if (thumb === "pv" && previewsOn()) { const ctrl = new AbortController(); const t = setTimeout(() => ctrl.abort(), 60000); try { r = await fetch(base() + "/api/comfyui/preview?" + mk + "&w=" + PV_W, { signal: ctrl.signal, headers: { Authorization: "Bearer " + tok() } }); } finally { clearTimeout(t); } }
-      else r = await cfetch("/view?" + mk + (thumb === "full" ? "" : "&preview=" + encodeURIComponent(saver() ? "jpeg;55" : "jpeg;75")), { timeout: 60000 });
-      if (thumb === "pv" && r && r.status === 404 && previewsOn() && PV.ok == null) {   // older helper without the preview route
+      if (spec && previewsOn()) {
+        const ctrl = new AbortController(); const t = setTimeout(() => ctrl.abort(), 60000);
+        try { r = await fetch(base() + "/api/comfyui/preview?" + mk + "&" + qsOf(spec), { signal: ctrl.signal, headers: { Authorization: "Bearer " + tok() } }); }
+        finally { clearTimeout(t); }
+      } else {
+        r = await cfetch("/view?" + mk + (thumb === "full" ? "" : "&preview=" + encodeURIComponent(saver() ? "jpeg;55" : "jpeg;75")), { timeout: 60000 });
+      }
+      if (spec && r && r.status === 404 && previewsOn() && PV.ok == null) {
         PV.ok = false;
         r = await cfetch("/view?" + mk + "&preview=" + encodeURIComponent(saver() ? "jpeg;55" : "jpeg;75"), { timeout: 60000 });
-      } else if (thumb === "pv" && r?.ok) PV.ok = true;
+      } else if (spec && r?.ok) PV.ok = true;
       if (r.status === 404) { G.missing.add(mk); const e = new Error("missing on PC"); e.missing = true; throw e; }
       if (!r.ok) throw new Error("ComfyUI couldn't send the image (" + r.status + ")");
     }
     const u = URL.createObjectURL(await r.blob());
     C.blobs.set(key, u);
     return u;
+  }
+  function preloadBlob(u) {
+    return new Promise((res) => {
+      const tmp = new Image();
+      tmp.onload = () => { if (tmp.decode) tmp.decode().catch(() => {}).finally(() => res(u)); else res(u); };
+      tmp.onerror = () => res(u);
+      tmp.src = u;
+    });
+  }
+  async function loadProgressiveImg(img, im, { onErr, checkAlive } = {}) {
+    const alive = () => (checkAlive ? checkAlive() : img.isConnected);
+    const token = String((Number(img.dataset.progSeq || 0) + 1));
+    img.dataset.progSeq = token;
+    const stillMine = () => alive() && img.dataset.progSeq === token && !vLocked();
+    try {
+      if (!canProgressive(im)) {
+        const u = await imageUrl(im, "display");
+        if (stillMine()) { img.classList.remove("cf-img-prog"); img.src = u; }
+        return u;
+      }
+      const mk = imKey(im), s2 = pvSpecFor("pv");
+      const cached = C.blobs.get(mk) || C.blobs.get(mk + "#pfull") || C.blobs.get(mk + s2.tag) || (s2.tag === "#p360" ? C.blobs.get(mk + "#p768") : null);
+      if (cached) {
+        if (stillMine()) { img.classList.remove("cf-img-prog"); img.classList.add("cf-img-ready"); img.src = cached; }
+        return cached;
+      }
+      await imageUrl(im, "p1").then((u1) => {
+        if (stillMine() && img.dataset.progDone !== token) {
+          img.classList.remove("cf-img-ready");
+          img.classList.add("cf-img-prog");
+          img.src = u1;
+        }
+      }).catch(() => {});
+      const u2 = await imageUrl(im, "pv");
+      await preloadBlob(u2);
+      if (stillMine()) {
+        img.dataset.progDone = token;
+        img.src = u2;
+        img.classList.remove("cf-img-prog");
+        img.classList.add("cf-img-ready");
+      }
+      return u2;
+    } catch (err) {
+      if (stillMine()) img.classList.remove("cf-img-prog");
+      if (onErr) onErr(err);
+      else throw err;
+    }
   }
   const thumbOf = (g) => (vLocked() ? null : g?.thumb || null);
   const fileNameOf = (im) => {
@@ -882,7 +954,7 @@ window.__startComfy = () => {
       const on = (P.params.loras || []).filter((l) => l.name && l.on !== false);
       if (on.length && LCore()) text = LCore().withTriggers(text, window.LMWLoras?.triggers?.() || []);
       const p = { ...P.params, positive: text, loras: on };
-      const { workflow, seed, engine, saveNode } = K().defaultMusicWorkflow({ ...p, seed: p.seedMode === "fixed" ? p.seed : -1 }, C.mobj);
+      const { workflow, seed, engine, saveNode } = K().defaultMusicWorkflow({ ...p, seed: p.seedMode === "fixed" ? p.seed : -1 }, C.mobj, { ultra: isUltra() });
       const params = { mode: "simple", media: "music", engine, saveNode, positive: text, negative: p.negative, lyrics: p.lyrics || "", lyricsStrength: p.lyricsStrength, ckpt: p.ckpt, unet: p.unet, clip: p.clip, vae: p.vae, sampler: p.sampler, scheduler: p.scheduler, steps: p.steps, cfg: p.cfg, seconds: p.seconds, seed, seedMode: p.seedMode, loras: on.map(loraRow) };
       return { workflow, params };
     }
@@ -1220,7 +1292,7 @@ window.__startComfy = () => {
             <div class="cf-img-acts"><button type="button" class="ma-btn" data-a="view" title="Open viewer">⤢</button><button type="button" class="ma-btn" data-a="download" title="Download">⤓</button></div></figure>`;
         }
         return `<figure class="cf-fig${held ? " ld-held" : ""}" data-i="${i}"><button type="button" class="cf-imgbtn" data-a="view" aria-label="Open image ${i + 1}"${ar ? ` style="aspect-ratio:${ar}"` : ""}><img alt="${esc((p.positive || "").slice(0, 80))}" ${!held && thumbOf(g) && i === 0 ? `src="${esc(thumbOf(g))}"` : ""}/></button>${held ? ldPhHtml(im, g, true, "chat") : ""}
-        <div class="cf-img-acts"><button type="button" class="ma-btn" data-a="download" title="Download">⤓</button><button type="button" class="ma-btn" data-a="toimg2img" title="Use as start image (img2img)">↺</button></div></figure>`;
+        <div class="cf-img-acts">${isUltra() && previewsOn() && !C.blobs.has(imKey(im)) && !C.blobs.has(imKey(im) + "#pfull") ? `<button type="button" class="ma-btn cf-loadfull" data-a="loadfull" title="Load full resolution progressive image">Load full</button>` : ""}<button type="button" class="ma-btn" data-a="download" title="Download">⤓</button><button type="button" class="ma-btn" data-a="toimg2img" title="Use as start image (img2img)">↺</button></div></figure>`;
       }).join("")}</div>` : ""}
       ${pending ? "" : `<div class="cf-acts">
         ${p.seed != null ? `<button type="button" class="ma-btn" data-a="seed" title="Copy seed">🌱 ${esc(String(p.seed))}</button>` : ""}
@@ -1251,13 +1323,16 @@ window.__startComfy = () => {
       }
       const img = el.querySelector(`.cf-fig[data-i="${i}"] img`);
       if (!img) return;
-      // Only images near the screen are fetched, as the light "display" copy.
-      whenNear(img, () => imageUrl(im, "display").then((u) => { if (img.isConnected || !el.isConnected) img.src = u; }).catch((err) => {
-        const fig = img.closest(".cf-fig");
-        fig.classList.add(err?.missing ? "missing" : "offline");
-        if (err?.missing) { img.alt = "Missing on PC"; fig.title = "Missing on PC"; }
-        else if (err?.locked) { img.alt = "Locked"; }
-        else if (!img.getAttribute("src")) { img.alt = "Image not available (is ComfyUI running?)"; }
+      // Only images near the screen are fetched, progressively (blur-up -> crisp progressive JPEG).
+      whenNear(img, () => loadProgressiveImg(img, im, {
+        checkAlive: () => img.isConnected || !el.isConnected,
+        onErr: (err) => {
+          const fig = img.closest(".cf-fig");
+          fig?.classList.add(err?.missing ? "missing" : "offline");
+          if (err?.missing) { img.alt = "Missing on PC"; if (fig) fig.title = "Missing on PC"; }
+          else if (err?.locked) { img.alt = "Locked"; }
+          else if (!img.getAttribute("src")) { img.alt = "Image not available (is ComfyUI running?)"; }
+        },
       }));
     });
     galPaintTile(g);
@@ -1295,6 +1370,17 @@ window.__startComfy = () => {
       else if (a === "delete") delGen(g);
       else if (a === "download" && im) { try { const u = await imageUrl(im, "full"); const x = document.createElement("a"); x.href = u; x.download = fileNameOf(im); document.body.appendChild(x); x.click(); x.remove(); } catch (err) { toast(err.message, true); } }
       else if (a === "toimg2img" && im) { try { const blob = await (await fetch(await imageUrl(im, "full"))).blob(); await setInit(blob, fileNameOf(im)); } catch (err) { toast(err.message, true); } }
+      else if (a === "loadfull" && im) {
+        if (vLocked()) return;
+        const fig = b.closest(".cf-fig"), img = fig?.querySelector("img");
+        b.disabled = true; b.textContent = "Loading…";
+        try {
+          const u = await imageUrl(im, previewsOn() ? "pfull" : "full");
+          await preloadBlob(u);
+          if (img && img.isConnected && !vLocked()) { img.classList.remove("cf-img-prog"); img.classList.add("cf-img-ready"); img.src = u; }
+          b.remove();
+        } catch (err) { b.disabled = false; b.textContent = "Load full"; toast(err.message || String(err), true); }
+      }
       else if (a === "view" && im) lightbox(g, Number(b.closest(".cf-fig").dataset.i));
     });
   }
@@ -2676,7 +2762,7 @@ window.__startComfy = () => {
     const im = g?.images?.[i];
     if (!g || !im) return;
     if (vLocked()) return;
-    { const k = imKey(im), have = C.blobs.get(k) || C.blobs.get(k + "#pv") || C.blobs.get(k + "#disp"); if (have) { img.src = have; return; } }   // already in memory: no second download for a thumbnail
+    { const k = imKey(im), have = C.blobs.get(k) || C.blobs.get(k + "#pfull") || C.blobs.get(k + "#p768") || C.blobs.get(k + "#p360") || C.blobs.get(k + "#pv") || C.blobs.get(k + "#disp"); if (have) { img.src = have; return; } }   // already in memory: no second download for a thumbnail
     if (i === 0 && thumbOf(g) && !img.getAttribute("src")) img.src = thumbOf(g);
     const key = imKey(im);
     if (G.missing.has(key)) { tile.classList.add("missing"); if (!tile.querySelector(".gal-miss")) galMarkMissing(tile); return; }
@@ -2753,10 +2839,16 @@ window.__startComfy = () => {
   // Data saver changed (Settings) or the browser's connection changed: rebuild what's on screen.
   let ldWas = null;
   function ldRefresh() {
-    const on = ldOn(); if (on === ldWas) return; ldWas = on;
+    const m = netMode(); if (m === ldWas) return;
+    const prevWas = ldWas; ldWas = m;
+    if (prevWas !== null && (prevWas === "off") !== (m === "off") && C.ws && C.ws.readyState <= 1) {
+      try { C.ws.close(); } catch {}
+      setTimeout(() => connectWs(), 100);
+    }
     repaintAll();
     try { window.LMWAiImage?.ldRefresh?.(); } catch {}
   }
+  window.addEventListener("lmw:netmode", () => setTimeout(ldRefresh, 0));
   $("#set-datasaver")?.addEventListener("change", () => setTimeout(ldRefresh, 0));
   try { navigator.connection?.addEventListener?.("change", () => ldRefresh()); } catch {}
   function ldPaintBar() {
@@ -2877,7 +2969,7 @@ window.__startComfy = () => {
         ${p.negative ? `<p class="muted small">Negative: ${esc(p.negative)}</p>` : ""}
         <div class="gal-lb-kv">${bits.join("")}${n ? `<span>${im ? (ii + 1) : "1"} / ${n}${im?.filename ? " · " + esc(im.filename) : im?.vault ? " · 🔒 protected" : ""}</span>` : ""}</div>
         <div class="gal-lb-acts">
-          ${im && previewsOn() && !vLocked() && !(ldHeld(im) && !ldCached(im)) ? (C.blobs.has(imKey(im)) ? `<span class="gal-lb-full muted small" title="The original file is shown">Full image ✓</span>` : `<button type="button" class="btn sm gal-lb-full" data-lb="full" title="Load the original file (the viewer shows a downscaled preview)">Full image${ldSize(im, gg) ? " · " + esc(ldSize(im, gg)) : ""}</button>`) : ""}
+          ${im && previewsOn() && !vLocked() && !(ldHeld(im) && !ldCached(im)) ? (C.blobs.has(imKey(im)) || C.blobs.has(imKey(im) + "#pfull") ? `<span class="gal-lb-full muted small" title="Full resolution is shown">Full image ✓</span>` : `<button type="button" class="btn sm gal-lb-full" data-lb="full" title="Load the original file (the viewer shows a downscaled preview)">Full image${ldSize(im, gg) ? " · " + esc(ldSize(im, gg)) : ""}</button>`) : ""}
           <button type="button" class="btn sm" data-lb="download">Download</button>
           <button type="button" class="btn sm" data-lb="copyprompt">Copy prompt</button>
           ${p.seed != null ? `<button type="button" class="btn sm" data-lb="copyseed">Copy seed</button>` : ""}
@@ -2950,7 +3042,7 @@ window.__startComfy = () => {
           v.src = await imageUrl(im, "full");
           stage.appendChild(v);
         } else {
-          img.src = await imageUrl(im);
+          await loadProgressiveImg(img, im);
         }
       } catch (e) {
         if (e.locked) { img.classList.add("hidden"); miss.classList.remove("hidden"); miss.innerHTML = `${LOCK_SVG}<span>Locked</span><button type="button" class="btn sm primary" data-lb="unlock">Unlock</button>`; }
@@ -3093,8 +3185,9 @@ window.__startComfy = () => {
           if (vLocked()) return;
           ldAllow(im);
           const b = e.target.closest("button"); if (b) { b.disabled = true; b.textContent = "Loading full image…"; }
-          const u = await imageUrl(im, "full");
-          if (cur().im === im && img.isConnected) { img.src = u; img.classList.remove("hidden"); miss.classList.add("hidden"); }
+          const u = await imageUrl(im, isUltra() && previewsOn() ? "pfull" : "full");
+          await preloadBlob(u);
+          if (cur().im === im && img.isConnected && !vLocked()) { img.classList.remove("cf-img-prog"); img.classList.add("cf-img-ready"); img.src = u; img.classList.remove("hidden"); miss.classList.add("hidden"); }
           paintMeta();
           ldSyncTiles(im);
           return;

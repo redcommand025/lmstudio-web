@@ -20,7 +20,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import net from "node:net";
 import * as LC from "./lora-core.js";
-import { previewWidth, makePreview } from "./previews.js";
+import { previewWidth, previewQuality, isProgressiveFmt, makePreview } from "./previews.js";
 
 export const STARTER_CATEGORIES = ["Pokemon_anthro", "Pokemon_feral"];
 const EXT = /\.(safetensors|pt|ckpt)$/i;
@@ -577,14 +577,16 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
     while (hfThumbBytes > HF_THUMB_MAX && hfThumb.size) { const [k0, v0] = hfThumb.entries().next().value; hfThumb.delete(k0); hfThumbBytes -= v0.body.length; }
   }
   const sniff = (buf) => (buf[0] === 0x89 ? "image/png" : buf[0] === 0xff ? "image/jpeg" : buf.subarray(0, 3).toString() === "GIF" ? "image/gif" : buf.subarray(8, 12).toString() === "WEBP" ? "image/webp" : "");
-  async function hfImage(raw, wq) {
+  async function hfImage(raw, wq, qq, fmt) {
     let url; try { url = new URL(String(raw || "")); } catch { throw Object.assign(new Error("Bad image link"), { status: 400 }); }
     const testHost = hfImgOpts.extraHosts.includes(url.host.toLowerCase());
     const msImg = LC.msImageOk(url.toString(), hfImgOpts.extraHosts) && (/\.(png|jpe?g|webp|gif|avif)$/i.test(url.pathname) || /^\/api\/v1\/models\/[^/]+\/[^/]+\/repo$/.test(url.pathname));
     if (!msImg && ((url.protocol !== "https:" && !(url.protocol === "http:" && testHost)) || !(LC.hostAllowed(url.hostname, []) || testHost) || url.username || url.password || !/\.(png|jpe?g|webp|gif|avif)$/i.test(url.pathname))) throw Object.assign(new Error("Only Hugging Face or ModelScope image links are allowed."), { status: 400 });
     if (!msImg && /(^|\.)modelscope\.cn$/i.test(url.hostname) && !testHost) throw Object.assign(new Error("Only Hugging Face or ModelScope image links are allowed."), { status: 400 });
     const w = wq ? previewWidth(wq) : 0;
-    const key = url.toString() + "|" + w;
+    const quality = previewQuality(qq);
+    const progressive = isProgressiveFmt(fmt);
+    const key = url.toString() + "|" + w + (qq || progressive ? "|" + quality + "|" + (progressive ? "p" : "b") : "");
     if (hfThumb.has(key)) return hfThumb.get(key);
     const h = { "User-Agent": "lmstudio-web-helper" };
     if (conf().hfToken && /(^|\.)(huggingface\.co|hf\.co)$/i.test(url.hostname) && url.origin === new URL(HF).origin) h.Authorization = "Bearer " + conf().hfToken;
@@ -599,7 +601,7 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
     mime = sniff(buf);
     if (!mime) throw Object.assign(new Error("not an image"), { status: 415 });
     let out = { body: buf, mime };
-    if (w) { const pv = makePreview(buf, w); if (pv && pv.buf.length < buf.length) out = { body: pv.buf, mime: "image/jpeg" }; }
+    if (w || progressive) { const pv = makePreview(buf, w, quality, { progressive }); if (pv && (progressive || pv.buf.length < buf.length)) out = { body: pv.buf, mime: "image/jpeg" }; }
     hfThumbPut(key, out);
     return out;
   }
@@ -1938,9 +1940,11 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
         const cid = decodeURIComponent(cpm[1]);
         const r = await readCkptPreviewN(cid, Number(cpm[2] || 0), sid);
         const wq = url.searchParams.get("w");
-        if (wq && previews) {
-          const w = previewWidth(wq);
-          const pv = await previews.get(`ckpt:${cid}:${cpm[2] || 0}:${crypto.createHash("sha1").update(r.body).digest("hex").slice(0, 16)}`, w, async () => r.body, { memoryOnly: true });
+        const prog = isProgressiveFmt(url.searchParams.get("fmt"));
+        if ((wq || prog) && previews) {
+          const w = wq ? previewWidth(wq) : 0;
+          const quality = previewQuality(url.searchParams.get("q"));
+          const pv = await previews.get(`ckpt:${cid}:${cpm[2] || 0}:${crypto.createHash("sha1").update(r.body).digest("hex").slice(0, 16)}`, w, async () => r.body, { memoryOnly: true, quality, progressive: prog });
           if (!pv.original) {
             res.writeHead(200, { ...nc, "Content-Type": "image/jpeg", "Content-Length": pv.buf.length, "X-Content-Type-Options": "nosniff", "X-LMW-Preview": "1" });
             return res.end(pv.buf);
@@ -1952,7 +1956,7 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
       const im = p.match(/^\/api\/loras\/item\/(.+)$/);
       if (im && req.method === "GET") return ok(itemDetail(im[1]), { etag: true });
       if (p === "/api/loras/hfimg" && req.method === "GET") {
-        const r = await hfImage(url.searchParams.get("u"), url.searchParams.get("w"));
+        const r = await hfImage(url.searchParams.get("u"), url.searchParams.get("w"), url.searchParams.get("q"), url.searchParams.get("fmt"));
         res.writeHead(200, { ...Object.fromEntries(Object.entries(nc).filter(([k]) => k.toLowerCase() !== "content-type")), "Content-Type": r.mime, "Content-Length": r.body.length, "X-Content-Type-Options": "nosniff", "Cache-Control": "private, max-age=3600" });
         return res.end(r.body);
       }
@@ -1960,11 +1964,13 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
       if (pm && req.method === "GET") {
         const r = await readPreviewN(pm[1], Number(pm[2] || 0), sid);   // 423 when the vault is locked (readItem checks the session)
         const wq = url.searchParams.get("w");
-        if (wq && previews) {
-          // 1.7.3: downscaled JPEG preview (long edge = w, clamped 256–1024). Memory-only: LoRA previews are protected like
+        const prog = isProgressiveFmt(url.searchParams.get("fmt"));
+        if ((wq || prog) && previews) {
+          // 1.7.3+ / 1.9.5+: downscaled / progressive JPEG preview. Memory-only: LoRA previews are protected like
           // the vault when protection is on, so nothing new is written to disk in plain form.
-          const w = previewWidth(wq);
-          const pv = await previews.get(`lora:${pm[1]}:${pm[2] || 0}:${crypto.createHash("sha1").update(r.body).digest("hex").slice(0, 16)}`, w, async () => r.body, { memoryOnly: true });
+          const w = wq ? previewWidth(wq) : 0;
+          const quality = previewQuality(url.searchParams.get("q"));
+          const pv = await previews.get(`lora:${pm[1]}:${pm[2] || 0}:${crypto.createHash("sha1").update(r.body).digest("hex").slice(0, 16)}`, w, async () => r.body, { memoryOnly: true, quality, progressive: prog });
           if (!pv.original) {
             res.writeHead(200, { ...nc, "Content-Type": "image/jpeg", "Content-Length": pv.buf.length, "X-Content-Type-Options": "nosniff", "X-LMW-Preview": "1" });
             return res.end(pv.buf);

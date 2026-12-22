@@ -2,9 +2,9 @@
 
 A clean, dark, ChatGPT-style web app for chatting with the models running on **your own LM Studio rig**, from any browser, with accounts and synced chat history. It also adds an agent mode with tools, ComfyUI image, video & music generation, a LoRA and checkpoint model browser, LoRA training, and the real SillyTavern, all served by a small helper on your rig.
 
-**Live site:** https://redcommand025.github.io/lmstudio-web/ · Current version: **v1.9.5** · [Changelog](CHANGELOG.md)
+**Live site:** https://redcommand025.github.io/lmstudio-web/ · Current version: **v1.9.6** · [Changelog](CHANGELOG.md)
 
-**New in v1.9.5:** Faster startup and site-to-helper communication on slow connections — on-demand Models/LoRAs bundle loading (~124 KB saved on ComfyUI entry), slim & cached `/comfyui/object_info` with Brotli/gzip + `ETag`/`304`, CORS preflight caching (`86400s`), in-flight GET deduplication, and visibility-aware polling.
+**New in v1.9.6:** Dedicated **600 kbps (Ultra-Low Data)** connection mode (`Auto | Off | Low | 600 kbps` + `600k` badge) and **progressive image loading** (instant ~1–4 KB blur-up → progressive `SOF2` JPEG → zero-blank-flash **Load full**, plus helper-side `?previews=0` WebSocket frame suppression).
 
 A pure static site (HTML/CSS/JS) hosted on GitHub Pages. The multi-step work runs on the **rig helper**, a small Node.js program on your PC, so prompts keep going when you close the tab.
 
@@ -298,56 +298,3 @@ Agent settings → **MCP servers** → **Add a tool**. Search or pick a category
   "mcpServers": {
     "filesystem": { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "C:\\Users\\YOU\\projects"] },
     "github":     { "url": "https://api.githubcopilot.com/mcp/", "headers": { "Authorization": "Bearer github_pat_YOUR_TOKEN" } },
-    "notion":     { "url": "https://mcp.notion.com/mcp", "auth": "oauth" },
-    "fetch":      { "command": "uvx", "args": ["mcp-server-fetch"] }
-  }
-}
-```
-
-Local (stdio) servers use `command`, `args`, optional `env` and `cwd`; remote servers use `url`, optional `headers` and `type` (`http` or `sse`). Optional per server: `"disabled"`, `"disabledTools"`, `"autoApprove"`, `"timeoutSeconds"`, `"auth": "oauth"`.
-
-## Troubleshooting
-
-- **"Couldn't reach your rig":** check that the helper and tunnel are running, that the Rig address is the helper's https URL, and that LM Studio has **Enable CORS** on.
-- **Old helper version / old stop-button window:** npx may be using a cached copy. Use the pinned command `npx --yes github:redcommand025/lmstudio-web#<commit>`.
-- **"The model produced output that does not match the expected peg-native format":** LM Studio's own output parser failing, mostly on gpt-oss. The site and helper retry silently (and fall back to text tool calls in agent Auto mode); if every try fails you get a **Retry** button. Rig-side runs need helper 1.2.3+.
-- **SillyTavern shows a white screen** in a browser without storage: use **Try no-storage mode** or **Open in this tab instead** in the diagnostics panel, or **Always use no-storage mode** in the SillyTavern panel.
-- **LoRA training: Python missing or not on PATH (Windows):** the helper offers to find Python 3.11 or install the official Python 3.11.9 for your user (it never removes or reorders an existing Python).
-- **Trainer errors such as "No module named 'torch'" or "Could not import module 'CLIPTextModel'":** press Train again (the helper checks and repairs its own trainer first) or use **Repair trainer** in Create LoRA → Trainer, and **Show trainer log** for details. A trainer you set up yourself is never modified.
-- **Upscale workflow returns the original size:** an *upscale multiplier* left at 0 makes width and height 0, so ComfyUI's Upscale Image keeps the original size. Set the multiplier (for example 2).
-- **Page looks stale after an update:** refresh. `?nosw` removes the service worker from a browser.
-
-## Privacy & security
-
-- **The rig is only as private as its URL and token.** A public tunnel URL means anyone who finds it could use your rig. Signing in to the site does not protect the rig, because the browser talks to it directly. Use the **helper's access token** (recommended); if you connect to LM Studio directly, use LM Studio's **Require Authentication**. Other options: **Cloudflare Access** in front of a named tunnel (Zero Trust → Access → Applications; for browser use, prefer a policy that lets the site's CORS preflight through, or use a **service token** behind a small proxy), or a small **token-checking reverse proxy** (e.g. Caddy/nginx requiring a bearer header) between the tunnel and LM Studio. Keep quick-tunnel URLs private and stop the tunnel when you're not using it.
-- **The helper token is the key to your computer.** It's stored in `~/.lmstudio-agent/config.json` (owner-only permissions) and in your own Supabase settings row (readable only by your account through RLS). Rotate it with `--rotate-token` if it leaks.
-- The helper binds to `127.0.0.1`, only accepts browser requests from `https://redcommand025.github.io` (add more with `--origin`), and rate-limits wrong tokens.
-- **Agent commands** can reach anything your user account can; the workspace sandbox only limits the file tools. Keep approvals on for commands and edits, and remember that web pages, files and MCP results can contain prompt injection. Only add MCP servers you trust.
-- **Secrets:** MCP tokens and keys are saved only on the rig (`~/.lmstudio-agent/config.json`, OAuth logins in `~/.lmstudio-agent/oauth/`) and are never sent back to the site. Runs save results to your history with a short-lived login token; the helper never gets your password or refresh token.
-- **Accounts:** Supabase Row Level Security means users only ever see their own data. Only the publishable key is in the repo.
-- **Images:** optional password protection encrypts ComfyUI and SillyTavern images on the PC (X25519 envelope + AES-256-GCM; private key wrapped by your password and a recovery key). Its limits are listed in the Image privacy notes in [CHANGELOG.md](CHANGELOG.md).
-- Stop the helper (Ctrl+C) and the tunnel when you're not using them, or use the Windows stop-everything button.
-
-## Development & testing
-
-GitHub Pages serves the folder as is, but the page loads a **minified copy** of each file from `min/`, with a per-file version hash in its URL. After editing any site file (`*.js`, `styles.css`, `index.html`, the shared `agent-server/{context-core,phases,lora-core}.js`), run:
-
-```bash
-node tools/build.mjs          # rebuilds min/, the hashes in index.html (between the build: markers) and sw.js
-node tools/build.mjs --check  # exits 1 if they're stale (prints "build is fresh" otherwise)
-node --test tests/*.test.mjs  # site unit tests
-python3 -m http.server 8080   # serve locally
-```
-
-`tools/pre-commit` does the build automatically on commit; install it once per clone with
-`printf '#!/bin/sh\n[ -x tools/pre-commit ] && exec tools/pre-commit\nexit 0\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit`.
-
-Helper tests live in `agent-server/test/` (for example `node agent-server/test/comfy.mjs`, `node agent-server/test/loracreate.mjs`); browser end-to-end tests are in `tests/e2e/` (see [`tests/e2e/README.md`](tests/e2e/README.md)).
-
-**Slow connections.** Only the chat code loads at start; agent, ComfyUI and SillyTavern code is fetched when first needed. `vendor/supabase.slim.min.js` is supabase-js without Realtime / Storage / Functions. `sw.js` caches the app shell where service workers and storage exist; Supabase, helper, LM Studio and ComfyUI requests are never cached. Settings → Slow connection → **Data saver** makes images lighter previews, slows background checks and skips prefetching.
-
-**Files:** `index.html`, `styles.css`, `app.js` (chat), `agent.js` (agent mode), `actions.js` (message toolbar), `longchat.js`, `recover.js`, `outbox.js` (message queue), `ui-guard.js`, `comfy.js` / `comfy-core.js` / `comfygpu.js` (ComfyUI mode), `models.js`, `lorapage.js`, `loracreate.js` (LoRA / checkpoint library and Create LoRA), `aiimage.js`, `sillytavern.js` (SillyTavern panel), `mcp-catalog.js`, `skills/` + `skills-catalog.js`, `config.js` (Supabase URL + publishable key), `supabase/` (schema and migrations), `agent-server/` (rig helper), `banned-tags.txt` (locked Create LoRA banned-tag list), `tools/build.mjs`.
-
-## Changelog
-
-The full version history, including the detailed release notes that used to be in this README, is in [CHANGELOG.md](CHANGELOG.md).

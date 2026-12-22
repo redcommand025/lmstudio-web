@@ -259,7 +259,7 @@ function attachAudioSave(wf, audioLink, p, saveNode) {
   }
 }
 
-export function defaultMusicWorkflow(p = {}, mobj = null) {
+export function defaultMusicWorkflow(p, mobj = null, opts = {}) {
   p = { ...DEFAULT_MUSIC_PARAMS, ...p };
   const seed = p.seedMode === "fixed" && Number(p.seed) >= 0 ? Math.floor(Number(p.seed)) : randomSeed();
   const steps = Math.max(1, Math.min(200, Math.round(Number(p.steps) || 50)));
@@ -269,7 +269,7 @@ export function defaultMusicWorkflow(p = {}, mobj = null) {
   const engines = mobj?.engines || [];
   const eng = engines.find((e) => e.id === p.engine) || engines[0] || null;
   const saveNodes = mobj?.saveNodes || [];
-  const saveNode = (p.saveNode && p.saveNode !== "auto" && saveNodes.includes(p.saveNode)) ? p.saveNode : (saveNodes[0] || "SaveAudioMP3");
+  const saveNode = (p.saveNode && p.saveNode !== "auto" && saveNodes.includes(p.saveNode)) ? p.saveNode : bestAudioSaveNode(saveNodes, !!(opts?.ultra || p.ultra));
   if (!eng && mobj && !mobj.ready) throw new Error("No supported ComfyUI music nodes/models detected. Import a ComfyUI song workflow JSON in Settings → Advanced.");
   const kind = eng?.id || (p.engine && p.engine !== "auto" ? p.engine : "acestep");
   const wf = {};
@@ -1257,3 +1257,50 @@ export function errorText(j) {
   return parts.filter(Boolean).join(" · ") || "ComfyUI rejected the workflow.";
 }
 export const viewQuery = (im) => `filename=${encodeURIComponent(im.filename)}&subfolder=${encodeURIComponent(im.subfolder || "")}&type=${encodeURIComponent(im.type || "output")}`;
+
+
+// ---------- 600 kbps (Ultra-Low Data) & Progressive Image Loading helpers ----------
+export function bestAudioSaveNode(saveNodes = [], ultra = false) {
+  const list = Array.isArray(saveNodes) ? saveNodes : [];
+  if (!list.length) return ultra ? "SaveAudioOpus" : "SaveAudioMP3";
+  if (ultra) {
+    for (const pref of ["SaveAudioOpus", "SaveAudioMP3", "SaveAudio", "SaveAudioFLAC", "SaveAudioWAV"]) {
+      if (list.includes(pref)) return pref;
+    }
+  }
+  return list[0];
+}
+
+// Resolve effective network mode ("off" | "low" | "ultra") from saved prefs and browser navigator.connection.
+// Backwards-compatible with legacy dataSaver ("auto"|"on"|"off") and lowData (boolean).
+export function netModeFromPrefs(prefs = {}, conn = null) {
+  const ds = prefs?.dataSaver;
+  if (ds === "ultra") return "ultra";
+  if (ds === "on" || ds === "low") return "low";
+  if (ds === "off") return "off";
+  if (ds !== "auto" && typeof prefs?.lowData === "boolean") return prefs.lowData ? "low" : "off";
+  if (conn) {
+    const dl = Number(conn.downlink);
+    const et = String(conn.effectiveType || "").toLowerCase();
+    if ((dl > 0 && dl <= 0.7) || et === "slow-2g" || et === "2g") return "ultra";
+    if (conn.saveData || et === "3g") return "low";
+  }
+  return "off";
+}
+
+export function progressivePreviewParams(mode = "off") {
+  const m = mode === "ultra" ? "ultra" : mode === "low" ? "low" : "off";
+  return {
+    mode: m,
+    stage1: { w: 96, q: 35, fmt: "pjpg" },
+    stage2: m === "ultra"
+      ? { w: 360, q: 55, fmt: "pjpg" }
+      : m === "low"
+        ? { w: 768, q: 70, fmt: "pjpg" }
+        : { w: 768, q: 75, fmt: "pjpg" },
+    full: { full: true, q: 85, fmt: "pjpg" },
+    browse: m === "ultra"
+      ? { limit: 10, w: 240, q: 55, fmt: "pjpg" }
+      : { limit: 24, w: 450, q: 70, fmt: "" },
+  };
+}

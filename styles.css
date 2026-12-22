@@ -1997,3 +1997,16 @@ span.gal-lb-full { align-self: center; padding: 0 4px; }
 .cf-card { content-visibility: auto; contain-intrinsic-size: auto 240px; }
 .gal-tile { content-visibility: auto; contain-intrinsic-size: auto 140px; }
 .lp-card { content-visibility: auto; contain-intrinsic-size: auto 260px; }
+
+/* 600 kbps (Ultra-Low Data) badge, segmented selector & progressive blur-up images */
+.net-badge { flex: none; display: inline-flex; align-items: center; justify-content: center; padding: 2px 7px; border-radius: 999px; border: 1px solid #f59e0b88; background: #f59e0b22; color: #fbbf24; font-size: 11px; font-weight: 700; letter-spacing: .02em; line-height: 1.3; cursor: pointer; white-space: nowrap; }
+.net-badge:hover { background: #f59e0b38; border-color: #fbbf24; }
+.net-seg { display: flex; gap: 4px; margin: 6px 0 6px; padding: 3px; border: 1px solid var(--border); border-radius: 9px; background: var(--panel, #16181f); }
+.net-seg-btn { flex: 1 1 0; min-width: 0; padding: 6px 6px; border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--muted); font-size: 12.5px; font-weight: 600; cursor: pointer; white-space: nowrap; transition: background .15s, color .15s, border-color .15s; }
+.net-seg-btn:hover { color: var(--text); background: #ffffff0a; }
+.net-seg-btn.active { color: #fff; background: var(--accent, #6d5efc); border-color: var(--accent-2, #8b7eff); }
+.net-select { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+.cf-imgbtn, .gal-tile { overflow: hidden; }
+.cf-img-prog { filter: blur(8px); transform: scale(1.02); transition: filter 0.25s ease, transform 0.25s ease; will-change: filter, transform; }
+.cf-img-ready { filter: none; transform: none; transition: filter 0.25s ease, transform 0.25s ease; }
+.cf-fig .cf-loadfull { font-size: 11.5px; padding: 2px 7px; }

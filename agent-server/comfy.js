@@ -11,6 +11,7 @@ import net from "node:net";
 import tls from "node:tls";
 import crypto from "node:crypto";
 import zlib from "node:zlib";
+import { Transform } from "node:stream";
 
 export const DEFAULT_COMFY_URL = "http://127.0.0.1:8188";
 export const START_HINT = "Start ComfyUI on the rig with:  python main.py --listen 127.0.0.1 --port 8188  (or the ComfyUI desktop app), then set its address in Settings → ComfyUI.";
@@ -105,6 +106,63 @@ export function makePromptTracker({ keepAwake, base, fetchImpl = (...a) => fetch
   }
   const stop = () => { if (timer) clearTimeout(timer); timer = null; for (const pid of [...held.keys()]) drop(pid); };
   return { track, poll, stop, size: () => held.size };
+}
+
+
+// RFC-6455 server->client WebSocket frame filter for ?previews=0 (600 kbps / Ultra-Low Data mode):
+// passes through the HTTP 101 response header, then drops binary frames (opcode 2 + binary continuations)
+// so live ComfyUI JPEG preview frames never cross the slow internet link, while keeping JSON progress/status frames intact.
+export function makeWsPreviewFilter() {
+  let inHeaders = true;
+  let buf = Buffer.alloc(0);
+  let droppingBinary = false;
+  return new Transform({
+    transform(chunk, _enc, cb) {
+      buf = buf.length ? Buffer.concat([buf, chunk]) : Buffer.from(chunk);
+      if (inHeaders) {
+        const idx = buf.indexOf("\r\n\r\n");
+        if (idx === -1) return cb();
+        this.push(buf.subarray(0, idx + 4));
+        buf = buf.subarray(idx + 4);
+        inHeaders = false;
+      }
+      while (buf.length >= 2) {
+        const b0 = buf[0], b1 = buf[1];
+        const fin = (b0 & 0x80) !== 0;
+        const opcode = b0 & 0x0f;
+        const masked = (b1 & 0x80) !== 0;
+        let len = b1 & 0x7f;
+        let hdrLen = 2;
+        if (len === 126) {
+          if (buf.length < 4) break;
+          len = buf.readUInt16BE(2);
+          hdrLen = 4;
+        } else if (len === 127) {
+          if (buf.length < 10) break;
+          const hi = buf.readUInt32BE(2), lo = buf.readUInt32BE(6);
+          len = hi * 4294967296 + lo;
+          hdrLen = 10;
+        }
+        if (masked) hdrLen += 4;
+        const total = hdrLen + len;
+        if (buf.length < total) break;
+        const frame = buf.subarray(0, total);
+        buf = buf.subarray(total);
+        // Control frames (opcode >= 8) can be interleaved inside fragmented messages and are always forwarded.
+        if (opcode >= 8) { this.push(frame); continue; }
+        if (opcode === 2) {
+          droppingBinary = !fin;
+          continue; // drop binary preview frame
+        }
+        if (opcode === 0 && droppingBinary) {
+          if (fin) droppingBinary = false;
+          continue; // drop continuation of binary preview frame
+        }
+        this.push(frame);
+      }
+      cb();
+    },
+  });
 }
 
 export function makeComfy({ cfg, save, corsHeaders, tokenOk, vault = null, keepAwake = null, log = console }) {
@@ -301,7 +359,8 @@ export function makeComfy({ cfg, save, corsHeaders, tokenOk, vault = null, keepA
     const ok = ticket && vault ? vault.consumeTicket(ticket) : tokenOk(tok, req);
     if (ok === "ratelimited") { fail(429, "Too Many Requests"); return true; }
     if (!ok) { fail(401, "Unauthorized"); return true; }
-    url.searchParams.delete("token"); url.searchParams.delete("ticket");
+    const suppressPreviews = url.searchParams.get("previews") === "0";
+    url.searchParams.delete("token"); url.searchParams.delete("ticket"); url.searchParams.delete("previews");
     const target = new URL(base());
     const port = Number(target.port) || (target.protocol === "https:" ? 443 : 80);
     const path = (target.pathname.replace(/\/+$/, "") || "") + "/ws" + (url.search || "");
@@ -309,12 +368,14 @@ export function makeComfy({ cfg, save, corsHeaders, tokenOk, vault = null, keepA
     const lines = [`GET ${path} HTTP/1.1`, `Host: ${target.host}`, "Upgrade: websocket", "Connection: Upgrade",
       `Sec-WebSocket-Key: ${req.headers["sec-websocket-key"] || crypto.randomBytes(16).toString("base64")}`,
       `Sec-WebSocket-Version: ${req.headers["sec-websocket-version"] || 13}`];
-    if (req.headers["sec-websocket-extensions"]) lines.push(`Sec-WebSocket-Extensions: ${req.headers["sec-websocket-extensions"]}`);
+    if (!suppressPreviews && req.headers["sec-websocket-extensions"]) lines.push(`Sec-WebSocket-Extensions: ${req.headers["sec-websocket-extensions"]}`);
     if (req.headers["sec-websocket-protocol"]) lines.push(`Sec-WebSocket-Protocol: ${req.headers["sec-websocket-protocol"]}`);
     up.once(target.protocol === "https:" ? "secureConnect" : "connect", () => {
       up.write(lines.join("\r\n") + "\r\n\r\n");
       if (head?.length) up.write(head);
-      up.pipe(socket); socket.pipe(up);
+      if (suppressPreviews) up.pipe(makeWsPreviewFilter()).pipe(socket);
+      else up.pipe(socket);
+      socket.pipe(up);
     });
     const close = () => { try { socket.destroy(); } catch {} try { up.destroy(); } catch {} };
     up.on("error", (e) => { log.warn?.(`[comfyui] websocket to ${base()} failed: ${e.code || e.message}`); if (!socket.destroyed && socket.bytesWritten === 0) fail(502, "Bad Gateway"); close(); });

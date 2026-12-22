@@ -1836,7 +1836,8 @@ function startApp() {
     let d = ms;
     if (document.hidden) d = busy ? Math.max(ms, 30000) : Math.max(ms * 4, 120000);
     else if (idle && !busy) d = Math.max(ms * 3, 45000);
-    if (net.slow() && !busy) d *= 2;
+    if (net.ultra()) d = busy ? Math.max(d, 10000) : Math.max(d * 3, 15000);
+    else if (net.slow() && !busy) d *= 2;
     return d;
   }
   document.addEventListener("visibilitychange", () => { if (!document.hidden && state.user && (isComfyMode() || state.mode === "st")) window.LMWGpu?.refresh?.(true); });
@@ -2287,7 +2288,7 @@ function startApp() {
               if (c) { if (thinkOpen) thinkOpen = false; content += c; }
               noteRunEvent(run, { type: "delta", data: { content: c, reasoning: r } });
               // Timer-based throttle keeps painting even when this chat (or the browser tab) is in the background.
-              if (!timer) timer = setTimeout(paint, 50);
+              if (!timer) timer = setTimeout(paint, net.ultra() ? 200 : 50);
             }, attempt >= 2 ? null : run.effortReq, { temperature: R ? R.retryTemp(t0, attempt) : t0, tools: native && attempt < 2 && C ? C.openAiDefs(names, lcat) : null, calls });
             break;
           } catch (e) {
@@ -2527,7 +2528,7 @@ function startApp() {
   // ---------- Settings ----------
   function fillSettingsForm() {
     { const k = $("#set-keepawake"); if (k) k.checked = kaPref(); kaRender(); kaPoll(); }
-    { const ds = $("#set-datasaver"); if (ds) ds.value = net.pref(); const c = navigator.connection; const n = $("#net-now"); if (n) n.textContent = c ? `This browser reports ${c.effectiveType || "?"}${c.saveData ? ", Save-Data on" : ""} (Data saver is ${net.slow() ? "on" : "off"} now).` : ""; }
+    net.syncUi();
     $("#set-url").value = displayRigUrl();
     $("#set-token").value = state.settings.agent_token || state.settings.api_token || "";
     const over = lmsOverrideUrl();
@@ -2831,10 +2832,56 @@ function startApp() {
   // first time it's needed (mode switch, opening such a chat, the mode menu) or once the app is idle on a good connection.
   // Every file has its own version hash (window.__LMW_ASSET from index.html), so updates re-download only what changed.
   const net = {
-    // Data saver: "auto" follows the browser (Save-Data / 2G-3G), "on" / "off" force it. Kept in the account, not storage.
-    pref() { const v = (state.settings.agent_prefs || {}).dataSaver; return v === "on" || v === "off" ? v : "auto"; },
-    browserSlow() { const c = navigator.connection; return !!(c && (c.saveData || /(^|-)(2g|3g)$/.test(c.effectiveType || ""))); },
-    slow() { const p = net.pref(); return p === "on" || (p === "auto" && net.browserSlow()); },
+    // Connection mode: "auto" follows browser (downlink<=0.7/2G->ultra, Save-Data/3G->low), "off" | "on" (Low) | "ultra" (600 kbps).
+    // Backwards-compatible with legacy agent_prefs.lowData boolean. Kept in the account, not storage.
+    pref() {
+      const ap = state.settings.agent_prefs || {};
+      const v = ap.dataSaver;
+      if (v === "ultra" || v === "on" || v === "off" || v === "auto") return v;
+      if (v === "low") return "on";
+      if (typeof ap.lowData === "boolean") return ap.lowData ? "on" : "off";
+      return "auto";
+    },
+    browserMode() {
+      const c = navigator.connection;
+      if (!c) return "off";
+      const dl = Number(c.downlink);
+      const et = String(c.effectiveType || "").toLowerCase();
+      if ((dl > 0 && dl <= 0.7) || et === "slow-2g" || et === "2g") return "ultra";
+      if (c.saveData || et === "3g") return "low";
+      return "off";
+    },
+    browserSlow() { return net.browserMode() !== "off"; },
+    mode() {
+      const p = net.pref();
+      if (p === "ultra") return "ultra";
+      if (p === "on") return "low";
+      if (p === "off") return "off";
+      return net.browserMode();
+    },
+    slow() { return net.mode() !== "off"; },
+    ultra() { return net.mode() === "ultra"; },
+    isLowData() { return net.slow(); },
+    isUltraLowData() { return net.ultra(); },
+    syncUi() {
+      const pref = net.pref(), mode = net.mode();
+      const ds = $("#set-datasaver"); if (ds && ds.value !== pref) ds.value = pref;
+      document.querySelectorAll("#net-seg .net-seg-btn").forEach((b) => {
+        const on = b.dataset.net === pref;
+        b.classList.toggle("active", on);
+        b.setAttribute("aria-pressed", on ? "true" : "false");
+      });
+      const badge = $("#net-badge");
+      if (badge) badge.classList.toggle("hidden", mode !== "ultra");
+      const n = $("#net-now");
+      if (n) {
+        const c = navigator.connection;
+        const mLbl = mode === "ultra" ? "600 kbps" : mode === "low" ? "Low Data" : "Off";
+        n.textContent = c
+          ? `This browser reports ${c.effectiveType || "?"}${c.downlink ? ` (~${c.downlink} Mbps)` : ""}${c.saveData ? ", Save-Data on" : ""} — active mode: ${mLbl}.`
+          : `Active mode: ${mLbl}.`;
+      }
+    },
   };
   window.LMWNet = net;
   // Keep the PC awake while working (helper 1.7.15, Windows). The choice is kept in the account (agent_prefs.keepAwake, on unless
@@ -2873,7 +2920,7 @@ function startApp() {
   }
   setInterval(() => {
     if (document.hidden || !state.user) return;
-    const every = (ka.st && ka.st.state === "awake" ? 20000 : 60000) * (net.slow() ? 3 : 1);
+    const every = (ka.st && ka.st.state === "awake" ? 20000 : 60000) * (net.ultra() ? 4 : net.slow() ? 3 : 1);
     if (Date.now() - ka.at >= every) kaPoll();
   }, 5000);
   document.addEventListener("visibilitychange", () => { if (!document.hidden && state.user) kaPoll(); });
@@ -2885,12 +2932,27 @@ function startApp() {
     catch (err) { toast("Couldn't save: " + err.message, true); }
     kaPoll(true);
   });
-  $("#set-datasaver")?.addEventListener("change", async (e) => {
-    const v = e.target.value;
-    state.settings.agent_prefs = { ...(state.settings.agent_prefs || {}), dataSaver: v };
-    try { await saveSettings({ agent_prefs: state.settings.agent_prefs }); toast(`Data saver: ${v === "auto" ? "Auto" : v === "on" ? "On" : "Off"}`); }
-    catch (err) { toast("Couldn't save Data saver: " + err.message, true); }
+  async function applyNetPref(v) {
+    const norm = v === "ultra" || v === "on" || v === "off" ? v : "auto";
+    state.settings.agent_prefs = { ...(state.settings.agent_prefs || {}), dataSaver: norm };
+    net.syncUi();
+    window.dispatchEvent(new CustomEvent("lmw:netmode", { detail: { pref: norm, mode: net.mode() } }));
+    const lbl = norm === "auto" ? "Auto" : norm === "ultra" ? "600 kbps" : norm === "on" ? "Low Data" : "Off";
+    try { await saveSettings({ agent_prefs: state.settings.agent_prefs }); toast(`Connection mode: ${lbl}`); }
+    catch (err) { toast("Couldn't save connection mode: " + err.message, true); }
+  }
+  $("#set-datasaver")?.addEventListener("change", (e) => applyNetPref(e.target.value));
+  $("#net-seg")?.addEventListener("click", (e) => {
+    const b = e.target.closest(".net-seg-btn"); if (!b) return;
+    const ds = $("#set-datasaver");
+    if (ds) { ds.value = b.dataset.net; ds.dispatchEvent(new Event("change", { bubbles: true })); }
+    else applyNetPref(b.dataset.net);
   });
+  $("#net-badge")?.addEventListener("click", () => {
+    openSettings();
+    const d = $("#set-net"); if (d) { d.open = true; d.scrollIntoView({ behavior: "smooth", block: "nearest" }); }
+  });
+  try { navigator.connection?.addEventListener?.("change", () => { net.syncUi(); window.dispatchEvent(new CustomEvent("lmw:netmode", { detail: { pref: net.pref(), mode: net.mode() } })); }); } catch {}
   const lazy = (() => {
     const GROUPS = {
       agent: { files: ["mcp-catalog.js", "skills-catalog.js", "agent.js"], start: ["__startAgent"] },
@@ -3003,7 +3065,8 @@ function startApp() {
     refreshModels();
     window.Agent?.init();
     prefetchFeatures();
-    pollRigRuns(); // re-attach to anything still running on the rig, and pick up results that finished while away
+    net.syncUi();
+  pollRigRuns(); // re-attach to anything still running on the rig, and pick up results that finished while away
     window.LMWOutbox?.start(); // messages that were waiting for the helper (this tab or before a reload)
   }
   let enterAuth = function () {

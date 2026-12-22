@@ -259,6 +259,9 @@ window.__startLoras = () => {
   const ldOn = () => !!window.LMWNet?.slow?.();
   const PV = (window.LMWPreviews ||= { ok: null });
   const CARD_W = 450, INFO_W = 768;
+  const isUltra = () => !!window.LMWNet?.ultra?.();
+  const cardW = () => (isUltra() ? 240 : CARD_W);
+  const pvExtra = () => (isUltra() ? "&q=55&fmt=pjpg" : ldOn() ? "&fmt=pjpg" : "");
   const libLocked = () => !!CF()?.vaultLocked?.();
   const isCkptMode = () => S.mode === "checkpoint";
   const br = () => (isCkptMode() ? S.ckptBrowse : S.browse);
@@ -305,7 +308,7 @@ window.__startLoras = () => {
       const hdr = { Authorization: "Bearer " + L.helperToken(), ...(vsess() ? { "X-LMW-Vault": vsess() } : {}) };
       let r = null;
       if (w && PV.ok !== false) {
-        r = await fetch(base() + pvPath + slot + "?w=" + w, { headers: hdr }).catch(() => null);
+        r = await fetch(base() + pvPath + slot + "?w=" + w + pvExtra(), { headers: hdr }).catch(() => null);
         if (r && r.status === 404) r = null;
         else if (r && r.ok) PV.ok = true;
       }
@@ -317,7 +320,7 @@ window.__startLoras = () => {
     S.xpv.set(key, p);
     return p;
   }
-  async function previewUrl(it) { return libPreviewW(it, 0, CARD_W); }
+  async function previewUrl(it) { return libPreviewW(it, 0, cardW()); }
   function setBoxImg(box, u, attrs = "") {
     const img = document.createElement("img"); img.alt = ""; img.src = u; if (attrs) img.setAttribute("referrerpolicy", "no-referrer");
     img.loading = "lazy"; img.decoding = "async";
@@ -355,7 +358,7 @@ window.__startLoras = () => {
     if (ldOn() && !ldAllowed(k)) return ldPh(true);
     // 1.7.37: Hugging Face pictures are big originals, so the card asks the helper for a small copy (filled in by fillHfThumbs).
     if (isHfImg(img)) return `<img data-hfpv="${esc(img)}" data-bi-ph="${esc((x.name || "?").slice(0, 2).toUpperCase())}" alt="" decoding="async" hidden/>`;
-    return `<img src="${esc(civWidth(img, CARD_W))}" data-full="${esc(img)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer"/>`;
+    return `<img src="${esc(civWidth(img, cardW()))}" data-full="${esc(img)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer"/>`;
   }
   // ---------- Hugging Face browse previews (1.7.37) ----------
   // HF has no thumbnail size in its image links, so the helper fetches the picture and sends back a downscaled JPEG
@@ -373,7 +376,7 @@ window.__startLoras = () => {
     if (S.hfpv.has(key)) return S.hfpv.get(key);
     const p = (async () => {
       if (!S.hfDirect) {
-        const r = await fetch(base() + "/api/loras/hfimg?u=" + encodeURIComponent(u) + (w ? "&w=" + w : ""), { headers: { Authorization: "Bearer " + L.helperToken() } }).catch(() => null);
+        const r = await fetch(base() + "/api/loras/hfimg?u=" + encodeURIComponent(u) + (w ? "&w=" + w + pvExtra() : ""), { headers: { Authorization: "Bearer " + L.helperToken() } }).catch(() => null);
         if (r && r.ok) return URL.createObjectURL(await r.blob());
         if (!r) return null;
         const json = (r.headers.get("content-type") || "").includes("json");
@@ -401,7 +404,7 @@ window.__startLoras = () => {
       const u = img.dataset.hfpv;
       img.onerror = () => hfFail(img);
       if (ldOn() && !ldAllowed(civKey(u))) return;
-      const v = await hfThumbUrl(u, CARD_W);
+      const v = await hfThumbUrl(u, cardW());
       if (!img.isConnected) return;
       if (!v) { img.dataset.triedDirect = "1"; return hfFail(img); }
       if (img.getAttribute("src") !== v) img.src = v;
@@ -1004,7 +1007,7 @@ window.__startLoras = () => {
     b.loading = true; b.err = "";
     if (more) setMoreBusy(true); else { if (S.info?.src.kind === "browse") closeInfo(); b.items = []; b.next = ""; paint(); }
     try {
-      const qs = new URLSearchParams({ src: b.src, ...(ck ? { kind: "checkpoint", cat: b.cat || "all" } : {}), q: b.q, base: b.base, sort: b.sort, nsfw: b.nsfw ? "1" : "0", ...(more && b.next ? { cursor: b.next } : {}) });
+      const qs = new URLSearchParams({ src: b.src, ...(ck ? { kind: "checkpoint", cat: b.cat || "all" } : {}), q: b.q, base: b.base, sort: b.sort, nsfw: b.nsfw ? "1" : "0", ...(isUltra() ? { limit: "10" } : {}), ...(more && b.next ? { cursor: b.next } : {}) });
       const r = await api("/browse?" + qs, null, { timeout: 30000 });
       if (seq !== b.seq) return;
       const got = Array.isArray(r.items) ? r.items : [];
