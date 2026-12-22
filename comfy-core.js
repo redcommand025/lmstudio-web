@@ -97,6 +97,54 @@ export function isAnimatedOutput(im) {
   return mime === "image/gif" || mime === "image/apng" || (mime === "image/webp" && (im.animated || im.media === "animated")) || ANIM_EXT.test(String(im.filename || ""));
 }
 export const mediaKind = (im) => (isAudioOutput(im) ? "audio" : isVideoOutput(im) ? "video" : isAnimatedOutput(im) ? "animated" : "image");
+export function matchesGalleryMedia(im, g, media = "all") {
+  if (!media || media === "all") return true;
+  if (im) {
+    if (media === "music") return isAudioOutput(im);
+    if (media === "video") return isVideoOutput(im);
+    if (media === "image") return !isAudioOutput(im) && !isVideoOutput(im);
+  }
+  const m = g?.params?.media || "";
+  if (media === "music") return m === "music";
+  if (media === "video") return m === "video";
+  if (media === "image") return m !== "video" && m !== "music";
+  return true;
+}
+
+function sanitizeLoras(raw, avail, notes) {
+  const listIn = Array.isArray(raw) ? raw : [];
+  const out = [];
+  for (const l of listIn) {
+    if (!l || typeof l.name !== "string" || !l.name) continue;
+    if (Array.isArray(avail) && avail.length && !avail.includes(l.name)) { notes.push(`LoRA “${base(l.name)}” isn't installed and was left out.`); continue; }
+    const s = numIn(l.strength ?? l.strength_model, 1, -4, 4);
+    const cs = l.clipStrength != null || l.strength_clip != null ? numIn(l.clipStrength ?? l.strength_clip, s, -4, 4) : s;
+    out.push({ name: l.name, strength: s, clipStrength: cs, ...(l.on === false ? { on: false } : {}) });
+  }
+  return out;
+}
+
+function chainSimpleLoras(wf, modelLink, clipLink, loras, cap = null) {
+  let model = modelLink, clip = clipLink, nid = 20;
+  const active = (Array.isArray(loras) ? loras : []).filter((x) => x && x.name && x.on !== false);
+  if (!active.length) return { model, clip };
+  const hasLoader = cap ? cap.hasLoraLoader !== false : true;
+  const hasModelOnly = cap ? !!cap.hasLoraModelOnly : false;
+  const useModelOnly = !clip || (!hasLoader && hasModelOnly);
+  for (const l of active) {
+    const id = String(nid++);
+    const s = Number(l.strength ?? l.strength_model ?? 1);
+    if (useModelOnly) {
+      wf[id] = { class_type: "LoraLoaderModelOnly", inputs: { lora_name: l.name, strength_model: s, model }, _meta: { title: "LoRA " + l.name } };
+      model = [id, 0];
+    } else {
+      const cs = Number(l.clipStrength ?? l.strength_clip ?? s);
+      wf[id] = { class_type: "LoraLoader", inputs: { lora_name: l.name, strength_model: s, strength_clip: cs, model, clip }, _meta: { title: "LoRA " + l.name } };
+      model = [id, 0]; clip = [id, 1];
+    }
+  }
+  return { model, clip };
+}
 
 export const MUSIC_DURATION_PRESETS = [
   { label: "15s (short clip)", s: 15 },
@@ -109,7 +157,7 @@ export const DEFAULT_MUSIC_PARAMS = Object.freeze({
   positive: "", negative: "", lyrics: "", lyricsStrength: 0.99,
   engine: "auto", ckpt: "", unet: "", clip: "", vae: "", saveNode: "auto",
   sampler: "euler", scheduler: "simple", steps: 50, cfg: 5, seed: -1, seedMode: "random",
-  seconds: 30, prefix: "LMStudioWeb_song",
+  seconds: 30, loras: [], prefix: "LMStudioWeb_song",
 });
 
 export function parseMusicObjectInfo(info = {}) {
@@ -142,12 +190,16 @@ export function parseMusicObjectInfo(info = {}) {
     else if (!hasCkpt && !hasUnet) missing.push("a music checkpoint or UNET/CLIP/VAE model");
     else missing.push("music model nodes (ACE-Step or Stable Audio Open)");
   }
+  const loras = list(req("LoraLoader").lora_name || req("LoraLoaderModelOnly").lora_name);
   return {
     ready: engines.length > 0 && saveNodes.length > 0,
     engines, saveNodes, missing,
     bestEngine: engines[0]?.id || "",
     bestSave: saveNodes[0] || "",
-    checkpoints, unets, clips, vaes,
+    checkpoints, unets, clips, vaes, loras,
+    hasLora: !!(info.LoraLoader || info.LoraLoaderModelOnly),
+    hasLoraLoader: !!info.LoraLoader,
+    hasLoraModelOnly: !!info.LoraLoaderModelOnly,
     samplers: list(ks.sampler_name),
     schedulers: list(ks.scheduler),
   };
@@ -177,13 +229,14 @@ export function sanitizeMusicParams(src = {}, mobj = null, fb = DEFAULT_MUSIC_PA
   const seedOk = Number.isFinite(rawSeed) && rawSeed >= 0 && rawSeed < MAX_SEED;
   const seedMode = s.seedMode === "fixed" && seedOk ? "fixed" : "random";
   const seed = seedOk ? Math.floor(rawSeed) : -1;
+  const loras = sanitizeLoras(s.loras, mobj?.loras, notes);
   return {
     params: {
       positive: typeof s.positive === "string" ? s.positive : "",
       negative: typeof s.negative === "string" ? s.negative : d.negative,
       lyrics: typeof s.lyrics === "string" ? s.lyrics : "",
       lyricsStrength,
-      engine, saveNode, ckpt, unet, clip, vae, sampler, scheduler, steps, cfg, seconds, seed, seedMode,
+      engine, saveNode, ckpt, unet, clip, vae, sampler, scheduler, steps, cfg, seconds, seed, seedMode, loras,
       prefix: typeof s.prefix === "string" && s.prefix ? s.prefix : d.prefix,
     },
     notes,
@@ -233,6 +286,8 @@ export function defaultMusicWorkflow(p = {}, mobj = null) {
     modelLink = ["4", 0]; clipLink = ["10", 0]; vaeLink = ["11", 0];
   }
 
+  ({ model: modelLink, clip: clipLink } = chainSimpleLoras(wf, modelLink, clipLink, p.loras, mobj));
+
   if (kind === "stableaudio") {
     wf["6"] = { class_type: "CLIPTextEncode", inputs: { text: p.positive || "", clip: clipLink }, _meta: { title: "Style / Prompt" } };
     wf["7"] = { class_type: "CLIPTextEncode", inputs: { text: p.negative || "", clip: clipLink }, _meta: { title: "Negative Prompt" } };
@@ -274,7 +329,7 @@ export const DEFAULT_VIDEO_PARAMS = Object.freeze({
   positive: "", negative: "blurry, low quality, watermark, text, static, distorted",
   engine: "auto", ckpt: "", unet: "", clip: "", vae: "", adeModel: "",
   sampler: "euler", scheduler: "normal", steps: 20, cfg: 6, seed: -1, seedMode: "random",
-  width: 832, height: 480, frames: 33, fps: 16, init: null, prefix: "LMStudioWeb_vid",
+  width: 832, height: 480, frames: 33, fps: 16, loras: [], init: null, prefix: "LMStudioWeb_vid",
 });
 
 export function parseVideoObjectInfo(info = {}) {
@@ -312,11 +367,15 @@ export function parseVideoObjectInfo(info = {}) {
   if (!engines.length) missing.push("a supported video model setup (Wan/HunyuanVideo UNET+CLIP+VAE, LTX-Video, SVD, or AnimateDiff)");
   const bestEngine = engines[0]?.id || "";
   const bestSave = saveNodes[0] || "";
+  const loras = list(req("LoraLoader").lora_name || req("LoraLoaderModelOnly").lora_name);
   const hasI2V = engines.some((e) => e.i2vNode || e.requiresInit);
   return {
     ready: !!(bestEngine && bestSave),
     engines, saveNodes, bestEngine, bestSave, missing, hasI2V,
-    checkpoints, svdCkpts, unets, clips, vaes, adeModels,
+    checkpoints, svdCkpts, unets, clips, vaes, adeModels, loras,
+    hasLora: !!(info.LoraLoader || info.LoraLoaderModelOnly),
+    hasLoraLoader: !!info.LoraLoader,
+    hasLoraModelOnly: !!info.LoraLoaderModelOnly,
     samplers: list(ks.sampler_name), schedulers: list(ks.scheduler),
     nodeCount: Object.keys(info).length,
     saveSpecs: { vhs: !!opt("VHS_VideoCombine") },
@@ -346,6 +405,7 @@ export function sanitizeVideoParams(src = {}, vobj = null, fb = DEFAULT_VIDEO_PA
   const okSeed = typeof sd === "number" && Number.isFinite(sd) && sd >= 0;
   out.seed = okSeed ? Math.floor(sd) : -1;
   out.seedMode = s.seedMode === "fixed" && okSeed ? "fixed" : s.seedMode === "random" || !okSeed ? "random" : "fixed";
+  out.loras = sanitizeLoras(s.loras, vobj?.loras, notes);
   return { params: out, notes };
 }
 
@@ -383,9 +443,10 @@ export function defaultVideoWorkflow(p = {}, vobj = null) {
   if (eng.id === "svd") {
     const initPath = p.init?.name ? (p.init.subfolder ? `${p.init.subfolder}/${p.init.name}` : p.init.name) : "";
     wf["4"] = { class_type: "ImageOnlyCheckpointLoader", inputs: { ckpt_name: p.ckpt }, _meta: { title: "Load SVD Checkpoint" } };
+    const { model } = chainSimpleLoras(wf, ["4", 0], null, p.loras, vobj);
     wf["12"] = { class_type: "LoadImage", inputs: initPath ? { image: initPath } : {}, _meta: { title: "Start Image" } };
     wf["5"] = { class_type: "SVD_img2vid_Conditioning", inputs: { clip_vision: ["4", 1], init_image: ["12", 0], vae: ["4", 2], width, height, video_frames: frames, motion_bucket_id: 127, fps: Math.round(fps), augmentation_level: 0 }, _meta: { title: "SVD Conditioning" } };
-    wf["3"] = { class_type: "KSampler", inputs: { seed, steps, cfg, sampler_name: p.sampler, scheduler: p.scheduler, denoise: 1, model: ["4", 0], positive: ["5", 0], negative: ["5", 1], latent_image: ["5", 2] }, _meta: { title: "KSampler" } };
+    wf["3"] = { class_type: "KSampler", inputs: { seed, steps, cfg, sampler_name: p.sampler, scheduler: p.scheduler, denoise: 1, model, positive: ["5", 0], negative: ["5", 1], latent_image: ["5", 2] }, _meta: { title: "KSampler" } };
     wf["8"] = { class_type: "VAEDecode", inputs: { samples: ["3", 0], vae: ["4", 2] }, _meta: { title: "VAE Decode" } };
     attachVideoSave(wf, ["8", 0], p, saveNode);
     return { workflow: wf, seed, engine: "svd", saveNode };
@@ -401,6 +462,7 @@ export function defaultVideoWorkflow(p = {}, vobj = null) {
       wf["11"] = { class_type: "VAELoader", inputs: { vae_name: p.vae }, _meta: { title: "Load VAE" } };
       model = ["4", 0]; clip = ["10", 0]; vae = ["11", 0];
     }
+    ({ model, clip } = chainSimpleLoras(wf, model, clip, p.loras, vobj));
     wf["6"] = { class_type: "CLIPTextEncode", inputs: { text: p.positive, clip }, _meta: { title: "Positive prompt" } };
     wf["7"] = { class_type: "CLIPTextEncode", inputs: { text: p.negative || "", clip }, _meta: { title: "Negative prompt" } };
     wf["15"] = { class_type: "LTXVConditioning", inputs: { positive: ["6", 0], negative: ["7", 0], frame_rate: fps }, _meta: { title: "LTXV Conditioning" } };
@@ -418,9 +480,10 @@ export function defaultVideoWorkflow(p = {}, vobj = null) {
   }
   if (eng.id === "animatediff") {
     wf["4"] = { class_type: "CheckpointLoaderSimple", inputs: { ckpt_name: p.ckpt }, _meta: { title: "Load Checkpoint" } };
-    wf["14"] = { class_type: eng.loaderNode || "ADE_AnimateDiffLoaderWithContext", inputs: { model: ["4", 0], model_name: p.adeModel, beta_schedule: "autoselect" }, _meta: { title: "AnimateDiff Loader" } };
-    wf["6"] = { class_type: "CLIPTextEncode", inputs: { text: p.positive, clip: ["4", 1] }, _meta: { title: "Positive prompt" } };
-    wf["7"] = { class_type: "CLIPTextEncode", inputs: { text: p.negative || "", clip: ["4", 1] }, _meta: { title: "Negative prompt" } };
+    const { model: adeModel, clip: adeClip } = chainSimpleLoras(wf, ["4", 0], ["4", 1], p.loras, vobj);
+    wf["14"] = { class_type: eng.loaderNode || "ADE_AnimateDiffLoaderWithContext", inputs: { model: adeModel, model_name: p.adeModel, beta_schedule: "autoselect" }, _meta: { title: "AnimateDiff Loader" } };
+    wf["6"] = { class_type: "CLIPTextEncode", inputs: { text: p.positive, clip: adeClip }, _meta: { title: "Positive prompt" } };
+    wf["7"] = { class_type: "CLIPTextEncode", inputs: { text: p.negative || "", clip: adeClip }, _meta: { title: "Negative prompt" } };
     wf["5"] = { class_type: "EmptyLatentImage", inputs: { width, height, batch_size: frames }, _meta: { title: "Video Frames Latent" } };
     wf["3"] = { class_type: "KSampler", inputs: { seed, steps, cfg, sampler_name: p.sampler, scheduler: p.scheduler, denoise: 1, model: ["14", 0], positive: ["6", 0], negative: ["7", 0], latent_image: ["5", 0] }, _meta: { title: "KSampler" } };
     wf["8"] = { class_type: "VAEDecode", inputs: { samples: ["3", 0], vae: ["4", 2] }, _meta: { title: "VAE Decode" } };
@@ -431,15 +494,16 @@ export function defaultVideoWorkflow(p = {}, vobj = null) {
   wf["4"] = { class_type: "UNETLoader", inputs: { unet_name: p.unet, weight_dtype: "default" }, _meta: { title: "Load Diffusion Model" } };
   wf["10"] = { class_type: "CLIPLoader", inputs: { clip_name: p.clip, type: "wan" }, _meta: { title: "Load CLIP" } };
   wf["11"] = { class_type: "VAELoader", inputs: { vae_name: p.vae }, _meta: { title: "Load VAE" } };
-  wf["6"] = { class_type: "CLIPTextEncode", inputs: { text: p.positive, clip: ["10", 0] }, _meta: { title: "Positive prompt" } };
-  wf["7"] = { class_type: "CLIPTextEncode", inputs: { text: p.negative || "", clip: ["10", 0] }, _meta: { title: "Negative prompt" } };
+  const { model: wanModel, clip: wanClip } = chainSimpleLoras(wf, ["4", 0], ["10", 0], p.loras, vobj);
+  wf["6"] = { class_type: "CLIPTextEncode", inputs: { text: p.positive, clip: wanClip }, _meta: { title: "Positive prompt" } };
+  wf["7"] = { class_type: "CLIPTextEncode", inputs: { text: p.negative || "", clip: wanClip }, _meta: { title: "Negative prompt" } };
   if (p.init?.name && eng.i2vNode === "WanImageToVideo") {
     wf["12"] = { class_type: "LoadImage", inputs: { image: p.init.subfolder ? `${p.init.subfolder}/${p.init.name}` : p.init.name }, _meta: { title: "Start Image" } };
     wf["5"] = { class_type: "WanImageToVideo", inputs: { positive: ["6", 0], negative: ["7", 0], vae: ["11", 0], start_image: ["12", 0], width, height, length: frames, batch_size: 1 }, _meta: { title: "Wan Image to Video" } };
-    wf["3"] = { class_type: "KSampler", inputs: { seed, steps, cfg, sampler_name: p.sampler, scheduler: p.scheduler, denoise: 1, model: ["4", 0], positive: ["5", 0], negative: ["5", 1], latent_image: ["5", 2] }, _meta: { title: "KSampler" } };
+    wf["3"] = { class_type: "KSampler", inputs: { seed, steps, cfg, sampler_name: p.sampler, scheduler: p.scheduler, denoise: 1, model: wanModel, positive: ["5", 0], negative: ["5", 1], latent_image: ["5", 2] }, _meta: { title: "KSampler" } };
   } else {
     wf["5"] = { class_type: eng.latentNode || "EmptyHunyuanLatentVideo", inputs: { width, height, length: frames, batch_size: 1 }, _meta: { title: "Empty Latent Video" } };
-    wf["3"] = { class_type: "KSampler", inputs: { seed, steps, cfg, sampler_name: p.sampler, scheduler: p.scheduler, denoise: 1, model: ["4", 0], positive: ["6", 0], negative: ["7", 0], latent_image: ["5", 0] }, _meta: { title: "KSampler" } };
+    wf["3"] = { class_type: "KSampler", inputs: { seed, steps, cfg, sampler_name: p.sampler, scheduler: p.scheduler, denoise: 1, model: wanModel, positive: ["6", 0], negative: ["7", 0], latent_image: ["5", 0] }, _meta: { title: "KSampler" } };
   }
   wf["8"] = { class_type: "VAEDecode", inputs: { samples: ["3", 0], vae: ["11", 0] }, _meta: { title: "VAE Decode" } };
   attachVideoSave(wf, ["8", 0], p, saveNode);

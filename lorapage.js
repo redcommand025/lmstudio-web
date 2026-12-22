@@ -13,7 +13,7 @@ window.__startLoras = () => {
     tab: "library", el: null, detail: null, q: "", ckptQ: "", ckptBaseF: "", ckptSort: "name",
     previews: new Map(), prevMiss: new Set(),
     browse: { src: "civitai", q: "", base: "", sort: "downloads", nsfw: false, items: [], next: "", loading: false, err: "" },
-    ckptBrowse: { src: "civitai", q: "", base: "", sort: "downloads", nsfw: false, items: [], next: "", loading: false, err: "" },
+    ckptBrowse: { src: "civitai", q: "", base: "", sort: "downloads", nsfw: false, cat: "all", items: [], next: "", loading: false, err: "" },
 
     jobs: [], jobsT: null, info: null, xpv: new Map(), ckpt: { name: "", base: "", src: "" }, ckptReq: "",
     ask: null, ren: null, hfPick: null, loadSeq: 0, starting: new Set(),
@@ -69,7 +69,8 @@ window.__startLoras = () => {
   }
   function concatBytes(chunks, total) { const out = new Uint8Array(total); let o = 0; for (const c of chunks) { out.set(c, o); o += c.length; } return out; }
   const P = () => CF().prefs();
-  const params = () => P().params;
+  const activeScope = () => (CF().scope ? CF().scope() : P());
+  const params = () => { const p = activeScope().params; if (!Array.isArray(p.loras)) p.loras = []; return p; };
   const view = () => (P().loraView ||= { layout: "grid", sort: "name", cat: "", base: "", fav: false });
   const saveView = () => CF().savePrefs();
   // Browse source / base model / sort / NSFW are remembered per account (loraView.browse), so a reload keeps the chosen sort.
@@ -193,7 +194,8 @@ window.__startLoras = () => {
     if (on && had.length) { for (const l of had) l.on = true; }
     else if (on) p.loras.push({ name: it.file, strength: Number(it.strength ?? 1), clipStrength: Number(it.clipStrength ?? it.strength ?? 1) });
     if (!on) p.loras = p.loras.filter((l) => norm(l.name) !== norm(it.file));
-    if (P().useAdvanced && P().advanced && on && P().advanced.applyLoras === undefined) P().advanced.applyLoras = true;
+    const sc = activeScope();
+    if (sc.useAdvanced && sc.advanced && on && sc.advanced.applyLoras === undefined) sc.advanced.applyLoras = true;
     CF().savePrefs(); CF().paint();
     const n = matchNote(it);
     toast(on ? (n ? "⚠ " + n.text : `LoRA on: ${it.name}`) : `LoRA off: ${it.name}`, !!(on && n?.cls === "bad"));
@@ -437,6 +439,10 @@ window.__startLoras = () => {
     if (mode === "checkpoint" || mode === "lora") S.mode = mode;
     else if (!mode) S.mode = "lora";
     if (tab) S.tab = tab;
+    if (S.mode === "checkpoint") {
+      const wantCat = state.mode === "video" ? "video" : state.mode === "music" ? "music" : "all";
+      if (S.ckptBrowse.cat !== wantCat) { S.ckptBrowse.cat = wantCat; S.ckptBrowse.items = []; S.ckptBrowse.next = ""; S.ckptBrowse.searched = false; }
+    }
     if (!S.el) {
       const el = document.createElement("div");
       el.className = "lora-page"; el.id = "lora-page"; el.setAttribute("role", "dialog"); el.setAttribute("aria-label", "LoRA library");
@@ -784,6 +790,8 @@ window.__startLoras = () => {
     if (!it?.file) return;
     const o = C().obj;
     if (o && Array.isArray(o.checkpoints) && !o.checkpoints.includes(it.file)) o.checkpoints.push(it.file);
+    if (C().vobj && Array.isArray(C().vobj.checkpoints) && !C().vobj.checkpoints.includes(it.file)) C().vobj.checkpoints.push(it.file);
+    if (C().mobj && Array.isArray(C().mobj.checkpoints) && !C().mobj.checkpoints.includes(it.file)) C().mobj.checkpoints.push(it.file);
     params().ckpt = it.file;
     CF().savePrefs();
     CF().paint?.();
@@ -910,8 +918,10 @@ window.__startLoras = () => {
     const bases = ["SD 1.5", "SDXL", "Pony", "Illustrious", "NoobAI", "Flux", "SD 3.5"];
     const cb = ck ? "" : ckptBase();
     const missingDir = ck ? (S.ckptLib && !S.ckptLib.dir) : (S.lib && !S.lib.dir);
+    const catBar = ck ? `<div class="lp-seg lp-bcat" role="group" aria-label="Checkpoint type">${[["all", "All"], ["image", "Image"], ["video", "Video"], ["music", "Music"]].map(([k, lab]) => `<button type="button" data-l="bcat" data-c="${k}" aria-pressed="${(b.cat || "all") === k}">${lab}</button>`).join("")}</div>` : "";
     const tools = `<div class="lp-tools">
       <div class="lp-seg" role="group" aria-label="Source"><button type="button" data-l="src" data-s="civitai" aria-pressed="${b.src === "civitai"}">Civitai</button><button type="button" data-l="src" data-s="hf" aria-pressed="${b.src === "hf"}">Hugging Face</button><button type="button" data-l="src" data-s="modelscope" aria-pressed="${b.src === "modelscope"}">ModelScope</button></div>
+      ${catBar}
       <input type="search" class="search lp-q" data-lk="bq" data-enter="1" placeholder="Search ${SRC_NAME[b.src] || "Civitai"} ${noun}" value="${esc(b.q)}" aria-label="Search"/>
       <select data-lb="base" aria-label="Base model"><option value="">Any base model</option>${bases.map((x) => `<option ${b.base === x ? "selected" : ""}>${x}</option>`).join("")}</select>
       <select data-lb="sort" aria-label="Sort"><option value="relevance" ${b.sort === "relevance" ? "selected" : ""}>Relevance</option><option value="downloads" ${b.sort === "downloads" ? "selected" : ""}>Most downloaded</option><option value="likes" ${b.sort === "likes" ? "selected" : ""}>Most liked</option><option value="newest" ${b.sort === "newest" ? "selected" : ""}>Newest</option>${b.src !== "civitai" ? "" : `<option value="rated" ${b.sort === "rated" ? "selected" : ""}>Highest rated</option>`}</select>
@@ -981,7 +991,7 @@ window.__startLoras = () => {
     b.loading = true; b.err = "";
     if (more) setMoreBusy(true); else { if (S.info?.src.kind === "browse") closeInfo(); b.items = []; b.next = ""; paint(); }
     try {
-      const qs = new URLSearchParams({ src: b.src, ...(ck ? { kind: "checkpoint" } : {}), q: b.q, base: b.base, sort: b.sort, nsfw: b.nsfw ? "1" : "0", ...(more && b.next ? { cursor: b.next } : {}) });
+      const qs = new URLSearchParams({ src: b.src, ...(ck ? { kind: "checkpoint", cat: b.cat || "all" } : {}), q: b.q, base: b.base, sort: b.sort, nsfw: b.nsfw ? "1" : "0", ...(more && b.next ? { cursor: b.next } : {}) });
       const r = await api("/browse?" + qs, null, { timeout: 30000 });
       if (seq !== b.seq) return;
       const got = Array.isArray(r.items) ? r.items : [];
@@ -1213,7 +1223,7 @@ window.__startLoras = () => {
         const wasDone = new Set((S.jobs || []).filter((j) => j.state === "done").map((j) => j.id));
         if (!Array.isArray(r.jobs)) r.jobs = [];
         S.jobs = r.jobs;
-        if (r.jobs.some((j) => j.state === "done" && !wasDone.has(j.id))) { await load(true); CF().loadObj?.(true); }
+        if (r.jobs.some((j) => j.state === "done" && !wasDone.has(j.id))) { await load(true); if (r.jobs.some((j) => j.state === "done" && !wasDone.has(j.id) && j.kind === "checkpoint")) await loadCkpts(true); CF().loadObj?.(true); }
         if (S.lib?.loraDl) L.dlPush?.({ type: "dl", full: true, jobs: r.jobs });
         if (S.el) { if (S.tab === "downloads") paint(); else { const tb = S.el.querySelector(".lp-tabs"); if (tb) setHtml(tb, tabsHtml()); } }
       }
@@ -1413,6 +1423,7 @@ window.__startLoras = () => {
       case "rename": if (it && !it.readonly) { S.ren = { id: it.id, value: it.name, err: "" }; S.ask = null; paintDetail(); const i = S.detail?.el?.querySelector('[data-lk="lorarename"]'); if (i) { i.focus(); try { i.select(); } catch {} } } return;
       case "rencancel": S.ren = null; paintDetail(); return;
       case "rensave": return saveRename(it || byId(S.ren?.id));
+      case "bcat": { const brw = br(); const nc = b.dataset.c || "all"; if (brw.cat === nc) return; brw.cat = nc; brw.items = []; brw.next = ""; search(); return; }
       case "src": { const bb = br(); if (!["civitai", "hf", "modelscope"].includes(b.dataset.s)) return; bb.src = b.dataset.s; bb.items = []; if (bb.src !== "civitai" && bb.sort === "rated") bb.sort = "downloads"; saveBrowsePrefs(); return search(); }
       case "search": br().q = val("bq"); useRelevanceForNewWords(); return search();
       case "more": return search(true);

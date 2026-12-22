@@ -1958,3 +1958,16 @@ span.gal-lb-full { align-self: center; padding: 0 4px; }
 .cf-aud-presets { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 4px; }
 .cf-aud-presets button { padding: 2px 8px; font-size: 12px; }
 .cf-fig.is-audio .cf-img-acts { opacity: 1; }
+
+/* Gallery media filter & Video/Music tiles (1.9.1) */
+.gal-media { display: flex; gap: 4px; flex-wrap: wrap; margin-bottom: 6px; }
+.gal-media button { background: none; border: 1px solid var(--border); color: var(--muted); border-radius: 999px; padding: 3px 8px; font-size: 11.5px; cursor: pointer; line-height: 1.25; }
+.gal-media button[aria-pressed="true"] { background: var(--panel-2); color: var(--text); border-color: var(--accent, #6d5efc); }
+.gal-media button:focus-visible { outline: 2px solid var(--accent); }
+.gal-tile.is-video .gal-vid-thumb, .gal-tile.is-audio .gal-aud-thumb { overflow: hidden; }
+.gal-tile-meta { display: flex; gap: 4px; flex-wrap: wrap; justify-content: center; align-items: center; max-width: 100%; }
+.gal-tile-badge { font-size: 10px; font-weight: 700; padding: 1px 5px; border-radius: 999px; background: rgba(255,255,255,.12); color: var(--text); }
+.gal-tile.is-audio .gal-tile-badge { background: rgba(16,185,129,.22); color: #34d399; }
+.gal-tile-name { font-size: 11px; color: var(--muted); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lb-audio-wrap .cf-audio-lyrics { width: 100%; text-align: left; }
+.lp-bcat { display: inline-flex; }

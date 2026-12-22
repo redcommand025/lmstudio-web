@@ -1136,12 +1136,15 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
   async function msBrowse(q, kind) {
     const want = Math.min(40, Number(q.limit) || 24);
     const page = /^\d{1,5}$/.test(String(q.cursor || "")) ? Math.max(1, Number(q.cursor)) : 1;
-    // Checkpoints with search words: also look through ModelScope's plain search, because official base models
-    // (stable-diffusion-v1-5, SDXL, FLUX.1-dev…) aren't tagged as AIGC "Checkpoint".
-    const extra = kind === "checkpoint" && String(q.q || "").trim();
+    const cat = kind === "checkpoint" && ["image", "video", "music"].includes(q.cat) ? q.cat : "all";
+    const qText = String(q.q || "").trim();
+    const effQ = qText || (cat === "video" ? "video" : cat === "music" ? "audio" : "");
+    // Checkpoints with search words or video/music category: also look through ModelScope's plain search, because official
+    // base models (SDXL, FLUX, Wan, LTX-Video, ACE-Step, Stable Audio…) aren't tagged as AIGC "Checkpoint".
+    const extra = kind === "checkpoint" && !!effQ;
     const [r, r2] = await Promise.all([
-      msSearch(q, kind, page, want),
-      extra ? msJson(MS + "/api/v1/dolphin/models", { PageSize: 50, PageNumber: page, SortBy: MS_SORT[q.sort] || "Default", Target: "", SingleCriterion: [], Name: String(q.q).slice(0, 100), Criterion: [] }, 25000).catch(() => null) : null,
+      msSearch({ ...q, q: effQ }, kind, page, want),
+      extra ? msJson(MS + "/api/v1/dolphin/models", { PageSize: 50, PageNumber: page, SortBy: MS_SORT[q.sort] || "Default", Target: "", SingleCriterion: [], Name: effQ.slice(0, 100), Criterion: [] }, 25000).catch(() => null) : null,
     ]);
     if (!r.ok || r.j?.Code !== 200) throw Object.assign(new Error("ModelScope answered " + r.status + (r.j?.Message ? ": " + htmlToText(String(r.j.Message), 120) : "")), { status: 502 });
     const M = r.j?.Data?.Model || {};
@@ -1238,7 +1241,10 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
     if (src === "civitai") {
       const u = new URL(CIV + "/api/v1/models");
       u.searchParams.set("types", kind === "checkpoint" ? "Checkpoint" : "LORA"); u.searchParams.set("limit", String(Math.min(40, Number(q.limit) || 24)));
+      const cat = kind === "checkpoint" && ["image", "video", "music"].includes(q.cat) ? q.cat : "all";
       if (q.q) u.searchParams.set("query", String(q.q).slice(0, 100));
+      else if (cat === "video") u.searchParams.set("tag", "video");
+      else if (cat === "music") u.searchParams.set("tag", "audio");
       // 1.7.12 Relevance: Civitai's REST API has no "Relevancy" sort (400), but with `sort` left out a search comes back in Civitai's own
       // ranking (the same order as sort=Hot). So relevance sends no sort and no period; with no search words that is Civitai's default order.
       if (q.sort !== "relevance") {
@@ -1268,8 +1274,14 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
       return { ok: true, src, kind, items, next: r.j?.metadata?.nextCursor ? String(r.j.metadata.nextCursor) : "" };
     }
     const u = new URL(HF + "/api/models");
-    if (kind === "checkpoint") u.searchParams.set("pipeline_tag", "text-to-image");
-    else u.searchParams.set("filter", "lora");
+    const cat = kind === "checkpoint" && ["all", "image", "video", "music"].includes(q.cat) ? q.cat : "";
+    const hasQ = !!String(q.q || "").trim();
+    if (kind === "checkpoint") {
+      if (cat === "video") { if (!hasQ) u.searchParams.set("pipeline_tag", "text-to-video"); }
+      else if (cat === "music") { if (!hasQ) u.searchParams.set("pipeline_tag", "text-to-audio"); }
+      else if (cat === "all") { if (!hasQ) u.searchParams.set("pipeline_tag", "text-to-image"); }
+      else { u.searchParams.set("pipeline_tag", "text-to-image"); }
+    } else u.searchParams.set("filter", "lora");
     u.searchParams.set("limit", String(Math.min(40, Number(q.limit) || 24)));
     // 1.7.37: expand[] instead of full=true. full=true never includes cardData (the model card's thumbnail / widget
     // sample pictures); asking for cardData + siblings (+ the fields the cards show) is about the same size on the wire.

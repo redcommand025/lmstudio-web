@@ -221,6 +221,8 @@ window.__startComfy = () => {
       const mp = p.music && typeof p.music === "object" ? p.music : {};
       C.prefs = { params: { ...K().DEFAULT_PARAMS, ...(p.params || {}) }, useAdvanced: !!p.useAdvanced, advanced: p.advanced || null, video: { params: { ...K().DEFAULT_VIDEO_PARAMS, ...(vp.params || {}) }, useAdvanced: !!vp.useAdvanced, advanced: vp.advanced || null }, videoWorkflowIds: Array.isArray(p.videoWorkflowIds) ? p.videoWorkflowIds.slice(0, 500) : [], music: { params: { ...K().DEFAULT_MUSIC_PARAMS, ...(mp.params || {}) }, useAdvanced: !!mp.useAdvanced, advanced: mp.advanced || null }, musicWorkflowIds: Array.isArray(p.musicWorkflowIds) ? p.musicWorkflowIds.slice(0, 500) : [], helper: p.helper !== false, galleryTab: p.galleryTab === "gallery" ? "gallery" : "chats", expandModel: p.expandModel || "", expandSys: typeof p.expandSys === "string" ? p.expandSys : "", expandNeg: !!p.expandNeg, loraView: p.loraView && typeof p.loraView === "object" ? { ...p.loraView } : null, loraCreate: p.loraCreate && typeof p.loraCreate === "object" ? { form: { ...(p.loraCreate.form || {}) }, userBanned: Array.isArray(p.loraCreate.userBanned) ? p.loraCreate.userBanned.slice(0, 2000) : [] } : null };
       C.prefs.params.loras = Array.isArray(C.prefs.params.loras) ? C.prefs.params.loras : [];
+      C.prefs.video.params.loras = Array.isArray(C.prefs.video.params.loras) ? C.prefs.video.params.loras : [];
+      C.prefs.music.params.loras = Array.isArray(C.prefs.music.params.loras) ? C.prefs.music.params.loras : [];
     }
     return C.prefs;
   }
@@ -801,7 +803,7 @@ window.__startComfy = () => {
       const vals = K().sanitizeWorkflowValues(adv.workflow, adv.values || {}, C.objInfo).values;
       const pos = fields.find((f) => f.role === "positive") || fields.find((f) => f.kind === "text");
       // LoRAs from the library / Simple tab chained into the imported workflow, with their trigger words.
-      const extra = !vid && !mus && adv.applyLoras ? (prefs().params.loras || []).filter((l) => l.name && l.on !== false) : [];
+      const extra = adv.applyLoras ? (P.params.loras || []).filter((l) => l.name && l.on !== false) : [];
       if (extra.length) text = LCore().withTriggers(text, window.LMWLoras?.triggers?.() || []);
       if (pos) vals[pos.key] = text;
       let { workflow, usedSeeds } = K().applyFields(adv.workflow, vals, { randomizeSeeds: adv.seedMode !== "fixed", info: C.objInfo });
@@ -820,15 +822,19 @@ window.__startComfy = () => {
       return { workflow, params: { mode: "advanced", ...(mus ? { media: "music" } : vid ? { media: "video" } : {}), workflowName: adv.name || "", positive: text, negative: sm.negative, ...(sm.lyrics ? { lyrics: sm.lyrics } : {}), ...(sm.lyricsStrength != null ? { lyricsStrength: sm.lyricsStrength } : {}), ...(sm.seconds != null ? { seconds: sm.seconds } : {}), ...(Object.keys(advMusic).length ? { advMusic } : {}), ckpt: sm.ckpt, steps: sm.steps, cfg: sm.cfg, sampler: sm.sampler, scheduler: sm.scheduler, width: sm.width, height: sm.height, ...(sm.frames != null ? { frames: sm.frames } : {}), ...(sm.fps != null ? { fps: sm.fps } : {}), seed, seeds: usedSeeds, wfValues: K().primitiveValues(workflow, C.objInfo), ...(Object.keys(runSteps).length ? { advSteps: runSteps } : {}), ...advI2iParams(adv, workflow), ...(Object.keys(usedStrength).length ? { advStrength: Object.fromEntries(Object.keys(usedStrength).map((n) => [n, Number(adv.strength[n])])), advStartSteps: usedStrength } : {}), ...(extra.length ? { loras: extra.map(loraRow) } : {}) } };
     }
     if (mus) {
-      const p = { ...P.params, positive: text };
+      const on = (P.params.loras || []).filter((l) => l.name && l.on !== false);
+      if (on.length && LCore()) text = LCore().withTriggers(text, window.LMWLoras?.triggers?.() || []);
+      const p = { ...P.params, positive: text, loras: on };
       const { workflow, seed, engine, saveNode } = K().defaultMusicWorkflow({ ...p, seed: p.seedMode === "fixed" ? p.seed : -1 }, C.mobj);
-      const params = { mode: "simple", media: "music", engine, saveNode, positive: text, negative: p.negative, lyrics: p.lyrics || "", lyricsStrength: p.lyricsStrength, ckpt: p.ckpt, unet: p.unet, clip: p.clip, vae: p.vae, sampler: p.sampler, scheduler: p.scheduler, steps: p.steps, cfg: p.cfg, seconds: p.seconds, seed, seedMode: p.seedMode };
+      const params = { mode: "simple", media: "music", engine, saveNode, positive: text, negative: p.negative, lyrics: p.lyrics || "", lyricsStrength: p.lyricsStrength, ckpt: p.ckpt, unet: p.unet, clip: p.clip, vae: p.vae, sampler: p.sampler, scheduler: p.scheduler, steps: p.steps, cfg: p.cfg, seconds: p.seconds, seed, seedMode: p.seedMode, loras: on.map(loraRow) };
       return { workflow, params };
     }
     if (vid) {
-      const p = { ...P.params, positive: text };
+      const on = (P.params.loras || []).filter((l) => l.name && l.on !== false);
+      if (on.length && LCore()) text = LCore().withTriggers(text, window.LMWLoras?.triggers?.() || []);
+      const p = { ...P.params, positive: text, loras: on };
       const { workflow, seed, engine, saveNode } = K().defaultVideoWorkflow({ ...p, seed: p.seedMode === "fixed" ? p.seed : -1 }, C.vobj);
-      const params = { mode: "simple", media: "video", engine, saveNode, positive: text, negative: p.negative, ckpt: p.ckpt, unet: p.unet, clip: p.clip, vae: p.vae, adeModel: p.adeModel, sampler: p.sampler, scheduler: p.scheduler, steps: p.steps, cfg: p.cfg, width: p.width, height: p.height, frames: p.frames, fps: p.fps, seed, seedMode: p.seedMode, init: p.init ? { name: p.init.name, subfolder: p.init.subfolder, preview: p.init.preview } : null };
+      const params = { mode: "simple", media: "video", engine, saveNode, positive: text, negative: p.negative, ckpt: p.ckpt, unet: p.unet, clip: p.clip, vae: p.vae, adeModel: p.adeModel, sampler: p.sampler, scheduler: p.scheduler, steps: p.steps, cfg: p.cfg, width: p.width, height: p.height, frames: p.frames, fps: p.fps, seed, seedMode: p.seedMode, loras: on.map(loraRow), init: p.init ? { name: p.init.name, subfolder: p.init.subfolder, preview: p.init.preview } : null };
       return { workflow, params };
     }
     const on = (P.params.loras || []).filter((l) => l.name && l.on !== false);
@@ -946,7 +952,7 @@ window.__startComfy = () => {
         }
       } catch (e) { toast(e.message || String(e), true); return false; }
     }
-    if (!vid && !mus && !opts.built && P.params.loras?.some((l) => l.name)) await window.LMWLoras?.ensure?.();
+    if (!opts.built && P.params.loras?.some((l) => l.name)) await window.LMWLoras?.ensure?.();
     let built;
     try { built = opts.built || build(text); } catch (e) { toast(e.message || String(e), true); return false; }
     let rowParams = built.params, rowWf = built.workflow;
@@ -1389,13 +1395,15 @@ window.__startComfy = () => {
       if (p.batch > 1) parts.push(chip("panel-batch", `×${p.batch}`, "Batch"));
     }
     const trigChips = [];
-    if (!vid && !mus) {
+    {
       const on = (p.loras || []).filter((l) => l.name && l.on !== false), LW = window.LMWLoras;
       const show = !(P.useAdvanced && P.advanced?.workflow) || P.advanced.applyLoras;
       const bad = show && LW ? on.some((l) => { const it = LW.byName(l.name); return it && LW.matchNote(it)?.cls === "bad"; }) : false;
       parts.push(chip("loras", show && on.length ? `${bad ? "⚠ " : "🧬 "}LoRA ×${on.length}` : "🧬 LoRAs", bad ? "A LoRA doesn't match your checkpoint. Open the LoRA library" : "LoRA library", bad ? "warn" : ""));
       if (show && on.length && LW) for (const t of LW.triggers()) trigChips.push(`<span class="cf-chip cf-trig" title="Trigger word for ${esc(t.lora)}, added to your prompt"><span>${esc(t.w)}</span><button type="button" data-a="trig" data-w="${esc(t.w)}" data-l="${esc(t.lora)}" aria-label="Don't add ${esc(t.w)}">✕</button></span>`);
     }
+    if (vid || mus) parts.push(chip("ckpts", "📦 Models", "Browse and install checkpoints"));
+    if (vid || mus) parts.push(chip("gallery", "🖼 Gallery", mus ? "Open music gallery" : "Open video gallery"));
     { const gc = window.LMWGpu?.chipHtml?.(); if (gc) parts.push(gc); }
     parts.push(chip("panel", "⚙ Settings", mus ? "All music settings" : vid ? "All video settings" : "All image settings"));
     if (rootP.helper) parts.push(C.expanding
@@ -1410,7 +1418,9 @@ window.__startComfy = () => {
     if (a === "expand") return expandIdea(b);
     if (a === "queue") return openQueue(b);
     if (a === "gpu") return window.LMWGpu?.chipClick?.();
-    if (a === "loras") return window.LMWLoras?.open?.("library");
+    if (a === "loras") return window.LMWLoras?.open?.("library", "lora");
+    if (a === "ckpts") return window.LMWLoras?.open?.("library", "checkpoint");
+    if (a === "gallery") return openGallery();
     if (a === "trig") return window.LMWLoras?.removeTrigger?.(b.dataset.w, b.dataset.l);
     if (a.startsWith("panel")) openPanel(a.split("-")[1] || "");
   });
@@ -1676,7 +1686,7 @@ window.__startComfy = () => {
       ${mo.engines.length > 1 ? `<label class="cf-l">Music engine<select data-k="engine">${mo.engines.map((e) => `<option value="${esc(e.id)}" ${e.id === p.engine ? "selected" : ""}>${esc(e.label)}</option>`).join("")}</select></label>` : ""}
       ${useCkpt
         ? `<label class="cf-l">Checkpoint<span class="cf-inline"><select class="cf-f-ckpt" data-k="ckpt">${mo.checkpoints.length || p.ckpt ? opt(mo.checkpoints, p.ckpt) : `<option value="">${C.mobj ? "No checkpoints found" : "Loading…"}</option>`}</select><button type="button" class="btn sm" data-p="reloadinfo" title="Reload models from ComfyUI">↻</button><button type="button" class="btn sm" data-p="ckptlib" title="View and download checkpoints">Models</button></span></label>`
-        : `<label class="cf-l">Diffusion model (UNET)<span class="cf-inline"><select data-k="unet">${mo.unets.length || p.unet ? opt(mo.unets, p.unet) : `<option value="">${C.mobj ? "No UNET models found" : "Loading…"}</option>`}</select><button type="button" class="btn sm" data-p="reloadinfo" title="Reload models from ComfyUI">↻</button></span></label>
+        : `<label class="cf-l">Diffusion model (UNET)<span class="cf-inline"><select data-k="unet">${mo.unets.length || p.unet ? opt(mo.unets, p.unet) : `<option value="">${C.mobj ? "No UNET models found" : "Loading…"}</option>`}</select><button type="button" class="btn sm" data-p="reloadinfo" title="Reload models from ComfyUI">↻</button><button type="button" class="btn sm" data-p="ckptlib" title="View and download checkpoints">Models</button></span></label>
            <div class="cf-grid">
              <label class="cf-l">CLIP<select data-k="clip">${mo.clips.length || p.clip ? opt(mo.clips, p.clip) : `<option value="">None found</option>`}</select></label>
              <label class="cf-l">VAE<select data-k="vae">${mo.vaes.length || p.vae ? opt(mo.vaes, p.vae) : `<option value="">None found</option>`}</select></label>
@@ -1697,7 +1707,8 @@ window.__startComfy = () => {
       <div class="cf-grid">
         <label class="cf-l">Seed<select data-k="seedMode"><option value="random" ${p.seedMode !== "fixed" ? "selected" : ""}>Random each run</option><option value="fixed" ${p.seedMode === "fixed" ? "selected" : ""}>Fixed</option></select></label>
         ${p.seedMode === "fixed" ? `<label class="cf-l">Seed value<span class="cf-inline"><input type="number" min="0" data-k="seed" value="${esc(p.seed >= 0 ? p.seed : 0)}"/><button type="button" class="btn sm" data-p="dice" title="Random seed">🎲</button></span></label>` : ""}
-      </div>`;
+      </div>
+      ${loraSecHtml(p, { ...o, loras: mo.loras?.length ? mo.loras : o.loras, hasLora: mo.hasLora || o.hasLora })}`;
     } else if (tab === "simple" && vid) {
       const eng = vo.engines.find((e) => e.id === p.engine) || vo.engines[0] || null;
       const needsUnet = !eng || eng.id === "wan" || (eng.id === "ltx" && !eng.useCkpt);
@@ -1707,7 +1718,7 @@ window.__startComfy = () => {
       ${vo.engines.length > 1 ? `<label class="cf-l">Video engine<select data-k="engine">${vo.engines.map((e) => `<option value="${esc(e.id)}" ${e.id === p.engine ? "selected" : ""}>${esc(e.label)}</option>`).join("")}</select></label>` : ""}
       <label class="cf-l">Negative prompt<textarea class="cf-f-neg" rows="2" data-k="negative">${esc(p.negative || "")}</textarea></label>
       ${needsUnet
-        ? `<label class="cf-l">Diffusion model (UNET)<span class="cf-inline"><select data-k="unet">${vo.unets.length || p.unet ? opt(vo.unets, p.unet) : `<option value="">${C.vobj ? "No UNET models found" : "Loading…"}</option>`}</select><button type="button" class="btn sm" data-p="reloadinfo" title="Reload models from ComfyUI">↻</button></span></label>
+        ? `<label class="cf-l">Diffusion model (UNET)<span class="cf-inline"><select data-k="unet">${vo.unets.length || p.unet ? opt(vo.unets, p.unet) : `<option value="">${C.vobj ? "No UNET models found" : "Loading…"}</option>`}</select><button type="button" class="btn sm" data-p="reloadinfo" title="Reload models from ComfyUI">↻</button><button type="button" class="btn sm" data-p="ckptlib" title="View and download checkpoints">Models</button></span></label>
            <div class="cf-grid">
              <label class="cf-l">CLIP<select data-k="clip">${vo.clips.length || p.clip ? opt(vo.clips, p.clip) : `<option value="">None found</option>`}</select></label>
              <label class="cf-l">VAE<select data-k="vae">${vo.vaes.length || p.vae ? opt(vo.vaes, p.vae) : `<option value="">None found</option>`}</select></label>
@@ -1729,7 +1740,8 @@ window.__startComfy = () => {
       <div class="cf-sec"><div class="cf-sec-h">Start image (Image-to-Video)</div>
         ${p.init ? `<div class="cf-init-row">${p.init.preview && !vLocked() ? `<img src="${esc(p.init.preview)}" alt="Start image"/>` : ""}<div><div class="small">${esc(p.init.name)}${p.init.w ? ` · ${p.init.w}×${p.init.h}` : ""}</div><span class="muted small">Used when the video engine supports Image-to-Video (Wan I2V, LTX I2V, SVD).</span></div><button type="button" class="icon-btn" data-p="clearinit" aria-label="Remove start image">✕</button></div>`
           : `<label class="btn sm cf-upload">Upload a start image…<input type="file" accept="image/*" data-p="initfile" hidden/></label><span class="muted small"> optional (required for SVD)</span>`}
-      </div>`;
+      </div>
+      ${loraSecHtml(p, { ...o, loras: vo.loras?.length ? vo.loras : o.loras, hasLora: vo.hasLora || o.hasLora })}`;
     } else if (tab === "simple") body = `
       <label class="cf-l">Negative prompt<textarea class="cf-f-neg" rows="2" data-k="negative">${esc(p.negative || "")}</textarea></label>
       <label class="cf-l">Checkpoint <span class="cf-inline"><select class="cf-f-ckpt" data-k="ckpt">${o.checkpoints.length || p.ckpt ? opt(o.checkpoints, p.ckpt) : `<option value="">${C.obj ? "No checkpoints found" : "Loading…"}</option>`}</select><button type="button" class="btn sm" data-p="reloadinfo" title="Reload models from ComfyUI">↻</button><button type="button" class="btn sm" data-p="ckptlib" title="View and download checkpoints">Models</button></span></label>
@@ -1793,8 +1805,8 @@ window.__startComfy = () => {
           <label class="cf-l">Seed<select data-p="advseed"><option value="random" ${adv.seedMode !== "fixed" ? "selected" : ""}>Random each run</option><option value="fixed" ${adv.seedMode === "fixed" ? "selected" : ""}>Fixed</option></select></label>
           ${(() => { const base = fields.filter((f) => !f.prim), extra = fields.filter((f) => f.prim); const main = base.length || !extra.length ? base.map(fieldHtml).join("") : ""; if (extra.length > 4) return `${main}<details class="cf-wfvals" data-wfvals ${C.wfValsOpen ? "open" : ""}><summary>Workflow values (${extra.length})</summary>${extra.map(fieldHtml).join("")}</details>`; return main + extra.map(fieldHtml).join(""); })() || `<p class="muted">No editable inputs found; it runs as is.</p>`}
           ${pos ? "" : `<p class="muted small cf-noprompt">This workflow has no prompt input, so the message box isn't needed: set its values and press ${mus ? "🎵" : vid ? "🎬" : "🎨"} Generate with the message box empty.</p>`}
-          ${vid || mus ? "" : `<div class="cf-sec"><label class="row-check"><input type="checkbox" data-p="advloras" ${adv.applyLoras ? "checked" : ""}/> Add my LoRAs to this workflow (${(p.loras || []).filter((l) => l.name && l.on !== false).length} on, with their trigger words)</label>
-          ${adv.applyLoras ? loraSecHtml(p, o) : `<p class="muted small">LoRA nodes are chained after the workflow's model loader. LoRAs it already loads aren't added twice.</p>`}</div>`}
+          <div class="cf-sec"><label class="row-check"><input type="checkbox" data-p="advloras" ${adv.applyLoras ? "checked" : ""}/> Add my LoRAs to this workflow (${(p.loras || []).filter((l) => l.name && l.on !== false).length} on, with their trigger words)</label>
+          ${adv.applyLoras ? loraSecHtml(p, o) : `<p class="muted small">LoRA nodes are chained after the workflow's model loader. LoRAs it already loads aren't added twice.</p>`}</div>
           <div class="row-btns"><input type="text" class="cf-wf-name" placeholder="Name" value="${esc(adv.name || "")}"/><button type="button" class="btn sm" data-p="wfsave">Save to my workflows</button>${adv.savedId ? `<button type="button" class="btn sm" data-p="wfdel">Delete saved</button>` : ""}<button type="button" class="btn sm" data-p="wfclear">Remove</button></div></div>` : ""}`;
     } else if (tab === "gpu") {
       body = window.LMWGpu ? window.LMWGpu.panelHtml() : "";
@@ -2285,15 +2297,27 @@ window.__startComfy = () => {
       note.textContent = "ComfyUI isn't reachable. Showing saved thumbnails. Full-size images need the PC.";
     } else { note.classList.add("hidden"); note.textContent = ""; }
   }
+  const defaultGalMedia = () => (isMusic() ? "music" : isVideo() ? "video" : "image");
+  function setGalMedia(m, render = true) {
+    G.media = ["all", "image", "video", "music"].includes(m) ? m : "all";
+    $("#gallery-media")?.querySelectorAll("button[data-gm]").forEach((b) => b.setAttribute("aria-pressed", b.dataset.gm === G.media ? "true" : "false"));
+    if (render && G.tab === "gallery") galRender();
+  }
+  function openGallery() {
+    galWire();
+    setGalMedia(defaultGalMedia(), false);
+    setSideTab("gallery", true);
+    if (L.isPhoneUi()) { $("#sidebar")?.classList.add("open"); $("#scrim")?.classList.add("open"); }
+  }
   function setSideTab(tab, persist = true) {
     G.tab = tab === "gallery" ? "gallery" : "chats";
     if (persist) { prefs().galleryTab = G.tab; savePrefs(); }
-    const on = state.mode === "comfy" && G.tab === "gallery";
+    const on = isComfyAny() && G.tab === "gallery";
     document.body.classList.toggle("gallery-on", on);
     document.body.classList.toggle("gal-selecting", on && G.selectOn);
     const tabs = $("#side-tabs");
     if (tabs) {
-      tabs.classList.toggle("hidden", state.mode !== "comfy");
+      tabs.classList.toggle("hidden", !isComfyAny());
       tabs.querySelectorAll("[data-tab]").forEach((b) => { if (b.dataset.tab !== "loras") b.setAttribute("aria-selected", b.dataset.tab === G.tab ? "true" : "false"); });
     }
     $("#gallery-tools")?.classList.toggle("hidden", !on);
@@ -2302,6 +2326,7 @@ window.__startComfy = () => {
   }
   function galActivate() {
     galWire();
+    setGalMedia(defaultGalMedia(), false);
     setSideTab(prefs().galleryTab || "chats", false);
   }
   function galDeactivate() {
@@ -2312,7 +2337,7 @@ window.__startComfy = () => {
   }
   function galOnSidebar() {
     if (vaultWasOpen && vaultOpen()) loadTitles();
-    if (state.mode === "comfy") {
+    if (isComfyAny()) {
       $("#side-tabs")?.classList.remove("hidden");
       if (G.tab === "gallery") {
         document.body.classList.add("gallery-on");
@@ -2332,6 +2357,7 @@ window.__startComfy = () => {
     });
     let qT = null;
     $("#gallery-search")?.addEventListener("input", (e) => { G.q = e.target.value; clearTimeout(qT); qT = setTimeout(() => galLoad(true), 200); });
+    $("#gallery-media")?.addEventListener("click", (e) => { const b = e.target.closest("button[data-gm]"); if (b) setGalMedia(b.dataset.gm, true); });
     $("#gallery-scope")?.addEventListener("change", (e) => { G.scope = e.target.value; galLoad(true); });
     $("#gallery-ckpt")?.addEventListener("change", (e) => { G.ckpt = e.target.value; galLoad(true); });
     $("#gallery-sort")?.addEventListener("change", (e) => { G.sort = e.target.value; galLoad(true); });
@@ -2353,7 +2379,7 @@ window.__startComfy = () => {
       if (el.scrollTop + el.clientHeight > el.scrollHeight - 240) galLoad(false);
     });
     $("#gallery-list")?.addEventListener("click", onGalClick);
-    document.addEventListener("visibilitychange", () => { if (!document.hidden && G.tab === "gallery" && state.mode === "comfy") galLoad(true); });
+    document.addEventListener("visibilitychange", () => { if (!document.hidden && G.tab === "gallery" && isComfyAny()) galLoad(true); });
   }
   function galSetSelect(on) {
     G.selectOn = !!on;
@@ -2451,11 +2477,12 @@ window.__startComfy = () => {
   }
   function galItems(rows) {
     const out = [];
+    const media = G.media || "all";
     for (const g of galSorted(rows.filter(galMatch))) {
       if (PENDING.includes(g.status) || g.status === "error" || g.status === "interrupted") {
-        if (!(g.images || []).length) out.push({ g, i: 0, pending: PENDING.includes(g.status) });
+        if (!(g.images || []).length && K().matchesGalleryMedia(null, g, media)) out.push({ g, i: 0, pending: PENDING.includes(g.status) });
       }
-      (g.images || []).forEach((im, i) => out.push({ g, i, im }));
+      (g.images || []).forEach((im, i) => { if (K().matchesGalleryMedia(im, g, media)) out.push({ g, i, im }); });
     }
     return out;
   }
@@ -2467,10 +2494,10 @@ window.__startComfy = () => {
       ? `<div class="gal-lockbar locked">${LOCK_SVG}<span>Gallery locked</span><button type="button" class="btn sm primary" data-gl="unlock">Unlock</button></div>`
       : `<div class="gal-lockbar"><span>🔓 Unlocked</span><button type="button" class="btn sm" data-gl="lock" title="Lock this browser now">Lock</button></div>`) : "";
     if (!items.length && !G.loading) {
-      let msg = "No images yet. Describe an image and press 🎨.";
+      let msg = G.media === "music" ? "No songs yet. Describe a song and press 🎵." : G.media === "video" ? "No videos yet. Describe a video and press 🎬." : "No images yet. Describe an image and press 🎨.";
       if (G.q || G.ckpt || G.favOnly) msg = "No matches.";
-      else if (G.scope === "current" && !state.currentId) msg = "Open an image session to filter to it, or switch to All chats.";
-      else if (G.scope === "current") msg = "No images in this chat yet.";
+      else if (G.scope === "current" && !state.currentId) msg = "Open a session to filter to it, or switch to All chats.";
+      else if (G.scope === "current") msg = "Nothing in this chat yet.";
       list.innerHTML = bar + `<div class="gal-empty">${msg}</div>`;
       return;
     }
@@ -2520,7 +2547,7 @@ window.__startComfy = () => {
     const n = (g.images || []).length;
     if (locked) return `<button type="button" class="${cls.join(" ")}" data-k="${esc(k)}" data-id="${esc(g.id)}" data-i="${i}" title="Locked" aria-label="Locked"><div class="gal-lock">${LOCK_SVG}</div>${g.favorited ? `<span class="gal-star" title="Favorite">★</span>` : ""}<span class="gal-check" aria-hidden="true">✓</span></button>`;
     return `<button type="button" class="${cls.join(" ")}" data-k="${esc(k)}" data-id="${esc(g.id)}" data-i="${i}" title="${alt}" aria-label="${held ? alt + " (not loaded, Load)" : alt}">
-      ${held ? ldPhHtml(im, g, false) : audOut ? `<div class="gal-aud-thumb"><span aria-hidden="true">🎵</span>${esc((im.filename || "Song").slice(0, 22))}</div>` : vidOut ? `<div class="gal-vid-thumb"><span aria-hidden="true">🎬</span>${esc((im.filename || "Video").slice(0, 22))}</div>` : src ? `<img alt="${alt}" src="${esc(src)}" ${src.startsWith("data:") || src.startsWith("blob:") ? "" : `data-fill="1"`} loading="lazy"/>` : (im ? `<img alt="${alt}" data-fill="1" loading="lazy"/>` : "")}
+      ${held ? ldPhHtml(im, g, false) : audOut ? (() => { const pp = prm(g), bdg = audioFormatBadge(im), dur = pp.seconds ? `${pp.seconds}s` : "", hasLyr = !pp.hidden && typeof pp.lyrics === "string" && pp.lyrics.trim(); return `<div class="gal-aud-thumb"><span aria-hidden="true">🎵</span><div class="gal-tile-meta"><span class="gal-tile-badge">${esc(bdg)}</span>${dur ? `<span class="gal-tile-badge">${esc(dur)}</span>` : ""}${hasLyr ? `<span class="gal-tile-badge">Lyrics</span>` : ""}</div><div class="gal-tile-name">${esc((pp.hidden ? "Protected audio" : (pp.positive || im.filename || "Song")).slice(0, 28))}</div></div>`; })() : vidOut ? (() => { const pp = prm(g), ext = (String(im.filename || "").match(/\.([a-z0-9]+)$/i)?.[1] || "MP4").toUpperCase(); return `<div class="gal-vid-thumb"><span aria-hidden="true">🎬</span><div class="gal-tile-meta"><span class="gal-tile-badge">${esc(ext)}</span></div><div class="gal-tile-name">${esc((pp.hidden ? "Protected video" : (pp.positive || im.filename || "Video")).slice(0, 28))}</div></div>`; })() : src ? `<img alt="${alt}" src="${esc(src)}" ${src.startsWith("data:") || src.startsWith("blob:") ? "" : `data-fill="1"`} loading="lazy"/>` : (im ? `<img alt="${alt}" data-fill="1" loading="lazy"/>` : "")}
       ${pending ? `<div class="gal-pending">${g.live?.preview ? "" : `<span class="spinner sm"></span>`}<span class="gal-pl">${esc(live)}</span></div><div class="gal-prog"><i style="width:${pct}%"></i></div>` : ""}
       ${!pending && im && G.missing.has(imKey(im)) ? `<div class="gal-miss">Missing on PC</div>` : ""}
       ${g.favorited ? `<span class="gal-star" title="Favorite">★</span>` : ""}
@@ -2797,14 +2824,21 @@ window.__startComfy = () => {
         if (offline) throw Object.assign(new Error("offline"), { offline: true });
         if (K().isAudioOutput(im)) {
           img.classList.add("hidden");
+          const pp = prm(gg), bdg = audioFormatBadge(im), lyr = !pp.hidden && typeof pp.lyrics === "string" && pp.lyrics.trim() ? pp.lyrics.trim() : "";
           const wrap = document.createElement("div");
           wrap.className = "lb-audio-wrap";
-          wrap.innerHTML = `<span class="lb-audio-ic" aria-hidden="true">🎵</span><div class="small">${esc(im.filename || fileNameOf(im))}</div>`;
+          wrap.innerHTML = `<span class="lb-audio-ic" aria-hidden="true">🎵</span><div class="gal-tile-meta"><span class="cf-audio-badge">${esc(bdg)}</span>${pp.seconds ? `<span class="cf-audio-meta">${esc(String(pp.seconds))}s</span>` : ""}</div><div class="small">${esc(im.filename || fileNameOf(im))}</div>`;
           const a = document.createElement("audio");
           a.className = "lb-audio";
           a.controls = true; a.autoplay = true; a.preload = "metadata";
           a.src = await imageUrl(im, "full");
           wrap.appendChild(a);
+          if (lyr) {
+            const det = document.createElement("details");
+            det.className = "cf-audio-lyrics";
+            det.innerHTML = `<summary>Lyrics</summary><pre>${esc(lyr)}</pre>`;
+            wrap.appendChild(det);
+          }
           stage.appendChild(wrap);
         } else if (K().isVideoOutput(im)) {
           img.classList.add("hidden");
@@ -3123,7 +3157,7 @@ window.__startComfy = () => {
     async reuseRecord(rec, convId = null) { const g = await genFromRecord(rec, convId); if (prm(g).hidden) { toast("Unlock first to reuse this prompt", true); openUnlock(); return false; } reuse(g); return true; },
     get current() { const id = state.currentId; const r = id && C.runs.get(id); return r || null; },
     idleMeta() {
-      const label = isVideo() ? "ComfyUI Video" : "ComfyUI";
+      const label = isMusic() ? "ComfyUI Music" : isVideo() ? "ComfyUI Video" : "ComfyUI";
       if (!C.info) return !base() ? `${label} · connect your helper in Settings` : C.infoKind === "old" ? `${label} · restart the helper to get v1.3.0` : C.infoKind ? `${label} · helper not reachable` : `${label} · checking…`;
       if (!C.info.ok) return "ComfyUI not detected";
       const P = scope();
@@ -3159,7 +3193,7 @@ window.__startComfy = () => {
     },
     onSidebar: galOnSidebar, goToGen: galGoTo,
     // LoRA library page (lorapage.js)
-    prefs: () => prefs(), savePrefs: () => savePrefs(),
+    prefs: () => prefs(), scope: () => scope(), savePrefs: () => savePrefs(), openGallery,
     paint() { paintStrip(); if (C.panel && C.panel.tab !== "gpu") paintPanel(); },
     lorasChanged() { if (isComfyAny()) paintStrip(); if (C.panel && (C.panel.tab === "simple" || C.panel.tab === "advanced")) paintPanel(); },
     get state() { return C; },

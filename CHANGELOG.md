@@ -4,6 +4,13 @@ All notable changes to [LM Studio Web](README.md). Newest first.
 
 Entries from 1.6.1 to 1.7.42 are the detailed release notes that used to live in the README, kept word for word. Earlier versions had no separate release notes: the next part keeps the feature descriptions the old README carried for them (also word for word), and the last part lists every commit from the git history.
 
+## 1.9.1: LoRAs, Gallery, and Checkpoint install for Video & Music modes
+
+- **LoRAs in Video & Music modes:** Added LoRA support (picker, model/CLIP strengths, trigger words, and stack/library access) to both **Video** and **Music** modes in Simple Settings, Advanced workflows, and the bottom strip (`🧬 LoRAs` chip). Simple Video and Simple Music workflows automatically chain `LoraLoader` (or `LoraLoaderModelOnly` for model-only engines like SVD I2V) between the model loader and downstream sampler/text encoders, and **Reuse settings** restores LoRAs cleanly.
+- **Gallery in Video & Music modes:** Enabled the sidebar **Gallery** tab and added a `🖼 Gallery` strip button in both **Video** and **Music** modes, with a new **All | Images | Videos | Music** media filter bar inside Gallery (defaulting to Videos in Video mode, Music in Music mode, and Images in ComfyUI mode). Video and Music tiles show format/duration/lyrics badges, open in the Lightbox with inline playback and collapsible lyrics, and obey Low Data tap-to-load and Privacy Vault lock/unlock.
+- **Checkpoint browsing & install for Video & Music:** Added **Models** shortcuts in Video and Music strips and Settings (next to both Checkpoint and UNET pickers), added **All | Image | Video | Music** filter pills in Checkpoints Browse (lifting the `text-to-image` restriction on Hugging Face / Civitai / ModelScope so Video and Music checkpoints like Wan, LTX-Video, ACE-Step, and Stable Audio are discoverable and installable), refreshed ComfyUI `/object_info` on download completion, and wired **Use** in the Models drawer to set the active checkpoint for the current mode (Image, Video, or Music).
+- Needs a page refresh and a helper restart.
+
 ## 1.9.0: ComfyUI Music / Song generation mode
 
 - **Dedicated Music mode (Mode menu):** Added **Music** (🎵) right beside **Video** and **ComfyUI** in the header Mode menu, mobile mode sheet, and sidebar filter. Music settings, active workflows, and saved music workflows persist per account independently of Image and Video modes, while sharing the same ComfyUI connection, GPU handoff, and Privacy Vault unlock state.
