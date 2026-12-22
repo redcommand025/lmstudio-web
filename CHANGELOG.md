@@ -4,6 +4,13 @@ All notable changes to [LM Studio Web](README.md). Newest first.
 
 Entries from 1.6.1 to 1.7.42 are the detailed release notes that used to live in the README, kept word for word. Earlier versions had no separate release notes: the next part keeps the feature descriptions the old README carried for them (also word for word), and the last part lists every commit from the git history.
 
+## 1.9.2: Auto-route model downloads into the right ComfyUI folder
+
+- **Auto-detected download folders:** Files downloaded from the Checkpoints tab are now sorted into the ComfyUI folder they belong in: VAEs (`Wan2.2_VAE.safetensors`, `ae.safetensors`, `split_files/vae/...`) go to `models/vae`, text encoders (`umt5_xxl`, `t5xxl`, `clip_l/g`) to `models/text_encoders` (or `models/clip`), CLIP vision models to `models/clip_vision`, and standalone diffusion models (Wan 2.2 high/low noise, Hunyuan Video, LTX, Flux dev/schnell/kontext) to `models/diffusion_models` (or `models/unet`). Full checkpoints such as SDXL, Pony, Illustrious, Flux all-in-one and ACE-Step still go to `models/checkpoints`. This fixes ComfyUI's `Could not detect model type of: ...\checkpoints\Wan2.2_VAE.safetensors`.
+- **Folder badges:** Browse Checkpoints download buttons show a compact `→ vae` / `→ diffusion_models` / `→ text_encoders` / `→ clip_vision` badge, and the Downloads tab shows `→ models/<folder>` on every job.
+- Finished model downloads refresh ComfyUI's model lists, so VAELoader, CLIPLoader, UNETLoader and CheckpointLoaderSimple see the new file right away.
+- Needs a page refresh and a helper restart.
+
 ## 1.9.1: LoRAs, Gallery, and Checkpoint install for Video & Music modes
 
 - **LoRAs in Video & Music modes:** Added LoRA support (picker, model/CLIP strengths, trigger words, and stack/library access) to both **Video** and **Music** modes in Simple Settings, Advanced workflows, and the bottom strip (`🧬 LoRAs` chip). Simple Video and Simple Music workflows automatically chain `LoraLoader` (or `LoraLoaderModelOnly` for model-only engines like SVD I2V) between the model loader and downstream sampler/text encoders, and **Reuse settings** restores LoRAs cleanly.

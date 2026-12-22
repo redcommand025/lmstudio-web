@@ -1971,3 +1971,8 @@ span.gal-lb-full { align-self: center; padding: 0 4px; }
 .gal-tile-name { font-size: 11px; color: var(--muted); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .lb-audio-wrap .cf-audio-lyrics { width: 100%; text-align: left; }
 .lp-bcat { display: inline-flex; }
+
+/* 1.9.x: destination folder badge for routed model downloads */
+.lp-dest { display: inline-block; font-size: 11px; font-weight: 600; padding: 0 6px; border-radius: 999px; background: #2ea36b26; color: var(--ok, #4cc38a); white-space: nowrap; vertical-align: middle; max-width: 100%; }
+.btn .lp-dest { background: #ffffff2e; color: inherit; margin-left: 2px; }
+.lp-job-h b { min-width: 0; overflow-wrap: anywhere; }

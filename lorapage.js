@@ -959,7 +959,7 @@ window.__startLoras = () => {
         <div class="lp-trig">${words.slice(0, 4).map((w) => `<span class="lp-tw">${esc(w)}</span>`).join("")}</div>
         ${x.description ? `<p class="lp-desc small clamp">${esc(x.description)}</p>` : ""}
         ${versHtml(x, i)}
-        <div class="lp-d-row">${multiVer(x) ? "" : inst ? `<span class="lp-inst">✓ Installed</span>` : dlh ? "" : busy ? `<span class="muted small">Downloading…</span>` : isRepoSrc(x.src) ? `<button type="button" class="btn sm primary" data-l="install" data-bi="${i}">⬇ Install</button>` : f ? `<button type="button" class="btn sm primary" data-l="install" data-bi="${i}">⬇ Install${f.size ? " · " + fmtBytes(f.size) : ""}</button>` : `<span class="muted small">No .safetensors file</span>`}${httpsUrl(x.url) ? `<a class="small" href="${esc(httpsUrl(x.url))}" target="_blank" rel="noopener noreferrer">Page ↗</a>` : ""}</div>
+        <div class="lp-d-row">${multiVer(x) ? "" : inst ? `<span class="lp-inst">✓ Installed</span>` : dlh ? "" : busy ? `<span class="muted small">Downloading…</span>` : isRepoSrc(x.src) ? `<button type="button" class="btn sm primary" data-l="install" data-bi="${i}">⬇ Install${folderPill(isRepoSrc(x.src) && x.hfFiles?.length === 1 ? x.hfFiles[0].targetSubdir : "", ck)}</button>` : f ? `<button type="button" class="btn sm primary" data-l="install" data-bi="${i}">⬇ Install${f.size ? " · " + fmtBytes(f.size) : ""}${folderPill(f.targetSubdir, ck)}</button>` : `<span class="muted small">No .safetensors file</span>`}${httpsUrl(x.url) ? `<a class="small" href="${esc(httpsUrl(x.url))}" target="_blank" rel="noopener noreferrer">Page ↗</a>` : ""}</div>
         ${inst || multiVer(x) ? "" : dlh}
         ${S.hfPick && S.hfPick.id === x.id ? `<div class="lp-ask lp-hfpick" role="group" aria-label="Pick a file"><span>This repo has ${S.hfPick.files.length} files. Pick one:</span>${S.hfPick.files.map((y, k) => `<button type="button" class="btn sm" data-l="hffile" data-bi="${i}" data-k="${k}">${esc(y.path)}${y.size ? " · " + fmtBytes(y.size) : ""}</button>`).join("")}<button type="button" class="btn sm" data-l="hfcancel">Cancel</button></div>` : ""}</div></div>`;
     };
@@ -1034,16 +1034,16 @@ window.__startLoras = () => {
   const versOf = (x) => {
     const ck = x.kind === "checkpoint";
     const pref = ck ? "ckpt:" : "";
-    if (isRepoSrc(x.src)) return (x.hfFiles || []).map((f) => ({ k: `${pref}${x.src}:${x.id}/${f.path}`, label: f.path, size: f.size || 0, sha: f.sha256 || "", hfFile: f.path, name: f.name || f.path.split("/").pop() }));
+    if (isRepoSrc(x.src)) return (x.hfFiles || []).map((f) => ({ k: `${pref}${x.src}:${x.id}/${f.path}`, label: f.path, size: f.size || 0, sha: f.sha256 || "", hfFile: f.path, name: f.name || f.path.split("/").pop(), targetSubdir: f.targetSubdir || "" }));
     if (ck) {
       const out = [];
       for (const v of x.versions || []) {
         const fs = v.files || [];
         if (fs.length > 1) {
-          for (const f of fs) out.push({ k: `ckpt:civitai:v${v.id}:f${f.id}`, label: `${v.name || "v" + v.id} · ${f.name}`, base: v.base || "", size: f.size || 0, sha: f.sha256 || "", versionId: String(v.id), fileId: String(f.id), name: f.name });
+          for (const f of fs) out.push({ k: `ckpt:civitai:v${v.id}:f${f.id}`, label: `${v.name || "v" + v.id} · ${f.name}`, base: v.base || "", size: f.size || 0, sha: f.sha256 || "", versionId: String(v.id), fileId: String(f.id), name: f.name, targetSubdir: f.targetSubdir || "" });
         } else {
           const f = fs[0];
-          out.push({ k: `ckpt:civitai:v${v.id}`, label: v.name || `v${v.id}`, base: v.base || "", size: f?.size || 0, sha: f?.sha256 || "", versionId: String(v.id), fileId: f?.id ? String(f.id) : "", name: f?.name || "", noFile: !f });
+          out.push({ k: `ckpt:civitai:v${v.id}`, label: v.name || `v${v.id}`, base: v.base || "", size: f?.size || 0, sha: f?.sha256 || "", versionId: String(v.id), fileId: f?.id ? String(f.id) : "", name: f?.name || "", noFile: !f, targetSubdir: f?.targetSubdir || "" });
         }
       }
       return out;
@@ -1058,6 +1058,9 @@ window.__startLoras = () => {
     if (ck && v.name && lib.some((it) => it.file.split("/").pop().toLowerCase() === v.name.toLowerCase())) return true;
     return (S.jobs || []).some((j) => j.state === "done" && jobKeyOf(j) === v.k);
   }
+  // 1.9.x: show which ComfyUI models/ folder a checkpoint-tab file will be saved into (vae, diffusion_models, ...).
+  const folderPill = (sub, ck) => (ck && sub && sub !== "checkpoints" ? ` <span class="lp-dest" title="Saved into ComfyUI's models/${esc(sub)} folder">→ ${esc(sub)}</span>` : "");
+  const jobFolder = (j) => `models/${j.targetSubdir || (j.kind === "checkpoint" ? "checkpoints" : "loras")}`;
   function verRowHtml(x, i, v) {
     const jobs = S.jobs || [];
     const j = jobs.find((y) => jobKeyOf(y) === v.k && ACT.includes(y.state));
@@ -1071,7 +1074,7 @@ window.__startLoras = () => {
     else if (pend) right = `<span class="muted small">⏳ Waiting for the helper</span><button type="button" class="btn sm" data-l="pendcancel" data-pid="${esc(pend.id)}">Cancel</button>`;
     else if (S.starting.has(v.k)) right = `<span class="muted small">Starting…</span>`;
     else if (v.noFile) right = `<span class="muted small">No .safetensors file</span>`;
-    else right = `<button type="button" class="btn sm primary" data-l="vdl" ${btn}>⬇ Download${v.size ? " · " + fmtBytes(v.size) : ""}</button>`;
+    else right = `<button type="button" class="btn sm primary" data-l="vdl" ${btn}>⬇ Download${v.size ? " · " + fmtBytes(v.size) : ""}${folderPill(v.targetSubdir, x.kind === "checkpoint" || isCkptMode())}</button>`;
     const prog = j ? `<div class="lp-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pctOf(j)}"><i style="width:${pctOf(j)}%"></i></div>` : "";
     const err = er ? `<div class="lp-dl error" data-job="${esc(er.id)}"><p class="lp-warn bad small">${esc(er.error || "The download failed.")}</p><div class="lp-d-row">${FIXLINK[er.fix] ? `<button type="button" class="btn sm" data-l="tab" data-t="settings">${esc(FIXLINK[er.fix])}</button>` : ""}<button type="button" class="btn sm primary" data-l="jresume">Retry</button><button type="button" class="btn sm" data-l="jdiscard">Dismiss</button></div></div>` : "";
     return `<div class="lp-ver" data-vk="${esc(v.k)}"${j ? ` data-jid="${esc(j.id)}" data-job="${esc(j.id)}"` : ""}><div class="lp-ver-r"><span class="lp-ver-n" title="${esc(v.label)}">${esc(v.label)}</span>${v.base ? `<span class="lp-base small">${esc(v.base)}</span>` : ""}<span class="spacer"></span>${right}</div>${prog}${err}</div>`;
@@ -1130,6 +1133,14 @@ window.__startLoras = () => {
         const isCk = e.item.kind === "checkpoint" || cur?.kind === "checkpoint";
         toast(cur?.note === "Already in your library" ? `“${cur.name}” was already in your library` : `Installed ${isCk ? "checkpoint " : ""}“${cur?.name || e.name || (isCk ? "checkpoint" : "LoRA")}”`);
         continue;
+      }
+      const cur0 = S.jobs.find((j) => j.id === e.id);
+      // Routed model files (vae, text_encoders, ...) finish without a library item: refresh ComfyUI's model lists anyway.
+      if (!ev.full && e.state === "done" && before.get(e.id) !== sig(e)) {
+        const routed = (cur0?.kind || e.kind) === "checkpoint";
+        if (routed) loadCkpts(true).then(() => { if (S.el) paint(); }).catch(() => {});
+        Promise.resolve(CF().loadObj?.(true)).catch(() => {});
+        if (routed && cur0) toast(`Saved “${cur0.name || cur0.fileName}” to ${jobFolder(cur0)}`);
       }
       const cur = S.jobs.find((j) => j.id === e.id);
       if (!cur) { changed = true; continue; }
@@ -1205,7 +1216,7 @@ window.__startLoras = () => {
     const js = S.jobs || [];
     if (!js.length) return `<div class="lp-empty"><p class="muted">No downloads yet. Install LoRAs from the <a href="#" data-l="tab" data-t="browse">Browse</a> tab; they download straight to the rig, even with this page closed.</p></div>`;
     return `<div class="lp-jobs">${js.map((j) => { const pct = pctOf(j); return `<div class="lp-job ${esc(j.state)}" data-job="${esc(j.id)}" data-jid="${esc(j.id)}">
-      <div class="lp-job-h"><b>${esc(j.name || j.fileName)}${j.kind === "checkpoint" ? ` <span class="lp-base small">Checkpoint</span>` : ""}</b><span class="muted small lp-job-s">${esc(jobText(j))}</span></div>
+      <div class="lp-job-h"><b>${esc(j.name || j.fileName)}${j.kind === "checkpoint" ? ` <span class="lp-base small">Checkpoint</span>` : ""} <span class="lp-dest" title="${j.state === "done" ? "Saved in" : "Saving to"} ComfyUI's ${esc(jobFolder(j))} folder">→ ${esc(jobFolder(j))}</span></b><span class="muted small lp-job-s">${esc(jobText(j))}</span></div>
       <div class="lp-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"><i style="width:${pct}%"></i></div>
       ${j.note && ACT.includes(j.state) ? `<p class="muted small">${esc(j.note)}</p>` : ""}
       ${j.error ? `<p class="lp-warn bad small">${esc(j.error)}</p>` : ""}
@@ -1223,7 +1234,7 @@ window.__startLoras = () => {
         const wasDone = new Set((S.jobs || []).filter((j) => j.state === "done").map((j) => j.id));
         if (!Array.isArray(r.jobs)) r.jobs = [];
         S.jobs = r.jobs;
-        if (r.jobs.some((j) => j.state === "done" && !wasDone.has(j.id))) { await load(true); if (r.jobs.some((j) => j.state === "done" && !wasDone.has(j.id) && j.kind === "checkpoint")) await loadCkpts(true); CF().loadObj?.(true); }
+        if (r.jobs.some((j) => j.state === "done" && !wasDone.has(j.id))) { await load(true); if (r.jobs.some((j) => j.state === "done" && !wasDone.has(j.id) && j.kind === "checkpoint")) await loadCkpts(true); await CF().loadObj?.(true); }
         if (S.lib?.loraDl) L.dlPush?.({ type: "dl", full: true, jobs: r.jobs });
         if (S.el) { if (S.tab === "downloads") paint(); else { const tb = S.el.querySelector(".lp-tabs"); if (tb) setHtml(tb, tabsHtml()); } }
       }
@@ -1430,7 +1441,7 @@ window.__startLoras = () => {
       case "basematch": S.browse.base = ckptBase(); return search();
       case "install": if (bx) { b.disabled = true; await install(bx); } return;
       case "vdl": if (bx) { const v = versOf(bx).find((y) => y.k === b.dataset.vk); if (v) { b.disabled = true; await install(bx, v); } } return;
-      case "hfvers": if (bx) { try { const r = await api(repoRoute(bx) + encodeURIComponent(bx.id) + (bx.kind === "checkpoint" || isCkptMode() ? "&kind=checkpoint" : ""), null, { timeout: 30000 }); bx.hfFiles = (r.files || []).map((f) => ({ path: f.path, name: f.name, size: f.size, sha256: f.sha256, installed: f.installed })); } catch (e) { toast(e.message, true); } paint(); if (S.info) paintInfo(); } return;
+      case "hfvers": if (bx) { try { const r = await api(repoRoute(bx) + encodeURIComponent(bx.id) + (bx.kind === "checkpoint" || isCkptMode() ? "&kind=checkpoint" : ""), null, { timeout: 30000 }); bx.hfFiles = (r.files || []).map((f) => ({ path: f.path, name: f.name, size: f.size, sha256: f.sha256, installed: f.installed, targetSubdir: f.targetSubdir || "" })); } catch (e) { toast(e.message, true); } paint(); if (S.info) paintInfo(); } return;
       case "hffile": { const x = br().items[Number(b.dataset.bi)]; const f = S.hfPick?.files[Number(b.dataset.k)]; S.hfPick = null; if (x && f) { x.hfFile = f.path; await install(x); } else paint(); return; }
       case "hfcancel": S.hfPick = null; paint(); return;
       case "jcancel": case "jresume": case "jdiscard": try { const r = await api(`/jobs/${job}/${a.slice(1)}`, {}); if (Array.isArray(r.jobs)) { if (S.lib?.loraDl) { if (!L.watchLive) L.dlPush?.({ type: "dl", full: true, jobs: r.jobs }); } else S.jobs = r.jobs; } if (S.lib?.loraDl) S.jobs = (L.dlJobs || []).slice(); paint(); pollJobs(true); } catch (er) { toast(er.message, true); } return;
