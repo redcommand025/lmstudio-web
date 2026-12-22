@@ -119,7 +119,8 @@ function sanitizeLoras(raw, avail, notes) {
     if (Array.isArray(avail) && avail.length && !avail.includes(l.name)) { notes.push(`LoRA “${base(l.name)}” isn't installed and was left out.`); continue; }
     const s = numIn(l.strength ?? l.strength_model, 1, -4, 4);
     const cs = l.clipStrength != null || l.strength_clip != null ? numIn(l.clipStrength ?? l.strength_clip, s, -4, 4) : s;
-    out.push({ name: l.name, strength: s, clipStrength: cs, ...(l.on === false ? { on: false } : {}) });
+    const st = l.stage === "high" || l.stage === "low" ? { stage: l.stage } : {};
+    out.push({ name: l.name, strength: s, clipStrength: cs, ...(l.on === false ? { on: false } : {}), ...st });
   }
   return out;
 }
@@ -330,7 +331,38 @@ export const DEFAULT_VIDEO_PARAMS = Object.freeze({
   engine: "auto", ckpt: "", unet: "", clip: "", vae: "", adeModel: "",
   sampler: "euler", scheduler: "normal", steps: 20, cfg: 6, seed: -1, seedMode: "random",
   width: 832, height: 480, frames: 33, fps: 16, loras: [], init: null, prefix: "LMStudioWeb_vid",
+  // 1.9.4: High-Noise + Low-Noise (2-stage, e.g. Wan 2.2 MoE). 'unet' is the High-Noise model when dualStage is on.
+  dualStage: false, unetLow: "", splitStep: 0, cfgLow: 0, shift: 0,
 });
+
+// 1.9.4: which noise stage a model / LoRA file name points at ("high", "low" or "").
+const HIGH_RE = /high[_ .-]?noise|\bhigh\b/i, LOW_RE = /low[_ .-]?noise|\blow\b/i;
+const baseName = (n) => String(n || "").replace(/\\/g, "/").split("/").pop();
+export function inferNoiseStage(name) {
+  const b = baseName(name);
+  const h = HIGH_RE.test(b), l = LOW_RE.test(b);
+  return h && !l ? "high" : l && !h ? "low" : "";
+}
+export function inferLoraStage(name) { return inferNoiseStage(name) || "both"; }
+// Picks a matching High-Noise / Low-Noise pair from the installed UNETs (preferring names that agree apart from high/low).
+export function inferDualStageModels(unets = [], cur = "") {
+  const list = (Array.isArray(unets) ? unets : []).filter((u) => typeof u === "string");
+  const highs = list.filter((u) => inferNoiseStage(u) === "high"), lows = list.filter((u) => inferNoiseStage(u) === "low");
+  const norm = (u) => baseName(u).toLowerCase().replace(/high|low/g, "");
+  let high = "", low = "";
+  if (cur && inferNoiseStage(cur) === "high") high = cur;
+  if (cur && inferNoiseStage(cur) === "low") low = cur;
+  if (!high) high = (low && highs.find((h) => norm(h) === norm(low))) || highs[0] || "";
+  if (!low) low = (high && lows.find((l) => norm(l) === norm(high))) || lows[0] || "";
+  return { high, low };
+}
+// Split step for the 2-stage pass: 0 = auto (half of steps), else clamped to 1 .. steps - 1.
+export function dualSplitStep(steps, splitStep) {
+  const n = Math.max(1, Math.round(Number(steps) || 20));
+  if (n <= 1) return 1;
+  const want = Number(splitStep) > 0 ? Math.round(Number(splitStep)) : Math.floor(n / 2);
+  return Math.max(1, Math.min(n - 1, want));
+}
 
 export function parseVideoObjectInfo(info = {}) {
   const req = (n) => info[n]?.input?.required || {};
@@ -376,6 +408,9 @@ export function parseVideoObjectInfo(info = {}) {
     hasLora: !!(info.LoraLoader || info.LoraLoaderModelOnly),
     hasLoraLoader: !!info.LoraLoader,
     hasLoraModelOnly: !!info.LoraLoaderModelOnly,
+    hasKSamplerAdvanced: !!info.KSamplerAdvanced,
+    hasModelSamplingSD3: !!info.ModelSamplingSD3,
+    canDualStage: !!(info.KSamplerAdvanced && info.UNETLoader && unets.length && engines.some((e) => e.id === "wan" || e.id === "ltx")),
     samplers: list(ks.sampler_name), schedulers: list(ks.scheduler),
     nodeCount: Object.keys(info).length,
     saveSpecs: { vhs: !!opt("VHS_VideoCombine") },
@@ -406,6 +441,16 @@ export function sanitizeVideoParams(src = {}, vobj = null, fb = DEFAULT_VIDEO_PA
   out.seed = okSeed ? Math.floor(sd) : -1;
   out.seedMode = s.seedMode === "fixed" && okSeed ? "fixed" : s.seedMode === "random" || !okSeed ? "random" : "fixed";
   out.loras = sanitizeLoras(s.loras, vobj?.loras, notes);
+  out.dualStage = s.dualStage === true || s.dualStage === "true";
+  out.splitStep = numIn(s.splitStep, numIn(f.splitStep, 0, 0, 199, true), 0, 199, true);
+  out.cfgLow = numIn(s.cfgLow, numIn(f.cfgLow, 0, 0, 30), 0, 30);
+  out.shift = numIn(s.shift, numIn(f.shift, 0, 0, 20), 0, 20);
+  const lowIn = typeof s.unetLow === "string" ? s.unetLow : "";
+  out.unetLow = lowIn ? pick(lowIn, vobj?.unets, f.unetLow || "", "Low-Noise model", notes) : "";
+  if (out.dualStage && !out.unetLow && Array.isArray(vobj?.unets) && vobj.unets.length) {
+    const pair = inferDualStageModels(vobj.unets, out.unet);
+    if (pair.low && pair.low !== out.unet) out.unetLow = pair.low;
+  }
   return { params: out, notes };
 }
 
@@ -426,6 +471,75 @@ function attachVideoSave(wf, imagesLink, p, saveNode) {
   }
 }
 
+// 1.9.4: High-Noise + Low-Noise two-pass video (Wan 2.2 MoE and similar): the High-Noise UNET runs steps 0 -> split,
+// then the Low-Noise UNET continues split -> end with KSamplerAdvanced, keeping the leftover noise between passes.
+function dualStageVideoWorkflow(wf, p, vobj, eng, d) {
+  const { seed, width, height, frames, fps, steps, cfg, saveNode } = d;
+  const kind = eng.id;
+  const label = kind === "ltx" ? "LTX-Video" : "Wan";
+  if (vobj && !vobj.hasKSamplerAdvanced) throw new Error("High-Noise + Low-Noise needs ComfyUI's KSamplerAdvanced node, which this ComfyUI doesn't have. Update ComfyUI or turn off 2-stage.");
+  if (!p.unet) throw new Error("Pick a High-Noise " + label + " model (UNET) in Settings -> Simple.");
+  if (!p.unetLow) throw new Error("Pick a Low-Noise " + label + " model (UNET) in Settings -> Simple.");
+  if (!p.clip || !p.vae) throw new Error("Pick the CLIP and VAE for the 2-stage " + label + " models in Settings -> Simple.");
+  wf["4"] = { class_type: "UNETLoader", inputs: { unet_name: p.unet, weight_dtype: "default" }, _meta: { title: "Load High-Noise Model" } };
+  wf["16"] = { class_type: "UNETLoader", inputs: { unet_name: p.unetLow, weight_dtype: "default" }, _meta: { title: "Load Low-Noise Model" } };
+  wf["10"] = { class_type: "CLIPLoader", inputs: { clip_name: p.clip, type: kind === "ltx" ? "ltxv" : "wan" }, _meta: { title: "Load CLIP" } };
+  wf["11"] = { class_type: "VAELoader", inputs: { vae_name: p.vae }, _meta: { title: "Load VAE" } };
+  // Per-stage LoRAs: "both" (or no stage) goes on both models, "high"/"low" only on that pass. Model-only loaders keep CLIP untouched.
+  const active = (Array.isArray(p.loras) ? p.loras : []).filter((l) => l && l.name && l.on !== false);
+  const modelOnly = vobj ? !!vobj.hasLoraModelOnly || vobj.hasLoraLoader === false : true;
+  const chain = (start, list, tag) => {
+    let model = start, nid = tag === "high" ? 20 : 40;
+    for (const l of list) {
+      const id = String(nid++), sm = Number(l.strength ?? l.strength_model ?? 1);
+      const tl = tag === "high" ? "High" : "Low";
+      if (modelOnly) wf[id] = { class_type: "LoraLoaderModelOnly", inputs: { model, lora_name: l.name, strength_model: sm }, _meta: { title: "LoRA (" + tl + ") " + l.name } };
+      else wf[id] = { class_type: "LoraLoader", inputs: { model, clip: ["10", 0], lora_name: l.name, strength_model: sm, strength_clip: 0 }, _meta: { title: "LoRA (" + tl + ") " + l.name } };
+      model = [id, 0];
+    }
+    return model;
+  };
+  const forStage = (st) => active.filter((l) => !l.stage || l.stage === "both" || l.stage === st);
+  let highModel = chain(["4", 0], forStage("high"), "high");
+  let lowModel = chain(["16", 0], forStage("low"), "low");
+  const shift = Number(p.shift) || 0;
+  if (shift > 0 && (!vobj || vobj.hasModelSamplingSD3 !== false)) {
+    wf["18"] = { class_type: "ModelSamplingSD3", inputs: { model: highModel, shift }, _meta: { title: "Shift (High-Noise)" } };
+    wf["19"] = { class_type: "ModelSamplingSD3", inputs: { model: lowModel, shift }, _meta: { title: "Shift (Low-Noise)" } };
+    highModel = ["18", 0]; lowModel = ["19", 0];
+  }
+  const clip = ["10", 0];
+  wf["6"] = { class_type: "CLIPTextEncode", inputs: { text: p.positive, clip }, _meta: { title: "Positive prompt" } };
+  wf["7"] = { class_type: "CLIPTextEncode", inputs: { text: p.negative || "", clip }, _meta: { title: "Negative prompt" } };
+  let posLink, negLink, latentLink;
+  const initPath = p.init?.name ? (p.init.subfolder ? p.init.subfolder + "/" + p.init.name : p.init.name) : "";
+  if (kind === "ltx") {
+    wf["15"] = { class_type: "LTXVConditioning", inputs: { positive: ["6", 0], negative: ["7", 0], frame_rate: fps }, _meta: { title: "LTXV Conditioning" } };
+    if (initPath && eng.i2vNode === "LTXVImgToVideo") {
+      wf["12"] = { class_type: "LoadImage", inputs: { image: initPath }, _meta: { title: "Start Image" } };
+      wf["5"] = { class_type: "LTXVImgToVideo", inputs: { positive: ["15", 0], negative: ["15", 1], vae: ["11", 0], image: ["12", 0], width, height, length: frames, batch_size: 1 }, _meta: { title: "LTXV Image to Video" } };
+      posLink = ["5", 0]; negLink = ["5", 1]; latentLink = ["5", 2];
+    } else {
+      wf["5"] = { class_type: "EmptyLTXVLatentVideo", inputs: { width, height, length: frames, batch_size: 1 }, _meta: { title: "Empty LTXV Latent Video" } };
+      posLink = ["15", 0]; negLink = ["15", 1]; latentLink = ["5", 0];
+    }
+  } else if (initPath && eng.i2vNode === "WanImageToVideo") {
+    wf["12"] = { class_type: "LoadImage", inputs: { image: initPath }, _meta: { title: "Start Image" } };
+    wf["5"] = { class_type: "WanImageToVideo", inputs: { positive: ["6", 0], negative: ["7", 0], vae: ["11", 0], start_image: ["12", 0], width, height, length: frames, batch_size: 1 }, _meta: { title: "Wan Image to Video" } };
+    posLink = ["5", 0]; negLink = ["5", 1]; latentLink = ["5", 2];
+  } else {
+    wf["5"] = { class_type: eng.latentNode || "EmptyHunyuanLatentVideo", inputs: { width, height, length: frames, batch_size: 1 }, _meta: { title: "Empty Latent Video" } };
+    posLink = ["6", 0]; negLink = ["7", 0]; latentLink = ["5", 0];
+  }
+  const split = dualSplitStep(steps, p.splitStep);
+  const cfgLow = Number(p.cfgLow) > 0 ? Number(p.cfgLow) : cfg;
+  wf["3"] = { class_type: "KSamplerAdvanced", inputs: { model: highModel, add_noise: "enable", noise_seed: seed, steps, cfg, sampler_name: p.sampler, scheduler: p.scheduler, positive: posLink, negative: negLink, latent_image: latentLink, start_at_step: 0, end_at_step: split, return_with_leftover_noise: "enable" }, _meta: { title: "High-Noise pass" } };
+  wf["17"] = { class_type: "KSamplerAdvanced", inputs: { model: lowModel, add_noise: "disable", noise_seed: seed, steps, cfg: cfgLow, sampler_name: p.sampler, scheduler: p.scheduler, positive: posLink, negative: negLink, latent_image: ["3", 0], start_at_step: split, end_at_step: 10000, return_with_leftover_noise: "disable" }, _meta: { title: "Low-Noise pass" } };
+  wf["8"] = { class_type: "VAEDecode", inputs: { samples: ["17", 0], vae: ["11", 0] }, _meta: { title: "VAE Decode" } };
+  attachVideoSave(wf, ["8", 0], p, saveNode);
+  return { workflow: wf, seed, engine: kind, saveNode, dualStage: true, splitStep: split };
+}
+
 export function defaultVideoWorkflow(p = {}, vobj = null) {
   p = { ...DEFAULT_VIDEO_PARAMS, ...p };
   const cap = vobj || {};
@@ -440,6 +554,9 @@ export function defaultVideoWorkflow(p = {}, vobj = null) {
   const steps = Math.max(1, Math.round(Number(p.steps) || 20));
   const cfg = Number(p.cfg ?? 6);
   const wf = {};
+  if (p.dualStage && (eng.id === "wan" || (eng.id === "ltx" && !(eng.useCkpt !== false && p.ckpt)))) {
+    return dualStageVideoWorkflow(wf, p, vobj, eng, { seed, width, height, frames, fps, steps, cfg, saveNode });
+  }
   if (eng.id === "svd") {
     const initPath = p.init?.name ? (p.init.subfolder ? `${p.init.subfolder}/${p.init.name}` : p.init.name) : "";
     wf["4"] = { class_type: "ImageOnlyCheckpointLoader", inputs: { ckpt_name: p.ckpt }, _meta: { title: "Load SVD Checkpoint" } };

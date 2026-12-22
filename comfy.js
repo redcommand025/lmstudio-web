@@ -763,6 +763,7 @@ window.__startComfy = () => {
     const bits = [];
     if (p.mode === "advanced") bits.push("🧩 " + (p.workflowName || "custom workflow"));
     if (p.ckpt) bits.push(String(p.ckpt).replace(/\.(safetensors|ckpt|pt)$/i, ""));
+    if (p.media === "video" && p.dualStage) bits.push("High/Low · split " + (p.splitUsed || K().dualSplitStep(p.steps || 20, p.splitStep || 0)) + "/" + (p.steps || 20) + (Number(p.shift) > 0 ? " · shift " + p.shift : ""));
     if (p.width && p.height && (!p.init || p.media === "video")) bits.push(`${p.width}×${p.height}`);
     if (p.frames) bits.push(`${p.frames}f`);
     if (p.fps) bits.push(`${p.fps} fps`);
@@ -778,7 +779,7 @@ window.__startComfy = () => {
     return bits.join(" · ");
   }
   const LCore = () => window.LMWLoraCore;
-  const loraRow = (l) => ({ name: l.name, strength: Number(l.strength ?? 1), ...(l.clipStrength != null && Number(l.clipStrength) !== Number(l.strength ?? 1) ? { clipStrength: Number(l.clipStrength) } : {}) });
+  const loraRow = (l) => ({ name: l.name, strength: Number(l.strength ?? 1), ...(l.stage === "high" || l.stage === "low" ? { stage: l.stage } : {}), ...(l.clipStrength != null && Number(l.clipStrength) !== Number(l.strength ?? 1) ? { clipStrength: Number(l.clipStrength) } : {}) });
   // What an Advanced run used for img2img, saved with the image so Reuse settings can restore it.
   function advI2iParams(adv, workflow) {
     const out = {};
@@ -833,8 +834,10 @@ window.__startComfy = () => {
       const on = (P.params.loras || []).filter((l) => l.name && l.on !== false);
       if (on.length && LCore()) text = LCore().withTriggers(text, window.LMWLoras?.triggers?.() || []);
       const p = { ...P.params, positive: text, loras: on };
-      const { workflow, seed, engine, saveNode } = K().defaultVideoWorkflow({ ...p, seed: p.seedMode === "fixed" ? p.seed : -1 }, C.vobj);
-      const params = { mode: "simple", media: "video", engine, saveNode, positive: text, negative: p.negative, ckpt: p.ckpt, unet: p.unet, clip: p.clip, vae: p.vae, adeModel: p.adeModel, sampler: p.sampler, scheduler: p.scheduler, steps: p.steps, cfg: p.cfg, width: p.width, height: p.height, frames: p.frames, fps: p.fps, seed, seedMode: p.seedMode, loras: on.map(loraRow), init: p.init ? { name: p.init.name, subfolder: p.init.subfolder, preview: p.init.preview } : null };
+      const builtV = K().defaultVideoWorkflow({ ...p, seed: p.seedMode === "fixed" ? p.seed : -1 }, C.vobj);
+      const { workflow, seed, engine, saveNode } = builtV;
+      const dualP = builtV.dualStage ? { dualStage: true, unetLow: p.unetLow || "", splitStep: Number(p.splitStep) || 0, splitUsed: builtV.splitStep, cfgLow: Number(p.cfgLow) || 0, shift: Number(p.shift) || 0 } : { dualStage: false };
+      const params = { mode: "simple", media: "video", ...dualP, engine, saveNode, positive: text, negative: p.negative, ckpt: p.ckpt, unet: p.unet, clip: p.clip, vae: p.vae, adeModel: p.adeModel, sampler: p.sampler, scheduler: p.scheduler, steps: p.steps, cfg: p.cfg, width: p.width, height: p.height, frames: p.frames, fps: p.fps, seed, seedMode: p.seedMode, loras: on.map(loraRow), init: p.init ? { name: p.init.name, subfolder: p.init.subfolder, preview: p.init.preview } : null };
       return { workflow, params };
     }
     const on = (P.params.loras || []).filter((l) => l.name && l.on !== false);
@@ -1382,6 +1385,7 @@ window.__startComfy = () => {
       const engObj = vo?.engines?.find((e) => e.id === p.engine);
       const modelLabel = !vo ? "Video…" : !vo.ready ? "Import workflow →" : engObj?.label || p.engine || "Video";
       parts.push(chip(vo && !vo.ready ? "panel-advanced" : "panel-simple", `🎬 ${esc(modelLabel)}`, "Video engine", "wide"));
+      if (p.dualStage && !(P.useAdvanced && P.advanced?.workflow) && (!engObj || engObj.id === "wan" || engObj.id === "ltx")) parts.push(chip("panel-simple", `🎚 2-stage (split ${K().dualSplitStep(p.steps, p.splitStep)}/${p.steps})`, "High-Noise + Low-Noise is on"));
       parts.push(chip("panel-size", `⬚ ${p.width}×${p.height} · ${p.frames}f @ ${p.fps}fps`, "Size, frames and FPS"));
       parts.push(chip("panel-steps", `${p.steps} steps · CFG ${p.cfg}`, "Steps and CFG"));
       parts.push(chip("panel-seed", p.seedMode === "fixed" ? `🌱 ${p.seed}` : "🎲 Random", "Seed"));
@@ -1654,12 +1658,43 @@ window.__startComfy = () => {
   function closePanel() { if (!C.panel) return; C.panel.pop.remove(); C.panel.scrim.remove(); C.panel = null; paintStrip(); }
   const opt = (list, cur) => { const l = list.includes(cur) || !cur ? list : [cur, ...list]; return l.map((v) => `<option value="${esc(v)}" ${v === cur ? "selected" : ""}>${esc(v)}</option>`).join(""); };
   // LoRAs for the next image: on/off, file, model + CLIP strength, base-model warning, stacks and trigger words.
+  // 1.9.4: per-LoRA stage (Both | High | Low) only in Simple Video with High-Noise + Low-Noise on.
+  const dualOnFor = (p, eng) => !!p.dualStage && (!eng || eng.id === "wan" || eng.id === "ltx");
+  function dualToggleHtml(p, vo, eng) {
+    const noKSA = !!C.vobj && vo.hasKSamplerAdvanced === false;
+    return `<label class="row-check cf-dual-toggle"><input type="checkbox" data-p="dualstage" ${p.dualStage ? "checked" : ""} ${noKSA && !p.dualStage ? "disabled" : ""}/> High-Noise + Low-Noise (2-stage, e.g. Wan 2.2)</label>${noKSA ? `<div class="muted small">Needs ComfyUI's KSamplerAdvanced node, which this ComfyUI doesn't list.</div>` : ""}`;
+  }
+  function dualFieldsHtml(p, vo) {
+    const split = K().dualSplitStep(p.steps, p.splitStep);
+    const showShift = !C.vobj || vo.hasModelSamplingSD3 !== false;
+    return `<label class="cf-l">Low-Noise Model (UNET)<span class="cf-inline"><select data-k="unetLow">${vo.unets.length || p.unetLow ? `<option value="">Pick the Low-Noise model…</option>` + opt(vo.unets, p.unetLow || "") : `<option value="">${C.vobj ? "No UNET models found" : "Loading…"}</option>`}</select><button type="button" class="btn sm" data-p="reloadinfo" title="Reload models from ComfyUI">↻</button><button type="button" class="btn sm" data-p="ckptlib" title="View and download checkpoints">Models</button></span></label>
+      <div class="cf-grid">
+        <label class="cf-l">Split step<input class="cf-f-split" type="number" min="0" max="199" step="1" data-k="splitStep" value="${p.splitStep > 0 ? esc(p.splitStep) : ""}" placeholder="Auto (half)"/><span class="muted small cf-split-hint">High: 0→${split} · Low: ${split}→${esc(p.steps)}</span></label>
+        <label class="cf-l">Low-Noise CFG<input type="number" min="0" max="30" step="0.5" data-k="cfgLow" value="${p.cfgLow > 0 ? esc(p.cfgLow) : ""}" placeholder="Same as CFG"/></label>
+        ${showShift ? `<label class="cf-l">Shift <span class="muted small">(ModelSamplingSD3)</span><input type="number" min="0" max="20" step="0.5" data-k="shift" value="${p.shift > 0 ? esc(p.shift) : ""}" placeholder="Default (e.g. 5 or 8)"/></label>` : ""}
+      </div>`;
+  }
+  function autoPairDual(p) {
+    const unets = C.vobj?.unets || [];
+    if (!unets.length) return;
+    const pair = K().inferDualStageModels(unets, p.unet);
+    if (pair.high && K().inferNoiseStage(p.unet) !== "high" && (!p.unetLow || pair.high !== p.unetLow)) p.unet = pair.high;
+    if (!p.unetLow || !unets.includes(p.unetLow)) { if (pair.low && pair.low !== p.unet) p.unetLow = pair.low; }
+  }
+  function loraStageOn() {
+    if (!isVideo()) return false;
+    const P = prefs().video, p = P?.params || {};
+    if (P?.useAdvanced && P?.advanced?.workflow) return false;
+    const eng = (C.vobj?.engines || []).find((e) => e.id === p.engine) || (C.vobj?.engines || [])[0];
+    return !!p.dualStage && (!eng || eng.id === "wan" || eng.id === "ltx");
+  }
   function loraSecHtml(p, o) {
+    const stageOn = loraStageOn();
     const LW = window.LMWLoras, stacks = LW?.stacks || [];
     const trig = LW ? LW.triggers() : [];
     const rows = p.loras.map((l, i) => {
       const it = LW?.byName(l.name), m = it ? LW.matchNote(it) : null;
-      return `<div class="cf-lora ${l.on === false ? "off" : ""}" data-i="${i}"><input type="checkbox" data-lk="on" ${l.on !== false ? "checked" : ""} aria-label="Use this LoRA"/><select data-lk="name"><option value="">Pick a LoRA…</option>${opt(o.loras, l.name)}</select><input type="number" step="0.05" min="-4" max="4" data-lk="strength" value="${esc(l.strength ?? 1)}" aria-label="Model strength" title="Model strength"/><input type="number" step="0.05" min="-4" max="4" data-lk="clipStrength" value="${esc(l.clipStrength ?? l.strength ?? 1)}" aria-label="CLIP strength" title="CLIP strength"/>${it && !it.readonly ? `<button type="button" class="lp-info inline" data-p="lorainfo" data-name="${esc(l.name)}" aria-label="Info about this LoRA: author, preview and description" title="Info: author, preview and description">ⓘ</button>` : ""}<button type="button" class="icon-btn" data-p="dellora" aria-label="Remove LoRA">✕</button></div>${m ? `<div class="cf-lora-warn ${m.cls}">⚠ ${esc(m.text)}</div>` : ""}`;
+      return `<div class="cf-lora ${l.on === false ? "off" : ""}" data-i="${i}"><input type="checkbox" data-lk="on" ${l.on !== false ? "checked" : ""} aria-label="Use this LoRA"/><select data-lk="name"><option value="">Pick a LoRA…</option>${opt(o.loras, l.name)}</select><input type="number" step="0.05" min="-4" max="4" data-lk="strength" value="${esc(l.strength ?? 1)}" aria-label="Model strength" title="Model strength"/><input type="number" step="0.05" min="-4" max="4" data-lk="clipStrength" value="${esc(l.clipStrength ?? l.strength ?? 1)}" aria-label="CLIP strength" title="CLIP strength"/>${stageOn ? `<select class="cf-lora-stage" data-lk="stage" aria-label="Which noise stage uses this LoRA" title="Apply this LoRA to Both passes, High-Noise only, or Low-Noise only">${["both", "high", "low"].map((st) => `<option value="${st}" ${(l.stage || "both") === st ? "selected" : ""}>${st === "both" ? "Both" : st === "high" ? "High" : "Low"}</option>`).join("")}</select>` : ""}${it && !it.readonly ? `<button type="button" class="lp-info inline" data-p="lorainfo" data-name="${esc(l.name)}" aria-label="Info about this LoRA: author, preview and description" title="Info: author, preview and description">ⓘ</button>` : ""}<button type="button" class="icon-btn" data-p="dellora" aria-label="Remove LoRA">✕</button></div>${m ? `<div class="cf-lora-warn ${m.cls}">⚠ ${esc(m.text)}</div>` : ""}`;
     }).join("");
     return `<div class="cf-sec"><div class="cf-sec-h cf-inline">LoRAs <span class="muted small">model · CLIP</span><span class="spacer"></span><button type="button" class="btn sm" data-p="loralib">🧬 LoRA library</button></div>${rows}
       <div class="row-btns"><button type="button" class="btn sm cf-add-lora" data-p="addlora" ${o.loras.length ? "" : "disabled"}>＋ Add LoRA</button>${stacks.length ? `<select class="cf-stack-pick" data-p="stackpick" aria-label="Turn on a saved stack"><option value="">Turn on a stack…</option>${stacks.map((st) => `<option value="${esc(st.id)}">${esc(st.name)} (${st.loras.length})</option>`).join("")}</select>` : ""}${p.loras.some((l) => l.name) && LW && !LW.old ? `<button type="button" class="btn sm" data-p="stacksave">Save as stack</button>` : ""}</div>
@@ -1717,12 +1752,14 @@ window.__startComfy = () => {
       ${!vo.ready ? `<div class="cf-vid-notice"><p><b>Simple video mode isn't ready on this ComfyUI yet.</b></p><p class="muted">Missing ${esc(vo.missing.join(" and ") || "supported video nodes/models")}. You can still run any ComfyUI video workflow (Wan, LTX, HunyuanVideo, SVD, AnimateDiff, VHS…) by importing its API JSON.</p><button type="button" class="btn sm primary" data-p="goadv">Switch to Advanced → Import workflow JSON</button></div>` : ""}
       ${vo.engines.length > 1 ? `<label class="cf-l">Video engine<select data-k="engine">${vo.engines.map((e) => `<option value="${esc(e.id)}" ${e.id === p.engine ? "selected" : ""}>${esc(e.label)}</option>`).join("")}</select></label>` : ""}
       <label class="cf-l">Negative prompt<textarea class="cf-f-neg" rows="2" data-k="negative">${esc(p.negative || "")}</textarea></label>
+      ${needsUnet ? dualToggleHtml(p, vo, eng) : ""}
       ${needsUnet
-        ? `<label class="cf-l">Diffusion model (UNET)<span class="cf-inline"><select data-k="unet">${vo.unets.length || p.unet ? opt(vo.unets, p.unet) : `<option value="">${C.vobj ? "No UNET models found" : "Loading…"}</option>`}</select><button type="button" class="btn sm" data-p="reloadinfo" title="Reload models from ComfyUI">↻</button><button type="button" class="btn sm" data-p="ckptlib" title="View and download checkpoints">Models</button></span></label>
+        ? `<label class="cf-l">${dualOnFor(p, eng) ? "High-Noise Model (UNET)" : "Diffusion model (UNET)"}<span class="cf-inline"><select data-k="unet">${vo.unets.length || p.unet ? opt(vo.unets, p.unet) : `<option value="">${C.vobj ? "No UNET models found" : "Loading…"}</option>`}</select><button type="button" class="btn sm" data-p="reloadinfo" title="Reload models from ComfyUI">↻</button><button type="button" class="btn sm" data-p="ckptlib" title="View and download checkpoints">Models</button></span></label>
            <div class="cf-grid">
              <label class="cf-l">CLIP<select data-k="clip">${vo.clips.length || p.clip ? opt(vo.clips, p.clip) : `<option value="">None found</option>`}</select></label>
              <label class="cf-l">VAE<select data-k="vae">${vo.vaes.length || p.vae ? opt(vo.vaes, p.vae) : `<option value="">None found</option>`}</select></label>
-           </div>`
+           </div>
+           ${dualOnFor(p, eng) ? dualFieldsHtml(p, vo) : ""}`
         : `<label class="cf-l">Checkpoint<span class="cf-inline"><select class="cf-f-ckpt" data-k="ckpt">${ckptList.length || p.ckpt ? opt(ckptList, p.ckpt) : `<option value="">${C.vobj ? "No checkpoints found" : "Loading…"}</option>`}</select><button type="button" class="btn sm" data-p="reloadinfo" title="Reload models from ComfyUI">↻</button><button type="button" class="btn sm" data-p="ckptlib" title="View and download checkpoints">Models</button></span></label>`}
       ${eng?.id === "animatediff" ? `<label class="cf-l">AnimateDiff motion model<select data-k="adeModel">${opt(vo.adeModels, p.adeModel)}</select></label>` : ""}
       <div class="cf-grid">
@@ -1844,6 +1881,12 @@ window.__startComfy = () => {
       const presets = isVideo() ? K().VIDEO_SIZE_PRESETS : K().SIZE_PRESETS;
       if (k === "size") { if (t.value !== "custom") { const [w, h] = t.value.split("x").map(Number); p.width = w; p.height = h; if (e.type === "change") paintPanel(); } }
       else if (["width", "height", "steps", "batch", "seed", "frames", "seconds"].includes(k)) { const v = parseInt(t.value, 10); if (Number.isFinite(v)) p[k] = k === "batch" ? Math.max(1, Math.min(8, v)) : k === "frames" ? Math.max(1, Math.min(1024, v)) : k === "seconds" ? Math.max(1, Math.min(600, v)) : v; if (k === "width" || k === "height") { const s = C.panel.pop.querySelector(".cf-f-size"); if (s) s.value = presets.some((x) => x.w === p.width && x.h === p.height) ? `${p.width}x${p.height}` : "custom"; } }
+      else if (k === "splitStep" || k === "cfgLow" || k === "shift") {
+        const v = k === "splitStep" ? parseInt(t.value, 10) : parseFloat(t.value);
+        p[k] = Number.isFinite(v) ? (k === "splitStep" ? Math.max(0, Math.min(199, v)) : k === "shift" ? Math.max(0, Math.min(20, v)) : Math.max(0, Math.min(30, v))) : 0;
+        if (k === "splitStep") { const h = C.panel?.pop.querySelector(".cf-split-hint"); if (h) { const sp = K().dualSplitStep(p.steps, p.splitStep); h.textContent = "High: 0→" + sp + " · Low: " + sp + "→" + p.steps; } }
+        return savePrefs();
+      }
       else if (k === "cfg" || k === "denoise" || k === "fps" || k === "lyricsStrength") { const v = parseFloat(t.value); if (Number.isFinite(v)) p[k] = k === "fps" ? Math.max(1, Math.min(120, v)) : k === "lyricsStrength" ? Math.max(0, Math.min(2, v)) : v; const dn = C.panel.pop.querySelector(".cf-dn"); if (dn && k === "denoise") dn.textContent = v.toFixed(2); const ls = C.panel.pop.querySelector(".cf-ls"); if (ls && k === "lyricsStrength" && Number.isFinite(v)) ls.textContent = v.toFixed(2); }
       else if (k === "seedMode") { p.seedMode = t.value; if (p.seedMode === "fixed" && !(p.seed >= 0)) p.seed = K().randomSeed(); paintPanel(); }
       else if (k === "engine") { p.engine = t.value; if (e.type === "change") paintPanel(); }
@@ -1853,11 +1896,13 @@ window.__startComfy = () => {
     if (t.dataset.lk) {
       const i = Number(t.closest(".cf-lora").dataset.i), k = t.dataset.lk, cur = p.loras[i] || {};
       if (k === "on") { if (e.type !== "change") return; p.loras[i] = { ...cur, on: t.checked }; savePrefs(); window.LMWLoras?.isOpen && window.LMWLoras.repaint(); return paintPanel(); }
+      if (k === "stage") { if (e.type !== "change") return; const { stage, ...rest } = cur; void stage; p.loras[i] = { ...rest, ...(t.value === "high" || t.value === "low" ? { stage: t.value } : {}) }; savePrefs(); return paintPanel(); }
       if (k === "name") {
         if (e.type !== "change") return;
         const it = window.LMWLoras?.byName(t.value);
-        const { words, ...rest } = cur; void words;
-        p.loras[i] = { ...rest, name: t.value, ...(it ? { strength: Number(it.strength ?? 1), clipStrength: Number(it.clipStrength ?? it.strength ?? 1) } : {}) };
+        const { words, stage: prevStage, ...rest } = cur; void words; void prevStage;
+        const st = loraStageOn() && t.value ? K().inferLoraStage(t.value) : "";
+        p.loras[i] = { ...rest, ...(st === "high" || st === "low" ? { stage: st } : {}), name: t.value, ...(it ? { strength: Number(it.strength ?? 1), clipStrength: Number(it.clipStrength ?? it.strength ?? 1) } : {}) };
         savePrefs(); window.LMWLoras?.isOpen && window.LMWLoras.repaint(); return paintPanel();
       }
       const n = parseFloat(t.value);
@@ -1900,6 +1945,7 @@ window.__startComfy = () => {
     else if (t.dataset.fup && t.files?.[0]) { try { if (protOn()) C.fupBlobs.set(t.dataset.fup, t.files[0]); const up = await uploadImage(t.files[0], t.files[0].name); P.advanced.values = { ...(P.advanced.values || {}), [t.dataset.fup]: up.subfolder ? `${up.subfolder}/${up.name}` : up.name }; savePrefs(); paintPanel(); } catch (err) { toast(err.message, true); } }
     else if (t.dataset.aup && t.files?.[0]) { try { if (protOn()) C.fupBlobs.set(t.dataset.aup, t.files[0]); const up = await uploadAudio(t.files[0], t.files[0].name); P.advanced.values = { ...(P.advanced.values || {}), [t.dataset.aup]: up.subfolder ? `${up.subfolder}/${up.name}` : up.name }; savePrefs(); paintPanel(); toast("Audio uploaded"); } catch (err) { toast(err.message, true); } }
     else if (t.dataset.p === "wffile" && t.files?.[0]) { importWorkflow(await t.files[0].text(), t.files[0].name.replace(/\.json$/i, "")); }
+    else if (t.dataset.p === "dualstage") { p.dualStage = t.checked; if (p.dualStage) autoPairDual(p); savePrefs(); paintPanel(); }
     else if (t.dataset.p === "useadv") { P.useAdvanced = t.checked; savePrefs(); paintPanel(); }
     else if (t.dataset.p === "i2itarget") { P.advanced.i2iTarget = t.value || ""; savePrefs(); }
     else if (t.dataset.p === "advseed") { P.advanced.seedMode = t.value; savePrefs(); paintPanel(); }

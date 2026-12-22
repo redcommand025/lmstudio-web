@@ -2,7 +2,9 @@
 
 A clean, dark, ChatGPT-style web app for chatting with the models running on **your own LM Studio rig**, from any browser, with accounts and synced chat history. It also adds an agent mode with tools, ComfyUI image, video & music generation, a LoRA and checkpoint model browser, LoRA training, and the real SillyTavern, all served by a small helper on your rig.
 
-**Live site:** https://redcommand025.github.io/lmstudio-web/ · Current version: **v1.9.3** · [Changelog](CHANGELOG.md)
+**Live site:** https://redcommand025.github.io/lmstudio-web/ · Current version: **v1.9.4** · [Changelog](CHANGELOG.md)
+
+**New in v1.9.4:** Simple Video mode supports **High-Noise + Low-Noise** two-stage models (e.g. Wan 2.2), with separate High/Low model pickers, a split-step control, optional shift, and per-LoRA Both/High/Low assignment.
 
 A pure static site (HTML/CSS/JS) hosted on GitHub Pages. The multi-step work runs on the **rig helper**, a small Node.js program on your PC, so prompts keep going when you close the tab.
 

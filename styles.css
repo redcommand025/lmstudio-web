@@ -1985,3 +1985,9 @@ span.gal-lb-full { align-self: center; padding: 0 4px; }
 .lp-sortlist { margin: 4px 0; padding-left: 18px; max-height: 220px; overflow-y: auto; font-size: 12.5px; }
 .lp-sortlist li { overflow-wrap: anywhere; }
 .lp-dest.lp-mis { background: #e0a03026; color: #f0b84a; }
+
+/* 1.9.4: High-Noise + Low-Noise video */
+.cf-dual-toggle { margin: 6px 0 8px; }
+.cf-lora select.cf-lora-stage { flex: none; width: auto; min-width: 58px; padding: 6px 4px; }
+.cf-split-hint { display: block; margin-top: 2px; }
+@media (max-width: 820px) { .cf-lora { flex-wrap: wrap; } .cf-lora select[data-lk="name"] { flex: 1 1 40%; } }

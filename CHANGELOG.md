@@ -4,6 +4,14 @@ All notable changes to [LM Studio Web](README.md). Newest first.
 
 Entries from 1.6.1 to 1.7.42 are the detailed release notes that used to live in the README, kept word for word. Earlier versions had no separate release notes: the next part keeps the feature descriptions the old README carried for them (also word for word), and the last part lists every commit from the git history.
 
+## 1.9.4: High-Noise + Low-Noise (2-stage) support in Simple Video mode
+
+- **High-Noise + Low-Noise in Simple Video:** Added a **High-Noise + Low-Noise (2-stage, e.g. Wan 2.2)** toggle for UNET video engines (Wan/Hunyuan, LTX UNET). Turning it on auto-picks matching `high_noise` / `low_noise` UNETs, relabels the main picker **High-Noise Model (UNET)** and adds a **Low-Noise Model (UNET)** picker (each with its **Models** button), plus **Split step** (blank = auto half, with a live `High: 0→N · Low: N→steps` hint), optional **Low-Noise CFG**, and **Shift** (`ModelSamplingSD3` on both models, e.g. 5 or 8 for Wan 2.2).
+- **Two-pass workflow:** builds two `UNETLoader`s and two `KSamplerAdvanced` passes: High-Noise runs steps 0 → split (`add_noise: enable`, `return_with_leftover_noise: enable`), Low-Noise continues split → end (`add_noise: disable`), for both text-to-video and Wan/LTX image-to-video.
+- **Per-stage LoRAs:** each Video LoRA row gets a **Both | High | Low** stage picker while 2-stage is on; new LoRAs are assigned from their file names. LoRAs are chained with `LoraLoaderModelOnly` (or `LoraLoader` with CLIP strength 0 when only that is installed) separately on each pass.
+- The Video strip shows a `🎚 2-stage (split N/steps)` chip, the video card summary shows `High/Low · split N/steps`, and **Reuse settings** restores the 2-stage settings and LoRA stages.
+- Site-only update: refresh the page (no helper restart needed).
+
 ## 1.9.3: Auto-sort button for misplaced files in the checkpoints folder
 
 - **Auto-sort in the Checkpoints library:** A new **Auto-sort** button in the Checkpoints library toolbar finds files already sitting in `models/checkpoints` that belong in another ComfyUI folder (VAEs such as `Wan2.2_VAE.safetensors`, Wan 2.2 high/low-noise and other diffusion models, `umt5_xxl` and other text encoders, CLIP vision models). When some are found it reads **Auto-sort (N)**, a notice above the grid offers **Move to right folders**, and the misplaced cards show a `→ vae` / `→ diffusion_models` / `→ text_encoders` / `→ clip_vision` badge.

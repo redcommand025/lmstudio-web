@@ -71,6 +71,15 @@ window.__startLoras = () => {
   const P = () => CF().prefs();
   const activeScope = () => (CF().scope ? CF().scope() : P());
   const params = () => { const p = activeScope().params; if (!Array.isArray(p.loras)) p.loras = []; return p; };
+  // 1.9.4: in Simple Video with High-Noise + Low-Noise on, a newly added LoRA gets its stage from its file name.
+  const stageFor = (name) => {
+    try {
+      const sc = activeScope();
+      if (!sc || sc !== CF().prefs?.().video || sc.useAdvanced && sc.advanced?.workflow || !sc.params?.dualStage) return {};
+      const st = window.LMWComfyCore?.inferLoraStage?.(name) || "both";
+      return st === "high" || st === "low" ? { stage: st } : {};
+    } catch { return {}; }
+  };
   const view = () => (P().loraView ||= { layout: "grid", sort: "name", cat: "", base: "", fav: false });
   const saveView = () => CF().savePrefs();
   // Browse source / base model / sort / NSFW are remembered per account (loraView.browse), so a reload keeps the chosen sort.
@@ -192,7 +201,7 @@ window.__startLoras = () => {
     const p = params();
     const had = rowsOf(it);
     if (on && had.length) { for (const l of had) l.on = true; }
-    else if (on) p.loras.push({ name: it.file, strength: Number(it.strength ?? 1), clipStrength: Number(it.clipStrength ?? it.strength ?? 1) });
+    else if (on) p.loras.push({ name: it.file, strength: Number(it.strength ?? 1), clipStrength: Number(it.clipStrength ?? it.strength ?? 1), ...stageFor(it.file) });
     if (!on) p.loras = p.loras.filter((l) => norm(l.name) !== norm(it.file));
     const sc = activeScope();
     if (sc.useAdvanced && sc.advanced && on && sc.advanced.applyLoras === undefined) sc.advanced.applyLoras = true;
@@ -207,7 +216,7 @@ window.__startLoras = () => {
     for (const l of st.loras) {
       if (C().obj && !C().obj.loras.some((x) => norm(x) === norm(l.name))) { missing.push(l.name); continue; }
       const i = p.loras.findIndex((x) => norm(x.name) === norm(l.name));
-      const row = { name: l.name, strength: l.strength, clipStrength: l.clipStrength ?? l.strength };
+      const row = { name: l.name, strength: l.strength, clipStrength: l.clipStrength ?? l.strength, ...(l.stage ? {} : stageFor(l.name)) };
       if (i >= 0) p.loras[i] = { ...p.loras[i], ...row }; else p.loras.push(row);
     }
     CF().savePrefs(); CF().paint(); if (S.el) paint();
