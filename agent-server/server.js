@@ -37,7 +37,7 @@ import { makePanic, panicArgs } from "./panic.js";
 import { makeLoraCreate } from "./loracreate.js";
 import { makeKeepAwake } from "./keepawake.js";
 
-const VERSION = "1.9.2";
+const VERSION = "1.9.3";
 // 1.6.3: which code is this? A stale npx cache can keep running an older helper. npx github:… unpacks the repo tarball,
 // whose package.json has no commit, so the commit is stamped here on each release (and read from git when run from a clone).
 const RELEASE_COMMIT = "";
@@ -630,6 +630,11 @@ const server = http.createServer(async (req, res) => {
     if (p.startsWith("/api/comfyui/vault")) return await vaultRoute(req, res, cors, p, url);
     if (p === "/api/loras/create" || p.startsWith("/api/loras/create/") || p === "/api/loras/tags/autocomplete") return await loraCreate.route(req, res, url, { send, readJson, cors });
     if (p === "/api/loras" || p.startsWith("/api/loras/")) return await loras.route(req, res, url, { send, readJson, cors });
+    if (p === "/api/checkpoints" || p.startsWith("/api/checkpoints/")) {
+      // Same auth as /api/loras/*; map onto the LoRA library's checkpoint routes.
+      const u2 = new URL(url.toString()); u2.pathname = "/api/loras" + p;
+      return await loras.route(req, res, u2, { send, readJson, cors });
+    }
     if (p === "/api/sillytavern" && req.method === "GET") return send(res, 200, { ...sillyTavern.status(), vault: stVault.status() }, cors);
     if (p.startsWith("/api/sillytavern/vault")) {
       const nc = { ...cors, "Cache-Control": "private, no-store" };

@@ -804,6 +804,7 @@ window.__startLoras = () => {
     if (S.ckptErr && !S.ckptLib) return `<div class="lp-empty"><p>${esc(S.ckptErr)}</p><button type="button" class="btn sm" data-l="crescan">Try again</button></div>`;
     if (!S.ckptLib) return `<div class="lp-empty"><div class="spinner"></div></div>`;
     const all = ckptItems(), list = filteredCkpts();
+    const misplaced = all.filter((it) => it.suggestedSubdir && it.suggestedSubdir !== "checkpoints");
     const bases = [...new Set(all.map((x) => x.base).filter(Boolean))].sort();
     const cur = norm(ckptName());
     const toolbar = `<div class="lp-tools">
@@ -811,22 +812,25 @@ window.__startLoras = () => {
       <select data-cv="base" aria-label="Base model"><option value="">All base models</option>${bases.map((b) => `<option ${S.ckptBaseF === b ? "selected" : ""}>${esc(b)}</option>`).join("")}<option value="__none" ${S.ckptBaseF === "__none" ? "selected" : ""}>Unknown</option></select>
       <select data-cv="sort" aria-label="Sort">${[["name", "Name"], ["size", "Size"], ["base", "Base model"], ["added", "Date added"]].map(([k, n]) => `<option value="${k}" ${S.ckptSort === k ? "selected" : ""}>${n}</option>`).join("")}</select>
       <button type="button" class="btn sm" data-l="crescan" title="Rescan checkpoints folder">↻</button>
+      <button type="button" class="btn sm lp-autosort ${misplaced.length ? "has-mis" : ""}" data-l="cksort" title="Move VAEs, text encoders, CLIP vision and diffusion models that landed in the checkpoints folder into their right ComfyUI folders">Auto-sort${misplaced.length ? ` (${misplaced.length})` : ""}</button>
     </div>`;
+    const sortAsk = asking("cksort", "cksort") ? `<div class="lp-ask lp-sortask" role="group" aria-label="Confirm auto-sort"><span>Move ${misplaced.length} file${misplaced.length === 1 ? "" : "s"} into the right ComfyUI folders?</span><ul class="lp-sortlist">${misplaced.map((it) => `<li><span class="lp-sortname">${esc(it.file)}</span> → <b>models/${esc(it.suggestedSubdir)}</b></li>`).join("")}</ul><span class="muted small">Files that already exist at the destination are skipped, never overwritten.</span><div class="lp-d-row"><button type="button" class="btn sm primary" data-l="askyes">Move ${misplaced.length} file${misplaced.length === 1 ? "" : "s"}</button><button type="button" class="btn sm" data-l="askno">Cancel</button></div></div>` : "";
+    const sortBanner = misplaced.length ? `<div class="lp-sortbanner" role="status"><span>${misplaced.length} file${misplaced.length === 1 ? "" : "s"} in checkpoints belong${misplaced.length === 1 ? "s" : ""} in other ComfyUI folders (e.g. ${esc(misplaced[0].file.split("/").pop())} → ${esc(misplaced[0].suggestedSubdir)}).</span><button type="button" class="btn sm primary" data-l="cksort">Move to right folders</button></div>` : "";
     const folderWarn = S.ckptLib && !S.ckptLib.dir ? `<p class="lp-warn bad">The helper couldn't find ComfyUI's checkpoints folder. Set it in <a href="#" data-l="tab" data-t="settings">⚙ settings</a>.</p>` : "";
-    if (!all.length) return toolbar + folderWarn + `<div class="lp-empty"><p class="muted">No checkpoints found in ${S.ckptLib.dir ? `<code>${esc(S.ckptLib.dir)}</code>` : "ComfyUI's checkpoints folder"}.</p><button type="button" class="btn sm primary" data-l="tab" data-t="browse">Browse checkpoints</button></div>`;
-    if (!list.length) return toolbar + folderWarn + `<div class="lp-empty"><p class="muted">No checkpoints match your filter.</p></div>`;
+    if (!all.length) return toolbar + sortAsk + folderWarn + `<div class="lp-empty"><p class="muted">No checkpoints found in ${S.ckptLib.dir ? `<code>${esc(S.ckptLib.dir)}</code>` : "ComfyUI's checkpoints folder"}.</p><button type="button" class="btn sm primary" data-l="tab" data-t="browse">Browse checkpoints</button></div>`;
+    if (!list.length) return toolbar + sortAsk + sortBanner + folderWarn + `<div class="lp-empty"><p class="muted">No checkpoints match your filter.</p></div>`;
     const cards = list.map((it) => {
       const active = cur && norm(it.file) === cur;
       return `<div class="lp-card ${active ? "on" : ""}" data-cid="${esc(it.id)}">
         <div class="lp-thumb" data-pv="${esc(it.id)}" data-pvk="checkpoint" data-l="cdetail" role="button" tabindex="0" aria-label="${esc(it.name)}">${phHtml(it)}${active ? `<span class="lp-on">Active</span>` : ""}<button type="button" class="lp-info grid" data-l="cinfo" data-cid="${esc(it.id)}" aria-label="Info: author, preview and description" title="Info: author, preview and description">ⓘ</button></div>
         <div class="lp-card-b">
           <button type="button" class="lp-name" data-l="cdetail" data-cid="${esc(it.id)}" title="${esc(it.file)}">${esc(it.name)}</button>
-          <div class="lp-meta">${it.base ? `<span class="lp-base">${esc(it.base)}</span>` : ""}<span class="muted small">${fmtBytes(it.size)}</span></div>
+          <div class="lp-meta">${it.base ? `<span class="lp-base">${esc(it.base)}</span>` : ""}${it.suggestedSubdir && it.suggestedSubdir !== "checkpoints" ? `<span class="lp-dest lp-mis" title="This file belongs in ComfyUI's models/${esc(it.suggestedSubdir)} folder. Use Auto-sort to move it.">→ ${esc(it.suggestedSubdir)}</span>` : ""}<span class="muted small">${fmtBytes(it.size)}</span></div>
           <div class="lp-d-row"><button type="button" class="btn sm lp-use ${active ? "on" : ""}" data-l="cuse" data-cid="${esc(it.id)}">${active ? "✓ Active" : "Use"}</button><button type="button" class="btn sm" data-l="cdetail" data-cid="${esc(it.id)}">Details</button></div>
         </div>
       </div>`;
     }).join("");
-    return toolbar + folderWarn + `<div class="lp-ldslot" data-ldslot="ckptlib"></div><div class="lp-grid">${cards}</div>`;
+    return toolbar + sortAsk + sortBanner + folderWarn + `<div class="lp-ldslot" data-ldslot="ckptlib"></div><div class="lp-grid">${cards}</div>`;
   }
   function paintCkptDetail(d) {
     const it = ckptById(d.id) || ckptByFile(d.file);
@@ -1311,6 +1315,17 @@ window.__startLoras = () => {
   async function doAsk() {
     const ask = S.ask; if (!ask) return;
     S.ask = null;
+    if (ask.kind === "cksort") {
+      try {
+        const r = await api("/checkpoints/sort", {}, { timeout: 120000 });
+        await loadCkpts(true); await CF().loadObj?.(true); paint(); CF().paint?.();
+        const moved = Array.isArray(r.moved) ? r.moved : [], skipped = Array.isArray(r.skipped) ? r.skipped : [];
+        const parts = [moved.length ? `Moved ${moved.length} file${moved.length === 1 ? "" : "s"} into their ComfyUI folders` : "No files were moved"];
+        if (skipped.length) parts.push(`skipped ${skipped.length}: ${skipped.slice(0, 3).map((x) => `${x.name} (${x.reason})`).join(", ")}${skipped.length > 3 ? ", …" : ""}`);
+        toast(parts.join(" · "), !moved.length && skipped.length > 0);
+      } catch (er) { paint(); toast(/404|not found/i.test(er.message || "") ? "Auto-sort needs a newer helper. Restart the helper with the latest version." : er.message, true); }
+      return;
+    }
     if (ask.kind === "catdel") {
       const c = ask.id;
       if (view().cat === c) { view().cat = ""; saveView(); }
@@ -1380,6 +1395,13 @@ window.__startLoras = () => {
         return;
       }
       case "tab": S.tab = b.dataset.t; closeDetail(); paint(); if (S.tab === "library" && isCkptMode()) loadCkpts().then(paint); if (S.tab === "browse" && !br().items.length) { restoreBrowsePrefs(); search(); } if (S.tab === "downloads") pollJobs(true); return;
+      case "cksort": {
+        const mis = ckptItems().filter((it) => it.suggestedSubdir && it.suggestedSubdir !== "checkpoints");
+        if (!mis.length) { S.ask = null; toast("All checkpoints are already in the right folder."); return; }
+        S.ask = { kind: "cksort", id: "cksort" }; paint();
+        S.el?.querySelector(".lp-sortask")?.scrollIntoView?.({ block: "nearest" });
+        return;
+      }
       case "crescan": toast("Rescanning the checkpoints folder…"); await loadCkpts("rescan"); CF().loadObj?.(true); return paint();
       case "cuse": if (cit) useCheckpoint(cit); return;
       case "cdetail": if (cit) { S.detail = { kind: "checkpoint", id: cit.id, file: cit.file }; paintDetail(); loadCkptDetail(cit.id); } return;

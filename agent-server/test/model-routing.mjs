@@ -164,5 +164,63 @@ try {
 } finally {
   srv.close();
 }
+// ---------- retroactive auto-sort of misplaced files already in models/checkpoints ----------
+{
+  const { planCheckpointSort, sortMisplacedCheckpoints } = await import("../loras.js");
+  const home = tmp("lmw-sort-");
+  const models = path.join(home, "models");
+  const ldir = path.join(models, "loras"), cdir = path.join(models, "checkpoints");
+  fs.mkdirSync(ldir, { recursive: true }); fs.mkdirSync(cdir, { recursive: true });
+  const mk = (n) => makeSafetensors({ n }, [n + ".weight"]);
+  const put = (rel, n) => { fs.mkdirSync(path.dirname(path.join(cdir, rel)), { recursive: true }); fs.writeFileSync(path.join(cdir, rel), mk(n)); };
+  put("Wan2.2_VAE.safetensors", "vae");
+  put("wan2.2_t2v_high_noise_14B_fp8.safetensors", "high");
+  put("wan2.2_i2v_low_noise_14B_fp8.safetensors", "low");
+  put("umt5_xxl_fp8.safetensors", "umt5");
+  put("clip_vision_h.safetensors", "cv");
+  put("ponyDiffusionV6XL.safetensors", "pony");
+  put(path.join("video", "Wan2.2_VAE_dup.safetensors"), "dup");
+  fs.mkdirSync(path.join(models, "vae"), { recursive: true });
+  fs.writeFileSync(path.join(models, "vae", "Wan2.2_VAE_dup.safetensors"), mk("existing-dup"));
+  const L = makeLoras({ cfg: { loras: { dir: ldir } }, save: () => {}, dir: home, env: {}, log: { info() {}, warn() {} } });
+  const listed = await L.listCkpts();
+  const sug = (f) => listed.items.find((x) => x.file === f)?.suggestedSubdir;
+  ok(sug("Wan2.2_VAE.safetensors") === "vae", "listCheckpoints flags Wan2.2_VAE.safetensors suggestedSubdir=vae");
+  ok(sug("wan2.2_t2v_high_noise_14B_fp8.safetensors") === "diffusion_models", "listCheckpoints flags high-noise model suggestedSubdir=diffusion_models");
+  ok(sug("umt5_xxl_fp8.safetensors") === "text_encoders", "listCheckpoints flags umt5_xxl_fp8 suggestedSubdir=text_encoders");
+  ok(sug("clip_vision_h.safetensors") === "clip_vision", "listCheckpoints flags clip_vision_h suggestedSubdir=clip_vision");
+  ok(listed.items.some((x) => x.file === "ponyDiffusionV6XL.safetensors") && sug("ponyDiffusionV6XL.safetensors") === undefined, "listCheckpoints does NOT flag ponyDiffusionV6XL.safetensors");
+
+  const before = fs.readdirSync(cdir).sort().join(",");
+  const dry = await L.sortCkpts({ dryRun: true });
+  ok(dry.dryRun && Array.isArray(dry.plan) && dry.plan.length === 6, "dryRun returns a plan of 6 misplaced files (" + dry.plan?.length + ")");
+  ok(dry.plan.some((x) => x.name === "video/Wan2.2_VAE_dup.safetensors" && x.subdir === "vae" && x.exists === true), "dryRun plan marks the duplicate as exists");
+  ok(fs.readdirSync(cdir).sort().join(",") === before && !fs.existsSync(path.join(models, "diffusion_models")), "dryRun does not touch disk");
+  const plan = planCheckpointSort(cdir);
+  ok(plan.length === 6 && !plan.some((x) => x.file === "ponyDiffusionV6XL.safetensors"), "planCheckpointSort lists misplaced files only");
+
+  const one = await L.sortCkpts({ names: ["Wan2.2_VAE.safetensors"] });
+  ok(one.moved.length === 1 && one.moved[0].subdir === "vae" && fs.existsSync(path.join(models, "vae", "Wan2.2_VAE.safetensors")) && !fs.existsSync(path.join(cdir, "Wan2.2_VAE.safetensors")), "names filter moves only Wan2.2_VAE.safetensors to models/vae");
+
+  const r = await L.sortCkpts({});
+  const movedNames = r.moved.map((x) => x.name).sort();
+  ok(fs.existsSync(path.join(models, "diffusion_models", "wan2.2_t2v_high_noise_14B_fp8.safetensors")) && fs.existsSync(path.join(models, "diffusion_models", "wan2.2_i2v_low_noise_14B_fp8.safetensors")), "sort moved high/low noise models to models/diffusion_models");
+  ok(fs.existsSync(path.join(models, "text_encoders", "umt5_xxl_fp8.safetensors")), "sort moved umt5_xxl_fp8 to models/text_encoders");
+  ok(fs.existsSync(path.join(models, "clip_vision", "clip_vision_h.safetensors")), "sort moved clip_vision_h to models/clip_vision");
+  ok(!["wan2.2_t2v_high_noise_14B_fp8.safetensors", "wan2.2_i2v_low_noise_14B_fp8.safetensors", "umt5_xxl_fp8.safetensors", "clip_vision_h.safetensors"].some((n) => fs.existsSync(path.join(cdir, n))), "moved files removed from models/checkpoints");
+  ok(fs.existsSync(path.join(cdir, "ponyDiffusionV6XL.safetensors")), "ponyDiffusionV6XL.safetensors left in models/checkpoints");
+  ok(r.skipped.some((x) => x.name === "video/Wan2.2_VAE_dup.safetensors" && x.reason === "already exists"), "duplicate at destination is skipped (already exists)");
+  ok(fs.readFileSync(path.join(models, "vae", "Wan2.2_VAE_dup.safetensors")).equals(mk("existing-dup")), "existing destination file NOT overwritten");
+  ok(fs.existsSync(path.join(cdir, "video", "Wan2.2_VAE_dup.safetensors")), "skipped duplicate stays in models/checkpoints");
+  ok(movedNames.length === 4, "sort moved the remaining 4 misplaced files (" + movedNames.join(", ") + ")");
+  const after = await L.listCkpts();
+  ok(after.items.some((x) => x.file === "ponyDiffusionV6XL.safetensors") && !after.items.some((x) => /umt5|high_noise|clip_vision_h/.test(x.file)), "checkpoint library no longer lists the moved files");
+  const again = await L.sortCkpts({});
+  ok(again.moved.length === 0 && again.skipped.length === 1, "second sort moves nothing (only the skipped duplicate remains)");
+  let threw = false;
+  try { await sortMisplacedCheckpoints("", {}); } catch (e) { threw = e.status === 409; }
+  ok(threw, "sortMisplacedCheckpoints without a checkpoints folder reports the missing folder");
+}
+
 console.log(`\n${passes} passed, ${fails} failed`);
 process.exit(fails ? 1 : 0);

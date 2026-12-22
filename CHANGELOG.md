@@ -4,6 +4,13 @@ All notable changes to [LM Studio Web](README.md). Newest first.
 
 Entries from 1.6.1 to 1.7.42 are the detailed release notes that used to live in the README, kept word for word. Earlier versions had no separate release notes: the next part keeps the feature descriptions the old README carried for them (also word for word), and the last part lists every commit from the git history.
 
+## 1.9.3: Auto-sort button for misplaced files in the checkpoints folder
+
+- **Auto-sort in the Checkpoints library:** A new **Auto-sort** button in the Checkpoints library toolbar finds files already sitting in `models/checkpoints` that belong in another ComfyUI folder (VAEs such as `Wan2.2_VAE.safetensors`, Wan 2.2 high/low-noise and other diffusion models, `umt5_xxl` and other text encoders, CLIP vision models). When some are found it reads **Auto-sort (N)**, a notice above the grid offers **Move to right folders**, and the misplaced cards show a `→ vae` / `→ diffusion_models` / `→ text_encoders` / `→ clip_vision` badge.
+- **In-page preview:** Clicking it opens an in-page confirmation listing every file and where it will go (`Wan2.2_VAE.safetensors → models/vae`), with **Move N file(s)** and **Cancel**. With nothing misplaced it just says all checkpoints are already in the right folder.
+- **Safe moves:** `POST /api/loras/checkpoints/sort` (also `POST /api/checkpoints/sort`, same helper token) moves the files and never overwrites: a file that already exists at the destination is skipped and reported. `dryRun: true` returns the plan without changing anything, and `names` limits the move to chosen files. Afterwards the checkpoint list and ComfyUI's model lists refresh.
+- Needs a page refresh and a helper restart.
+
 ## 1.9.2: Auto-route model downloads into the right ComfyUI folder
 
 - **Auto-detected download folders:** Files downloaded from the Checkpoints tab are now sorted into the ComfyUI folder they belong in: VAEs (`Wan2.2_VAE.safetensors`, `ae.safetensors`, `split_files/vae/...`) go to `models/vae`, text encoders (`umt5_xxl`, `t5xxl`, `clip_l/g`) to `models/text_encoders` (or `models/clip`), CLIP vision models to `models/clip_vision`, and standalone diffusion models (Wan 2.2 high/low noise, Hunyuan Video, LTX, Flux dev/schnell/kontext) to `models/diffusion_models` (or `models/unet`). Full checkpoints such as SDXL, Pony, Illustrious, Flux all-in-one and ACE-Step still go to `models/checkpoints`. This fixes ComfyUI's `Could not detect model type of: ...\checkpoints\Wan2.2_VAE.safetensors`.

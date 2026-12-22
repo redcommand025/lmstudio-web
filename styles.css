@@ -1976,3 +1976,12 @@ span.gal-lb-full { align-self: center; padding: 0 4px; }
 .lp-dest { display: inline-block; font-size: 11px; font-weight: 600; padding: 0 6px; border-radius: 999px; background: #2ea36b26; color: var(--ok, #4cc38a); white-space: nowrap; vertical-align: middle; max-width: 100%; }
 .btn .lp-dest { background: #ffffff2e; color: inherit; margin-left: 2px; }
 .lp-job-h b { min-width: 0; overflow-wrap: anywhere; }
+
+/* retroactive Auto-sort for misplaced files in models/checkpoints */
+.btn.lp-autosort.has-mis { border-color: #e0a030; color: #f0b84a; font-weight: 650; }
+.lp-sortbanner { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 8px 0; padding: 8px 10px; border: 1px solid #e0a03066; border-radius: 9px; background: #e0a03014; font-size: 13px; }
+.lp-sortbanner > span { flex: 1 1 200px; min-width: 0; overflow-wrap: anywhere; }
+.lp-sortask { flex-direction: column; align-items: stretch; }
+.lp-sortlist { margin: 4px 0; padding-left: 18px; max-height: 220px; overflow-y: auto; font-size: 12.5px; }
+.lp-sortlist li { overflow-wrap: anywhere; }
+.lp-dest.lp-mis { background: #e0a03026; color: #f0b84a; }

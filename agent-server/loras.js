@@ -163,7 +163,7 @@ export function modelsRootFor(comfyRoot, configuredCkptDir) {
   if (!root) return "";
   return /^models$/i.test(path.basename(root)) ? root : path.join(root, "models");
 }
-export function resolveModelDir(comfyRoot, subdir, configuredCkptDir) {
+export function resolveModelDir(comfyRoot, subdir, configuredCkptDir, { create = true } = {}) {
   const models = modelsRootFor(comfyRoot, configuredCkptDir);
   if (!models) throw Object.assign(new Error("The helper couldn't find ComfyUI's models folder."), { status: 409, fix: "folder" });
   let sub = MODEL_SUBDIRS.includes(subdir) ? subdir : "checkpoints";
@@ -171,8 +171,75 @@ export function resolveModelDir(comfyRoot, subdir, configuredCkptDir) {
   if (sub === "diffusion_models" && !isDirSync(path.join(models, "diffusion_models")) && isDirSync(path.join(models, "unet"))) sub = "unet";
   const dest = path.resolve(models, sub);
   if (path.dirname(dest) !== path.resolve(models)) throw Object.assign(new Error("That model folder isn't inside ComfyUI's models folder."), { status: 400 });
-  try { fs.mkdirSync(dest, { recursive: true }); } catch {}
+  if (create) { try { fs.mkdirSync(dest, { recursive: true }); } catch {} }
   return dest;
+}
+
+// ---------- retroactive auto-sort of misplaced files in models/checkpoints ----------
+const within = (root, p) => { const r = path.resolve(root); const q = path.resolve(p); return q === r || q.startsWith(r.endsWith(path.sep) ? r : r + path.sep); };
+function listCkptFilesOnDisk(ckptDir) {
+  const out = [];
+  const walkDir = (sub, depth) => {
+    let ents = []; try { ents = fs.readdirSync(path.join(ckptDir, sub), { withFileTypes: true }); } catch { return; }
+    for (const e of ents) {
+      if (e.name.startsWith(".")) continue;
+      const rel = sub ? path.join(sub, e.name) : e.name;
+      if (e.isDirectory() && depth < 6) walkDir(rel, depth + 1);
+      else if (e.isFile() && /\.(safetensors|ckpt)$/i.test(e.name)) out.push(rel);
+    }
+  };
+  if (ckptDir) walkDir("", 0);
+  return out;
+}
+// items: relative paths (or { rel | file }) inside ckptDir; omitted = every model file in ckptDir.
+export function planCheckpointSort(ckptDir, items) {
+  if (!ckptDir) return [];
+  const rels = Array.isArray(items) ? items.map((x) => (typeof x === "string" ? x : String(x?.rel || x?.file || ""))).filter(Boolean) : listCkptFilesOnDisk(ckptDir);
+  const plan = [];
+  for (const rel0 of rels) {
+    const rel = String(rel0).replace(/\\/g, "/");
+    const full = path.resolve(ckptDir, rel);
+    if (!within(ckptDir, full) || full === path.resolve(ckptDir)) continue;
+    const name = path.basename(rel);
+    const sub = inferModelSubdir(name, rel, "checkpoint");
+    if (sub === "checkpoints") continue;
+    let destDir = "";
+    try { destDir = resolveModelDir("", sub, ckptDir, { create: false }); } catch {}
+    if (!destDir || !within(modelsRootFor("", ckptDir), destDir) || path.resolve(destDir) === path.resolve(ckptDir)) continue;
+    plan.push({ name: rel, file: name, subdir: path.basename(destDir), destDir, exists: fs.existsSync(path.join(destDir, name)) });
+  }
+  return plan;
+}
+async function moveNoOverwrite(src, dest) {
+  // link() fails with EEXIST instead of overwriting, so a file that appears meanwhile is never replaced.
+  try { await fsp.link(src, dest); await fsp.unlink(src); return; }
+  catch (e) { if (e.code === "EEXIST") throw e; }
+  await fsp.copyFile(src, dest, fs.constants.COPYFILE_EXCL);
+  await fsp.unlink(src);
+}
+export async function sortMisplacedCheckpoints(ckptDir, { names, dryRun = false } = {}) {
+  if (!ckptDir) throw Object.assign(new Error("The helper couldn't find ComfyUI's checkpoints folder. Set it in settings."), { status: 409, fix: "folder" });
+  let plan = planCheckpointSort(ckptDir);
+  if (Array.isArray(names)) {
+    const want = new Set(names.map((n) => String(n || "").replace(/\\/g, "/")));
+    plan = plan.filter((x) => want.has(x.name) || (!x.name.includes("/") && want.has(x.file)));
+  }
+  if (dryRun) return { ok: true, dryRun: true, plan: plan.map(({ name, subdir, exists }) => ({ name, subdir, exists })) };
+  const moved = [], skipped = [];
+  for (const x of plan) {
+    const src = path.resolve(ckptDir, x.name);
+    const dest = path.join(x.destDir, x.file);
+    if (!within(ckptDir, src) || !within(modelsRootFor("", ckptDir), dest)) { skipped.push({ name: x.name, subdir: x.subdir, reason: "outside the models folder" }); continue; }
+    try {
+      const st = await fsp.lstat(src);
+      if (!st.isFile()) { skipped.push({ name: x.name, subdir: x.subdir, reason: "not a regular file" }); continue; }
+    } catch { skipped.push({ name: x.name, subdir: x.subdir, reason: "not found" }); continue; }
+    if (fs.existsSync(dest)) { skipped.push({ name: x.name, subdir: x.subdir, reason: "already exists" }); continue; }
+    try { await fsp.mkdir(x.destDir, { recursive: true }); } catch {}
+    try { await moveNoOverwrite(src, dest); moved.push({ name: x.name, subdir: x.subdir, destDir: x.destDir }); }
+    catch (e) { skipped.push({ name: x.name, subdir: x.subdir, reason: e.code === "EEXIST" ? "already exists" : String(e.message || e).slice(0, 160) }); }
+  }
+  return { ok: true, moved, skipped };
 }
 
 export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, helperInfo = () => undefined, comfyBase = () => "http://127.0.0.1:8188", log = console, fetchImpl = (...a) => fetch(...a), env = process.env, previews = null }) {
@@ -971,7 +1038,10 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
     await migratePlain();
     const items = ckptScan.files.map((f) => {
       const { it, hash } = ckptItemFor(f);
-      return ckptView(hash ? { ...it, hash } : it, f);
+      const v = ckptView(hash ? { ...it, hash } : it, f);
+      const sug = inferModelSubdir(path.basename(f.rel), slPath(f.rel), "checkpoint");
+      if (sug !== "checkpoints") v.suggestedSubdir = sug;
+      return v;
     });
     return { ok: true, dir: ckptScan.dir, dirHow: ckptScan.how, dirSet: !!conf().ckptDir, items, jobs: jobsView() };
   }
@@ -1913,6 +1983,7 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
       if (p === "/api/loras/categories") return ok(categories(b));
       if (p === "/api/loras/stacks") return ok(stacks(b));
       if (p === "/api/loras/config") return ok(await setConfig(b));
+      if ((p === "/api/loras/checkpoints/sort" || p === "/api/checkpoints/sort") && req.method === "POST") return ok(await sortCkpts(b && typeof b === "object" ? b : {}));
       if (p === "/api/loras/checkpoints/rescan") { await rescanCkpts(true); return ok(await listCkpts()); }
       if (p === "/api/loras/checkpoints/rename") return ok(await renameCkpt(String(b.id || ""), b.name, b.file));
       if (p === "/api/loras/checkpoints/delete") return ok(await removeCkpt(String(b.id || ""), sid, b.file));
@@ -1953,6 +2024,25 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
     return { file: name, hash };
   }
   // Checkpoints folder (models/checkpoints): the base model to train on or generate with.
+  async function sortCkpts(b = {}) {
+    if (!ckptScan.dir) await rescanCkpts();
+    const d = ckptScan.dir || (await detectCkptDir()).dir;
+    const names = Array.isArray(b.names) ? b.names.slice(0, 2000).map((n) => String(n)) : undefined;
+    const r = await sortMisplacedCheckpoints(d, { names, dryRun: b.dryRun === true });
+    if (!r.dryRun && r.moved.length) {
+      for (const m of r.moved) {
+        const rel = m.name.split("/").join(path.sep);
+        const cf = data.ckptFiles[rel];
+        delete data.ckptFiles[rel];
+        const h = cf?.hash;
+        if (h && data.ckptItems[h]?.file === rel) delete data.ckptItems[h];
+        delete data.ckptItems["c:" + slPath(rel)];
+      }
+      await rescanCkpts(true);
+      persist(true); emitChange();
+    }
+    return r;
+  }
   async function ckptDir() { const d = ckptScan.dir || (await detectCkptDir()).dir; if (!d) throw Object.assign(new Error("The helper couldn't find ComfyUI's checkpoints folder. Set it in settings."), { status: 409, fix: "folder" }); return d; }
   async function ckptFiles() {
     const d = (await detectCkptDir().catch(() => ({ dir: "" }))).dir || (await loraDir().then((l) => path.join(path.dirname(l), "checkpoints")).catch(() => ""));
@@ -1960,5 +2050,5 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
     return walk(d).filter((f) => /\.safetensors$/i.test(f.rel)).map((f) => ({ name: f.rel.split(path.sep).join("/"), size: f.size, full: path.join(d, f.rel) }));
   }
 
-  return { route, boot, rescan, rescanCkpts, importTrained, ckptFiles, ckptDir, loraDir, list, listCkpts, ckptItemDetail, renameCkpt, removeCkpt, lookupCkpt, patch, used, categories, stacks, browse, hfRepo, msRepo, download, get, onDl, onChange, jobsView, jobAction, ckptBase, lookup, remove, rename, setConfig, itemDetail, _data: () => data, _jobs: jobs, _pump: () => Promise.all([hashing, looking]) };
+  return { sortCkpts, route, boot, rescan, rescanCkpts, importTrained, ckptFiles, ckptDir, loraDir, list, listCkpts, ckptItemDetail, renameCkpt, removeCkpt, lookupCkpt, patch, used, categories, stacks, browse, hfRepo, msRepo, download, get, onDl, onChange, jobsView, jobAction, ckptBase, lookup, remove, rename, setConfig, itemDetail, _data: () => data, _jobs: jobs, _pump: () => Promise.all([hashing, looking]) };
 }
