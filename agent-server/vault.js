@@ -23,7 +23,7 @@ import { spawn } from "node:child_process";
 import * as V from "./vault-crypto.js";
 
 const ID_RE = /^[A-Za-z0-9_-]{16}$/;
-const IMG_EXT = /\.(png|jpe?g|webp|gif|mp4|webm|mov|mkv|m4v|apng)$/i;
+const IMG_EXT = /\.(png|jpe?g|webp|gif|mp4|webm|mov|mkv|m4v|apng|flac|mp3|wav|ogg|opus|m4a|aac)$/i;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const err = (status, message, extra = {}) => Object.assign(new Error(message), { status, ...extra });
 
@@ -461,7 +461,7 @@ export function makeVault({ cfg, save, dir, comfyBase, log = console }) {
     const d = dirs();
     const images = [];
     const seenOut = new Set();
-    for (const [node, o] of Object.entries(e.outputs || {})) for (const im of [...(o.videos || []), ...(o.gifs || []), ...(o.images || [])]) {
+    for (const [node, o] of Object.entries(e.outputs || {})) for (const im of [...(o.audio || []), ...(o.audios || []), ...(o.videos || []), ...(o.gifs || []), ...(o.images || [])]) {
       if (!im?.filename) continue;
       const k = `${node}\0${im.type || "output"}\0${im.subfolder || ""}\0${im.filename}`;
       if (seenOut.has(k)) continue;

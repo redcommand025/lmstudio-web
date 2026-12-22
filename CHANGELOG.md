@@ -4,6 +4,16 @@ All notable changes to [LM Studio Web](README.md). Newest first.
 
 Entries from 1.6.1 to 1.7.42 are the detailed release notes that used to live in the README, kept word for word. Earlier versions had no separate release notes: the next part keeps the feature descriptions the old README carried for them (also word for word), and the last part lists every commit from the git history.
 
+## 1.9.0: ComfyUI Music / Song generation mode
+
+- **Dedicated Music mode (Mode menu):** Added **Music** (🎵) right beside **Video** and **ComfyUI** in the header Mode menu, mobile mode sheet, and sidebar filter. Music settings, active workflows, and saved music workflows persist per account independently of Image and Video modes, while sharing the same ComfyUI connection, GPU handoff, and Privacy Vault unlock state.
+- **Simple Music mode & Advanced Song workflows:**
+  - **Simple mode:** Inspects ComfyUI's `/object_info` to detect installed song/audio engines (**ACE-Step** with style/tags, lyrics, and lyrics strength; **Stable Audio Open**) and audio save nodes (`SaveAudioMP3`, `SaveAudioOpus`, `SaveAudio`, `SaveAudioFLAC`, `SaveAudioWAV`), with controls for engine, checkpoint or UNET/CLIP/VAE, duration (with quick presets), audio format, optional lyrics (blank for instrumental), lyrics strength, negative prompt, steps, CFG, sampler, scheduler, and seed. If required nodes/models aren't installed yet, shows a clear notice listing what's missing with a button to **Advanced → Import workflow JSON**.
+  - **Advanced mode:** Import any ComfyUI Export (API) song/audio workflow JSON (ACE-Step, Stable Audio Open, DiffRhythm, YuE, AudioLDM, Bark…) with automatic controls for **Style/Tags/Prompt**, **Lyrics** (multiline textarea), **Duration (seconds)**, **Lyrics strength**, **LoadAudio** file uploads, promptless audio workflows, and repeat-run `filename_prefix` cache-busting across all audio save nodes.
+- **Inline audio player, Low Data, Gallery, and Reuse settings:** Audio outputs (`.mp3`, `.flac`, `.wav`, `.opus`, `.ogg`, `.m4a`, `.aac`) render with an inline audio player card (`<audio controls preload="metadata">`), format badge, duration, collapsible lyrics preview, **Download**, **Reuse settings**, **Again**, and **Delete**. In **Low Data mode**, audio cards hold behind a **Load audio** tap-to-load placeholder with zero audio fetches until tapped.
+- **Privacy Vault for audio + HTTP Range support:** Generated audio files are encrypted into the Privacy Vault and wiped from ComfyUI's output folder when Privacy Lock is on, hidden immediately on lock (`1 protected audio` / `Unlock`), and served with accurate audio `Content-Type` headers, `HEAD`, and HTTP `Range` (206 Partial Content) support for seeking.
+- Needs a page refresh and a helper restart.
+
 ## 1.8.0: ComfyUI Video generation mode
 
 - **Dedicated Video mode (Mode menu):** Added **Video** (🎬) right beside **ComfyUI** (Images) in the header Mode menu, mobile mode sheet, and sidebar filter. Video settings, active workflows, and saved video workflows persist per account independently of Image mode, while sharing the same ComfyUI connection, GPU handoff, and Privacy Vault unlock state.

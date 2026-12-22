@@ -156,15 +156,24 @@ export function pngSize(buf) {
   if (!Buffer.isBuffer(buf) || buf.length < 24 || !buf.subarray(0, 8).equals(PNG_SIG)) return null;
   return { w: buf.readUInt32BE(16), h: buf.readUInt32BE(20) };
 }
-const EXT_MIME = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", webp: "image/webp", gif: "image/gif", apng: "image/apng", mp4: "video/mp4", m4v: "video/mp4", webm: "video/webm", mov: "video/quicktime", mkv: "video/x-matroska" };
+const EXT_MIME = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", webp: "image/webp", gif: "image/gif", apng: "image/apng", mp4: "video/mp4", m4v: "video/mp4", webm: "video/webm", mov: "video/quicktime", mkv: "video/x-matroska", flac: "audio/flac", mp3: "audio/mpeg", wav: "audio/wav", ogg: "audio/ogg", opus: "audio/opus", m4a: "audio/mp4", aac: "audio/aac" };
 export function sniffMime(buf, filename = "") {
   if (Buffer.isBuffer(buf)) {
     if (buf.length >= 8 && buf.subarray(0, 8).equals(PNG_SIG)) return "image/png";
     if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xd8) return "image/jpeg";
     if (buf.length >= 12 && buf.subarray(0, 4).toString("latin1") === "RIFF" && buf.subarray(8, 12).toString("latin1") === "WEBP") return "image/webp";
+    if (buf.length >= 12 && buf.subarray(0, 4).toString("latin1") === "RIFF" && buf.subarray(8, 12).toString("latin1") === "WAVE") return "audio/wav";
     if (buf.length >= 3 && buf.subarray(0, 3).toString("latin1") === "GIF") return "image/gif";
+    if (buf.length >= 4 && buf.subarray(0, 4).toString("latin1") === "fLaC") return "audio/flac";
+    if (buf.length >= 4 && buf.subarray(0, 4).toString("latin1") === "OggS") {
+      const head = buf.subarray(0, Math.min(64, buf.length)).toString("latin1");
+      return head.includes("OpusHead") ? "audio/opus" : "audio/ogg";
+    }
+    if (buf.length >= 3 && buf.subarray(0, 3).toString("latin1") === "ID3") return "audio/mpeg";
+    if (buf.length >= 2 && buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0 && (buf[1] & 0x06) !== 0 && !/\.aac$/i.test(String(filename || ""))) return "audio/mpeg";
     if (buf.length >= 12 && buf.subarray(4, 8).toString("latin1") === "ftyp") {
       const brand = buf.subarray(8, 12).toString("latin1");
+      if (brand === "M4A " || brand === "M4B " || /\.m4a$/i.test(String(filename || ""))) return "audio/mp4";
       return brand === "qt  " ? "video/quicktime" : "video/mp4";
     }
     if (buf.length >= 4 && buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) {

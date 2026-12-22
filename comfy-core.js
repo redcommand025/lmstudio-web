@@ -66,16 +66,24 @@ export const usesImg2img = (wf) => Object.values(wf || {}).some((n) => n.class_t
 
 // ---------- video mode & outputs (1.8.0) ----------
 export const VIDEO_EXT = /\.(mp4|webm|mov|mkv|m4v)$/i;
+export const AUDIO_EXT = /\.(flac|mp3|wav|ogg|opus|m4a|aac)$/i;
 export const ANIM_EXT = /\.(gif|webp|apng)$/i;
-const MIME_BY_EXT = { mp4: "video/mp4", m4v: "video/mp4", webm: "video/webm", mov: "video/quicktime", mkv: "video/x-matroska", gif: "image/gif", webp: "image/webp", apng: "image/apng", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg" };
+const MIME_BY_EXT = { mp4: "video/mp4", m4v: "video/mp4", webm: "video/webm", mov: "video/quicktime", mkv: "video/x-matroska", flac: "audio/flac", mp3: "audio/mpeg", wav: "audio/wav", ogg: "audio/ogg", opus: "audio/opus", m4a: "audio/mp4", aac: "audio/aac", gif: "image/gif", webp: "image/webp", apng: "image/apng", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg" };
 export function mimeForOutput(im) {
   if (!im || typeof im !== "object") return "application/octet-stream";
   if (typeof im.mime === "string" && im.mime) return im.mime;
   const fmt = String(im.format || "").toLowerCase();
+  if (fmt.startsWith("audio/")) return fmt.includes("mpeg") || fmt.includes("mp3") ? "audio/mpeg" : fmt.includes("flac") ? "audio/flac" : fmt.includes("wav") ? "audio/wav" : fmt.includes("opus") ? "audio/opus" : fmt.includes("ogg") ? "audio/ogg" : fmt.includes("mp4") || fmt.includes("m4a") ? "audio/mp4" : fmt.includes("aac") ? "audio/aac" : fmt;
   if (fmt.startsWith("video/")) return fmt.includes("mp4") ? "video/mp4" : fmt.includes("webm") ? "video/webm" : fmt.includes("quicktime") || fmt.includes("mov") ? "video/quicktime" : "video/mp4";
   if (fmt.startsWith("image/")) return fmt;
   const m = String(im.filename || "").match(/\.([a-z0-9]+)$/i);
   return (m && MIME_BY_EXT[m[1].toLowerCase()]) || "application/octet-stream";
+}
+export function isAudioOutput(im) {
+  if (!im || typeof im !== "object") return false;
+  if (im.media === "audio") return true;
+  const mime = mimeForOutput(im);
+  return mime.startsWith("audio/") || AUDIO_EXT.test(String(im.filename || ""));
 }
 export function isVideoOutput(im) {
   if (!im || typeof im !== "object") return false;
@@ -88,7 +96,173 @@ export function isAnimatedOutput(im) {
   const mime = mimeForOutput(im);
   return mime === "image/gif" || mime === "image/apng" || (mime === "image/webp" && (im.animated || im.media === "animated")) || ANIM_EXT.test(String(im.filename || ""));
 }
-export const mediaKind = (im) => (isVideoOutput(im) ? "video" : isAnimatedOutput(im) ? "animated" : "image");
+export const mediaKind = (im) => (isAudioOutput(im) ? "audio" : isVideoOutput(im) ? "video" : isAnimatedOutput(im) ? "animated" : "image");
+
+export const MUSIC_DURATION_PRESETS = [
+  { label: "15s (short clip)", s: 15 },
+  { label: "30s (standard)", s: 30 },
+  { label: "60s (1 minute)", s: 60 },
+  { label: "120s (2 minutes)", s: 120 },
+  { label: "180s (3 minutes)", s: 180 },
+];
+export const DEFAULT_MUSIC_PARAMS = Object.freeze({
+  positive: "", negative: "", lyrics: "", lyricsStrength: 0.99,
+  engine: "auto", ckpt: "", unet: "", clip: "", vae: "", saveNode: "auto",
+  sampler: "euler", scheduler: "simple", steps: 50, cfg: 5, seed: -1, seedMode: "random",
+  seconds: 30, prefix: "LMStudioWeb_song",
+});
+
+export function parseMusicObjectInfo(info = {}) {
+  const req = (n) => info[n]?.input?.required || {};
+  const ks = req("KSampler");
+  const checkpoints = list(req("CheckpointLoaderSimple").ckpt_name);
+  const unets = list(req("UNETLoader").unet_name);
+  const clips = list(req("CLIPLoader").clip_name);
+  const vaes = list(req("VAELoader").vae_name);
+  const saveNodes = [];
+  if (info.SaveAudioMP3) saveNodes.push("SaveAudioMP3");
+  if (info.SaveAudioOpus) saveNodes.push("SaveAudioOpus");
+  if (info.SaveAudio) saveNodes.push("SaveAudio");
+  if (info.SaveAudioFLAC) saveNodes.push("SaveAudioFLAC");
+  if (info.SaveAudioWAV) saveNodes.push("SaveAudioWAV");
+  const hasCkpt = !!(info.CheckpointLoaderSimple && checkpoints.length);
+  const hasUnet = !!(info.UNETLoader && info.CLIPLoader && info.VAELoader && unets.length && clips.length && vaes.length);
+  const engines = [];
+  if (info.EmptyAceStepLatentAudio && info.TextEncodeAceStepAudio && info.VAEDecodeAudio && (hasCkpt || hasUnet)) {
+    engines.push({ id: "acestep", label: "ACE-Step (Songs & Lyrics)", supportsLyrics: true, useCkpt: hasCkpt, hasCondZeroOut: !!info.ConditioningZeroOut });
+  }
+  if (info.EmptyLatentAudio && info.VAEDecodeAudio && info.CLIPTextEncode && (hasCkpt || hasUnet)) {
+    engines.push({ id: "stableaudio", label: "Stable Audio Open", supportsLyrics: false, useCkpt: hasCkpt, hasCondStable: !!info.ConditioningStableAudio });
+  }
+  const missing = [];
+  if (!saveNodes.length) missing.push("an audio save node (SaveAudio, SaveAudioMP3, or SaveAudioOpus)");
+  if (!engines.length) {
+    if (!info.EmptyAceStepLatentAudio && !info.EmptyLatentAudio) missing.push("ComfyUI audio nodes (ACE-Step or Stable Audio Open)");
+    else if (!info.VAEDecodeAudio) missing.push("VAEDecodeAudio node");
+    else if (!hasCkpt && !hasUnet) missing.push("a music checkpoint or UNET/CLIP/VAE model");
+    else missing.push("music model nodes (ACE-Step or Stable Audio Open)");
+  }
+  return {
+    ready: engines.length > 0 && saveNodes.length > 0,
+    engines, saveNodes, missing,
+    bestEngine: engines[0]?.id || "",
+    bestSave: saveNodes[0] || "",
+    checkpoints, unets, clips, vaes,
+    samplers: list(ks.sampler_name),
+    schedulers: list(ks.scheduler),
+  };
+}
+
+export function sanitizeMusicParams(src = {}, mobj = null, fb = DEFAULT_MUSIC_PARAMS) {
+  const s = src && typeof src === "object" ? src : {};
+  const notes = [];
+  const d = fb || DEFAULT_MUSIC_PARAMS;
+  const engines = (mobj?.engines || []).map((e) => e.id);
+  const saveNodes = mobj?.saveNodes || [];
+  let engine = typeof s.engine === "string" && s.engine && s.engine !== "auto" ? s.engine : (mobj?.bestEngine || d.engine || "auto");
+  if (engines.length && !engines.includes(engine)) engine = engines[0];
+  let saveNode = typeof s.saveNode === "string" && s.saveNode && s.saveNode !== "auto" ? s.saveNode : (mobj?.bestSave || d.saveNode || "auto");
+  if (saveNodes.length && !saveNodes.includes(saveNode)) saveNode = saveNodes[0];
+  const ckpt = pick(s.ckpt, mobj?.checkpoints, d.ckpt, "Checkpoint", notes);
+  const unet = pick(s.unet, mobj?.unets, d.unet, "UNET", notes);
+  const clip = pick(s.clip, mobj?.clips, d.clip, "CLIP", notes);
+  const vae = pick(s.vae, mobj?.vaes, d.vae, "VAE", notes);
+  const sampler = pick(s.sampler, mobj?.samplers, d.sampler, "Sampler", notes);
+  const scheduler = pick(s.scheduler, mobj?.schedulers, d.scheduler, "Scheduler", notes);
+  const steps = numIn(s.steps, d.steps, 1, 200, true);
+  const cfg = numIn(s.cfg, d.cfg, 0, 30);
+  const seconds = numIn(s.seconds, d.seconds, 1, 600);
+  const lyricsStrength = numIn(s.lyricsStrength, d.lyricsStrength, 0, 2);
+  const rawSeed = s.seed === "" || s.seed == null ? NaN : Number(s.seed);
+  const seedOk = Number.isFinite(rawSeed) && rawSeed >= 0 && rawSeed < MAX_SEED;
+  const seedMode = s.seedMode === "fixed" && seedOk ? "fixed" : "random";
+  const seed = seedOk ? Math.floor(rawSeed) : -1;
+  return {
+    params: {
+      positive: typeof s.positive === "string" ? s.positive : "",
+      negative: typeof s.negative === "string" ? s.negative : d.negative,
+      lyrics: typeof s.lyrics === "string" ? s.lyrics : "",
+      lyricsStrength,
+      engine, saveNode, ckpt, unet, clip, vae, sampler, scheduler, steps, cfg, seconds, seed, seedMode,
+      prefix: typeof s.prefix === "string" && s.prefix ? s.prefix : d.prefix,
+    },
+    notes,
+  };
+}
+
+function attachAudioSave(wf, audioLink, p, saveNode) {
+  const prefix = p.prefix || "LMStudioWeb_song";
+  if (saveNode === "SaveAudioMP3") {
+    wf["9"] = { class_type: "SaveAudioMP3", inputs: { audio: audioLink, filename_prefix: prefix, quality: "V0" }, _meta: { title: "Save Audio (MP3)" } };
+  } else if (saveNode === "SaveAudioOpus") {
+    wf["9"] = { class_type: "SaveAudioOpus", inputs: { audio: audioLink, filename_prefix: prefix, quality: "128k" }, _meta: { title: "Save Audio (Opus)" } };
+  } else if (saveNode === "SaveAudioFLAC") {
+    wf["9"] = { class_type: "SaveAudioFLAC", inputs: { audio: audioLink, filename_prefix: prefix }, _meta: { title: "Save Audio (FLAC)" } };
+  } else if (saveNode === "SaveAudioWAV") {
+    wf["9"] = { class_type: "SaveAudioWAV", inputs: { audio: audioLink, filename_prefix: prefix }, _meta: { title: "Save Audio (WAV)" } };
+  } else {
+    wf["9"] = { class_type: "SaveAudio", inputs: { audio: audioLink, filename_prefix: prefix }, _meta: { title: "Save Audio" } };
+  }
+}
+
+export function defaultMusicWorkflow(p = {}, mobj = null) {
+  p = { ...DEFAULT_MUSIC_PARAMS, ...p };
+  const seed = p.seedMode === "fixed" && Number(p.seed) >= 0 ? Math.floor(Number(p.seed)) : randomSeed();
+  const steps = Math.max(1, Math.min(200, Math.round(Number(p.steps) || 50)));
+  const cfg = Math.max(0, Math.min(30, Number(p.cfg) || 5));
+  const seconds = Math.max(1, Math.min(600, Number(p.seconds) || 30));
+  const lyricsStrength = Math.max(0, Math.min(2, Number(p.lyricsStrength ?? 0.99)));
+  const engines = mobj?.engines || [];
+  const eng = engines.find((e) => e.id === p.engine) || engines[0] || null;
+  const saveNodes = mobj?.saveNodes || [];
+  const saveNode = (p.saveNode && p.saveNode !== "auto" && saveNodes.includes(p.saveNode)) ? p.saveNode : (saveNodes[0] || "SaveAudioMP3");
+  if (!eng && mobj && !mobj.ready) throw new Error("No supported ComfyUI music nodes/models detected. Import a ComfyUI song workflow JSON in Settings → Advanced.");
+  const kind = eng?.id || (p.engine && p.engine !== "auto" ? p.engine : "acestep");
+  const wf = {};
+  const useCkpt = eng ? eng.useCkpt : !!p.ckpt;
+  let modelLink, clipLink, vaeLink;
+  if (useCkpt) {
+    if (!p.ckpt) throw new Error("Pick a checkpoint first (in Settings).");
+    wf["4"] = { class_type: "CheckpointLoaderSimple", inputs: { ckpt_name: p.ckpt }, _meta: { title: "Load Checkpoint" } };
+    modelLink = ["4", 0]; clipLink = ["4", 1]; vaeLink = ["4", 2];
+  } else {
+    if (!p.unet || !p.clip || !p.vae) throw new Error("Pick UNET, CLIP and VAE models first (in Settings).");
+    wf["4"] = { class_type: "UNETLoader", inputs: { unet_name: p.unet, weight_dtype: "default" }, _meta: { title: "Load Diffusion Model" } };
+    wf["10"] = { class_type: "CLIPLoader", inputs: { clip_name: p.clip, type: kind === "acestep" ? "ace" : "stable_audio" }, _meta: { title: "Load CLIP" } };
+    wf["11"] = { class_type: "VAELoader", inputs: { vae_name: p.vae }, _meta: { title: "Load VAE" } };
+    modelLink = ["4", 0]; clipLink = ["10", 0]; vaeLink = ["11", 0];
+  }
+
+  if (kind === "stableaudio") {
+    wf["6"] = { class_type: "CLIPTextEncode", inputs: { text: p.positive || "", clip: clipLink }, _meta: { title: "Style / Prompt" } };
+    wf["7"] = { class_type: "CLIPTextEncode", inputs: { text: p.negative || "", clip: clipLink }, _meta: { title: "Negative Prompt" } };
+    let posLink = ["6", 0], negLink = ["7", 0];
+    if (eng?.hasCondStable) {
+      wf["12"] = { class_type: "ConditioningStableAudio", inputs: { positive: ["6", 0], negative: ["7", 0], seconds_start: 0, seconds_total: seconds }, _meta: { title: "Stable Audio Conditioning" } };
+      posLink = ["12", 0]; negLink = ["12", 1];
+    }
+    wf["5"] = { class_type: "EmptyLatentAudio", inputs: { seconds, batch_size: 1 }, _meta: { title: "Empty Latent Audio" } };
+    wf["3"] = { class_type: "KSampler", inputs: { seed, steps, cfg, sampler_name: p.sampler, scheduler: p.scheduler, denoise: 1, model: modelLink, positive: posLink, negative: negLink, latent_image: ["5", 0] }, _meta: { title: "KSampler" } };
+    wf["8"] = { class_type: "VAEDecodeAudio", inputs: { samples: ["3", 0], vae: vaeLink }, _meta: { title: "VAE Decode Audio" } };
+    attachAudioSave(wf, ["8", 0], p, saveNode);
+    return { workflow: wf, seed, engine: "stableaudio", saveNode };
+  }
+
+  // Default: ACE-Step
+  wf["6"] = { class_type: "TextEncodeAceStepAudio", inputs: { clip: clipLink, tags: p.positive || "", lyrics: p.lyrics || "", lyrics_strength: lyricsStrength }, _meta: { title: "ACE-Step Prompt & Lyrics" } };
+  if (p.negative && String(p.negative).trim()) {
+    wf["7"] = { class_type: "TextEncodeAceStepAudio", inputs: { clip: clipLink, tags: p.negative, lyrics: "", lyrics_strength: 0 }, _meta: { title: "Negative Prompt" } };
+  } else if (!eng || eng.hasCondZeroOut) {
+    wf["7"] = { class_type: "ConditioningZeroOut", inputs: { conditioning: ["6", 0] }, _meta: { title: "Zero Out Negative" } };
+  } else {
+    wf["7"] = { class_type: "TextEncodeAceStepAudio", inputs: { clip: clipLink, tags: "", lyrics: "", lyrics_strength: 0 }, _meta: { title: "Negative Prompt" } };
+  }
+  wf["5"] = { class_type: "EmptyAceStepLatentAudio", inputs: { seconds, batch_size: 1 }, _meta: { title: "Empty ACE-Step Latent Audio" } };
+  wf["3"] = { class_type: "KSampler", inputs: { seed, steps, cfg, sampler_name: p.sampler, scheduler: p.scheduler, denoise: 1, model: modelLink, positive: ["6", 0], negative: ["7", 0], latent_image: ["5", 0] }, _meta: { title: "KSampler" } };
+  wf["8"] = { class_type: "VAEDecodeAudio", inputs: { samples: ["3", 0], vae: vaeLink }, _meta: { title: "VAE Decode Audio" } };
+  attachAudioSave(wf, ["8", 0], p, saveNode);
+  return { workflow: wf, seed, engine: "acestep", saveNode };
+}
 
 export const VIDEO_SIZE_PRESETS = [
   { label: "Square 480", w: 480, h: 480 }, { label: "Square 512", w: 512, h: 512 },
@@ -349,7 +523,7 @@ export function detectFields(wf, info = null) {
   const follow = (link, tag, depth = 0) => {
     if (!isLink(link) || depth > 6) return;
     const n = wf[link[0]]; if (!n) return;
-    if (typeof n.inputs.text === "string" || typeof n.inputs.text_g === "string" || typeof n.inputs.prompt === "string") { role[link[0]] ||= tag; return; }
+    if (typeof n.inputs.text === "string" || typeof n.inputs.text_g === "string" || typeof n.inputs.prompt === "string" || typeof n.inputs.tags === "string") { role[link[0]] ||= tag; return; }
     for (const v of Object.values(n.inputs)) if (isLink(v)) follow(v, tag, depth + 1);
   };
   for (const [, n] of Object.entries(wf)) if (SAMPLERS.test(n.class_type) || n.class_type === "CFGGuider" || n.class_type === "BasicGuider") { follow(n.inputs.positive, "positive"); follow(n.inputs.negative, "negative"); follow(n.inputs.conditioning, "positive"); }
@@ -357,9 +531,18 @@ export function detectFields(wf, info = null) {
   const order = (id) => (Number(id) || 0);
   for (const [id, n] of Object.entries(wf).sort((a, b) => order(a[0]) - order(b[0]))) {
     const inp = n.inputs, t = title(id, n);
-    for (const k of ["text", "text_g", "text_l", "prompt"]) if (typeof inp[k] === "string") {
+    for (const k of ["text", "text_g", "text_l", "prompt", "tags"]) if (typeof inp[k] === "string") {
       const r = role[id] || (/neg/i.test(t) ? "negative" : "prompt");
-      fields.push({ key: `${id}.${k}`, node: id, input: k, kind: "text", role: r, label: r === "positive" ? "Positive prompt" : r === "negative" ? "Negative prompt" : `${t} · ${k}`, value: inp[k] });
+      fields.push({ key: `${id}.${k}`, node: id, input: k, kind: "text", role: r, label: r === "positive" ? (k === "tags" ? "Style / Tags" : "Positive prompt") : r === "negative" ? "Negative prompt" : `${t} · ${k}`, value: inp[k] });
+    }
+    for (const k of ["lyrics", "lyric"]) if (typeof inp[k] === "string") {
+      fields.push({ key: `${id}.${k}`, node: id, input: k, kind: "lyrics", label: `Lyrics (${t})`, value: inp[k] });
+    }
+    if (typeof inp.lyrics_strength === "number") {
+      fields.push({ key: `${id}.lyrics_strength`, node: id, input: "lyrics_strength", kind: "lyrics_strength", label: `Lyrics strength (${t})`, value: inp.lyrics_strength, min: 0, max: 2, step: 0.01 });
+    }
+    for (const k of ["seconds", "duration", "audio_duration", "seconds_total", "length_seconds"]) if (typeof inp[k] === "number") {
+      fields.push({ key: `${id}.${k}`, node: id, input: k, kind: "seconds", label: `Duration (s) (${t})`, value: inp[k], min: 1, max: 600, step: 1 });
     }
     for (const k of ["seed", "noise_seed"]) if (typeof inp[k] === "number") fields.push({ key: `${id}.${k}`, node: id, input: k, kind: "seed", label: `Seed (${t})`, value: inp[k] });
     // A seed/noise_seed wired from a separate integer/seed node (Int, PrimitiveInt, Seed (rgthree), CR Seed, easy seed, …):
@@ -388,6 +571,7 @@ export function detectFields(wf, info = null) {
     }
     if (n.class_type === "CFGGuider" && typeof inp.cfg === "number") fields.push({ key: `${id}.cfg`, node: id, input: "cfg", kind: "cfg", label: `CFG (${t})`, value: inp.cfg });
     if (typeof inp.image === "string" && isImageInputNode(n, info)) fields.push({ key: `${id}.image`, node: id, input: "image", kind: "image", label: `Image (${t})`, value: inp.image });
+    if (isAudioInputNode(n, info)) fields.push({ key: `${id}.audio`, node: id, input: "audio", kind: "audio", label: `Audio (${t})`, value: typeof inp.audio === "string" ? inp.audio : "" });
     if (/EmptyLatentImage|EmptySD3LatentImage|EmptyHunyuanLatent|EmptyLTXVLatentVideo|EmptyWanLatentVideo|EmptyMochiLatentVideo|EmptyCogVideoLatent|EmptyCosmosLatentVideo|WanImageToVideo|WanFirstLastFrameToVideo|SVD_img2vid_Conditioning|LTXVImgToVideo|HunyuanImageToVideo/i.test(n.class_type)) {
       for (const k of ["width", "height", "batch_size"]) if (typeof inp[k] === "number") fields.push({ key: `${id}.${k}`, node: id, input: k, kind: k === "batch_size" ? "batch" : k, label: `${k === "batch_size" ? "Batch size" : k[0].toUpperCase() + k.slice(1)} (${t})`, value: inp[k] });
       for (const k of ["length", "video_frames", "frame_count", "num_frames"]) if (typeof inp[k] === "number") fields.push({ key: `${id}.${k}`, node: id, input: k, kind: "frames", label: `Frames (${t})`, value: inp[k] });
@@ -449,6 +633,22 @@ export function imageInputs(wf, info = null) {
   return Object.entries(wf).filter(([, n]) => isImageInputNode(n, info)).sort((a, b) => (Number(a[0]) || 0) - (Number(b[0]) || 0))
     .map(([id, n]) => ({ key: `${id}.image`, node: id, input: "image", label: n._meta?.title || n.class_type, class_type: n.class_type, value: typeof n.inputs.image === "string" ? n.inputs.image : "" }));
 }
+const AUDIO_LOADER = /^(LoadAudio|VHS_LoadAudio|VHS_LoadAudioUpload)$/i;
+export function isAudioInputNode(n, info = null) {
+  if (!n || typeof n.inputs !== "object" || n.inputs === null) return false;
+  const aud = n.inputs.audio;
+  if (isLink(aud)) return false;
+  if (AUDIO_LOADER.test(String(n.class_type || "").trim())) return aud === undefined || typeof aud === "string";
+  if (/LoadAudio/i.test(String(n.class_type || ""))) return aud === undefined || typeof aud === "string";
+  const spec = info?.[n.class_type]?.input;
+  const d = spec && (spec.required?.audio ?? spec.optional?.audio);
+  return !!(Array.isArray(d) && d[1] && typeof d[1] === "object" && (d[1].audio_upload || d[1].image_upload));
+}
+export function audioInputs(wf, info = null) {
+  if (!isApiWorkflow(wf)) return [];
+  return Object.entries(wf).filter(([, n]) => isAudioInputNode(n, info)).sort((a, b) => (Number(a[0]) || 0) - (Number(b[0]) || 0))
+    .map(([id, n]) => ({ key: `${id}.audio`, node: id, input: "audio", label: n._meta?.title || n.class_type, class_type: n.class_type, value: typeof n.inputs.audio === "string" ? n.inputs.audio : "" }));
+}
 
 // 1.7.42: an Advanced workflow with no prompt input at all (an upscaler, a resize, a face restore…): the message box isn't
 // needed, so Generate can run it with the box empty.
@@ -461,7 +661,8 @@ export function workflowNeedsPrompt(wf, info = null) {
 export const isSaveImageNode = (n) => /^SaveImage/i.test(String(n?.class_type || "")) || (/^Save Image/i.test(String(n?._meta?.title || "")) && !/preview/i.test(String(n?.class_type || "")));
 // Nodes that save a finished video or animation (SaveVideo, SaveWEBM, SaveAnimatedWEBP, SaveAnimatedPNG, VHS_VideoCombine…).
 export const isSaveVideoNode = (n) => /^(SaveVideo|SaveWEBM|SaveAnimatedWEBP|SaveAnimatedPNG|VHS_VideoCombine)/i.test(String(n?.class_type || "")) || (/^Save\s*Video/i.test(String(n?._meta?.title || "")) && !/preview/i.test(String(n?.class_type || "")));
-export const isSaveOutputNode = (n) => isSaveImageNode(n) || isSaveVideoNode(n);
+export const isSaveAudioNode = (n) => /^(SaveAudio|SaveAudioMP3|SaveAudioOpus|SaveAudioFLAC|SaveAudioWAV|VHS_AudioCombine)/i.test(String(n?.class_type || "")) || (/AudioSave/i.test(String(n?.class_type || "")) && !/preview/i.test(String(n?.class_type || ""))) || (/^Save\s*Audio/i.test(String(n?._meta?.title || "")) && !/preview/i.test(String(n?.class_type || "")));
+export const isSaveOutputNode = (n) => isSaveImageNode(n) || isSaveVideoNode(n) || isSaveAudioNode(n);
 // Append a per-run suffix to filename_prefix on all output save nodes so ComfyUI's cache doesn't skip repeat runs.
 export function bustOutputPrefixes(wf, tag = Date.now().toString(36)) {
   for (const n of Object.values(wf || {})) {
@@ -654,10 +855,10 @@ export function applyFields(wf, values = {}, { randomizeSeeds = false, rng = Mat
   const usedSeeds = {};
   for (const [key, v] of Object.entries(values)) {
     const [node, input] = key.split(".");
-    const isText = input === "text" || input === "text_g" || input === "text_l" || input === "prompt";
+    const isText = input === "text" || input === "text_g" || input === "text_l" || input === "prompt" || input === "tags" || input === "lyrics" || input === "lyric";
     if (!out[node] || v === undefined || v === null || (v === "" && !isText)) continue;
-    // 1.7.33: a LoadImage exported with no image selected has no `image` key yet; add it.
-    if (!(input in out[node].inputs) && !(input === "image" && isImageInputNode(out[node], info))) continue;
+    // 1.7.33: a LoadImage/LoadAudio exported with no file selected has no key yet; add it.
+    if (!(input in out[node].inputs) && !(input === "image" && isImageInputNode(out[node], info)) && !(input === "audio" && isAudioInputNode(out[node], info))) continue;
     const cur = out[node].inputs[input];
     // 1.7.39: start_at_step / end_at_step are whole numbers within their bounds; unusable input keeps the workflow's own value.
     if ((input === "start_at_step" || input === "end_at_step") && typeof cur === "number") {
@@ -694,7 +895,7 @@ export function applyFields(wf, values = {}, { randomizeSeeds = false, rng = Mat
 export function summarizeWorkflow(wf) {
   const f = (() => { try { return detectFields(wf); } catch { return []; } })();
   const get = (kind) => f.find((x) => x.kind === kind)?.value;
-  return { positive: f.find((x) => x.role === "positive")?.value ?? get("text") ?? "", negative: f.find((x) => x.role === "negative")?.value ?? "", seed: get("seed"), steps: get("steps"), cfg: get("cfg"), sampler: get("sampler"), scheduler: get("scheduler"), ckpt: get("ckpt"), width: get("width"), height: get("height"), frames: get("frames"), fps: get("fps") };
+  return { positive: f.find((x) => x.role === "positive")?.value ?? get("text") ?? "", negative: f.find((x) => x.role === "negative")?.value ?? "", lyrics: get("lyrics") ?? "", lyricsStrength: get("lyrics_strength"), seconds: get("seconds"), seed: get("seed"), steps: get("steps"), cfg: get("cfg"), sampler: get("sampler"), scheduler: get("scheduler"), ckpt: get("ckpt"), width: get("width"), height: get("height"), frames: get("frames"), fps: get("fps") };
 }
 
 // ---------- progress ----------
@@ -702,11 +903,15 @@ export function phaseForNode(classType, title = "") {
   const c = String(classType || "");
   if (/Loader|LoadCheckpoint|UNETLoader|CLIPLoader|VAELoader|ControlNetLoader|UpscaleModelLoader/.test(c)) return { kind: "loading", label: "Loading model", detail: title && title !== c ? title : c.replace(/Loader.*$/, " loader") };
   if (SAMPLERS.test(c) || /Sampler/.test(c)) return { kind: "sampling", label: "Sampling", detail: "" };
+  if (/VAEDecodeAudio/.test(c)) return { kind: "decoding", label: "Decoding audio", detail: "Audio VAE decode" };
   if (/VAEDecode/.test(c)) return { kind: "decoding", label: "Decoding", detail: "VAE decode" };
+  if (/VAEEncodeAudio/.test(c)) return { kind: "prompt", label: "Encoding audio", detail: "" };
   if (/VAEEncode/.test(c)) return { kind: "prompt", label: "Encoding image", detail: "" };
-  if (/SaveImage|PreviewImage|SaveVideo|SaveWEBM|CreateVideo|SaveAnimated|VHS_VideoCombine/.test(c)) return { kind: "saving", label: "Saving", detail: "" };
+  if (/SaveImage|PreviewImage|SaveVideo|SaveWEBM|CreateVideo|SaveAnimated|VHS_VideoCombine|SaveAudio|PreviewAudio|VHS_AudioCombine/.test(c)) return { kind: "saving", label: "Saving", detail: "" };
   if (/CLIPTextEncode|TextEncode/.test(c)) return { kind: "prompt", label: "Encoding prompt", detail: "" };
+  if (/LoadAudio/.test(c)) return { kind: "prompt", label: "Loading audio", detail: "" };
   if (/LoadImage/.test(c)) return { kind: "prompt", label: "Loading image", detail: "" };
+  if (/EmptyAceStepLatentAudio|EmptyLatentAudio|ConditioningStableAudio/.test(c)) return { kind: "prompt", label: "Preparing audio latent", detail: "" };
   if (/EmptyLatentImage|EmptySD3LatentImage|EmptyHunyuanLatent|EmptyLTXVLatentVideo|EmptyWanLatentVideo|EmptyMochiLatentVideo|EmptyCogVideoLatent|EmptyCosmosLatentVideo|WanImageToVideo|LTXVImgToVideo|SVD_img2vid_Conditioning|RepeatLatentBatch/.test(c)) return { kind: "prompt", label: "Preparing latent", detail: "" };
   if (/Upscale/.test(c)) return { kind: "sampling", label: "Upscaling", detail: "" };
   return { kind: "tool", label: "Running " + (title || c || "node"), detail: "" };
@@ -738,7 +943,7 @@ export function parseHistoryEntry(h) {
   const images = [];
   const seen = new Set();
   for (const [node, o] of Object.entries(h.outputs || {})) {
-    const bucket = [...(o?.videos || []), ...(o?.gifs || []), ...(o?.images || [])];
+    const bucket = [...(o?.audio || []), ...(o?.audios || []), ...(o?.videos || []), ...(o?.gifs || []), ...(o?.images || [])];
     for (const im of bucket) {
       if (!im || !im.filename) continue;
       const key = `${node}\0${im.type || "output"}\0${im.subfolder || ""}\0${im.filename}`;

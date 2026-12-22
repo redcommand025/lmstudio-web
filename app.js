@@ -141,9 +141,10 @@ function startApp() {
     st: { icon: "🎭", name: "SillyTavern", short: "Tavern", desc: "The real SillyTavern app, run by your helper" },
     comfy: { icon: "🎨", name: "ComfyUI", desc: "Make images with ComfyUI on your PC" },
     video: { icon: "🎬", name: "Video", desc: "Make videos with ComfyUI on your PC" },
+    music: { icon: "🎵", name: "Music", desc: "Make songs and audio with ComfyUI on your PC" },
   };
-  const MODE_ORDER = ["chat", "agent", "st", "comfy", "video"];
-  const isComfyMode = (m = state.mode) => m === "comfy" || m === "video";
+  const MODE_ORDER = ["chat", "agent", "st", "comfy", "video", "music"];
+  const isComfyMode = (m = state.mode) => m === "comfy" || m === "video" || m === "music";
   const modeStatus = {};
   const state = {
     user: null,
@@ -160,7 +161,7 @@ function startApp() {
     pane: null, // DOM container for the current view's messages
     authMode: "signin",
     search: "",
-    mode: ["agent", "comfy", "video", "st"].includes(safeStorage.getItem("lmw-mode")) ? safeStorage.getItem("lmw-mode") : "chat",
+    mode: ["agent", "comfy", "video", "music", "st"].includes(safeStorage.getItem("lmw-mode")) ? safeStorage.getItem("lmw-mode") : "chat",
     convFilter: null, // sidebar filter: null = follow the current mode, "all", or a mode id
   };
 
@@ -763,7 +764,7 @@ function startApp() {
       const d = convDot(c.id);
       if (d) out.push({ mode: convMode(c), d, active: d === RUN_DOT.running || d === RUN_DOT.waiting });
     }
-    for (const r of runs.values()) if (!seen.has(r.id)) { const d = runDot(r); if (d) out.push({ mode: r.kind === "agent" ? "agent" : r.kind === "video" ? "video" : r.kind === "comfy" ? "comfy" : "chat", d, active: isActive(r) }); }
+    for (const r of runs.values()) if (!seen.has(r.id)) { const d = runDot(r); if (d) out.push({ mode: r.kind === "agent" ? "agent" : r.kind === "music" ? "music" : r.kind === "video" ? "video" : r.kind === "comfy" ? "comfy" : "chat", d, active: isActive(r) }); }
     return out;
   }
   const BASE_TITLE = document.title;
@@ -1167,7 +1168,7 @@ function startApp() {
     } else {
       const mk = state.model, name = modelLabel(mk);
       meta = name || mk || (state.models.length ? "pick a model to start" : "connect your rig in Settings");
-      if (isComfyMode()) meta = window.LMWComfy?.idleMeta?.() || (state.mode === "video" ? "ComfyUI Video" : "ComfyUI");
+      if (isComfyMode()) meta = window.LMWComfy?.idleMeta?.() || (state.mode === "music" ? "ComfyUI Music" : state.mode === "video" ? "ComfyUI Video" : "ComfyUI");
       if (state.mode === "chat") {
         const la = [...(state.messages || [])].reverse().find((m) => m.role === "assistant" && m.meta?.tokens);
         if (la) meta += ` · last reply ${la.meta.est ? "~" : ""}${Number(la.meta.tokens).toLocaleString("en-US")} tokens${la.meta.tps ? ` · ${la.meta.tps} tok/s` : ""}`;
@@ -1830,7 +1831,7 @@ function startApp() {
     paintFilter(f);
     const convs = state.conversations.filter((c) => (f === "all" || convMode(c) === f) && (!q || (c.title || "").toLowerCase().includes(q)));
     if (!convs.length) {
-      list.innerHTML = `<div class="conv-empty">${q ? "No matches." : f === "agent" ? "No agent tasks yet. Start one!" : f === "comfy" ? "No image sessions yet. Describe an image to start one!" : f === "video" ? "No video sessions yet. Describe a video to start one!" : f === "all" ? "Nothing here yet." : "No chats yet. Start one!"}</div>`;
+      list.innerHTML = `<div class="conv-empty">${q ? "No matches." : f === "agent" ? "No agent tasks yet. Start one!" : f === "comfy" ? "No image sessions yet. Describe an image to start one!" : f === "video" ? "No video sessions yet. Describe a video to start one!" : f === "music" ? "No music sessions yet. Describe a song to start one!" : f === "all" ? "Nothing here yet." : "No chats yet. Start one!"}</div>`;
       return;
     }
     let lastGroup = "";
@@ -2071,7 +2072,7 @@ function startApp() {
     const btn = $("#send");
     document.body.classList.toggle("run-active", isActive(currentRun()));
     if (isActive(currentRun()) && !(isComfyMode() && (input.value.trim() || comfyPromptless()))) { btn.textContent = "■"; btn.classList.add("stop"); btn.disabled = false; btn.title = "Stop"; }
-    else if (isComfyMode()) { const ic = state.mode === "video" ? "🎬" : "🎨"; btn.textContent = ic; btn.classList.remove("stop"); btn.disabled = !input.value.trim() && !comfyPromptless(); btn.title = state.mode === "video" ? "Generate video" : "Generate"; input.placeholder = comfyPromptless() ? `No prompt needed for this workflow: press ${ic} to run it` : state.mode === "video" ? "Describe the video you want…" : "Describe the image you want…"; }
+    else if (isComfyMode()) { const ic = state.mode === "music" ? "🎵" : state.mode === "video" ? "🎬" : "🎨"; btn.textContent = ic; btn.classList.remove("stop"); btn.disabled = !input.value.trim() && !comfyPromptless(); btn.title = state.mode === "music" ? "Generate song" : state.mode === "video" ? "Generate video" : "Generate"; input.placeholder = comfyPromptless() ? `No prompt needed for this workflow: press ${ic} to run it` : state.mode === "music" ? "Describe the song or music style you want…" : state.mode === "video" ? "Describe the video you want…" : "Describe the image you want…"; }
     else { btn.textContent = "↑"; btn.classList.remove("stop"); btn.disabled = !input.value.trim(); btn.title = "Send"; }
   }
   async function submitPrompt(text) {
@@ -2623,7 +2624,7 @@ function startApp() {
   })();
 
   // ---------- Modes: Chat / Agent / SillyTavern / ComfyUI ----------
-  function convMode(c) { if (c?.mode === "video" || (c?.mode === "comfy" && c?.model === "comfy:video")) return "video"; const m = c?.mode || "chat"; return MODES[m] && m !== "st" ? m : "chat"; }
+  function convMode(c) { if (c?.mode === "music" || (c?.mode === "comfy" && c?.model === "comfy:music")) return "music"; if (c?.mode === "video" || (c?.mode === "comfy" && c?.model === "comfy:video")) return "video"; const m = c?.mode || "chat"; return MODES[m] && m !== "st" ? m : "chat"; }
   // Status of a mode for the menu: { cls, text } (cls is a dot colour), filled by the mode modules.
   function setModeStatus(mode, st) { modeStatus[mode] = st; paintModeActivity(); }
   function sideFilter() { const f = state.convFilter; if (f) return f; return state.mode === "st" ? "all" : state.mode; }
@@ -2663,7 +2664,7 @@ function startApp() {
       o.classList.toggle("current", m === state.mode);
       const st = o.querySelector(".mo-status");
       st.innerHTML = l ? `<span class="run-dot sm ${esc(l.cls || "")}"></span>${esc(l.text || "")}` : "";
-      const slot = o.querySelector(".mo-act-slot"); if (slot) slot.innerHTML = (m === "comfy" || m === "video") ? (window.LMWGpu?.menuAction?.() || "") : "";
+      const slot = o.querySelector(".mo-act-slot"); if (slot) slot.innerHTML = (m === "comfy" || m === "video" || m === "music") ? (window.LMWGpu?.menuAction?.() || "") : "";
     });
   }
   const isPhoneUi = () => window.matchMedia("(max-width: 820px)").matches;
@@ -2707,7 +2708,7 @@ function startApp() {
     else if (e.key === "End") go(opts.length - 1);
     else if (e.key === "Enter" || e.key === " ") { e.preventDefault(); if (i >= 0) pickMode(opts[i].dataset.mode, true); }
     else if (e.key === "Escape" || e.key === "Tab") { if (e.key === "Escape") e.preventDefault(); closeModeMenu(e.key === "Escape"); }
-    else if (/^[1-5]$/.test(e.key)) { e.preventDefault(); pickMode(MODE_ORDER[Number(e.key) - 1], true); }
+    else if (/^[1-6]$/.test(e.key)) { e.preventDefault(); pickMode(MODE_ORDER[Number(e.key) - 1], true); }
   }
   function pickMode(m, focusBtn = false) {
     closeModeMenu(focusBtn);
@@ -2730,7 +2731,7 @@ function startApp() {
     }
   }
   // Modes whose code is loaded on demand (see "Lazy feature code" below).
-  const MODE_GROUP = { agent: "agent", comfy: "comfy", video: "comfy", st: "st" };
+  const MODE_GROUP = { agent: "agent", comfy: "comfy", video: "comfy", music: "comfy", st: "st" };
   let modeTok = 0;
   function setMode(mode, opts = {}) {
     if (!MODES[mode]) mode = "chat";
@@ -2762,9 +2763,9 @@ function startApp() {
     document.body.classList.toggle("agent-mode", mode === "agent");
     const mb = $("#mode-btn");
     if (mb) { mb.querySelector(".mb-ic").textContent = MODES[mode].icon; mb.querySelector(".mb-name").textContent = MODES[mode].name; mb.querySelector(".mb-short").textContent = MODES[mode].short || MODES[mode].name; mb.title = `Mode: ${MODES[mode].name} (click to switch)`; mb.setAttribute("aria-label", `Mode: ${MODES[mode].name}. Switch mode`); }
-    $("#new-chat").innerHTML = `<span>＋</span> ${mode === "agent" ? "New task" : mode === "comfy" ? "New image session" : mode === "video" ? "New video session" : "New chat"}`;
+    $("#new-chat").innerHTML = `<span>＋</span> ${mode === "agent" ? "New task" : mode === "comfy" ? "New image session" : mode === "video" ? "New video session" : mode === "music" ? "New music session" : "New chat"}`;
     $("#chat-search").placeholder = mode === "agent" ? "Search tasks" : "Search chats";
-    input.placeholder = mode === "agent" ? "Describe a task for the agent…" : mode === "comfy" ? "Describe the image you want…" : mode === "video" ? "Describe the video you want…" : "Message your model…";
+    input.placeholder = mode === "agent" ? "Describe a task for the agent…" : mode === "comfy" ? "Describe the image you want…" : mode === "video" ? "Describe the video you want…" : mode === "music" ? "Describe the song or music style you want…" : "Message your model…";
     state.currentId = null;
     state.messages = [];
     mountPane(newPane());

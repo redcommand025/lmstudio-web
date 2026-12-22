@@ -1,8 +1,8 @@
 # LM Studio Web
 
-A clean, dark, ChatGPT-style web app for chatting with the models running on **your own LM Studio rig**, from any browser, with accounts and synced chat history. It also adds an agent mode with tools, ComfyUI image & video generation, a LoRA and checkpoint model browser, LoRA training, and the real SillyTavern, all served by a small helper on your rig.
+A clean, dark, ChatGPT-style web app for chatting with the models running on **your own LM Studio rig**, from any browser, with accounts and synced chat history. It also adds an agent mode with tools, ComfyUI image, video & music generation, a LoRA and checkpoint model browser, LoRA training, and the real SillyTavern, all served by a small helper on your rig.
 
-**Live site:** https://redcommand025.github.io/lmstudio-web/ · Current version: **v1.8.0** · [Changelog](CHANGELOG.md)
+**Live site:** https://redcommand025.github.io/lmstudio-web/ · Current version: **v1.9.0** · [Changelog](CHANGELOG.md)
 
 A pure static site (HTML/CSS/JS) hosted on GitHub Pages. The multi-step work runs on the **rig helper**, a small Node.js program on your PC, so prompts keep going when you close the tab.
 
@@ -45,7 +45,7 @@ A pure static site (HTML/CSS/JS) hosted on GitHub Pages. The multi-step work run
 - 📚 Skills: toggleable guides (Twine / SugarCube 2 / Tweego, Degrees of Lewdity) with Auto matching, plus your own custom skills.
 - Follows `.clinerules`, `AGENTS.md` or `CLAUDE.md` in the workspace folder.
 
-### ComfyUI image generation
+### ComfyUI image, video & music generation
 - 🎨 **Simple:** prompt plus chips for checkpoint, size, steps/CFG, seed, batch and LoRAs; negative prompt, sampler and scheduler in ⚙ Settings. ✨ **Expand idea** turns a short idea into a detailed prompt with your LM Studio model.
 - 🧩 **Advanced:** import a workflow with *Workflow → Export (API)*. Its prompt, seed, steps, sampler, size, checkpoint, LoRA and image inputs become fields, every Int and Float primitive gets its own number box, Advanced samplers get **Start step / End at step**, and saved workflows go to *My workflows*.
 - 🖼 **Image to image** in Simple and Advanced modes: upload a start image or send a result back with ↺, with a denoise or **Strength** slider (also for `KSamplerAdvanced`).

@@ -37,7 +37,7 @@ import { makePanic, panicArgs } from "./panic.js";
 import { makeLoraCreate } from "./loracreate.js";
 import { makeKeepAwake } from "./keepawake.js";
 
-const VERSION = "1.8.0";
+const VERSION = "1.9.0";
 // 1.6.3: which code is this? A stale npx cache can keep running an older helper. npx github:… unpacks the repo tarball,
 // whose package.json has no commit, so the commit is stamped here on each release (and read from git when run from a clone).
 const RELEASE_COMMIT = "";
@@ -343,8 +343,9 @@ async function vaultRoute(req, res, cors, p, url) {
         const it = await vault.readItem(m[1], sid);
         const mime = it.meta.mime || "application/octet-stream";
         const isVid = mime.startsWith("video/");
+        const isAud = mime.startsWith("audio/");
         const isAnim = mime === "image/gif" || mime === "image/apng";
-        if (url.searchParams.get("w") && !isVid && !isAnim) {   // 1.7.1: downscaled preview (memory cache only; readItem already checked the session)
+        if (url.searchParams.get("w") && !isVid && !isAud && !isAnim) {   // 1.7.1: downscaled preview (memory cache only; readItem already checked the session)
           const pv = await previews.get("vault:" + m[1], previewWidth(url.searchParams.get("w")), async () => it.image, { memoryOnly: true });
           const ph = { ...nc, "Content-Type": pv.original ? mime : "image/jpeg", "Content-Length": pv.buf.length, "X-Content-Type-Options": "nosniff", "X-LMW-Preview": pv.original ? "original" : "1" };
           res.writeHead(200, ph); return res.end(req.method === "HEAD" ? undefined : pv.buf);
@@ -354,8 +355,8 @@ async function vaultRoute(req, res, cors, p, url) {
         const ct = thumb ? (it.meta.thumbMime || "image/png") : mime;
         const h = { ...nc, "Content-Type": ct, "Accept-Ranges": "bytes", "X-Content-Type-Options": "nosniff" };
         if (url.searchParams.get("download")) {
-          const ext = /mp4/.test(ct) ? "mp4" : /webm/.test(ct) ? "webm" : /quicktime/.test(ct) ? "mov" : /matroska/.test(ct) ? "mkv" : /gif/.test(ct) ? "gif" : /jpeg/.test(ct) ? "jpg" : /webp/.test(ct) ? "webp" : "png";
-          h["Content-Disposition"] = `attachment; filename="${isVid ? "video" : "image"}-${m[1].slice(0, 8)}.${ext}"`;
+          const ext = ct === "audio/flac" ? "flac" : ct === "audio/mpeg" ? "mp3" : ct === "audio/wav" ? "wav" : ct === "audio/opus" ? "opus" : ct === "audio/ogg" ? "ogg" : ct === "audio/mp4" ? "m4a" : ct === "audio/aac" ? "aac" : /mp4/.test(ct) ? "mp4" : /webm/.test(ct) ? "webm" : /quicktime/.test(ct) ? "mov" : /matroska/.test(ct) ? "mkv" : /gif/.test(ct) ? "gif" : /jpeg/.test(ct) ? "jpg" : /webp/.test(ct) ? "webp" : "png";
+          h["Content-Disposition"] = `attachment; filename="${isAud ? "audio" : isVid ? "video" : "image"}-${m[1].slice(0, 8)}.${ext}"`;
         }
         const range = req.headers.range;
         if (range && typeof range === "string" && /^bytes=/i.test(range)) {
