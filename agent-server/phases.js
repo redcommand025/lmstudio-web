@@ -33,7 +33,15 @@ export function toolPhase(name, args = {}) {
   name = String(name || "");
   if (name === "search_history") return { kind: "history", label: "Searching history", detail: clip(a.query, 60) };
   if (name === "read_history") return { kind: "history", label: "Reading history", detail: a.id ? `message ${String(a.id).slice(0, 8)}` : `messages ${a.from || "?"}–${a.to || a.from || "?"}` };
-  if (name === "remember" || name === "forget") return { kind: "memory", label: name === "remember" ? "Saving to memory" : "Removing from memory", detail: clip(a.fact || a.id, 60) };
+  if (name === "plan_tasks") return { kind: "thinking", label: "Updating checklist", detail: clip(a.title || (Array.isArray(a.tasks) ? `${a.tasks.length} tasks` : ""), 60) };
+  if (name === "remember" || name === "save_memory") return { kind: "memory", label: "Saving to memory", detail: clip(a.fact, 60) };
+  if (name === "recall_memory") return { kind: "memory", label: "Recalling memory", detail: clip(a.query, 60) };
+  if (name === "forget" || name === "forget_memory") return { kind: "memory", label: "Removing from memory", detail: clip(a.id || a.query, 60) };
+  if (name === "web_search") return { kind: "tool", label: "Searching web", detail: clip(a.query, 70) };
+  if (name === "spawn_subtask") return { kind: "tool", label: "Starting sub-task", detail: clip(a.title, 70) };
+  if (name === "check_subtask" || name === "list_subtasks") return { kind: "tool", label: name === "check_subtask" ? "Checking sub-task" : "Listing sub-tasks", detail: clip(a.id, 60) };
+  if (name.includes("routine")) return { kind: "tool", label: "Managing routines", detail: clip(a.name || a.id, 60) };
+  if (name.startsWith("browser_")) return { kind: "tool", label: "Browser · " + name.slice(8).replace(/_/g, " "), detail: clip(a.url || a.text || a.selector, 70) };
   if (name === "list_loras") { const q = String(a.query ?? a.q ?? a.search ?? "").trim(); return { kind: "memory", label: "Listing available LoRAs", ...(q ? { detail: clip(q, 60) } : {}) }; }
   if (name === "generate_image") return { kind: "sampling", label: "Making an image", detail: clip(a.prompt, 70) };
   if (name === "run_command") return { kind: "command", label: "Running command", detail: clip(a.command, 90) };

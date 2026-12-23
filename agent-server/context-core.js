@@ -325,6 +325,45 @@ export const TOOL_DEFS = {
     parameters: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
     readOnly: false,
   },
+  save_memory: {
+    description: "Save a durable user preference, project fact, or decision to cross-chat Memory (deduped). Never save secrets, tokens, passwords, or private vault contents.",
+    parameters: { type: "object", properties: { fact: { type: "string", description: "One short factual sentence." }, category: { type: "string", description: "Optional short category (e.g. preference, project, workflow)." } }, required: ["fact"] },
+    readOnly: false,
+  },
+  recall_memory: {
+    description: "Search the user's saved cross-chat Memory facts by keywords.",
+    parameters: { type: "object", properties: { query: { type: "string", description: "Keywords to search for (leave empty to list recent memories)." }, limit: { type: "integer", description: "Max results (default 10)." } } },
+    readOnly: true,
+  },
+  forget_memory: {
+    description: "Delete a saved fact from cross-chat Memory by its id (m:xxxxxxxx) or matching text query.",
+    parameters: { type: "object", properties: { id: { type: "string", description: "Memory id (from recall_memory or MEMORY block)." }, query: { type: "string", description: "Optional exact/substring text to match if id is unknown." } } },
+    readOnly: false,
+  },
+  plan_tasks: {
+    description: "Create or update a live task checklist shown inline in chat. Pass the full ordered checklist whenever starting a multi-step task or completing/updating steps.",
+    parameters: {
+      type: "object",
+      properties: {
+        title: { type: "string", description: "Optional short title for the checklist." },
+        tasks: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              id: { type: "string", description: "Short stable task id (e.g. t1, t2)." },
+              title: { type: "string", description: "Short step description." },
+              status: { type: "string", enum: ["pending", "in_progress", "done", "blocked"] },
+              note: { type: "string", description: "Optional brief note." },
+            },
+            required: ["id", "title", "status"],
+          },
+        },
+      },
+      required: ["tasks"],
+    },
+    readOnly: true,
+  },
 };
 // generate_image runs on the rig helper (ComfyUI). Short on purpose: it is sent with every request.
 TOOL_DEFS.generate_image = {
@@ -354,14 +393,15 @@ TOOL_DEFS.list_loras = {
 };
 export const HISTORY_TOOLS = ["search_history", "read_history"];
 export const IMAGE_TOOLS = ["generate_image", "list_loras"]; // list_loras rides along with image mode: it's only useful when generate_image is on.
-export const MEMORY_TOOLS = ["remember", "forget"];
+export const MEMORY_TOOLS = ["save_memory", "recall_memory", "forget_memory", "remember", "forget"];
+export const PLAN_TOOLS = ["plan_tasks"];
 export const isContextTool = (name) => Object.prototype.hasOwnProperty.call(TOOL_DEFS, name);
-export function toolNames({ history = true, memory = true, image = false } = {}) { return [...(history ? HISTORY_TOOLS : []), ...(memory ? MEMORY_TOOLS : []), ...(image ? IMAGE_TOOLS : [])]; }
+export function toolNames({ history = true, memory = true, image = false, plan = false } = {}) { return [...(plan ? PLAN_TOOLS : []), ...(history ? HISTORY_TOOLS : []), ...(memory ? MEMORY_TOOLS : []), ...(image ? IMAGE_TOOLS : [])]; }
 // imageCatalog: the compact LoRA list (helper 1.6.6) appended to the generate_image description.
 const LORA_MARK = "LoRAs in the user's library";
 const descOf = (n, imageCatalog) => TOOL_DEFS[n].description + (n === "generate_image" && imageCatalog ? " " + imageCatalog : "");
 export function openAiDefs(names, imageCatalog = "") { return names.map((n) => ({ type: "function", function: { name: n, description: descOf(n, imageCatalog), parameters: TOOL_DEFS[n].parameters } })); }
-export function helperStyleDefs(names, imageCatalog = "") { return names.map((n) => ({ name: n, description: descOf(n, imageCatalog), parameters: TOOL_DEFS[n].parameters, readOnly: TOOL_DEFS[n].readOnly, source: "context", autoApprove: true })); }
+export function helperStyleDefs(names, imageCatalog = "") { return names.map((n) => ({ name: n, description: descOf(n, imageCatalog), parameters: TOOL_DEFS[n].parameters, readOnly: TOOL_DEFS[n].readOnly, source: "context", autoApprove: n !== "save_memory" && n !== "forget_memory" })); }
 // Add the LoRA list to generate_image entries of a tool list the site built (agent runs). Already-listed ones are left alone.
 export function withImageCatalog(tools, imageCatalog) {
   if (!imageCatalog || !Array.isArray(tools)) return tools;
@@ -382,8 +422,10 @@ export function toolLabel(name, args = {}) {
   const a = args && typeof args === "object" ? args : {};
   if (name === "search_history") return `Searched earlier messages for “${String(a.query || "").slice(0, 60)}”`;
   if (name === "read_history") return a.id ? `Read earlier message #${short(a.id) || a.id}` : `Read earlier messages ${a.from || "?"}–${a.to || a.from || "?"}`;
-  if (name === "remember") return `Remembered: ${String(a.fact || "").slice(0, 80)}`;
-  if (name === "forget") return `Forgot memory ${a.id || ""}`;
+  if (name === "plan_tasks") { const n = Array.isArray(a.tasks) ? a.tasks.length : 0; const d = Array.isArray(a.tasks) ? a.tasks.filter((t) => t?.status === "done").length : 0; return `Checklist: ${a.title ? String(a.title).slice(0, 48) + " · " : ""}${d}/${n} done`; }
+  if (name === "remember" || name === "save_memory") return `Saved memory: ${String(a.fact || "").slice(0, 80)}`;
+  if (name === "recall_memory") return a.query ? `Recalled memories for “${String(a.query).slice(0, 60)}”` : "Listed saved memories";
+  if (name === "forget" || name === "forget_memory") return `Forgot memory ${a.id || a.query || ""}`;
   if (name === "list_loras") { const q = String(a.query ?? a.q ?? a.search ?? a.name ?? "").trim(); return q ? "Listed LoRAs matching “" + q.slice(0, 60) + "”" : "Listed available LoRAs"; }
   if (name === "generate_image") return `Image: ${String(a.prompt || "").replace(/\s+/g, " ").slice(0, 70)}`;
   return name;
@@ -436,7 +478,55 @@ export async function execTool(name, args, { msgs = [], memories = [], memoryIO 
   try {
     if (name === "search_history") return { ok: true, content: searchHistory(msgs, a.query, a.limit), label };
     if (name === "read_history") return { ok: true, content: readHistory(msgs, a), label };
-    if (name === "remember") {
+    if (name === "plan_tasks") {
+      if (!Array.isArray(a.tasks) || !a.tasks.length) return { ok: false, content: "Error: tasks must be a non-empty array.", label };
+      const VALID_ST = new Set(["pending", "in_progress", "done", "blocked"]);
+      const tasks = a.tasks.slice(0, 40).map((t, idx) => ({
+        id: String(t?.id || `t${idx + 1}`).slice(0, 40),
+        title: String(t?.title || "").trim().slice(0, 200) || `Step ${idx + 1}`,
+        status: VALID_ST.has(t?.status) ? t.status : "pending",
+        ...(t?.note ? { note: String(t.note).trim().slice(0, 240) } : {}),
+      }));
+      const done = tasks.filter((t) => t.status === "done").length;
+      const title = String(a.title || "").trim().slice(0, 100) || "Task checklist";
+      const summary = tasks.map((t) => `[${t.status === "done" ? "x" : t.status === "in_progress" ? "~" : t.status === "blocked" ? "!" : " "}] ${t.title}${t.note ? " — " + t.note : ""}`).join("\n");
+      return { ok: true, content: `Checklist "${title}" updated (${done}/${tasks.length} done):\n${summary}`, label, display: { checklist: { title, tasks, done, total: tasks.length } } };
+    }
+    if (name === "recall_memory") {
+      const enabled = (memories || []).filter((m) => m && m.enabled !== false && m.content);
+      if (!enabled.length) return { ok: true, content: "No saved memories yet.", label };
+      const q = String(a.query || "").trim().toLowerCase();
+      const lim = Math.max(1, Math.min(30, Number(a.limit) || 10));
+      let hits = enabled;
+      if (q) {
+        const terms = [...new Set(words(q))];
+        hits = enabled.map((m) => {
+          const low = String(m.content || "").toLowerCase();
+          let sc = low.includes(q) ? 10 : 0;
+          for (const t of terms) if (low.includes(t)) sc += 3;
+          return { m, sc };
+        }).filter((x) => x.sc > 0).sort((a, b) => b.sc - a.sc).map((x) => x.m);
+      }
+      if (!hits.length) return { ok: true, content: `No saved memories match "${a.query}".`, label };
+      const lines = hits.slice(0, lim).map((m) => `- [m:${short(m.id)}] ${String(m.content).trim()}`);
+      return { ok: true, content: `Found ${hits.length} memor${hits.length === 1 ? "y" : "ies"}:\n${lines.join("\n")}`, label };
+    }
+    if (name === "remember" || name === "save_memory") {
+      const rawFact = String(a.fact || "").trim().replace(/\s+/g, " ");
+      const cat = name === "save_memory" && a.category ? String(a.category).trim().replace(/[^\w\s-]/g, "").slice(0, 32) : "";
+      const fact = (cat ? `[${cat}] ${rawFact}` : rawFact).slice(0, 300);
+      if (!rawFact) return { ok: false, content: "Error: fact is required.", label };
+      if (/\b(sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|AIza[A-Za-z0-9_-]{25,}|eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|password\s*[:=]\s*\S+|api[_-]?key\s*[:=]\s*\S+|secret\s*[:=]\s*\S+|bearer\s+[A-Za-z0-9._-]{20,})/i.test(rawFact)) {
+        return { ok: false, content: "Error: refused to save sensitive credentials, tokens, or passwords to Memory.", label };
+      }
+      if (!memoryIO) return { ok: false, content: "Error: memory is turned off for this conversation.", label };
+      const dup = memories.find((m) => String(m.content || "").trim().toLowerCase() === fact.toLowerCase());
+      if (dup) return { ok: true, content: `Already in memory as [m:${short(dup.id)}].`, label };
+      const row = await memoryIO.add(fact);
+      memories.push(row);
+      return { ok: true, content: `Saved to memory as [m:${short(row.id)}].`, label, memory: { op: "add", item: row } };
+    }
+    if (name === "__legacy_remember_unused__") {
       const fact = String(a.fact || "").trim().replace(/\s+/g, " ").slice(0, 300);
       if (!fact) return { ok: false, content: "Error: fact is required.", label };
       if (!memoryIO) return { ok: false, content: "Error: memory is turned off for this conversation.", label };
@@ -446,7 +536,21 @@ export async function execTool(name, args, { msgs = [], memories = [], memoryIO 
       memories.push(row);
       return { ok: true, content: `Saved to memory as [m:${short(row.id)}].`, label, memory: { op: "add", item: row } };
     }
-    if (name === "forget") {
+    if (name === "forget" || name === "forget_memory") {
+      if (!memoryIO) return { ok: false, content: "Error: memory is turned off for this conversation.", label };
+      const id = String(a.id || "").replace(/^\[?m:|\]$/g, "").replace(/-/g, "").toLowerCase();
+      let k = id ? memories.findIndex((m) => m.id && m.id.replace(/-/g, "").toLowerCase().startsWith(id)) : -1;
+      if (k < 0 && a.query) {
+        const q = String(a.query).trim().toLowerCase();
+        if (q) k = memories.findIndex((m) => String(m.content || "").toLowerCase().includes(q));
+      }
+      if (k < 0) return { ok: false, content: `Error: no matching memory found for "${a.id || a.query || ""}".`, label };
+      const item = memories[k];
+      await memoryIO.remove(item.id);
+      memories.splice(k, 1);
+      return { ok: true, content: `Deleted memory [m:${short(item.id)}]: ${item.content}`, label, memory: { op: "remove", item } };
+    }
+    if (name === "__legacy_forget_unused__") {
       if (!memoryIO) return { ok: false, content: "Error: memory is turned off for this conversation.", label };
       const id = String(a.id || "").replace(/^\[?m:|\]$/g, "").replace(/-/g, "").toLowerCase();
       const k = id ? memories.findIndex((m) => m.id && m.id.replace(/-/g, "").toLowerCase().startsWith(id)) : -1;

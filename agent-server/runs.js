@@ -84,6 +84,9 @@ function slimDisplay(d) {
   if (d.exitCode !== undefined) o.exitCode = d.exitCode;
   if (d.image?.data && d.image.data.length < 400000) o.image = d.image;
   if (d.aiimage?.images) o.aiimage = d.aiimage;
+  if (d.checklist) o.checklist = d.checklist;
+  if (d.subtask) o.subtask = d.subtask;
+  if (Array.isArray(d.searchResults)) o.searchResults = d.searchResults.slice(0, 12);
   return Object.keys(o).length ? o : null;
 }
 
@@ -470,6 +473,7 @@ export class RunEngine {
     r.stopRequested = true;
     for (const [, res] of r.approvals) res({ ok: false, stopped: true });
     r.ctrl?.abort();
+    try { this.hooks?.onStopRun?.(id); } catch {}
     return true;
   }
   approve(id, callId, ok, always) {
@@ -978,6 +982,7 @@ export class RunEngine {
     if (ap.all) return true;
     if (!t) return false;
     if ((ap.tools || []).includes(t.name) || t.autoApprove) return true;
+    if (t.name === "save_memory" || t.name === "forget_memory") return ap.memory !== false;
     const c = this._category(t);
     if (t.readOnly && ap.readOnly) return true;
     if (c === "edit" && ap.edits) return true;
@@ -1097,10 +1102,10 @@ export class RunEngine {
       live += chunk.length;
       if (live <= MAX_TOOL_LIVE) this._emit(r, "tout", { callId, chunk }, { live: true });
     };
-    const ctx = { emit, signal: ctrl.signal, onAbort: (fn) => ctrl.signal.addEventListener("abort", fn, { once: true }) };
+    const ctx = { emit, signal: ctrl.signal, runId: r.id, model: r.model, isSubtask: false, onAbort: (fn) => ctrl.signal.addEventListener("abort", fn, { once: true }) };
     const started = Date.now();
     if (C.isContextTool(name)) {
-      try { const res = await this._ctxTool(r, name, args); return { ok: res.ok, content: res.content, display: res.image ? { aiimage: res.image } : null, ms: Date.now() - started }; }
+      try { const res = await this._ctxTool(r, name, args); return { ok: res.ok, content: res.content, display: res.image ? { aiimage: res.image } : (res.display || null), ms: Date.now() - started }; }
       finally { r.ctrl = null; }
     }
     try {
@@ -1245,6 +1250,111 @@ export class RunEngine {
     }
     if (r.stopRequested) this._emit(r, "notice", { kind: "stopped", text: "Stopped.", actions: ["resume"] });
     await this._finish(r, r.stopRequested ? "stopped" : errored ? "error" : "done");
+  }
+
+
+  // Isolated rig-side agent loop used by Scheduled Routines and Background Sub-tasks (v2.0.0).
+  // Runs with its own clean context window, enforces readOnlyOnly / autoApprove / recursion guards,
+  // and NEVER auto-approves dangerous commands.
+  async runHeadless({ title = "Background task", prompt, model = "", autoApprove = "read", readOnlyOnly = false, maxSteps = 15, isSubtask = false, signal = null } = {}) {
+    const baseUrl = this.cfg.lmstudioUrl.replace(/\/+$/, "");
+    const headers = { "Content-Type": "application/json" };
+    if (this.cfg.lmstudioToken) headers.Authorization = "Bearer " + this.cfg.lmstudioToken;
+
+    let useModel = String(model || "").trim();
+    if (!useModel) {
+      const mr = await longFetch(baseUrl + "/v1/models", { headers, signal: signal || AbortSignal.timeout(8000) });
+      if (!mr.ok) throw new Error(`LM Studio models check failed (HTTP ${mr.status})`);
+      const mj = await mr.json();
+      const mlist = mj.data || mj.models || [];
+      const first = mlist.find((m) => m.id || m.key);
+      if (!first) throw new Error("No model is currently loaded in LM Studio.");
+      useModel = first.id || first.key;
+    }
+
+    const blockedForSubtask = new Set(["spawn_subtask", "create_routine", "update_routine", "delete_routine", "run_routine_now"]);
+    const allTools = this.toolList().filter((t) => {
+      if (isSubtask && blockedForSubtask.has(t.name)) return false;
+      if (readOnlyOnly || autoApprove === "read" || autoApprove === "none") return !!t.readOnly;
+      return true;
+    });
+    const allowedSet = new Set(allTools.map((t) => t.name));
+    const openAiTools = allTools.map((t) => ({ type: "function", function: { name: t.name, description: t.description, parameters: t.parameters } }));
+
+    const canRunTool = (t, args) => {
+      if (!t || !allowedSet.has(t.name)) return { ok: false, reason: `Tool "${t?.name || "?"}" is not enabled in this background context.` };
+      if (t.name === "run_command") {
+        const danger = this.classifyCommand(args?.command || "");
+        if (danger.length) return { ok: false, reason: `Blocked dangerous command in unattended run: ${danger.join(", ")}` };
+      }
+      if (t.readOnly) return { ok: true };
+      if (readOnlyOnly || autoApprove === "read" || autoApprove === "none") return { ok: false, reason: `Tool "${t.name}" requires write access (background task is read-only).` };
+      const c = this._category(t);
+      if (autoApprove === "edit" && c === "edit") return { ok: true };
+      if (autoApprove === "cmd" && (c === "edit" || c === "command" || c === "browser" || c === "mcp")) return { ok: true };
+      return { ok: false, reason: `Tool "${t.name}" is not permitted under autoApprove="${autoApprove}".` };
+    };
+
+    const messages = [
+      {
+        role: "system",
+        content: `You are running an autonomous background task on the user's rig (${title}). Be thorough, concise, and factual. Work within your allowed tools and return a clear final summary.${isSubtask ? " You are an isolated sub-task and cannot spawn nested sub-tasks." : ""}`,
+      },
+      { role: "user", content: String(prompt || "") },
+    ];
+
+    const capSteps = Math.max(1, Math.min(50, Number(maxSteps) || 15));
+    let steps = 0;
+    let finalText = "";
+    const awake = this.keepAwake?.acquire(isSubtask ? "agent sub-task" : "scheduled routine") || (() => {});
+    try {
+      while (steps < capSteps) {
+        if (signal?.aborted) return { status: "stopped", summary: "Stopped.", steps };
+        steps++;
+        const body = { model: useModel, messages, stream: false, temperature: 0.3 };
+        if (openAiTools.length) { body.tools = openAiTools; body.tool_choice = "auto"; }
+        const res = await longFetch(baseUrl + "/v1/chat/completions", { method: "POST", headers, body: JSON.stringify(body), signal: signal || undefined });
+        const raw = await res.text();
+        let j = {}; try { j = JSON.parse(raw); } catch {}
+        if (!res.ok) throw new Error(j.error?.message || j.error || raw.slice(0, 200) || `LM Studio HTTP ${res.status}`);
+        const msg = j.choices?.[0]?.message || {};
+        const content = stripThink(msg.content || "");
+        let calls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+        if (!calls.length && /<tool_call>/.test(msg.content || "")) calls = parseXmlCalls(msg.content);
+        messages.push({ role: "assistant", content, ...(calls.length ? { tool_calls: calls } : {}) });
+        if (!calls.length) {
+          finalText = content;
+          return { status: "done", summary: finalText || "(done)", steps };
+        }
+        for (const call of calls) {
+          if (signal?.aborted) return { status: "stopped", summary: "Stopped.", steps };
+          const name = call.function?.name;
+          const args = safeParse(call.function?.arguments) || {};
+          const t = this._tool(name);
+          const gate = canRunTool(t, args);
+          let out = "";
+          if (!gate.ok) {
+            out = `Error: ${gate.reason}`;
+          } else {
+            try {
+              const ctx = { emit: () => {}, signal, isSubtask, model: useModel, onAbort: (fn) => signal?.addEventListener("abort", fn, { once: true }) };
+              let r2;
+              if (this.builtins[name]) r2 = await this.builtins[name].run(args, ctx);
+              else if (name.startsWith("mcp__")) r2 = await this.mcp.call(name, args, signal);
+              else throw new Error(`Unknown tool: ${name}`);
+              out = String(r2?.content ?? "");
+            } catch (e) {
+              out = `Error: ${e.message || e}`;
+            }
+          }
+          if (out.length > 10000) out = out.slice(0, 5000) + "\n…[truncated]…\n" + out.slice(-4000);
+          messages.push({ role: "tool", tool_call_id: call.id || rid(), content: out });
+        }
+      }
+      return { status: "done", summary: finalText || `Reached step limit (${capSteps}).`, steps };
+    } finally {
+      awake();
+    }
   }
 
   closeAll() {

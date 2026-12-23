@@ -8,7 +8,7 @@
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' rx='14' fill='%236d5efc'/><text x='50%25' y='56%25' font-size='30' text-anchor='middle' fill='white' font-family='Arial' font-weight='700' dominant-baseline='middle'>LM</text></svg>" />
   <!-- build:head -->
   <link rel="preconnect" href="https://dqdktavmuhvntftrjqgi.supabase.co" crossorigin />
-  <link rel="stylesheet" href="min/styles.css?v=89a859de99" />
+  <link rel="stylesheet" href="min/styles.css?v=d706dc7ea4" />
   <script defer src="vendor/supabase.slim.min.js?v=ff454de7ff"></script>
   <script defer src="vendor/marked.umd.min.js?v=4d31a4e7ba"></script>
   <script defer src="vendor/purify.min.js?v=f69a46022a"></script>
@@ -171,6 +171,7 @@
         </div>
         <button id="ctx-compact" class="ctx-compact hidden" type="button" title="Compact now: summarize older messages to free up context" aria-label="Compact now"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 14h6v6"/><path d="M20 10h-6V4"/><path d="m14 10 7-7"/><path d="m3 21 7-7"/></svg><span class="cc-label">Compact</span></button>
         <div id="agent-status" class="agent-status agent-only">
+          <button id="agent-routines-btn" class="helper-status routines-btn" type="button" title="Scheduled routines on the rig"><span class="rt-ic" aria-hidden="true">⏱</span><span class="label">Routines</span><span id="routines-badge" class="rt-badge hidden" aria-label="Unread routine runs">0</span></button>
           <button id="helper-status" class="helper-status" type="button" title="Agent settings"><span class="dot"></span><span class="label">Helper</span></button>
         </div>
         <span id="ka-pill" class="ka-pill hidden" role="status" aria-live="polite"></span>
@@ -325,6 +326,7 @@
         <button class="as-tab" data-tab="tools" type="button">Tools</button>
         <button class="as-tab" data-tab="mcp" type="button">MCP servers</button>
         <button class="as-tab" data-tab="instructions" type="button">Instructions</button>
+        <button class="as-tab" data-tab="routines" type="button">Routines <span id="tab-routines-badge" class="rt-badge hidden">0</span></button>
         <button class="as-tab" data-tab="skills" type="button">Skills</button>
       </div>
 
@@ -341,6 +343,18 @@
           <textarea id="ag-roots" rows="2" placeholder="C:\Users\you\agent-workspace"></textarea>
         </label>
         <button id="ag-save-roots" class="btn sm" type="button">Update workspace folders</button>
+        <div class="ag-subbox mt">
+          <h4 class="mcp-h">Browser &amp; Web Search</h4>
+          <label class="check"><input type="checkbox" id="ag-browser-persist" /> Persistent browser profile on the rig <span class="muted">(keeps logins in <code>~/.lmstudio-agent/browser-profile</code>)</span></label>
+          <div class="row-btns">
+            <button id="ag-browser-clear" class="btn sm" type="button">Clear browser profile</button>
+            <span id="ag-browser-info" class="muted small"></span>
+          </div>
+          <label class="mt">Custom search endpoint <span class="muted">(optional SearXNG JSON URL; leave blank for built-in DuckDuckGo)</span>
+            <input id="ag-search-endpoint" type="url" placeholder="https://searx.example.com/search" />
+          </label>
+          <button id="ag-save-browser" class="btn sm" type="button">Save browser &amp; search settings</button>
+        </div>
       </section>
 
       <section class="as-pane hidden" data-pane="approvals">
@@ -350,6 +364,7 @@
         <label class="check"><input type="checkbox" id="ap-cmd" /> Auto-approve terminal commands</label>
         <label class="check"><input type="checkbox" id="ap-browser" /> Auto-approve browser actions</label>
         <label class="check"><input type="checkbox" id="ap-mcp" /> Auto-approve all MCP tools</label>
+        <label class="check"><input type="checkbox" id="ap-memory" checked /> Auto-approve memory updates (<code>save_memory</code>, <code>forget_memory</code>)</label>
         <label class="check danger-check"><input type="checkbox" id="ap-all" /> Auto-approve <b>everything</b> (YOLO; not recommended)</label>
         <label class="inline">Max steps per run <input type="number" id="ap-steps" min="1" max="500" /></label>
         <p class="muted small">Per-tool "always allow" toggles are in the Tools tab.</p>
@@ -438,6 +453,58 @@
         <div id="in-text-models" class="muted small"></div>
       </section>
 
+      
+      <section class="as-pane hidden" data-pane="routines">
+        <div class="row-btns rt-toolbar">
+          <span class="muted small">Scheduled prompts run automatically on your rig even when the browser is closed. Dangerous commands are never auto-approved.</span>
+          <span class="spacer"></span>
+          <button id="rt-refresh" class="btn sm" type="button">↻ Refresh</button>
+          <button id="rt-new-btn" class="btn sm primary" type="button">＋ New routine</button>
+        </div>
+        <div id="rt-form-wrap" class="rt-form hidden">
+          <div class="rt-form-head">
+            <b id="rt-form-title">New routine</b>
+            <span class="spacer"></span>
+            <button id="rt-form-cancel" class="icon-btn" type="button" aria-label="Close">✕</button>
+          </div>
+          <input type="hidden" id="rt-edit-id" value="" />
+          <div class="grid2">
+            <label>Name<input id="rt-name" type="text" placeholder="Morning repo summary" maxlength="120" /></label>
+            <label>Schedule <span class="muted">(@every, @hourly, @daily, @weekly, or 5-field cron)</span>
+              <input id="rt-schedule" type="text" placeholder="@daily 09:00" />
+            </label>
+          </div>
+          <div class="rt-presets" role="group" aria-label="Schedule presets">
+            <button type="button" class="chip" data-rt-preset="@every 30m">Every 30m</button>
+            <button type="button" class="chip" data-rt-preset="@hourly">Hourly</button>
+            <button type="button" class="chip" data-rt-preset="@daily 09:00">Daily 09:00</button>
+            <button type="button" class="chip" data-rt-preset="@weekly MON 09:00">Weekly Mon 09:00</button>
+            <button type="button" class="chip" data-rt-preset="0 9 * * 1-5">Weekdays 09:00</button>
+          </div>
+          <label>Prompt<textarea id="rt-prompt" rows="4" placeholder="Check git status and summarize any uncommitted work or open issues…"></textarea></label>
+          <div class="grid2">
+            <label>Approval level
+              <select id="rt-approve">
+                <option value="read">Read-only safe (default)</option>
+                <option value="edit">Read + file edits</option>
+                <option value="cmd">Read + edits + safe commands</option>
+                <option value="none">Strict read-only</option>
+              </select>
+            </label>
+            <label>Max steps<input id="rt-steps" type="number" min="1" max="50" value="15" /></label>
+          </div>
+          <label>Model <span class="muted">(optional; blank uses the loaded LM Studio model)</span>
+            <input id="rt-model" type="text" placeholder="Leave blank for active model" />
+          </label>
+          <div class="row-btns">
+            <button id="rt-save-btn" class="btn primary" type="button">Save routine</button>
+            <button id="rt-cancel-btn" class="btn" type="button">Cancel</button>
+            <span id="rt-form-msg" class="muted small"></span>
+          </div>
+        </div>
+        <div id="rt-list" class="rt-list"></div>
+      </section>
+
       <section class="as-pane hidden" data-pane="skills">
         <p class="muted small">Skills are short guides added to the agent's instructions when they're on. <b>Auto</b> turns a skill on when this task or your workspace looks like a match (for example, Twine files). Each one uses some of the model's context window — the token cost is shown next to the name.</p>
         <div id="skills-list" class="skills-list"></div>
@@ -467,15 +534,15 @@
   <div id="mode-scrim" class="ma-scrim hidden"></div>
   <div id="mode-menu" class="mode-menu hidden" role="listbox" aria-label="Mode"></div>
   <!-- build:body -->
-  <script>window.__LMW_V={"config.js":"97d99e6a62","ui-guard.js":"a6aebaecda","recover.js":"5752d7701c","app.js":"1d0b59981b","models.js":"2b3f3bd6b3","actions.js":"4d03a1a655","longchat.js":"15280edf4e","outbox.js":"a9b0ea8628","mcp-catalog.js":"d1f729256d","skills-catalog.js":"d05fa2c8bf","agent.js":"5fd64e43c6","comfy.js":"6afa9e33fe","comfygpu.js":"cdaddca7f1","lorapage.js":"c6deefedaa","loracreate.js":"f8d9e0fce2","sillytavern.js":"0f15e50ed2","aiimage.js":"4a9f17b4a3","agent-server/context-core.js":"702baf0837","agent-server/phases.js":"36619ead73","agent-server/effort.js":"0fae41008f","comfy-core.js":"473510f077","agent-server/lora-core.js":"02fc3b0134","agent-server/dataset-core.js":"d99edd68d4"};window.__LMW_ASSET=function(f){var v=window.__LMW_V[f];return v?"min/"+f+"?v="+v:f};</script>
-  <script type="module">import * as C from "./min/agent-server/context-core.js?v=702baf0837"; window.LMWContext = C; import * as P from "./min/agent-server/phases.js?v=36619ead73"; window.LMWPhases = P; import * as E from "./min/agent-server/effort.js?v=0fae41008f"; window.LMWEffort = E;</script>
+  <script>window.__LMW_V={"config.js":"97d99e6a62","ui-guard.js":"a6aebaecda","recover.js":"5752d7701c","app.js":"db3463e1d0","models.js":"2b3f3bd6b3","actions.js":"4d03a1a655","longchat.js":"440cb0fbc6","outbox.js":"a9b0ea8628","mcp-catalog.js":"d1f729256d","skills-catalog.js":"d05fa2c8bf","agent.js":"298e19fab4","comfy.js":"6afa9e33fe","comfygpu.js":"cdaddca7f1","lorapage.js":"c6deefedaa","loracreate.js":"f8d9e0fce2","sillytavern.js":"0f15e50ed2","aiimage.js":"4a9f17b4a3","agent-server/context-core.js":"b1740652ef","agent-server/phases.js":"c8fca795fd","agent-server/effort.js":"0fae41008f","comfy-core.js":"473510f077","agent-server/lora-core.js":"02fc3b0134","agent-server/dataset-core.js":"d99edd68d4"};window.__LMW_ASSET=function(f){var v=window.__LMW_V[f];return v?"min/"+f+"?v="+v:f};</script>
+  <script type="module">import * as C from "./min/agent-server/context-core.js?v=b1740652ef"; window.LMWContext = C; import * as P from "./min/agent-server/phases.js?v=c8fca795fd"; window.LMWPhases = P; import * as E from "./min/agent-server/effort.js?v=0fae41008f"; window.LMWEffort = E;</script>
   <script defer src="min/ui-guard.js?v=a6aebaecda"></script>
   <script defer src="min/recover.js?v=5752d7701c"></script>
   <script defer src="min/models.js?v=2b3f3bd6b3"></script>
   <script defer src="min/actions.js?v=4d03a1a655"></script>
-  <script defer src="min/longchat.js?v=15280edf4e"></script>
+  <script defer src="min/longchat.js?v=440cb0fbc6"></script>
   <script defer src="min/outbox.js?v=a9b0ea8628"></script>
-  <script defer src="min/app.js?v=1d0b59981b"></script>
+  <script defer src="min/app.js?v=db3463e1d0"></script>
   <!-- /build:body -->
 </body>
 </html>

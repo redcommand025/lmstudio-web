@@ -9,7 +9,10 @@ import crypto from "node:crypto";
 import { Readable } from "node:stream";
 import { parseArgs, loadConfig, saveConfig, expandHome } from "./config.js";
 import { builtinTools, makeSandbox, readRules, classifyCommand, scanWorkspace } from "./tools.js";
-import { browserTools, browserAvailable, installBrowser } from "./browser.js";
+import { browserTools, browserAvailable, browserProfileInfo, installBrowser } from "./browser.js";
+import { webSearchTool } from "./websearch.js";
+import { makeRoutines } from "./routines.js";
+import { makeSubtasks } from "./subtasks.js";
 import { McpManager } from "./mcp.js";
 import { RunEngine } from "./runs.js";
 import { ModelJobs } from "./modeljobs.js";
@@ -22,7 +25,7 @@ import { makeGpuMeter, fixtureRunner } from "./gpumem.js";
 import { makeVault } from "./vault.js";
 import { makeLoras } from "./loras.js";
 import { makeImageGen, packResult } from "./imagegen.js";
-import { makePreviewStore, previewWidth, previewQuality, isProgressiveFmt } from "./previews.js";
+import { makePreviewStore, makePreview, previewWidth, previewQuality, isProgressiveFmt } from "./previews.js";
 import * as VC from "./vault-crypto.js";
 import { makeSillyTavern } from "./sillytavern.js";
 import { makeStVault } from "./st-vault.js";
@@ -37,7 +40,7 @@ import { makePanic, panicArgs } from "./panic.js";
 import { makeLoraCreate } from "./loracreate.js";
 import { makeKeepAwake } from "./keepawake.js";
 
-const VERSION = "1.9.8";
+const VERSION = "2.0.0";
 // 1.6.3: which code is this? A stale npx cache can keep running an older helper. npx github:… unpacks the repo tarball,
 // whose package.json has no commit, so the commit is stamped here on each release (and read from git when run from a clone).
 const RELEASE_COMMIT = "";
@@ -96,7 +99,8 @@ if (panicOpts.force) { // `--panic-window` while a helper is already running: as
 }
 
 const sandbox = makeSandbox(cfg);
-const builtins = { ...builtinTools(cfg, sandbox), ...(cfg.browser?.enabled !== false ? browserTools(cfg) : {}) };
+const browserHandle = cfg.browser?.enabled !== false ? browserTools(cfg) : null;
+const builtins = { ...builtinTools(cfg, sandbox), ...webSearchTool(cfg), ...(browserHandle || {}) };
 const mcp = new McpManager({ info: (m) => console.log(m), warn: (m) => console.warn(m) }, {
   oauthDir: path.join(path.dirname(CONFIG_FILE), "oauth"),
   defaultRedirect: () => `http://localhost:${cfg.port}/oauth/callback`,
@@ -132,6 +136,20 @@ const runEngine = new RunEngine({
   toolList: () => toolList(), classifyCommand,
   log: { info: (m) => console.log(m), warn: (m) => console.warn(m) },
 });
+const routineListeners = new Set();
+const routines = makeRoutines({
+  dir: path.dirname(CONFIG_FILE),
+  runPrompt: (opts) => runEngine.runHeadless(opts),
+  onEvent: (ev) => { for (const fn of routineListeners) try { fn(ev); } catch {} },
+  log: { info: (m) => console.log(m), warn: (m) => console.warn(m) },
+});
+const subtasks = makeSubtasks({
+  runPrompt: (opts) => runEngine.runHeadless(opts),
+  onEvent: (ev) => { for (const fn of routineListeners) try { fn(ev); } catch {} },
+  log: { info: (m) => console.log(m), warn: (m) => console.warn(m) },
+});
+Object.assign(builtins, routines.tools, subtasks.tools);
+runEngine.hooks = { ...(runEngine.hooks || {}), onStopRun: (runId) => subtasks.stopForParent(runId) };
 const modelJobs = new ModelJobs(cfg, { info: (m) => console.log(m), warn: (m) => console.warn(m) }, keepAwake);
 function runEvents(req, res, cors, id, after, lite = false) {
   const r = runEngine.get(id);
@@ -164,8 +182,10 @@ function runWatch(req, res, cors, userId) {
   const send = (o) => { try { res.write(`data: ${JSON.stringify(o)}\n\n`); } catch {} };
   send({ type: "dl", full: true, jobs: loras.jobsView(12) });
   const unDl = loras.onDl(send);
+  send({ type: "routines", unreadTotal: routines.unreadTotal(), runningIds: routines.getList().runningIds });
+  routineListeners.add(send);
   const hb = setInterval(() => { try { res.write(": hb\n\n"); } catch {} }, 25000);
-  res.on("close", () => { clearInterval(hb); unsub(); unDl(); });
+  res.on("close", () => { clearInterval(hb); unsub(); unDl(); routineListeners.delete(send); });
 }
 
 function toolList() {
@@ -590,7 +610,7 @@ async function proxyLmStudio(req, res, cors, rest) {
 // "Press this to stop everything" window on the rig (panic.js): local-only routes, handled before CORS/auth below.
 const panic = makePanic({
   port: cfg.port, dir: path.dirname(CONFIG_FILE), log: { info: (m) => console.log(m), warn: (m) => console.warn(m) },
-  abortRuns: async () => { let n = await loraCreate.panic().catch(() => 0); for (const r of [...runEngine.runs.values()]) if (runEngine.stop(r.id)) n++; for (const c of running.values()) { try { c.abort(); n++; } catch {} } return n; },
+  abortRuns: async () => { let n = await loraCreate.panic().catch(() => 0); n += routines.stopAll(); n += subtasks.stopAll(); for (const r of [...runEngine.runs.values()]) if (runEngine.stop(r.id)) n++; for (const c of running.values()) { try { c.abort(); n++; } catch {} } return n; },
   comfyBase: () => comfy.base(), lmUrl: () => cfg.lmstudioUrl, lmToken: () => cfg.lmstudioToken, stPort: () => sillyTavern.conf().port,
   lockVault: () => vault.lock(null, true), stopSillyTavern: () => sillyTavern.shutdown(), stopComfyProc: () => comfyProc.stopAll(),
   stopTailscaleWatch: () => { try { typeof tailscaleCheck !== "undefined" && tailscaleCheck.stop(); } catch {} },
@@ -717,11 +737,15 @@ const server = http.createServer(async (req, res) => {
         lmstudioUrl: cfg.lmstudioUrl,
         comfyuiUrl: comfy.base(),
         browserAvailable: cfg.browser?.enabled !== false && (await browserAvailable()),
+        browserPersistentProfile: !!cfg.browser?.persistentProfile,
+        browserProfile: browserProfileInfo(),
+        searchEndpoint: cfg.searchEndpoint || "",
+        routinesUnread: routines.unreadTotal(),
         rules: await readRules(cfg),
         mcp: mcp.status().map((s) => ({ name: s.name, status: s.status, error: s.error, toolCount: s.tools.length })),
         configFile: CONFIG_FILE,
         prereqs: { node: process.version, npx: hasExe("npx"), uvx: hasExe("uvx"), docker: hasExe("docker") },
-        features: ["mcp-test", "mcp-oauth", "mcp-mask", "mcp-patch", "workspace-scan", "runs", "stages", "model-load", "effort", "longchat", "comfyui", "comfy-vault", "comfy-gpu", "sillytavern", "ai-image", "server-loops", "keep-awake"],
+        features: ["mcp-test", "mcp-oauth", "mcp-mask", "mcp-patch", "workspace-scan", "runs", "stages", "model-load", "effort", "longchat", "comfyui", "comfy-vault", "comfy-gpu", "sillytavern", "ai-image", "server-loops", "keep-awake", "agent-v2", "routines", "subtasks", "web-search", "browser-v2"],
       }, cors);
     }
     if (p === "/api/session" && req.method === "POST") {
@@ -760,10 +784,30 @@ const server = http.createServer(async (req, res) => {
     if (p === "/api/runs/watch" && req.method === "GET") return runWatch(req, res, cors, url.searchParams.get("user") || null);
     const bm = p.match(/^\/api\/runs\/([\w-]{8,64})\/blob\/(\d{1,5})$/);
     if (bm && req.method === "GET") {
+      const sid = String(req.headers["x-lmw-vault"] || "");
+      const vs = vault.status(sid);
+      if (vs.active && vs.locked) return send(res, 423, { error: "Unlock Privacy Lock to view screenshots.", locked: true }, { ...cors, "Cache-Control": "private, no-store" });
       const b = runEngine.blob(bm[1], Number(bm[2]));
       if (!b) return send(res, 404, { error: "That screenshot is no longer on the rig." }, cors);
-      res.writeHead(200, { ...cors, "Content-Type": b.mime, "Content-Length": b.data.length, "Cache-Control": "private, max-age=86400" });
-      return res.end(b.data);
+      const wParam = url.searchParams.get("w");
+      const qParam = url.searchParams.get("q");
+      const prog = isProgressiveFmt(url.searchParams.get("fmt"));
+      let outBuf = b.data, outMime = b.mime, isProg = false;
+      if ((wParam != null || prog) && /^image\/(jpeg|png)$/i.test(b.mime)) {
+        const w = wParam != null ? previewWidth(wParam) : 960;
+        const q = previewQuality(qParam, 75);
+        const pv = makePreview(b.data, w, q, { progressive: prog });
+        if (pv?.buf) { outBuf = pv.buf; outMime = "image/jpeg"; isProg = !!pv.progressive; }
+      }
+      res.writeHead(200, {
+        ...cors,
+        "Content-Type": outMime,
+        "Content-Length": outBuf.length,
+        "Cache-Control": vs.active ? "private, no-store" : "private, max-age=86400",
+        "X-Content-Type-Options": "nosniff",
+        ...(isProg ? { "X-LMW-Progressive": "1" } : {}),
+      });
+      return res.end(outBuf);
     }
     const rm = p.match(/^\/api\/runs\/([\w-]{8,64})(\/events|\/stop|\/approve|\/synced)?$/);
     if (rm) {
@@ -803,6 +847,46 @@ const server = http.createServer(async (req, res) => {
       running.get(id)?.abort();
       return send(res, 200, { ok: running.has(id) }, cors);
     }
+
+    // ---------- Agent v2.0.0: Routines, Sub-tasks, Browser profile ----------
+    if (p === "/api/routines" && req.method === "GET") return send(res, 200, routines.getList(), { ...cors, "Cache-Control": "no-store" });
+    if (p === "/api/routines" && req.method === "POST") {
+      try { return send(res, 200, { routine: routines.create(await readJson(req)) }, cors); }
+      catch (e) { return send(res, e.status || 400, { error: e.message || String(e) }, cors); }
+    }
+    const rtm = p.match(/^\/api\/routines\/([\w-]{6,64})(\/run|\/stop|\/read)?$/);
+    if (rtm) {
+      const id = rtm[1], act = rtm[2] || "";
+      try {
+        if (!act && req.method === "PUT") return send(res, 200, { routine: routines.update(id, await readJson(req)) }, cors);
+        if (!act && req.method === "DELETE") return send(res, 200, routines.remove(id), cors);
+        if (act === "/run" && req.method === "POST") {
+          const entry = await routines.runNow(id, { trigger: "manual" });
+          return send(res, 200, { ok: true, entry }, cors);
+        }
+        if (act === "/stop" && req.method === "POST") return send(res, 200, { ok: routines.stop(id) }, cors);
+        if (act === "/read" && req.method === "POST") return send(res, 200, { routine: routines.markRead(id) }, cors);
+        return send(res, 405, { error: "Method not allowed" }, cors);
+      } catch (e) { return send(res, e.status || 400, { error: e.message || String(e) }, cors); }
+    }
+    if (p === "/api/subtasks" && req.method === "GET") return send(res, 200, { subtasks: subtasks.list(url.searchParams.get("parent") || null) }, { ...cors, "Cache-Control": "no-store" });
+    const subm = p.match(/^\/api\/subtasks\/([\w-]{6,64})(\/stop)?$/);
+    if (subm) {
+      const id = subm[1], act = subm[2] || "";
+      if (!act && req.method === "GET") {
+        const st = subtasks.get(id);
+        return st ? send(res, 200, { subtask: st }, { ...cors, "Cache-Control": "no-store" }) : send(res, 404, { error: "Sub-task not found." }, cors);
+      }
+      if (act === "/stop" && req.method === "POST") return send(res, 200, { ok: subtasks.stop(id) }, cors);
+      return send(res, 405, { error: "Method not allowed" }, cors);
+    }
+    if (p === "/api/browser/profile" && req.method === "DELETE") {
+      try {
+        const r = browserHandle?._clearProfile ? await browserHandle._clearProfile() : { ok: true };
+        return send(res, 200, { ...r, browserProfile: browserProfileInfo() }, cors);
+      } catch (e) { return send(res, 500, { error: e.message || String(e) }, cors); }
+    }
+
     if (p === "/api/config" && req.method === "PUT") {
       const body = await readJson(req);
       if (Array.isArray(body.workspaceRoots) && body.workspaceRoots.length) {
@@ -811,8 +895,12 @@ const server = http.createServer(async (req, res) => {
         cfg.workspaceRoots = roots;
       }
       if (typeof body.commandTimeoutSeconds === "number") cfg.commandTimeoutSeconds = body.commandTimeoutSeconds;
+      if (body.browser && typeof body.browser === "object") {
+        cfg.browser = { ...(cfg.browser || {}), ...(typeof body.browser.persistentProfile === "boolean" ? { persistentProfile: body.browser.persistentProfile } : {}) };
+      }
+      if (typeof body.searchEndpoint === "string") cfg.searchEndpoint = body.searchEndpoint.trim().slice(0, 500);
       save();
-      return send(res, 200, { ok: true, workspaceRoots: cfg.workspaceRoots }, cors);
+      return send(res, 200, { ok: true, workspaceRoots: cfg.workspaceRoots, browserPersistentProfile: !!cfg.browser?.persistentProfile, searchEndpoint: cfg.searchEndpoint || "" }, cors);
     }
     if (p === "/api/mcp" && req.method === "GET") return send(res, 200, mcpPublic(), cors);
     if (p === "/api/mcp/relay-callback" && req.method === "POST") {
@@ -930,9 +1018,10 @@ server.listen(cfg.port, cfg.host, async () => {
   loraCreate.boot();
   tailscaleCheck.boot(); // non-blocking Tailscale check + self-heal (see tailscale.js)
   stVault.refresh();
+  routines.start();
   await mcp.syncAll(cfg.mcpServers);
 });
 
-const shutdown = async () => { try { keepAwake.shutdown(); } catch {} try { tailscaleCheck.stop(); } catch {} try { runEngine.closeAll(); } catch {} try { await sillyTavern.shutdown(); } catch {} try { await comfyProc.shutdown(); } catch {} await mcp.closeAll(); process.exit(0); };
+const shutdown = async () => { try { routines.shutdown(); } catch {} try { subtasks.stopAll(); } catch {} try { await browserHandle?._closeAll?.(); } catch {} try { keepAwake.shutdown(); } catch {} try { tailscaleCheck.stop(); } catch {} try { runEngine.closeAll(); } catch {} try { await sillyTavern.shutdown(); } catch {} try { await comfyProc.shutdown(); } catch {} await mcp.closeAll(); process.exit(0); };
 process.on("SIGINT", shutdown);
 process.on("SIGTERM", shutdown);

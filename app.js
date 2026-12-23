@@ -1785,6 +1785,7 @@ function startApp() {
                 if (ev.type === "runs") handleRunList(ev.runs || []);
                 else if (ev.type === "session" && ev.session) await applyHelperSession(ev.session);
                 else if (ev.type === "dl") applyDl(ev);
+          else if (ev.type === "routines") window.Agent?.onRoutinesEvent?.(ev);
               } catch (e) { console.warn("run list push:", e); }
             }
           }

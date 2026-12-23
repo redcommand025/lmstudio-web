@@ -41,6 +41,9 @@ A pure static site (HTML/CSS/JS) hosted on GitHub Pages. The multi-step work run
 - 🔁 Automatic recovery from LM Studio's "peg-native format" error (silent retries, text tool calls as a fallback).
 
 ### Agent mode
+
+**New in v2.0.0:** Assistant-level Agent mode with **Scheduled routines on the rig** (`@every`, `@hourly`, `@daily`, `@weekly`, 5-field cron), **Live task checklists** (`plan_tasks`), **Agent-driven Memory tools** (`save_memory`, `recall_memory`, `forget_memory`), **Background sub-tasks** (`spawn_subtask`, `check_subtask`, `list_subtasks`), and **Built-in `web_search` + upgraded Playwright browser automation** (persistent profile, `browser_click_text`, `browser_fill_form`, `browser_wait`, `browser_extract`, and 600 kbps progressive screenshots).
+
 - ⚡ Cline-style agent: read, write and edit files (with a diff preview), search code, run terminal commands, fetch web pages, drive a headless browser and use **any MCP server** on your rig.
 - Per-action **Approve / Reject**, **Plan** (read-only) and **Act** modes, auto-approve rules (dangerous commands always ask), saved task history.
 - 🧰 MCP catalog with guided setup for GitHub, Google Workspace, Slack, Notion, databases and more, including OAuth sign-in.

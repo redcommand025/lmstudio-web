@@ -4,6 +4,15 @@ All notable changes to [LM Studio Web](README.md). Newest first.
 
 Entries from 1.6.1 to 1.7.42 are the detailed release notes that used to live in the README, kept word for word. Earlier versions had no separate release notes: the next part keeps the feature descriptions the old README carried for them (also word for word), and the last part lists every commit from the git history.
 
+## 2.0.0: Assistant-level Agent mode (Routines, Live Checklists, Memory Tools, Sub-Tasks & Web/Browser v2)
+
+- **Scheduled routines on the rig (`agent-server/routines.js`):** Create, edit, pause/resume, run on demand, and delete recurring prompts stored in `~/.lmstudio-agent/routines.json`. Supports `@every Nm/Nh`, `@hourly`, `@daily HH:MM`, `@weekly MON HH:MM`, and 5-field cron in the rig's local timezone while the browser is closed. Includes agent tools (`create_routine`, `list_routines`, `update_routine`, `delete_routine`, `run_routine_now`), capped run history, unread badge in the Agent topbar, a dedicated **Routines** tab in Agent settings, strict dangerous-command blocking, and Panic/shutdown abort.
+- **Live task checklist (`plan_tasks`):** Auto-approved planning tool available in both Plan and Act modes that renders a collapsible, progress-tracked Obsidian Slate checklist card inline in Agent chat and persists across refreshes and reconnects.
+- **Agent-driven cross-chat memory (`save_memory`, `recall_memory`, `forget_memory`):** Native tools synced with Settings → Memory (deduped, secret/credential guardrail, compact memory pills in chat, configurable auto-approve toggle in Approvals, keeping `remember`/`forget` aliases).
+- **Background sub-tasks (`spawn_subtask`, `check_subtask`, `list_subtasks`):** Isolated rig-side sub-tasks (`agent-server/subtasks.js`) with their own clean context window, read-only default, concurrency cap (3), strict recursion guard, parent Stop & Panic abort, and live collapsible Sub-task cards in chat.
+- **Built-in web search & upgraded browser automation:** Added zero-config `web_search` (`agent-server/websearch.js`, DuckDuckGo HTML/Lite + optional SearXNG endpoint), persistent browser profile option (`~/.lmstudio-agent/browser-profile` + Clear profile button), semantic browser actions (`browser_click_text`, `browser_fill_form`, `browser_wait`, `browser_extract`), and inline progressive-JPEG browser screenshots respecting **Low Data / 600 kbps** tap-to-load and **Privacy Lock**.
+- Needs a page refresh and a helper restart.
+
 ## 1.9.8: Decluttered mobile sidebar
 
 - **One-row header:** The phone/tablet drawer now opens with the brand on the left and a compact **+ New** button plus a clear close (×) button on the same line, instead of a separate full-width "New chat" row under the brand.
@@ -297,25 +306,3 @@ While the helper has real work (LoRA training or image gathering in Create LoRA,
 ## 1.7.12: Relevance in the LoRA browser's Sort
 
 - **Relevance in the LoRA browser's Sort (site + helper v1.7.12)**: the Sort list has **Relevance** for Civitai and Hugging Face. Neither API has a "relevance" sort (Civitai answers 400 for `sort=Relevancy`; Hugging Face answers 400 for `sort=relevance`). So for Relevance the helper leaves `sort` (and Civitai's `period`) out: with search words, Civitai then returns its own ranking for the words (the same order as its `sort=Hot`), and Hugging Face its default ranking. Without search words it is Civitai's default order (Hot) / Hugging Face's default order (trending), and a note under the tools says so. The page never re-sorts Relevance results; Load more appends them below as before. A search with new words switches to Relevance unless the user picked a sort themselves; clearing the words goes back to the earlier sort. The sort (and whether the user picked it) is remembered per account.
-
-## 1.7.11: ✨ Expand idea "Assignment to constant variable"
-
-- **✨ Expand idea "Assignment to constant variable" (site v1.7.11; no helper restart needed, refresh the page)**: helper 1.7.8 added a retry-without-`reasoning_effort` fallback that reassigned `const body`, so every ✨ Expand idea failed with *Prompt helper: Assignment to constant variable.* before the answer was read. The same mistake was in the in-tab chat/agent `streamChat`, where it only fired when LM Studio refused `reasoning_effort` in the reply stream. Both are now `let`. Test: `tests/const-assign.test.mjs` (lints every site and helper script for assignments to `const`), plus the e2e `tests/e2e/expand-idea.cjs`.
-
-## 1.7.10: ComfyUI started only once
-
-- **ComfyUI started only once (site + helper v1.7.10; restart the helper)**: before, several Start requests that arrived while ComfyUI was still booting (a double tap, a retry on a slow connection, another tab or device, Start plus an image that auto-starts it) could each launch their own ComfyUI, and a helper restart while ComfyUI was booting launched another. Now all start paths (the ▶ Start button, auto-start on generate / Load, the AI image tool, start with the helper) share one in-flight start. The helper writes the pid of the ComfyUI it started to `~/.lmstudio-agent/comfyui-proc.json`, so a restarted helper picks that ComfyUI up again (and can stop it) instead of starting a new one. Before starting, it also checks whether something is already listening on ComfyUI's port or a ComfyUI process (`python … ComfyUI/main.py`, `ComfyUI.exe`) is already running but not answering yet; if so it doesn't start another and says so. On the page, ▶ Start ignores a second tap and reads **Starting…** while ComfyUI boots. Stop and the stop-everything button close the whole ComfyUI process tree, including a ComfyUI that is still booting or was started by hand.
-
-## 1.7.9: LoRA bug pass
-
-- **LoRA bug pass (site v1.7.9; no helper restart needed, refresh the page)**:
-  - *Load more no longer makes the feed jump.* The cause was that every Load more re-drew the whole page twice (cancelling a touch scroll that was still gliding) and then re-sorted everything loaded, so a new page with bigger numbers pushed the cards you were reading around. Now the new page is sorted by itself and appended below; the cards already shown are not touched (same DOM, same place, same scroll offset), the button is swapped in place, a second tap while a page is on its way is ignored, and the end shows "That's everything for this search." A failed Load more keeps the cards and shows a message (before, it replaced the whole list with the error).
-  - *Pictures are never cropped.* Browse and Library thumbnails, and the ⓘ view, show the whole picture (`object-fit: contain`) in a box that keeps its size (Browse 4:5, Library 1:1, ⓘ 3:4), so nothing shifts when the picture arrives. The ⓘ picture was also cut off at the bottom (its image was taller than its box).
-  - Also fixed: ⓘ "Full image" on a Browse result asked for the same 450 px picture (it now asks the Civitai CDN for the original); a video is no longer a picture in ⓘ; a new search closes an ⓘ that pointed into the old list; Hugging Face no longer inherits "Highest rated" (it has none) from Civitai or from a saved choice; opening Browse started the first search twice.
-  - Tests: `lora-loadmore.cjs` (Load more positions/scroll, double tap, end, failed page, uncropped pictures) and `lora-bugpass.cjs` (Low data + Load more, ⓘ, Full image, Hugging Face sort, no sideways overflow at 390/320 px).
-
-## 1.7.8: Expand idea / Effort "Off" fix
-
-- **Expand idea / Effort "Off" fix (site + helper v1.7.8)**: newer LM Studio builds reject `reasoning_effort: "off"` (*Invalid 'reasoning_effort' value: 'off'. Supported values: none, minimal, low, medium, high, xhigh*). One shared mapper (`agent-server/effort.js`) now turns off/false/disabled into `none`, keeps valid values and drops others (e.g. `on`). The Effort picker still says "Off". The helper's `/lmstudio` proxy rewrites it too, so an old cached site is fixed by restarting the helper. If LM Studio still refuses `reasoning_effort`, the request is retried once without it.
-
-## 1.7.7

@@ -222,7 +222,7 @@ window.__startLong = () => {
       ctx: ctxPayload(convId, model, "chat"),
     };
   }
-  const agentToolNames = (ctx) => (Cx() ? Cx().toolNames({ history: true, memory: memoryOn(ctx?.id), image: agentImageOn() }) : []);
+  const agentToolNames = (ctx) => (Cx() ? Cx().toolNames({ history: true, memory: memoryOn(ctx?.id), image: agentImageOn(), plan: true }) : []);
   async function agentPrepare(ctx, sysBase, toolsT) {
     const C = Cx();
     if (!C) return null;

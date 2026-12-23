@@ -32,7 +32,8 @@ export function defaults() {
     shell: "",
     commandTimeoutSeconds: 120,
     maxOutputChars: 100000,
-    browser: { enabled: true, headless: true, executablePath: "", channel: "" },
+    browser: { enabled: true, headless: true, persistentProfile: false, executablePath: "", channel: "" },
+    searchEndpoint: "",
     mcpServers: {},
   };
 }

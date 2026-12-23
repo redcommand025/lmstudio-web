@@ -161,6 +161,7 @@ window.__startAgent = () => {
     if (ap.all) return true;
     if (!t) return false;
     if (ap.tools.includes(t.name) || t.autoApprove) return true;
+    if (t.name === "save_memory" || t.name === "forget_memory") return ap.memory !== false;
     const c = category(t);
     if (t.readOnly && ap.readOnly) return true;
     if (c === "edit" && ap.edits) return true;
@@ -593,12 +594,169 @@ window.__startAgent = () => {
       return `<span class="${cls}">${esc(l)}</span>`;
     }).join("")}</pre>`;
   }
+
+  const MEM_TOOLS = new Set(["save_memory", "recall_memory", "forget_memory", "remember", "forget"]);
+  const SUB_TOOLS = new Set(["spawn_subtask", "check_subtask"]);
+
+  function renderChecklistCard(host, cl) {
+    if (!cl || !Array.isArray(cl.tasks)) return;
+    const total = cl.total || cl.tasks.length || 0;
+    const done = cl.done ?? cl.tasks.filter((t) => t.status === "done").length;
+    const pct = total ? Math.round((done / total) * 100) : 0;
+    const icons = { pending: "○", in_progress: "◐", done: "✓", blocked: "!" };
+    const card = document.createElement("div");
+    card.className = "task-checklist-card";
+    card.innerHTML = `
+      <div class="cl-head" role="button" tabindex="0" aria-expanded="true">
+        <span class="cl-ico" aria-hidden="true">☑</span>
+        <span class="cl-title">${esc(cl.title || "Task checklist")}</span>
+        <span class="cl-prog">${done}/${total}</span>
+        <span class="cl-chev" aria-hidden="true">▾</span>
+      </div>
+      <div class="cl-bar"><span style="width:${pct}%"></span></div>
+      <ul class="cl-items">
+        ${cl.tasks.map((t) => `<li class="cl-item st-${esc(t.status || "pending")}"><span class="cl-st" aria-label="${esc(t.status || "pending")}">${icons[t.status] || "○"}</span><span class="cl-txt">${esc(t.title || "")}${t.note ? `<span class="cl-note"> — ${esc(t.note)}</span>` : ""}</span></li>`).join("")}
+      </ul>`;
+    const head = card.querySelector(".cl-head");
+    const toggle = () => {
+      const collapsed = card.classList.toggle("collapsed");
+      head.setAttribute("aria-expanded", String(!collapsed));
+    };
+    head.addEventListener("click", toggle);
+    head.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(); } });
+    host.replaceChildren(card);
+  }
+
+  function renderSubtaskCard(host, sub) {
+    if (!sub || !sub.id) return;
+    const card = document.createElement("div");
+    card.className = "subtask-card st-" + (sub.status || "running");
+    const fmtDur = (ms) => {
+      const s = Math.max(0, Math.round((Number(ms) || 0) / 1000));
+      return s < 60 ? s + "s" : Math.floor(s / 60) + "m " + String(s % 60).padStart(2, "0") + "s";
+    };
+    const paint = (st) => {
+      card.className = "subtask-card st-" + (st.status || "running");
+      const isRun = st.status === "running";
+      card.innerHTML = `
+        <div class="sub-head">
+          <span class="sub-dot ${isRun ? "pulse" : ""}" aria-hidden="true"></span>
+          <span class="sub-title">${esc(st.title || "Sub-task")}</span>
+          <span class="sub-tag">${st.readOnly !== false ? "read-only" : "rw"}</span>
+          <span class="sub-dur">${fmtDur(st.durationMs || (Date.now() - (st.startedAt || Date.now())))}</span>
+          <span class="badge ${st.status === "done" ? "done" : st.status === "error" ? "error" : isRun ? "running" : "cancelled"}">${esc(st.status || "running")}</span>
+          ${isRun ? '<button type="button" class="btn xs danger sub-stop">Stop</button>' : ""}
+          ${st.summary ? '<button type="button" class="link sub-toggle">summary</button>' : ""}
+        </div>
+        ${st.summary ? `<div class="sub-body ${isRun ? "hidden" : ""}"><pre class="sub-sum">${esc(st.summary)}</pre></div>` : ""}`;
+      const stopBtn = card.querySelector(".sub-stop");
+      if (stopBtn) stopBtn.addEventListener("click", async () => {
+        stopBtn.disabled = true;
+        try { await helperJson(`/api/subtasks/${encodeURIComponent(st.id)}/stop`, { method: "POST" }); } catch {}
+      });
+      const tog = card.querySelector(".sub-toggle");
+      if (tog) tog.addEventListener("click", () => card.querySelector(".sub-body")?.classList.toggle("hidden"));
+    };
+    paint(sub);
+    host.replaceChildren(card);
+    if (sub.status === "running" && helperBase()) {
+      const pollMs = (window.LMWNet?.isUltraLowData?.() || L.isUltraLowData?.()) ? 6000 : (window.LMWNet?.isLowData?.() || L.isLowData?.()) ? 4000 : 2000;
+      const timer = setInterval(async () => {
+        if (!card.isConnected) { clearInterval(timer); return; }
+        try {
+          const r = await helperJson(`/api/subtasks/${encodeURIComponent(sub.id)}`, { timeout: 8000 });
+          if (r?.subtask) {
+            paint(r.subtask);
+            if (r.subtask.status !== "running") clearInterval(timer);
+          }
+        } catch { clearInterval(timer); }
+      }, pollMs);
+    }
+  }
+
+  function renderBrowserShot(host, image) {
+    const isUltra = !!(window.LMWNet?.isUltraLowData?.() || L.isUltraLowData?.());
+    const isLow = !!(window.LMWNet?.isLowData?.() || L.isLowData?.());
+    const tapToLoad = isUltra || isLow;
+    if (image.data && typeof image.data === "string" && /^[A-Za-z0-9+/=\s]+$/.test(image.data)) {
+      const mime = /^image\/[a-z0-9.+-]+$/i.test(image.mime || "") ? image.mime : "image/jpeg";
+      const showInline = () => {
+        const img = document.createElement("img");
+        img.alt = "Browser screenshot";
+        img.className = "tc-shot-img";
+        img.src = `data:${mime};base64,${image.data.replace(/\s+/g, "")}`;
+        host.replaceChildren(img);
+      };
+      if (tapToLoad) {
+        const kb = Math.max(1, Math.round((image.data.length * 0.75) / 1024));
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "btn sm tc-load-shot";
+        btn.textContent = `📷 Load screenshot (~${kb} KB)`;
+        btn.addEventListener("click", showInline, { once: true });
+        host.replaceChildren(btn);
+      } else showInline();
+      return;
+    }
+    if (image.ref && typeof image.ref === "string" && /^\/api\/runs\/[\w-]{8,64}\/blob\/\d{1,5}$/.test(image.ref)) {
+      const ref = image.ref;
+      const kb = Math.round((Number(image.bytes) || 0) / 1024);
+      const load = async (full = false) => {
+        const w = full ? 0 : (isUltra ? 480 : isLow ? 768 : 960);
+        const q = full ? 88 : (isUltra ? 68 : 76);
+        const url = full ? ref : `${ref}?w=${w}&q=${q}&fmt=pjpeg`;
+        host.innerHTML = `<div class="muted small">Loading screenshot…</div>`;
+        try {
+          const headers = {};
+          const vs = window.LMWComfy?.vaultSession?.() || "";
+          if (vs) headers["X-LMW-Vault"] = vs;
+          const res = await helperFetch(url, { headers, timeout: 60000 });
+          if (res.status === 423) {
+            host.innerHTML = `<div class="tc-shot-locked">🔒 Unlock Privacy Lock to view this screenshot.</div>`;
+            return;
+          }
+          if (!res.ok) throw new Error((await res.json().catch(() => null))?.error || "HTTP " + res.status);
+          const blob = await res.blob();
+          const wrap = document.createElement("div");
+          wrap.className = "tc-img-wrap";
+          const img = document.createElement("img");
+          img.alt = "Browser screenshot";
+          img.className = "tc-shot-img tc-img-blur";
+          img.onload = () => img.classList.remove("tc-img-blur");
+          img.src = URL.createObjectURL(blob);
+          wrap.appendChild(img);
+          if (!full) {
+            const bar = document.createElement("div");
+            bar.className = "tc-img-bar";
+            const sz = Math.max(1, Math.round(blob.size / 1024));
+            bar.innerHTML = `<span class="muted small">Progressive preview (${sz} KB)</span><span class="spacer"></span><button type="button" class="link tc-full-shot">Load full${kb ? ` (${kb} KB)` : ""}</button>`;
+            bar.querySelector(".tc-full-shot").addEventListener("click", () => load(true), { once: true });
+            wrap.appendChild(bar);
+          }
+          host.replaceChildren(wrap);
+        } catch (e) {
+          host.innerHTML = `<div class="muted small">Screenshot not available (${esc(e.message || "the rig no longer has it")}).</div>`;
+        }
+      };
+      if (tapToLoad || (kb && kb > 300)) {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "btn sm tc-load-shot";
+        b.textContent = `📷 Load screenshot${kb ? ` (${kb} KB)` : ""}${isUltra ? " · 600 kbps preview" : isLow ? " · Low Data" : ""}`;
+        b.addEventListener("click", () => load(false), { once: true });
+        host.replaceChildren(b);
+      } else {
+        load(false);
+      }
+    }
+  }
+
   function toolCard(call, argsObj) {
     const name = call.function.name;
     const t = toolDef(name);
     const cat = category(t);
     const el = document.createElement("div");
-    el.className = "tool-card";
+    el.className = "tool-card" + (name === "plan_tasks" ? " tc-checklist" : MEM_TOOLS.has(name) ? " mem-pill" : SUB_TOOLS.has(name) ? " tc-subtask" : "");
     el.innerHTML = `
       <div class="tc-head">
         <span class="tc-ico">${ICONS[cat] || "🛠"}</span>
@@ -614,6 +772,7 @@ window.__startAgent = () => {
         <pre class="tc-args">${esc(JSON.stringify(argsObj ?? call.function.arguments, null, 2))}</pre>
       </div>
       <div class="tc-out-wrap hidden"><div class="tc-label">Output</div><pre class="tc-out"></pre></div>
+      <div class="tc-special"></div>
       <div class="tc-img"></div>
       <div class="tc-approve hidden">
         <span class="muted small">Allow this action?</span>
@@ -642,30 +801,19 @@ window.__startAgent = () => {
     el.querySelector(".tc-out-wrap").classList.toggle("hidden", !showOut || !text);
     if (display?.diff) el.querySelector(".tc-diff").innerHTML = renderDiff(display.diff);
     renderSignInHelp(el, text);
-    // Tool/MCP output is untrusted: only a real image mime and plain base64 go into the data: URL (a crafted value used to be able to break out of src="…").
-    if (display?.image?.data && typeof display.image.data === "string" && /^[A-Za-z0-9+/=\s]+$/.test(display.image.data)) {
-      const mime = /^image\/[a-z0-9.+-]+$/i.test(display.image.mime || "") ? display.image.mime : "image/png";
-      const img = document.createElement("img"); img.alt = "Tool screenshot"; img.src = `data:${mime};base64,${display.image.data.replace(/\s+/g, "")}`;
-      el.querySelector(".tc-img").replaceChildren(img);
+    if (display?.checklist) {
+      renderChecklistCard(el.querySelector(".tc-special"), display.checklist);
+      el.querySelector(".tc-out-wrap").classList.add("hidden");
     }
-    // Helper 1.7.4: the run stream carries only a reference; fetch the screenshot from the rig when it's shown.
-    if (display?.image?.ref && typeof display.image.ref === "string" && /^\/api\/runs\/[\w-]{8,64}\/blob\/\d{1,5}$/.test(display.image.ref)) {
-      const host = el.querySelector(".tc-img"), ref = display.image.ref, kb = Math.round((Number(display.image.bytes) || 0) / 1024);
-      const load = async () => {
-        host.innerHTML = `<div class="muted small">Loading screenshot…</div>`;
-        try {
-          const res = await helperFetch(ref, { timeout: 60000 });
-          if (!res.ok) throw new Error((await res.json().catch(() => null))?.error || "HTTP " + res.status);
-          const b = await res.blob();
-          const img = document.createElement("img"); img.alt = "Tool screenshot"; img.src = URL.createObjectURL(b);
-          host.replaceChildren(img);
-        } catch (e) { host.innerHTML = `<div class="muted small">Screenshot not available (${esc(e.message || "the rig no longer has it")}).</div>`; }
-      };
-      if (kb && kb > 300) {
-        const b = document.createElement("button"); b.type = "button"; b.className = "btn"; b.textContent = `Show screenshot (${kb} KB)`;
-        b.addEventListener("click", load, { once: true });
-        host.replaceChildren(b);
-      } else load();
+    if (display?.subtask) {
+      renderSubtaskCard(el.querySelector(".tc-special"), display.subtask);
+      el.querySelector(".tc-out-wrap").classList.add("hidden");
+    }
+    if (el.classList.contains("mem-pill") && !isError) {
+      el.querySelector(".tc-out-wrap").classList.add("hidden");
+    }
+    if (display?.image) {
+      renderBrowserShot(el.querySelector(".tc-img"), display.image);
     }
     // generate_image: the picture the AI made, as a light preview that opens the viewer (aiimage.js loads on first use).
     if (display?.aiimage?.images?.length) {
@@ -772,6 +920,9 @@ window.__startAgent = () => {
     if (d.exitCode !== undefined) o.exitCode = d.exitCode;
     if (d.image?.data && d.image.data.length < 400000) o.image = d.image;
     if (d.aiimage?.images) o.aiimage = d.aiimage;
+    if (d.checklist) o.checklist = d.checklist;
+    if (d.subtask) o.subtask = d.subtask;
+    if (Array.isArray(d.searchResults)) o.searchResults = d.searchResults.slice(0, 12);
     return Object.keys(o).length ? o : null;
   }
 
@@ -1311,6 +1462,7 @@ window.__startAgent = () => {
     $("#ap-cmd").checked = p.autoApprove.commands;
     $("#ap-browser").checked = p.autoApprove.browser;
     $("#ap-mcp").checked = p.autoApprove.mcp;
+    if ($("#ap-memory")) $("#ap-memory").checked = p.autoApprove.memory !== false;
     $("#ap-all").checked = p.autoApprove.all;
     $("#ap-steps").value = p.maxSteps;
     $("#in-rules").value = p.instructions || "";
@@ -1332,6 +1484,7 @@ window.__startAgent = () => {
     modal.querySelectorAll(".as-tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
     modal.querySelectorAll(".as-pane").forEach((p) => show(p, p.dataset.pane === tab));
     if (tab === "mcp") loadMcp();
+    if (tab === "routines") loadRoutines();
     if (tab === "skills") { ensureSkillBodies().then(renderSkills); scanWorkspaceHints().then(renderSkills); }
   }
   modal.querySelectorAll(".as-tab").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));
@@ -1339,6 +1492,7 @@ window.__startAgent = () => {
   modal.addEventListener("click", (e) => { if (e.target === modal) show(modal, false); });
   $("#open-agent-settings").addEventListener("click", () => openAgentSettings());
   $("#helper-status").addEventListener("click", () => openAgentSettings(A.helperOk ? "tools" : "connection"));
+  $("#agent-routines-btn")?.addEventListener("click", () => openAgentSettings("routines"));
 
   const CAT_LINKS = { npx: "https://nodejs.org/en/download", uvx: "https://docs.astral.sh/uv/getting-started/installation/", docker: "https://www.docker.com/products/docker-desktop/" };
   function renderInfo() {
@@ -1357,6 +1511,13 @@ window.__startAgent = () => {
     ].map(([k, v]) => `<div class="k">${k}</div><div class="v">${v}</div>`).join("");
     show(el, true);
     $("#ag-roots").value = i.workspaceRoots.join("\n");
+    if ($("#ag-browser-persist")) $("#ag-browser-persist").checked = !!i.browserPersistentProfile;
+    if ($("#ag-search-endpoint")) $("#ag-search-endpoint").value = i.searchEndpoint || "";
+    if ($("#ag-browser-info")) {
+      const bp = i.browserProfile;
+      $("#ag-browser-info").textContent = bp?.exists ? `Profile on rig: ~${Math.max(1, Math.round((bp.bytes || 0) / 1024))} KB` : "No saved profile yet";
+    }
+    if (typeof i.routinesUnread === "number") updateRoutinesBadge(i.routinesUnread);
     $("#in-project-rules").innerHTML = i.rules?.length ? `Project rules found and applied automatically: ${i.rules.map((r) => `<code>${esc(r.file)}</code>`).join(", ")}` : "Tip: put a <code>.clinerules</code> or <code>AGENTS.md</code> file in the workspace folder and the agent will follow it.";
   }
 
@@ -1531,6 +1692,7 @@ window.__startAgent = () => {
     p.autoApprove.commands = $("#ap-cmd").checked;
     p.autoApprove.browser = $("#ap-browser").checked;
     p.autoApprove.mcp = $("#ap-mcp").checked;
+    if ($("#ap-memory")) p.autoApprove.memory = $("#ap-memory").checked;
     p.autoApprove.all = $("#ap-all").checked;
     p.maxSteps = Math.max(1, Number($("#ap-steps").value) || 25);
     p.instructions = $("#in-rules").value;
@@ -1866,6 +2028,192 @@ window.__startAgent = () => {
   });
 
   // ---------- Public API ----------
+
+// ---------- Scheduled Routines UI & Browser/Search Config (v2.0.0) ----------
+  let rtData = { routines: [], unreadTotal: 0, runningIds: [] };
+  function updateRoutinesBadge(n) {
+    const count = Math.max(0, Number(n) || 0);
+    for (const id of ["#routines-badge", "#tab-routines-badge"]) {
+      const el = $(id);
+      if (!el) continue;
+      el.textContent = count > 99 ? "99+" : String(count);
+      show(el, count > 0);
+    }
+  }
+  function fmtRtTime(ts) {
+    if (!ts) return "—";
+    try { return new Date(ts).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }); }
+    catch { return String(ts); }
+  }
+  function openRoutineForm(r = null) {
+    const wrap = $("#rt-form-wrap");
+    if (!wrap) return;
+    $("#rt-form-title").textContent = r ? `Edit routine: ${r.name}` : "New routine";
+    $("#rt-edit-id").value = r?.id || "";
+    $("#rt-name").value = r?.name || "";
+    $("#rt-schedule").value = r?.schedule || "@daily 09:00";
+    $("#rt-prompt").value = r?.prompt || "";
+    $("#rt-approve").value = r?.autoApprove || "read";
+    $("#rt-steps").value = r?.maxSteps || 15;
+    $("#rt-model").value = r?.model || "";
+    $("#rt-form-msg").textContent = "";
+    show(wrap, true);
+    $("#rt-name").focus();
+  }
+  function closeRoutineForm() { show($("#rt-form-wrap"), false); }
+
+  async function loadRoutines() {
+    const listEl = $("#rt-list");
+    if (!listEl) return;
+    if (!helperBase()) { listEl.innerHTML = '<div class="muted small">Connect your rig helper first to manage scheduled routines.</div>'; return; }
+    try {
+      rtData = await helperJson("/api/routines", { timeout: 10000 });
+      updateRoutinesBadge(rtData.unreadTotal || 0);
+      renderRoutines();
+    } catch (e) {
+      listEl.innerHTML = `<div class="err-text small">Couldn't load routines: ${esc(e.message)}</div>`;
+    }
+  }
+
+  function renderRoutines() {
+    const listEl = $("#rt-list");
+    if (!listEl) return;
+    const items = rtData.routines || [];
+    if (!items.length) {
+      listEl.innerHTML = '<div class="rt-empty muted small">No scheduled routines yet. Click <b>＋ New routine</b> to automate recurring checks or reports on your rig.</div>';
+      return;
+    }
+    listEl.innerHTML = items.map((r) => {
+      const running = !!r.running || (rtData.runningIds || []).includes(r.id);
+      const unread = Number(r.unreadCount) || 0;
+      const hist = (r.history || []).slice(0, 8);
+      return `<div class="rt-card ${r.enabled ? "" : "paused"}" data-rt-id="${esc(r.id)}">
+        <div class="rt-head">
+          <span class="rt-dot ${running ? "running" : r.enabled ? "on" : "off"}" title="${running ? "Running" : r.enabled ? "Active" : "Paused"}"></span>
+          <div class="rt-meta">
+            <div class="rt-name">${esc(r.name)} ${unread ? `<span class="rt-badge">${unread} new</span>` : ""}</div>
+            <div class="rt-sub muted small">
+              <span class="rt-sched">${esc(r.scheduleLabel || r.schedule)}</span>
+              · approve: ${esc(r.autoApprove || "read")}
+              · next: ${r.enabled ? esc(fmtRtTime(r.nextRunAt)) : "paused"}
+            </div>
+          </div>
+        </div>
+        <div class="rt-actions">
+          <button type="button" class="btn xs ${r.enabled ? "" : "primary"}" data-rt-toggle="${esc(r.id)}">${r.enabled ? "Pause" : "Resume"}</button>
+          ${running
+            ? `<button type="button" class="btn xs danger" data-rt-stop="${esc(r.id)}">Stop</button>`
+            : `<button type="button" class="btn xs primary" data-rt-run="${esc(r.id)}">Run now</button>`}
+          <button type="button" class="btn xs" data-rt-edit="${esc(r.id)}">Edit</button>
+          <button type="button" class="btn xs danger" data-rt-del="${esc(r.id)}">Delete</button>
+          ${hist.length ? `<button type="button" class="link rt-hist-btn" data-rt-hist="${esc(r.id)}">History (${hist.length})</button>` : ""}
+        </div>
+        ${hist.length ? `<div class="rt-hist hidden" data-rt-hist-box="${esc(r.id)}">${hist.map((h) => `
+          <div class="rt-hist-row ${h.unread ? "unread" : ""}">
+            <div class="rt-hist-meta">
+              <span class="badge ${h.status === "done" ? "done" : h.status === "error" ? "error" : "cancelled"}">${esc(h.status)}</span>
+              <span class="muted small">${esc(fmtRtTime(h.startedAt))} · ${Math.max(1, Math.round((h.durationMs || 0) / 1000))}s · ${esc(h.trigger || "schedule")}</span>
+            </div>
+            <pre class="rt-hist-out">${esc(h.summary || "")}</pre>
+          </div>`).join("")}</div>` : ""}
+      </div>`;
+    }).join("");
+
+    listEl.querySelectorAll("[data-rt-toggle]").forEach((btn) => btn.addEventListener("click", async () => {
+      const id = btn.dataset.rtToggle, r = items.find((x) => x.id === id);
+      if (!r) return;
+      btn.disabled = true;
+      try { await helperJson(`/api/routines/${encodeURIComponent(id)}`, { method: "PUT", body: JSON.stringify({ enabled: !r.enabled }) }); await loadRoutines(); }
+      catch (e) { toast(e.message, true); btn.disabled = false; }
+    }));
+    listEl.querySelectorAll("[data-rt-run]").forEach((btn) => btn.addEventListener("click", async () => {
+      const id = btn.dataset.rtRun;
+      btn.disabled = true; btn.textContent = "Running…";
+      try { await helperJson(`/api/routines/${encodeURIComponent(id)}/run`, { method: "POST", timeout: 300000 }); await loadRoutines(); toast("Routine finished"); }
+      catch (e) { toast(e.message, true); await loadRoutines(); }
+    }));
+    listEl.querySelectorAll("[data-rt-stop]").forEach((btn) => btn.addEventListener("click", async () => {
+      const id = btn.dataset.rtStop;
+      btn.disabled = true;
+      try { await helperJson(`/api/routines/${encodeURIComponent(id)}/stop`, { method: "POST" }); await loadRoutines(); }
+      catch (e) { toast(e.message, true); }
+    }));
+    listEl.querySelectorAll("[data-rt-edit]").forEach((btn) => btn.addEventListener("click", () => {
+      const r = items.find((x) => x.id === btn.dataset.rtEdit);
+      if (r) openRoutineForm(r);
+    }));
+    listEl.querySelectorAll("[data-rt-del]").forEach((btn) => btn.addEventListener("click", async () => {
+      const id = btn.dataset.rtDel, r = items.find((x) => x.id === id);
+      if (!r) return;
+      const ok = await lmwAsk(`Delete routine "${r.name}" and its run history?`, { ok: "Delete", danger: true });
+      if (!ok) return;
+      try { await helperJson(`/api/routines/${encodeURIComponent(id)}`, { method: "DELETE" }); await loadRoutines(); }
+      catch (e) { toast(e.message, true); }
+    }));
+    listEl.querySelectorAll("[data-rt-hist]").forEach((btn) => btn.addEventListener("click", async () => {
+      const id = btn.dataset.rtHist;
+      const box = listEl.querySelector(`[data-rt-hist-box="${id}"]`);
+      if (!box) return;
+      const opening = box.classList.toggle("hidden") === false;
+      const r = items.find((x) => x.id === id);
+      if (opening && r && r.unreadCount > 0) {
+        try { await helperJson(`/api/routines/${encodeURIComponent(id)}/read`, { method: "POST" }); await loadRoutines(); } catch {}
+      }
+    }));
+  }
+
+  $("#rt-new-btn")?.addEventListener("click", () => openRoutineForm(null));
+  $("#rt-refresh")?.addEventListener("click", loadRoutines);
+  $("#rt-form-cancel")?.addEventListener("click", closeRoutineForm);
+  $("#rt-cancel-btn")?.addEventListener("click", closeRoutineForm);
+  modal.querySelectorAll("[data-rt-preset]").forEach((b) => b.addEventListener("click", () => { $("#rt-schedule").value = b.dataset.rtPreset; }));
+  $("#rt-save-btn")?.addEventListener("click", async () => {
+    const id = $("#rt-edit-id").value.trim();
+    const payload = {
+      name: $("#rt-name").value.trim(),
+      schedule: $("#rt-schedule").value.trim(),
+      prompt: $("#rt-prompt").value.trim(),
+      autoApprove: $("#rt-approve").value,
+      maxSteps: Math.max(1, Math.min(50, Number($("#rt-steps").value) || 15)),
+      model: $("#rt-model").value.trim(),
+    };
+    $("#rt-form-msg").textContent = "Saving…";
+    try {
+      if (id) await helperJson(`/api/routines/${encodeURIComponent(id)}`, { method: "PUT", body: JSON.stringify(payload) });
+      else await helperJson("/api/routines", { method: "POST", body: JSON.stringify(payload) });
+      closeRoutineForm();
+      await loadRoutines();
+      toast(id ? "Routine updated" : "Routine created");
+    } catch (e) {
+      $("#rt-form-msg").textContent = e.message;
+    }
+  });
+
+  $("#ag-save-browser")?.addEventListener("click", async () => {
+    try {
+      await helperJson("/api/config", {
+        method: "PUT",
+        body: JSON.stringify({
+          browser: { persistentProfile: !!$("#ag-browser-persist")?.checked },
+          searchEndpoint: ($("#ag-search-endpoint")?.value || "").trim(),
+        }),
+      });
+      toast("Browser & search settings saved");
+      await connectHelper(true);
+      renderInfo();
+    } catch (e) { toast(e.message, true); }
+  });
+  $("#ag-browser-clear")?.addEventListener("click", async () => {
+    const ok = await lmwAsk("Clear the rig's persistent browser profile? This signs out of any sites saved in the headless browser.", { ok: "Clear profile", danger: true });
+    if (!ok) return;
+    try {
+      await helperJson("/api/browser/profile", { method: "DELETE" });
+      toast("Browser profile cleared");
+      await connectHelper(true);
+      renderInfo();
+    } catch (e) { toast(e.message, true); }
+  });
+
   window.Agent = {
     get busy() { return A.cur.busy; },
     get current() { return A.cur; },
@@ -1916,9 +2264,11 @@ window.__startAgent = () => {
     },
     stop: () => stop(A.cur),
     openSettings: openAgentSettings,
+    onRoutinesEvent(ev) { if (typeof ev?.unreadTotal === "number") updateRoutinesBadge(ev.unreadTotal); if (!modal.classList.contains("hidden") && modal.querySelector('.as-tab[data-tab="routines"]')?.classList.contains("active")) loadRoutines(); },
     openAiTools, textModeFor: (ctx) => textModeFor(ctx), renderUsage: (ctx) => renderUsage(ctx),
     allSkills, activeSkills, skillMode, skillMatchReason, systemPrompt, ensureSkillBodies,
     get workspaceHints() { return A.workspaceHints; },
     _state: A,
   };
 };
+
