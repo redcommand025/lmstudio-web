@@ -4,6 +4,13 @@ All notable changes to [LM Studio Web](README.md). Newest first.
 
 Entries from 1.6.1 to 1.7.42 are the detailed release notes that used to live in the README, kept word for word. Earlier versions had no separate release notes: the next part keeps the feature descriptions the old README carried for them (also word for word), and the last part lists every commit from the git history.
 
+## 1.9.7: Unified Studio UI rework & mobile polish
+
+- **Unified Obsidian Slate design system:** Standardized color surfaces, hairline borders, elevation shadows, radii, typography hierarchy, focus rings, and interactive states across Chat, Agent, ComfyUI Image/Video/Music, Gallery, Models/LoRAs, Create LoRA, SillyTavern, Settings, and Auth — with zero web fonts or UI frameworks to stay fast on slow links.
+- **Cleaner header, sidebar & run bar:** Removed the redundant desktop wordmark banner above the topbar (anchored by the branded `LM` monogram in the sidebar), unified all topbar pills and dropdowns to a consistent height and border language, upgraded sidebar conversation filters and Gallery filters into clean segmented/grid controls with custom SVG chevrons, fixed `Sign out` wrapping, and compacted the idle Run Bar to a sleek single line.
+- **Standardized controls, cards & dialogs:** Fixed inline label hints (`Access token (from the helper)`, `System prompt (optional)`, `Temperature`) so labels stay on one line above full-width inputs, styled collapsible Settings sections as clean accordion cards, unified Models/LoRAs header tabs and dropdowns with the main app, and refined ComfyUI generation cards and scrollable pill strips.
+- **Mobile polish (360px / 390px / tablet):** Fixed the sticky modal action bar bottom bleed on mobile sheets, preserved comfortable 40–44px touch targets and safe-area insets, and verified zero horizontal overflow, zero console errors, and zero native dialogs.
+- Site-only UI update: refresh the page (no helper restart needed; pinned helper command also works at `v1.9.7`).
 ## 1.9.6: 600 kbps (Ultra-Low Data) mode & progressive image loading
 
 - **Connection mode (`Auto | Off | Low | 600 kbps`):** Upgraded Settings → Slow connection into a 4-way segmented selector (fully backwards-compatible with saved `dataSaver` / `lowData` preferences) with a clickable `600k` topbar badge when **600 kbps** mode is active. Auto mode also detects slow links (`navigator.connection.downlink <= 0.7` or `2g`/`slow-2g`).
