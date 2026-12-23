@@ -3230,3 +3230,147 @@ select,
     font-size: 12px;
   }
 }
+
+/* ==========================================================================
+   v1.9.8 — Mobile sidebar declutter (phones & tablets <= 820px)
+   One-row header with New + close, one compact filter row, quiet chat rows,
+   single-row Gallery controls, compact footer. Desktop sidebar unchanged.
+   ========================================================================== */
+@media (max-width: 820px) {
+  /* Header: brand · New · close on one line */
+  .sidebar {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    grid-template-rows: auto auto auto auto minmax(0, 1fr) auto;
+    align-content: stretch;
+    column-gap: 6px;
+    row-gap: 8px;
+    padding-left: max(12px, env(safe-area-inset-left));
+  }
+  .sidebar > .side-top { display: contents; }
+  .sidebar .wordmark-side { grid-column: 1; grid-row: 1; align-self: center; min-width: 0; }
+  .sidebar #new-chat.new-chat {
+    grid-column: 2; grid-row: 1;
+    width: auto; min-height: 40px; height: 40px;
+    padding: 0 12px; justify-content: center; gap: 5px;
+    border-radius: var(--r-md, 11px);
+    font-size: 13.5px; white-space: nowrap;
+  }
+  .sidebar #close-sidebar {
+    grid-column: 3; grid-row: 1;
+    width: 40px; min-width: 40px; height: 40px; min-height: 40px;
+    border: 1px solid var(--border); border-radius: var(--r-md, 11px);
+    background: var(--panel-2); color: var(--text-2, var(--text));
+  }
+  .sidebar > #chat-search { grid-column: 1 / -1; grid-row: 2; min-height: 40px; }
+  .sidebar > #side-tabs { grid-column: 1 / -1; grid-row: 3; }
+  .sidebar > #conv-filter { grid-column: 1 / -1; grid-row: 4; }
+  .sidebar > #gallery-tools { grid-column: 1 / -1; grid-row: 4; }
+  .sidebar > #conv-list, .sidebar > #gallery-list { grid-column: 1 / -1; grid-row: 5; min-height: 0; }
+  .sidebar > .side-bottom { grid-column: 1 / -1; grid-row: 6; }
+
+  /* Mode filter: one quiet row of labelled pills that scrolls sideways instead of a wall of icons */
+  .sidebar .conv-filter {
+    display: flex; flex-wrap: nowrap; gap: 2px;
+    overflow-x: auto; overscroll-behavior-x: contain;
+    scrollbar-width: none; -webkit-overflow-scrolling: touch;
+    padding: 3px;
+  }
+  .sidebar .conv-filter::-webkit-scrollbar { display: none; }
+  .sidebar .conv-filter button {
+    flex: 0 0 auto; width: auto; height: 34px;
+    padding: 0 11px; gap: 5px; font-size: 13px;
+    border-color: transparent;
+  }
+  .sidebar .conv-filter button span { display: inline; }
+  .sidebar .conv-filter button[data-f="all"] { padding: 0 12px; }
+
+  /* Chat rows: roomy targets, icons only on the open chat */
+  .sidebar .conv { min-height: 46px; padding: 6px 6px 6px 12px; gap: 8px; font-size: 14.5px; }
+  .sidebar .conv .actions { display: none; gap: 2px; }
+  .sidebar .conv.active .actions { display: flex; }
+  .sidebar .conv .actions button {
+    min-width: 40px; min-height: 40px; padding: 0;
+    display: inline-flex; align-items: center; justify-content: center;
+    font-size: 15px; border-radius: 9px;
+  }
+  .sidebar .conv-group { padding: 12px 12px 4px; }
+
+  /* Gallery: media chips on one scrolling row; filters on one row */
+  .sidebar .gallery-tools { gap: 8px; min-width: 0; }
+  .sidebar .gal-media {
+    flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none;
+    overscroll-behavior-x: contain;
+  }
+  .sidebar .gal-media::-webkit-scrollbar { display: none; }
+  .sidebar .gal-media button { flex: 1 0 auto; min-height: 36px; }
+  .sidebar #gallery-search { min-height: 40px; }
+  .sidebar .gal-filters {
+    display: flex; flex-wrap: nowrap; gap: 6px;
+    overflow-x: auto; scrollbar-width: none; overscroll-behavior-x: contain;
+    padding-bottom: 1px;
+  }
+  .sidebar .gal-filters::-webkit-scrollbar { display: none; }
+  .sidebar .gal-filters select {
+    flex: 0 0 auto; width: auto !important; max-width: 46% !important;
+    height: 36px;
+  }
+  .sidebar .gal-filters .gal-chip { flex: 0 0 auto; width: auto; min-width: 40px; height: 36px; padding: 0 12px; }
+
+  /* Footer: one compact row — Settings · Agent · email · Sign out */
+  .sidebar .side-bottom {
+    display: grid;
+    grid-template-columns: auto auto minmax(0, 1fr) auto;
+    align-items: center; gap: 4px;
+    padding-top: 8px;
+  }
+  .sidebar .side-link {
+    width: 44px; min-width: 44px; min-height: 44px; height: 44px;
+    padding: 0; justify-content: center;
+    font-size: 0; border-radius: var(--r-md, 11px);
+    background: var(--panel-2); border: 1px solid var(--border);
+  }
+  .sidebar #open-settings::before { content: "⚙"; font-size: 19px; line-height: 1; }
+  .sidebar #open-agent-settings::before { content: "⚡"; font-size: 17px; line-height: 1; }
+  .sidebar .user-row {
+    grid-column: 3;
+    margin: 0; padding: 0 0 0 6px; border-top: 0;
+    min-width: 0; gap: 6px;
+  }
+  .sidebar #sign-out {
+    grid-column: 4;
+    min-height: 40px; padding: 0 10px;
+    border: 1px solid var(--border); border-radius: var(--r-sm, 8px);
+    font-size: 13px;
+  }
+}
+@media (max-width: 340px) {
+  .sidebar #new-chat.new-chat { padding: 0 9px; font-size: 13px; }
+  .sidebar .wordmark-side { font-size: 14.5px; }
+}
+
+/* v1.9.8: keep the drawer brand on one line; compact "+ New" so the header never wraps */
+@media (max-width: 820px) {
+  .sidebar .wordmark-side { white-space: nowrap; overflow: hidden; font-size: 15px; }
+  .sidebar #new-chat.new-chat { font-size: 0; gap: 4px; padding: 0 12px; }
+  .sidebar #new-chat.new-chat > span { font-size: 16px; line-height: 1; }
+  .sidebar #new-chat.new-chat::after { content: "New"; font-size: 13.5px; font-weight: 600; }
+  .sidebar .user-row { justify-content: flex-start; }
+  .sidebar .user-email { font-size: 12px; }
+  /* soft fade hints that the filter rows scroll sideways */
+  .sidebar .conv-filter, .sidebar .gal-media, .sidebar .gal-filters {
+    -webkit-mask-image: linear-gradient(90deg, #000 0, #000 calc(100% - 22px), transparent 100%);
+    mask-image: linear-gradient(90deg, #000 0, #000 calc(100% - 22px), transparent 100%);
+  }
+}
+
+/* v1.9.8: the 1.9.7 desktop width (274px) overrode the phone drawer width; restore the wider phone drawer */
+@media (max-width: 820px) {
+  .sidebar { width: min(88vw, 330px); max-width: 330px; }
+}
+
+/* v1.9.8: gallery star / Select chips sized to their label in the scrolling mobile filter row */
+@media (max-width: 820px) {
+  .sidebar .gal-filters #gallery-fav, .sidebar .gal-filters #gallery-select { width: auto !important; flex: 0 0 auto; }
+  .sidebar .gal-filters select { max-width: none !important; }
+}

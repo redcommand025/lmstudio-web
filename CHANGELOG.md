@@ -4,6 +4,15 @@ All notable changes to [LM Studio Web](README.md). Newest first.
 
 Entries from 1.6.1 to 1.7.42 are the detailed release notes that used to live in the README, kept word for word. Earlier versions had no separate release notes: the next part keeps the feature descriptions the old README carried for them (also word for word), and the last part lists every commit from the git history.
 
+## 1.9.8: Decluttered mobile sidebar
+
+- **One-row header:** The phone/tablet drawer now opens with the brand on the left and a compact **+ New** button plus a clear close (×) button on the same line, instead of a separate full-width "New chat" row under the brand.
+- **One filter row:** The mode filter (All, Chat, Agent, Images, Video, Music) is a single sideways-scrolling row of labelled pills rather than a cramped strip of unlabelled icons; the Gallery media chips and Gallery filters (scope, checkpoint, favorites, sort, Select) each sit on one scrolling row with a soft edge fade that hints there is more to swipe to.
+- **Quieter chat rows:** Taller, easier-to-tap conversation rows; the rename/delete icons only show on the chat that is currently open (tap a chat to open it, then use its icons), so the list reads as clean titles.
+- **Compact footer:** Settings and Agent settings become two icon buttons on one line with the account email and Sign out, instead of three stacked rows.
+- **Wider phone drawer restored:** The 1.9.7 desktop sidebar width had also narrowed the phone drawer; it is back to up to 330px (88vw).
+- Desktop sidebar is unchanged. Site-only CSS update: refresh the page to get it.
+
 ## 1.9.7: Unified Studio UI rework & mobile polish
 
 - **Unified Obsidian Slate design system:** Standardized color surfaces, hairline borders, elevation shadows, radii, typography hierarchy, focus rings, and interactive states across Chat, Agent, ComfyUI Image/Video/Music, Gallery, Models/LoRAs, Create LoRA, SillyTavern, Settings, and Auth — with zero web fonts or UI frameworks to stay fast on slow links.
