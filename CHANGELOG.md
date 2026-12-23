@@ -4,6 +4,16 @@ All notable changes to [LM Studio Web](README.md). Newest first.
 
 Entries from 1.6.1 to 1.7.42 are the detailed release notes that used to live in the README, kept word for word. Earlier versions had no separate release notes: the next part keeps the feature descriptions the old README carried for them (also word for word), and the last part lists every commit from the git history.
 
+## 2.0.3: Mid-workflow ComfyUI images, in first-produced order, in a sideways-scrolling strip
+
+- **Images while the workflow runs:** when ComfyUI finishes an output node (for example a SaveImage before a later detailer or upscaler) while the rest of the workflow is still running, that image now appears on the job card right away, directly **below the progress bar**. The job stays running until ComfyUI finishes the whole workflow.
+- **First-produced order:** several images from one job are shown in the order they were produced, both while running and after finishing, even when a later node has a smaller node id (e.g. node 12 saves before node 5). ComfyUI writes finished outputs in the order the nodes ran, but JavaScript sorts numeric node ids, so the order is now read from the history JSON text. Images captured mid-run keep their arrival order.
+- **Sideways-scrolling strip:** when a job has more than one image, the images sit in a horizontal strip (swipe or scroll sideways) and each preview keeps the same size as a single-image preview instead of shrinking into grid columns. The scrolling stays inside the strip, so the page never scrolls sideways on desktop or mobile. A single image looks the same as before.
+- **Reload / reconnect:** the rig helper reads (never changes) the ComfyUI websocket messages it already passes to the browser and remembers each prompt's images in the order they were produced. A page that reloads or reconnects mid-run asks the helper for the images produced so far, still in first-produced order.
+- **Privacy Lock:** with image protection on, mid-run images are sealed to the vault as soon as they are produced and are only listed for an unlocked session. Locking hides them from running cards right away, and no plaintext images are left in ComfyUI's output folder.
+- Progressive blur-up loading and 600 kbps mode still work; images to the right in a strip load once the strip is near the screen.
+- Needs a page refresh and a helper restart.
+
 ## 2.0.2: High-Noise + Low-Noise (2-stage) ACE-Step 1.5 in Simple Music mode
 
 - **Detection:** Simple Music pairs High-Noise and Low-Noise ACE-Step 1.5 files, both split diffusion models (e.g. `acestep_v1.5_high_noise` + `acestep_v1.5_low_noise`) and all-in-one checkpoints (e.g. `ace_step_1.5_high_noise_aio` + `ace_step_1.5_low_noise_aio`). The High-Noise file is preselected as the main model and its matching Low-Noise file as the second model.

@@ -10,6 +10,7 @@ import https from "node:https";
 import net from "node:net";
 import tls from "node:tls";
 import crypto from "node:crypto";
+import path from "node:path";
 import zlib from "node:zlib";
 import { Transform } from "node:stream";
 
@@ -169,6 +170,7 @@ export function makeWsPreviewFilter() {
 
 export function makeComfy({ cfg, save, corsHeaders, tokenOk, vault = null, keepAwake = null, log = console }) {
   const base = () => normComfyUrl(cfg.comfyuiUrl || DEFAULT_COMFY_URL);
+  const streamed = makeStreamCapture({ vault, log }); // 2.0.3: mid-workflow images in first-produced order
   const prompts = makePromptTracker({ keepAwake, base, log });
 
   async function health() {
@@ -375,8 +377,9 @@ export function makeComfy({ cfg, save, corsHeaders, tokenOk, vault = null, keepA
     up.once(target.protocol === "https:" ? "secureConnect" : "connect", () => {
       up.write(lines.join("\r\n") + "\r\n\r\n");
       if (head?.length) up.write(head);
-      if (suppressPreviews) up.pipe(makeWsPreviewFilter()).pipe(socket);
-      else up.pipe(socket);
+      // 2.0.3: read (never change) the frames on their way to the browser to capture mid-run "executed" images.
+      if (suppressPreviews) up.pipe(streamed.tap()).pipe(makeWsPreviewFilter()).pipe(socket);
+      else up.pipe(streamed.tap()).pipe(socket);
       socket.pipe(up);
     });
     const close = () => { try { socket.destroy(); } catch {} try { up.destroy(); } catch {} };
@@ -386,5 +389,129 @@ export function makeComfy({ cfg, save, corsHeaders, tokenOk, vault = null, keepA
     return true;
   }
 
-  return { health, setUrl, proxy, upgrade, base, setGpu, prompts, invalidateObjectInfo };
+  return { health, setUrl, proxy, upgrade, base, setGpu, prompts, invalidateObjectInfo, streamed };
+}
+
+// 2.0.3: mid-workflow image capture. ComfyUI sends an "executed" websocket event each time an output node (SaveImage,
+// PreviewImage, …) produces images, long before the prompt ends (history is only written at the end). The helper reads
+// those events from the websocket frames it already passes to the browser (never changing them) and remembers, per
+// prompt, every image in the exact order it was produced. The site asks GET /api/comfyui/streamed?prompt_id=… so a page
+// that reloads or reconnects mid-run gets the images produced so far, still in first-produced order.
+// Privacy: while image protection (the vault) is on, each captured image is copied into the vault sealed to its public
+// key right away (the plain file stays where it is until the prompt ends, when the vault seals and wipes it as before,
+// because later nodes may still read it), and the list only hands out vault ids, which need the vault session.
+export function makeStreamCapture({ vault = null, log = console } = {}) {
+  const prompts = new Map(); // prompt_id → { images: [], seen: Set, done: bool, status, at }
+  const key = (im) => `${im.type || "output"}\0${im.subfolder || ""}\0${im.filename || ""}`;
+  const MAX_PROMPTS = 200;
+  function drop(pid) {
+    const e = prompts.get(pid);
+    if (!e) return;
+    prompts.delete(pid);
+    const ids = e.images.map((im) => im.midVault).filter(Boolean);
+    if (ids.length) Promise.resolve(vault?.deleteItems?.(ids, "")).catch(() => {});
+    // Locked password vaults refuse deleteItems without a session: remove our own temporary copies directly.
+    if (ids.length && vault?.dir) setTimeout(async () => { const fs = await import("node:fs/promises"); for (const id of ids) if (/^[A-Za-z0-9_-]{16}$/.test(id)) await fs.rm(path.join(vault.dir, id + ".bin"), { force: true }).catch(() => {}); }, 1500).unref?.();
+  }
+  function entry(pid) {
+    let e = prompts.get(pid);
+    if (!e) { e = { images: [], seen: new Set(), done: false, status: "running", at: Date.now() }; prompts.set(pid, e); }
+    e.at = Date.now();
+    if (prompts.size > MAX_PROMPTS) {
+      const old = [...prompts.entries()].sort((a, b) => a[1].at - b[1].at);
+      for (const [k] of old.slice(0, prompts.size - MAX_PROMPTS)) drop(k);
+    }
+    return e;
+  }
+  async function protect(pid, im) {
+    if (!vault?.active?.()) return;
+    const fs = await import("node:fs/promises");
+    for (let tries = 0; tries < 6 && !im.midVault; tries++) {
+      try {
+        const f = vault.fileOf?.({ filename: im.filename, subfolder: im.subfolder || "", type: im.type || "output" });
+        const buf = f ? await fs.readFile(f).catch(() => null) : null;
+        if (buf) {
+          const r = await vault.storePrivate(buf, { filename: im.filename, subfolder: im.subfolder || "", type: im.type || "output", node: im.node, promptId: pid, mid: true });
+          buf.fill(0);
+          if (!prompts.get(pid)?.images.includes(im)) { Promise.resolve(vault.deleteItems?.([r.id], "")).catch(() => {}); return; }
+          im.midVault = r.id;
+          return;
+        }
+      } catch (e) { log.warn?.("[comfyui] couldn't protect a mid-run image: " + (e.message || e)); return; }
+      await new Promise((r) => setTimeout(r, 250));
+    }
+  }
+  function onEvent(m) {
+    if (!m || typeof m !== "object") return;
+    const d = m.data || {};
+    const pid = d.prompt_id ? String(d.prompt_id) : null;
+    if (!pid) return;
+    if (m.type === "executed") {
+      const o = d.output || {};
+      const list = [...(o.images || []), ...(o.gifs || [])].filter((x) => x && x.filename);
+      if (!list.length) return;
+      const e = entry(pid);
+      for (const x of list) {
+        const im = { filename: String(x.filename), subfolder: String(x.subfolder || ""), type: String(x.type || "output"), node: d.node != null ? String(d.node) : null, ...(x.format ? { format: x.format } : {}) };
+        const k = key(im);
+        if (e.seen.has(k)) continue;
+        e.seen.add(k);
+        e.images.push(im);
+        if (!/\.(mp4|webm|mkv|mov|mp3|wav|flac|opus|ogg|m4a)$/i.test(im.filename)) protect(pid, im);
+      }
+    } else if (m.type === "execution_success" || m.type === "execution_error" || m.type === "execution_interrupted" || (m.type === "executing" && d.node == null)) {
+      const e = prompts.get(pid);
+      if (e) { if (!e.done) setTimeout(() => drop(pid), 120000).unref?.(); e.done = true; e.status = m.type === "execution_error" ? "error" : m.type === "execution_interrupted" ? "interrupted" : "done"; }
+    }
+  }
+  // Server→client frames only (never masked). Handles fragmentation; passes every byte through unchanged.
+  function tap() {
+    let buf = Buffer.alloc(0), frags = [], fragOp = 0, inHeaders = true, dead = false;
+    return new Transform({
+      transform(chunk, _enc, cb) {
+        this.push(chunk);
+        try {
+          buf = buf.length ? Buffer.concat([buf, chunk]) : Buffer.from(chunk);
+          if (inHeaders) {
+            const idx = buf.indexOf("\r\n\r\n");
+            if (idx === -1) return cb();
+            buf = buf.subarray(idx + 4);
+            inHeaders = false;
+          }
+          while (!dead && buf.length >= 2) {
+            const b0 = buf[0], b1 = buf[1];
+            const fin = (b0 & 0x80) !== 0, op = b0 & 0x0f, rsv = b0 & 0x70, masked = (b1 & 0x80) !== 0;
+            let len = b1 & 0x7f, hdr = 2;
+            if (len === 126) { if (buf.length < 4) break; len = buf.readUInt16BE(2); hdr = 4; }
+            else if (len === 127) { if (buf.length < 10) break; len = Number(buf.readBigUInt64BE(2)); hdr = 10; }
+            if (masked || len > 64 * 1024 * 1024) { buf = Buffer.alloc(0); dead = true; break; } // unexpected: stop reading this socket
+            if (buf.length < hdr + len) break;
+            const payload = buf.subarray(hdr, hdr + len);
+            buf = buf.subarray(hdr + len);
+            if (op === 1 || op === 0) {
+              if (op === 1) { frags = []; fragOp = rsv ? -1 : 1; }
+              if (fragOp === 1) frags.push(Buffer.from(payload));
+              if (fin && fragOp === 1) {
+                try { onEvent(JSON.parse(Buffer.concat(frags).toString("utf8"))); } catch {}
+                frags = [];
+              }
+            }
+          }
+        } catch {}
+        cb();
+      },
+    });
+  }
+  function list(pid) {
+    const e = prompts.get(String(pid || ""));
+    const prot = !!vault?.active?.();
+    if (!e) return { prompt_id: pid, known: false, done: false, protected: prot, images: [] };
+    const images = [];
+    for (const im of e.images) {
+      if (prot) { if (im.midVault) images.push({ vault: im.midVault, node: im.node, filename: im.filename, subfolder: im.subfolder, type: im.type }); }
+      else images.push({ filename: im.filename, subfolder: im.subfolder, type: im.type, node: im.node, ...(im.format ? { format: im.format } : {}) });
+    }
+    return { prompt_id: pid, known: true, done: e.done, status: e.status, protected: prot, images };
+  }
+  return { tap, onEvent, list, release: drop, size: () => prompts.size };
 }

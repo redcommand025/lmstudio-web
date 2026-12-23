@@ -18,6 +18,7 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
+import { outputsKeyOrder } from "../comfy-core.js";
 import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import * as V from "./vault-crypto.js";
@@ -111,6 +112,15 @@ export function makeVault({ cfg, save, dir, comfyBase, log = console }) {
       const r = await fetch(comfyBase() + p, { ...opts, signal: ctrl.signal });
       if (!r.ok) throw err(r.status, "ComfyUI answered " + r.status);
       return await r.json().catch(() => ({}));
+    } finally { clearTimeout(t); }
+  }
+  // 2.0.3: history as text, so the order of output nodes (first produced) can be read before JS sorts numeric keys.
+  async function cjRaw(p, opts = {}) {
+    const ctrl = new AbortController(); const t = setTimeout(() => ctrl.abort(), opts.timeout || 15000);
+    try {
+      const r = await fetch(comfyBase() + p, { ...opts, signal: ctrl.signal });
+      if (!r.ok) throw err(r.status, "ComfyUI answered " + r.status);
+      return await r.text();
     } finally { clearTimeout(t); }
   }
   const deleteHistory = (ids) => ids.length ? cj("/history", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ delete: ids }) }).catch(() => null) : null;
@@ -392,7 +402,7 @@ export function makeVault({ cfg, save, dir, comfyBase, log = console }) {
     const f = path.join(dir, id + ".bin"), tmp = f + ".tmp";
     await fsp.writeFile(tmp, sealed, { mode: 0o600 });
     await fsp.rename(tmp, f);
-    index.items[id] = { at: Date.now(), w, h, out: !!meta.out, size: sealed.length, ...(mime && mime !== "application/octet-stream" ? { mime } : {}), ...(meta.st ? { st: 1 } : {}), ...(meta.lora ? { lora: 1 } : {}) };
+    index.items[id] = { at: Date.now(), w, h, out: !!meta.out, size: sealed.length, ...(mime && mime !== "application/octet-stream" ? { mime } : {}), ...(meta.st ? { st: 1 } : {}), ...(meta.lora ? { lora: 1 } : {}), ...(meta.node != null && !meta.lora && !meta.st ? { node: String(meta.node), filename: meta.filename, subfolder: meta.subfolder || "", type: meta.type || "output" } : {}) };
     return { id, w, h, out: !!meta.out, mime, size: sealed.length };
   }
   // SillyTavern images (st-vault.js): same keys, same envelope.
@@ -423,7 +433,7 @@ export function makeVault({ cfg, save, dir, comfyBase, log = console }) {
   }
   const resultOf = (pid) => {
     const p = index.prompts[pid];
-    return { state: "done", status: p.status, error: p.error || null, images: (p.ids || []).filter((id) => index.items[id]).map((id) => ({ vault: id, w: index.items[id].w, h: index.items[id].h, out: index.items[id].out, ...(index.items[id].mime ? { mime: index.items[id].mime } : {}), ...(index.items[id].size ? { size: index.items[id].size } : {}) })) };
+    return { state: "done", status: p.status, error: p.error || null, images: (p.ids || []).filter((id) => index.items[id]).map((id) => ({ vault: id, w: index.items[id].w, h: index.items[id].h, out: index.items[id].out, ...(index.items[id].node != null ? { node: index.items[id].node } : {}), ...(index.items[id].filename ? { filename: index.items[id].filename, subfolder: index.items[id].subfolder || "", type: index.items[id].type || "output" } : {}), ...(index.items[id].mime ? { mime: index.items[id].mime } : {}), ...(index.items[id].size ? { size: index.items[id].size } : {}) })) };
   };
   const inflight = new Map();
   function processPrompt(pid, opts = {}) {
@@ -436,7 +446,8 @@ export function makeVault({ cfg, save, dir, comfyBase, log = console }) {
     if (index.prompts[pid]) return resultOf(pid);
     if (!active()) return { state: "plain" };
     let h;
-    try { h = await cj("/history/" + encodeURIComponent(pid), { timeout: 10000 }); } catch (e) { return { state: "pending", offline: true }; }
+    let rawText = "";
+    try { const rr = await cjRaw("/history/" + encodeURIComponent(pid), { timeout: 10000 }); rawText = rr; h = JSON.parse(rr || "{}"); } catch (e) { return { state: "pending", offline: true }; }
     const e = h?.[pid];
     // A job is done only when ComfyUI says the whole prompt finished. If a history entry shows up before that (completed:
     // false, no success/error/interrupt message) while the prompt is still running, e.g. a preview saved before a detailer,
@@ -467,6 +478,12 @@ export function makeVault({ cfg, save, dir, comfyBase, log = console }) {
       if (seenOut.has(k)) continue;
       seenOut.add(k);
       images.push({ ...im, node });
+    }
+    // 2.0.3: keep first-produced order. ComfyUI writes outputs in the order nodes ran, but JS orders integer-like node
+    // ids ("5" before "12") numerically; use the order in the JSON text instead.
+    {
+      const ord = outputsKeyOrder(rawText, pid);
+      if (ord.length) { const pos = new Map(ord.map((n, i) => [String(n), i])); images.splice(0, images.length, ...images.map((im, i) => ({ im, i })).sort((a, b) => ((pos.get(String(a.im.node)) ?? 1e9) - (pos.get(String(b.im.node)) ?? 1e9)) || a.i - b.i).map((x) => x.im)); }
     }
     if (!ours) { await deleteHistory([pid]); return { state: "plain", old: true }; }
     if (!d.output) { lastError = "Set ComfyUI's output folder in Privacy so the helper can protect new images."; return { state: "plain", reason: "no-output-dir" }; }

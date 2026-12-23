@@ -1624,3 +1624,100 @@ export function progressivePreviewParams(mode = "off") {
       : { limit: 24, w: 450, q: 70, fmt: "" },
   };
 }
+
+// 2.0.3: key order of a history entry's "outputs" object as written in the JSON text. ComfyUI writes output nodes in the
+// order they ran, but JSON.parse + Object.entries sorts integer-like node ids ("5" before "12"), which loses
+// first-produced order. Returns [] when the text can't be scanned.
+export function outputsKeyOrder(text, promptId = null) {
+  const s = String(text || "");
+  let i = 0;
+  const ws = () => { while (i < s.length && /\s/.test(s[i])) i++; };
+  const str = () => { // assumes s[i] === '"'
+    let out = "";
+    i++;
+    while (i < s.length && s[i] !== '"') {
+      if (s[i] === "\\") {
+        const c = s[i + 1];
+        if (c === "u") { out += String.fromCharCode(parseInt(s.slice(i + 2, i + 6), 16)); i += 6; }
+        else { out += ({ n: "\n", t: "\t", r: "\r", b: "\b", f: "\f" })[c] ?? c; i += 2; }
+      } else { out += s[i]; i++; }
+    }
+    i++;
+    return out;
+  };
+  const skip = () => { // skip one value
+    ws();
+    if (s[i] === '"') { str(); return; }
+    if (s[i] === "{" || s[i] === "[") {
+      let d = 0;
+      while (i < s.length) {
+        const c = s[i];
+        if (c === '"') { str(); continue; }
+        if (c === "{" || c === "[") d++;
+        else if (c === "}" || c === "]") { d--; if (!d) { i++; return; } }
+        i++;
+      }
+      return;
+    }
+    while (i < s.length && !/[,}\]\s]/.test(s[i])) i++;
+  };
+  const keysOfObject = () => {
+    const keys = [];
+    ws();
+    if (s[i] !== "{") return keys;
+    i++;
+    for (;;) {
+      ws();
+      if (s[i] === "}" || s[i] === undefined) break;
+      if (s[i] !== '"') break;
+      const k = str();
+      ws(); i++; // ':'
+      keys.push(k);
+      skip();
+      ws();
+      if (s[i] === ",") i++;
+    }
+    return keys;
+  };
+  // Keys of the object that starts at the current position, but if a key is "outputs" return that object's keys.
+  const scanEntry = (isTop) => {
+    ws();
+    if (s[i] !== "{") return null;
+    i++;
+    for (;;) {
+      ws();
+      if (s[i] === "}" || s[i] === undefined) return null;
+      if (s[i] !== '"') return null;
+      const k = str();
+      ws(); i++; // ':'
+      ws();
+      if (k === "outputs") return keysOfObject();
+      if (isTop && (promptId == null || k === String(promptId)) && s[i] === "{") {
+        const r = scanEntry(false);
+        if (r) return r;
+      } else skip();
+      ws();
+      if (s[i] === ",") i++;
+    }
+  };
+  return scanEntry(true) || [];
+}
+// 2.0.3: stable key of an output image for de-duplication.
+export const outputKey = (im) => `${im?.type || "output"}\0${im?.subfolder || ""}\0${im?.filename || ""}`;
+// 2.0.3: order images by first produced. `produced` is the arrival-ordered list (websocket `executed` events, helper
+// capture); images it knows come first in that order, the rest follow in `restOrder` (history text order), appended and
+// never reordering what was already seen.
+export function orderByProduced(images, produced = [], restOrder = []) {
+  const list = (images || []).filter((x) => x && (x.filename || x.vault));
+  const rank = new Map(), nodeRank = new Map(), rest = new Map();
+  (produced || []).forEach((p, n) => { if (!p) return; if (p.filename) { const k = outputKey(p); if (!rank.has(k)) rank.set(k, n); } if (p.node != null && !nodeRank.has(String(p.node))) nodeRank.set(String(p.node), n); });
+  (restOrder || []).forEach((n, k) => { if (!rest.has(String(n))) rest.set(String(n), k); });
+  const score = (im, idx) => {
+    if (im.filename && rank.has(outputKey(im))) return [0, rank.get(outputKey(im)), idx];
+    if (im.node != null && nodeRank.has(String(im.node))) return [0, nodeRank.get(String(im.node)), idx];
+    if (im.node != null && rest.has(String(im.node))) return [1, rest.get(String(im.node)), idx];
+    return [2, 0, idx];
+  };
+  return list.map((im, idx) => ({ im, s: score(im, idx) }))
+    .sort((a, b) => a.s[0] - b.s[0] || a.s[1] - b.s[1] || a.s[2] - b.s[2]).map((x) => x.im);
+}

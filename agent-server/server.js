@@ -40,7 +40,7 @@ import { makePanic, panicArgs } from "./panic.js";
 import { makeLoraCreate } from "./loracreate.js";
 import { makeKeepAwake } from "./keepawake.js";
 
-const VERSION = "2.0.2";
+const VERSION = "2.0.3";
 // 1.6.3: which code is this? A stale npx cache can keep running an older helper. npx github:… unpacks the repo tarball,
 // whose package.json has no commit, so the commit is stamped here on each release (and read from git when run from a clone).
 const RELEASE_COMMIT = "";
@@ -671,6 +671,13 @@ const server = http.createServer(async (req, res) => {
     if (p === "/api/comfyui/config" && req.method === "POST") {
       try { const b = await readJson(req); const r = await comfy.setUrl(b.url); await imagegen.ready(true); return send(res, 200, r, cors); }
       catch (e) { return send(res, 400, { error: e.message }, cors); }
+    }
+    // 2.0.3: images a running ComfyUI prompt has produced so far, in first-produced order (captured from its websocket).
+    if (p === "/api/comfyui/streamed" && req.method === "GET") {
+      const sid = String(req.headers["x-lmw-vault"] || "");
+      const out = comfy.streamed.list(url.searchParams.get("prompt_id") || "");
+      if (out.protected && vault.status(sid).needsSession && !vault.status(sid).unlocked) return send(res, 423, { error: "Locked", locked: true, images: [] }, { ...cors, "Cache-Control": "no-store" });
+      return send(res, 200, out, { ...cors, "Cache-Control": "no-store" });
     }
     if (p === "/api/comfyui/ws-ticket" && req.method === "POST") return send(res, 200, vault.issueTicket(), { ...cors, "Cache-Control": "no-store" });
     if (p.startsWith("/api/comfyui/vault")) return await vaultRoute(req, res, cors, p, url);

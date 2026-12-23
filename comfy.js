@@ -229,7 +229,7 @@ window.__startComfy = () => {
     }, 60);
   }
   const imKey = (im) => (im && im.vault ? "vault:" + im.vault : K().viewQuery(im || {}));
-  const outImages = (list) => { const a = (list || []).filter((x) => x.out); return (a.length ? a : list || []).map((x) => { const m = x.mime ? K().mediaKind({ mime: x.mime }) : "image"; return { vault: x.vault, w: x.w, h: x.h, ...(x.mime ? { mime: x.mime } : {}), ...(x.size ? { size: x.size } : {}), ...(m !== "image" ? { media: m } : {}) }; }); };
+  const outImages = (list) => { const a = (list || []).filter((x) => x.out); return (a.length ? a : list || []).map((x) => { const m = x.mime ? K().mediaKind({ mime: x.mime }) : "image"; return { vault: x.vault, w: x.w, h: x.h, ...(x.node != null ? { node: x.node } : {}), ...(x.filename ? { filename: x.filename, subfolder: x.subfolder || "", type: x.type || "output" } : {}), ...(x.mime ? { mime: x.mime } : {}), ...(x.size ? { size: x.size } : {}), ...(m !== "image" ? { media: m } : {}) }; }); };
   async function sealParams(params, workflow) {
     const r = await vapi("/seal", { texts: [JSON.stringify({ positive: params.positive || "", negative: params.negative || "", workflow: workflow || null })] });
     return { ...params, positive: "", negative: "", sealed: r.sealed[0] };
@@ -435,15 +435,49 @@ window.__startComfy = () => {
     } else if (m.type === "executed") {
       // An output node finished (e.g. a PreviewImage before a detailer). That is NOT the end of the prompt: show its image
       // as an in-progress preview on the card and keep waiting for execution_success / executing node null (1.7.30).
-      const ims = (d.output?.images || []).filter((i) => i && i.filename).map((i) => ({ ...i, node: d.node }));
+      const ims = [...(d.output?.images || []), ...(d.output?.gifs || [])].filter((i) => i && i.filename).map((i) => ({ ...i, node: d.node }));
       if (ims.length) {
         g.live.images = [...(g.live.images || []), ...ims];
+        // 2.0.3: produced images show in a strip under the progress bar, in first-produced order.
+        if (!protOn()) addProduced(g, ims);
+        else pullStreamed(g);
         showStepPreview(g, ims[ims.length - 1]);
       }
     }
     else if (m.type === "execution_success") finish(g);
     else if (m.type === "execution_error") finish(g, { status: "error", error: [d.exception_type, d.exception_message].filter(Boolean).join(": ") || "ComfyUI reported an error" });
     else if (m.type === "execution_interrupted") finish(g, { status: "interrupted" });
+  }
+  // 2.0.3: images produced so far by a running job, in first-produced order, de-duplicated by (type, subfolder, filename).
+  const outKey = (im) => K().outputKey(im);
+  function addProduced(g, ims) {
+    if (!PENDING.includes(g.status) || g.finishing) return;
+    const list = g.live.produced || (g.live.produced = []);
+    const seen = new Set(list.map(outKey));
+    let added = false;
+    for (const im of ims || []) {
+      if (!im || !(im.filename || im.vault)) continue;
+      const k = im.filename ? outKey(im) : "vault:" + im.vault;
+      if (seen.has(k)) continue;
+      seen.add(k);
+      list.push({ ...im });
+      added = true;
+    }
+    if (added) paintCard(g);
+  }
+  const streamedOK = () => C.streamedApi !== false;
+  async function pullStreamed(g) {
+    if (!g.prompt_id || !streamedOK() || !PENDING.includes(g.status) || g.finishing) return;
+    try {
+      const r = await vraw("/../../../api/comfyui/streamed?prompt_id=" + encodeURIComponent(g.prompt_id), { timeout: 10000 });
+      if (r.status === 404) { C.streamedApi = false; return; }
+      if (r.status === 423) return;
+      if (!r.ok) return;
+      C.streamedApi = true;
+      const j = await r.json();
+      const ims = (j.images || []).filter((im) => !protOn() || im.vault);
+      addProduced(g, ims);
+    } catch {}
   }
   // Intermediate image → the card's live preview (memory only: a blob: URL that is revoked when replaced or when the job ends).
   async function showStepPreview(g, im) {
@@ -484,6 +518,7 @@ window.__startComfy = () => {
     C.pollTimer = setTimeout(async () => {
       if (!C.wsOpen && !document.hidden) connectWs();
       for (const g of pend) if (Date.now() - (g.live.at || 0) > 6000) await checkHistory(g);
+      for (const g of pend) if (g.status === "running") await pullStreamed(g); // 2.0.3: images produced while the socket was away
       await refreshQueue();
       schedulePoll();
     }, delay);
@@ -551,13 +586,19 @@ window.__startComfy = () => {
       // The helper vaults the outputs and removes the prompt from ComfyUI's history; ask it for the vault ids.
       let v = null;
       try { v = await vapi("/prompt/" + encodeURIComponent(g.prompt_id) + "?wait=20000", null, { timeout: 30000 }); } catch {}
-      if (v?.state === "done") res = { status: v.status, images: outImages(v.images), error: v.error || undefined };
+      if (v?.state === "done") res = { status: v.status, images: outImages(v.images), error: v.error || undefined, vaultOrder: true };
       else if (v?.state === "pending" || (!v && protOn())) { g.finishing = false; schedulePoll(); return; }
       else if (v?.state === "unknown" && protOn()) { hint = { status: "error", error: "ComfyUI no longer has this job (was it restarted, or the queue cleared?)", force: true }; }
     }
     if (!hint?.force && !res) {
       for (let i = 0; i < 6 && !res; i++) {
-        try { const h = await cjson("/history/" + encodeURIComponent(g.prompt_id), { timeout: 10000 }); if (h && h[g.prompt_id]) { const e = K().parseHistoryEntry(h[g.prompt_id]); if (e.status !== "pending") res = e; } } catch {}
+        try {
+          // 2.0.3: read the text so output nodes keep the order ComfyUI wrote them (first produced), not JS key order.
+          const hr = await cfetch("/history/" + encodeURIComponent(g.prompt_id), { timeout: 10000 });
+          const ht = hr.ok ? await hr.text() : "";
+          const h = ht ? JSON.parse(ht) : null;
+          if (h && h[g.prompt_id]) { const e = K().parseHistoryEntry(h[g.prompt_id]); if (e.status !== "pending") { e.nodeOrder = K().outputsKeyOrder(ht, g.prompt_id); res = e; } }
+        } catch {}
         if (!res) await new Promise((r) => setTimeout(r, 600));
       }
     }
@@ -565,6 +606,19 @@ window.__startComfy = () => {
     if (hint?.status === "error" && hint.error) res.error = hint.error;
     if (hint?.status === "interrupted") res.status = "interrupted";
     if (res.status === "done" && !(res.images || []).length && !g.live.images?.length && !hint?.force) { res.status = "error"; res.error = "ComfyUI finished without making a new image. It skips a job it has already run with the same prompt, seed and settings. Change the seed (🎲 Random) or the prompt and try again."; }
+    // 2.0.3: final images in first-produced order: what arrived over the websocket / helper capture first, then anything
+    // missed, in the order ComfyUI wrote it to history.
+    if ((res.images || []).length > 1) {
+      let produced = [...(g.live.produced || []), ...(g.live.images || [])];
+      if (streamedOK()) {
+        try {
+          const sr = await vraw("/../../../api/comfyui/streamed?prompt_id=" + encodeURIComponent(g.prompt_id), { timeout: 8000 });
+          if (sr.status === 404) C.streamedApi = false;
+          else if (sr.ok) { const sj = await sr.json(); produced = [...produced, ...(sj.images || [])]; }
+        } catch {}
+      }
+      res.images = K().orderByProduced(res.images, produced, res.nodeOrder || []);
+    }
     g.status = res.status; g.images = res.images || []; g.error = res.error || null;
     if (C.executing === g.prompt_id) C.executing = null;
     if (g.live.preview) { const u = g.live.preview; setTimeout(() => URL.revokeObjectURL(u), 3000); }
@@ -1267,27 +1321,37 @@ window.__startComfy = () => {
     const bar = live.querySelector(".cf-prog i");
     bar.style.width = (g.live.kind === "sampling" && g.live.pct != null ? g.live.pct : g.status === "running" ? 4 : 0) + "%";
     const pv = live.querySelector(".cf-preview");
-    if (g.live.preview && !ldOn() && !vLocked()) { pv.src = g.live.preview; pv.classList.remove("hidden"); }
+    const dupStep = g.live.stepPreview && (g.live.produced || []).length; // 2.0.3: already shown in the strip below
+    if (g.live.preview && !ldOn() && !vLocked() && !dupStep) { pv.src = g.live.preview; pv.classList.remove("hidden"); }
     else if (pv) { pv.removeAttribute("src"); pv.classList.add("hidden"); }
     galPaintTile(g);
+  }
+  // 2.0.3: the images a card shows: finished results, or (while running) the images produced so far.
+  function shownImages(g) {
+    if (PENDING.includes(g.status)) return vLocked() ? [] : (g.live.produced || []).filter((im) => !protOn() || im.vault);
+    return g.images || [];
   }
   function paintCard(g) {
     const el = g.el;
     if (!el || !el.isConnected && el.parentNode) return;
     const p = prm(g);
     const pending = PENDING.includes(g.status);
-    const imgs = g.images || [];
-    const locked = vLocked() && imgs.length;
+    // 2.0.3: while running, show the images produced so far (first-produced order) under the progress bar.
+    const mid = pending && !vLocked() ? (g.live.produced || []).filter((im) => !protOn() || im.vault) : [];
+    const imgs = pending ? mid : (g.images || []);
+    const locked = vLocked() && (pending ? (g.live.produced || []).length > 0 : imgs.length > 0) && !pending ? true : (vLocked() && imgs.length > 0);
+    const lockedPending = pending && vLocked() && (g.live.produced || []).length > 0;
     const initPv = vLocked() || ldOn() ? "" : p.init?.preview || g.initPreview || (p.advImages && typeof p.advImages === "object" ? Object.values(p.advImages).find((m) => m?.preview)?.preview || "" : "") || g.advInitPreview || "";
     el.dataset.status = g.status;
     el.innerHTML = `
       <div class="cf-head"><div class="cf-prompt${p.hidden ? " cf-hidden-prompt" : ""}">${p.hidden ? "🔒 Prompt hidden" + (vLocked() ? " · unlock to see it" : "") : esc(p.positive || "")}</div>${initPv ? `<img class="cf-init" alt="Start image" title="Image to image" src="${esc(initPv)}"/>` : ""}</div>
       <div class="cf-params muted">${esc(summaryOf(p))}</div>
-      ${pending ? `<div class="cf-live"><img class="cf-preview hidden" alt="Live preview"/><div class="cf-live-row"><span class="spinner sm"></span><span class="cf-live-label"></span><button type="button" class="btn sm" data-a="interrupt">${g.status === "running" ? "Interrupt" : "Cancel"}</button></div><div class="cf-prog"><i></i></div></div>` : ""}
+      ${pending ? `<div class="cf-live"><div class="cf-live-row"><span class="spinner sm"></span><span class="cf-live-label"></span><button type="button" class="btn sm" data-a="interrupt">${g.status === "running" ? "Interrupt" : "Cancel"}</button></div><div class="cf-prog"><i></i></div><img class="cf-preview hidden" alt="Live preview"/></div>` : ""}
       ${g.status === "error" ? `<div class="msg error cf-err">${esc(g.error || "Something went wrong")}</div>` : ""}
       ${g.status === "interrupted" ? `<div class="cf-note muted">Stopped.</div>` : ""}
+      ${lockedPending ? `<div class="cf-locked">${LOCK_SVG}<span>${(g.live.produced || []).length} protected ${(g.live.produced || []).length === 1 ? "image" : "images"} so far</span><button type="button" class="btn sm primary" data-a="unlock">Unlock</button></div>` : ""}
       ${locked ? `<div class="cf-locked">${LOCK_SVG}<span>${imgs.length} protected ${imgs.some((im) => K().isAudioOutput(im)) ? (imgs.length === 1 ? "audio" : "audio files") : imgs.some((im) => K().isVideoOutput(im)) ? (imgs.length === 1 ? "video" : "videos") : (imgs.length === 1 ? "image" : "images")}</span><button type="button" class="btn sm primary" data-a="unlock">Unlock</button></div>` : ""}
-      ${imgs.length && !locked ? `<div class="cf-images n${Math.min(imgs.length, 4)}">${imgs.map((im, i) => {
+      ${imgs.length && !locked ? `<div class="cf-images n${Math.min(imgs.length, 4)}${imgs.length > 1 ? " cf-strip" : ""}${pending ? " cf-mid" : ""}" data-n="${imgs.length}">${imgs.map((im, i) => {
         const audOut = K().isAudioOutput(im);
         const vidOut = !audOut && K().isVideoOutput(im);
         const held = ldHeld(im) && !ldCached(im), ar = held ? ldDims(im, g) : "";
@@ -1340,7 +1404,8 @@ window.__startComfy = () => {
       const img = el.querySelector(`.cf-fig[data-i="${i}"] img`);
       if (!img) return;
       // Only images near the screen are fetched, progressively (blur-up -> crisp progressive JPEG).
-      whenNear(img, () => loadProgressiveImg(img, im, {
+      // 2.0.3: in a sideways strip, images to the right are clipped by the strip itself, so load them once the strip is near.
+      whenNear(img.closest(".cf-images.cf-strip") || img, () => loadProgressiveImg(img, im, {
         checkAlive: () => img.isConnected || !el.isConnected,
         onErr: (err) => {
           const fig = img.closest(".cf-fig");
@@ -1356,8 +1421,10 @@ window.__startComfy = () => {
   let nearObs = null; const nearFns = new WeakMap();
   function whenNear(el, fn) {
     if (!("IntersectionObserver" in window)) return fn();
-    if (!nearObs) nearObs = new IntersectionObserver((ents) => { for (const e of ents) if (e.isIntersecting) { nearObs.unobserve(e.target); const f = nearFns.get(e.target); nearFns.delete(e.target); f?.(); } }, { rootMargin: "900px 0px" });
-    nearFns.set(el, fn); nearObs.observe(el);
+    if (!nearObs) nearObs = new IntersectionObserver((ents) => { for (const e of ents) if (e.isIntersecting) { nearObs.unobserve(e.target); const fs = nearFns.get(e.target) || []; nearFns.delete(e.target); for (const f of fs) f?.(); } }, { rootMargin: "900px 0px" });
+    // 2.0.3: several callbacks can wait on the same element (every image of a sideways strip waits on the strip).
+    const fs = nearFns.get(el);
+    if (fs) fs.push(fn); else { nearFns.set(el, [fn]); nearObs.observe(el); }
   }
   function genOf(target) { const id = target.closest(".cf-card")?.dataset.id; return id ? C.gens.get(id) : null; }
   function wirePane(pane) {
@@ -1378,7 +1445,7 @@ window.__startComfy = () => {
       if (a === "saveurl") return saveUrl(pane.querySelector(".cf-url").value);
       if (a === "unlock") return openUnlock();
       if (!g) return;
-      const im = g.images?.[Number(b.closest(".cf-fig")?.dataset.i || 0)];
+      const im = shownImages(g)[Number(b.closest(".cf-fig")?.dataset.i || 0)];
       if (a === "interrupt") cancelGen(g);
       else if (a === "seed") L.copyText(String(g.params.seed)).then((ok) => toast(ok ? "Seed copied" : "Couldn't copy", !ok));
       else if (a === "reuse") reuse(g);
@@ -1397,7 +1464,7 @@ window.__startComfy = () => {
           b.remove();
         } catch (err) { b.disabled = false; b.textContent = "Load full"; toast(err.message || String(err), true); }
       }
-      else if (a === "view" && im) lightbox(g, Number(b.closest(".cf-fig").dataset.i));
+      else if (a === "view" && im) { const k = Number(b.closest(".cf-fig").dataset.i); if (PENDING.includes(g.status)) openLightbox(g, k, { list: shownImages(g).map((im, j) => ({ g, i: j, im })) }); else lightbox(g, k); }
     });
   }
   // Reuse settings: loads a finished image's prompt and settings back into the composer. Everything is cleaned on the way in

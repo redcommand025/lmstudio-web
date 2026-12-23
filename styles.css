@@ -3504,3 +3504,20 @@ select,
 .cf-ace15-song .cf-grid { margin-top: 4px; }
 .cf-ace15-codes { margin-top: 8px; }
 @media (max-width: 480px) { .cf-ace15-seg button { font-size: 12px; min-height: 40px; } }
+
+/* 2.0.3: several images from one job sit in a sideways-scrolling strip, in first-produced order, each as big as a
+   single-image preview. The scroll stays inside the strip, so the page never scrolls sideways. */
+.cf-images.cf-strip {
+  display: flex; flex-wrap: nowrap; gap: 10px; overflow-x: auto; overflow-y: hidden;
+  scroll-snap-type: x proximity; -webkit-overflow-scrolling: touch;
+  max-width: 100%; min-width: 0; padding-bottom: 6px;
+  scrollbar-width: thin; scrollbar-color: var(--border) transparent;
+}
+.cf-images.cf-strip > .cf-fig { flex: 0 0 auto; width: 100%; max-width: 100%; scroll-snap-align: start; }
+.cf-images.cf-strip > .cf-fig.is-audio, .cf-images.cf-strip > .cf-fig.is-video { width: 100%; }
+.cf-images.cf-strip::-webkit-scrollbar { height: 8px; }
+.cf-images.cf-strip::-webkit-scrollbar-track { background: transparent; }
+.cf-images.cf-strip::-webkit-scrollbar-thumb { background: var(--border); border-radius: 8px; }
+.cf-images.cf-strip::-webkit-scrollbar-thumb:hover { background: var(--muted); }
+.cf-live .cf-preview { margin: 8px 0 0; }
+.cf-images.cf-mid { margin-top: 10px; }
