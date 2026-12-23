@@ -4,6 +4,14 @@ All notable changes to [LM Studio Web](README.md). Newest first.
 
 Entries from 1.6.1 to 1.7.42 are the detailed release notes that used to live in the README, kept word for word. Earlier versions had no separate release notes: the next part keeps the feature descriptions the old README carried for them (also word for word), and the last part lists every commit from the git history.
 
+## 2.0.2: High-Noise + Low-Noise (2-stage) ACE-Step 1.5 in Simple Music mode
+
+- **Detection:** Simple Music pairs High-Noise and Low-Noise ACE-Step 1.5 files, both split diffusion models (e.g. `acestep_v1.5_high_noise` + `acestep_v1.5_low_noise`) and all-in-one checkpoints (e.g. `ace_step_1.5_high_noise_aio` + `ace_step_1.5_low_noise_aio`). The High-Noise file is preselected as the main model and its matching Low-Noise file as the second model.
+- **Auto-on for pairs:** when a High-Noise + Low-Noise pair is installed and ComfyUI has `KSamplerAdvanced`, **High-Noise + Low-Noise (2-stage)** starts on until you change it. Turning it off sticks, and anyone with a single ACE-Step 1.5 model sees it off.
+- **Workflow:** the same two-pass `KSamplerAdvanced` pattern as Simple Video's 2-stage mode. The High-Noise model runs steps 0 → split (adds noise, keeps leftover noise), then the Low-Noise model continues split → end. Both models get `ModelSamplingAuraFlow` and the active LoRAs (the Low-Noise branch is model-only so the text encoders are patched once). Split step defaults to `ceil(steps / 2)`; Low-Noise CFG defaults to the main CFG.
+- **Controls:** a **High-Noise + Low-Noise (2-stage)** checkbox in Music Settings for ACE-Step 1.5. When it is on, the main picker is labelled **High-Noise model (UNET)** / **High-Noise checkpoint**, with a **Low-Noise model (UNET)** / **Low-Noise checkpoint** picker below it, plus **Split step** (`Auto (N)`) and **Low-Noise CFG** (`Same (cfg)`). A compact **2-stage** chip appears in the Music top strip. **Reuse settings** saves and restores the 2-stage choice, both Low-Noise files, Split step, and Low-Noise CFG.
+- **Helper:** no helper changes. `KSamplerAdvanced` was already in the slim node list, and model downloads already route `acestep_v1.5_*high_noise` / `low_noise` to `diffusion_models` and `*_aio` checkpoints to `checkpoints`. Only a page refresh is needed.
+
 ## 2.0.1: ACE-Step 1.5 support in Simple Music mode
 
 - **ACE-Step 1.5 engine:** Simple Music now detects ACE-Step 1.5 (`EmptyAceStep1.5LatentAudio` + `TextEncodeAceStepAudio1.5`) for both the all-in-one checkpoint (`ace_step_1.5_turbo_aio.safetensors`) and split files (`acestep_v1.5_*` diffusion model + `DualCLIPLoader` with `qwen_0.6b_ace15` + `qwen_1.7b`/`qwen_4b_ace15`, type `ace`, + `ace_1.5_vae`). When 1.5 model files are installed it is picked automatically; ACE-Step 1.0 and Stable Audio Open stay selectable.

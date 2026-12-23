@@ -242,6 +242,8 @@ window.__startComfy = () => {
       const p = state.settings.comfy_prefs || {};
       const vp = p.video && typeof p.video === "object" ? p.video : {};
       const mp = p.music && typeof p.music === "object" ? p.music : {};
+      // 2.0.2: a High-Noise + Low-Noise ACE-Step 1.5 pair turns 2-stage on until the user chooses otherwise.
+      C.musicDualUnset = !(mp.params && typeof mp.params === "object" && typeof mp.params.dualStage === "boolean");
       C.prefs = { params: { ...K().DEFAULT_PARAMS, ...(p.params || {}) }, useAdvanced: !!p.useAdvanced, advanced: p.advanced || null, video: { params: { ...K().DEFAULT_VIDEO_PARAMS, ...(vp.params || {}) }, useAdvanced: !!vp.useAdvanced, advanced: vp.advanced || null }, videoWorkflowIds: Array.isArray(p.videoWorkflowIds) ? p.videoWorkflowIds.slice(0, 500) : [], music: { params: { ...K().DEFAULT_MUSIC_PARAMS, ...(mp.params || {}) }, useAdvanced: !!mp.useAdvanced, advanced: mp.advanced || null }, musicWorkflowIds: Array.isArray(p.musicWorkflowIds) ? p.musicWorkflowIds.slice(0, 500) : [], helper: p.helper !== false, galleryTab: p.galleryTab === "gallery" ? "gallery" : "chats", expandModel: p.expandModel || "", expandSys: typeof p.expandSys === "string" ? p.expandSys : "", expandNeg: !!p.expandNeg, loraView: p.loraView && typeof p.loraView === "object" ? { ...p.loraView } : null, loraCreate: p.loraCreate && typeof p.loraCreate === "object" ? { form: { ...(p.loraCreate.form || {}) }, userBanned: Array.isArray(p.loraCreate.userBanned) ? p.loraCreate.userBanned.slice(0, 2000) : [] } : null };
       C.prefs.params.loras = Array.isArray(C.prefs.params.loras) ? C.prefs.params.loras : [];
       C.prefs.video.params.loras = Array.isArray(C.prefs.video.params.loras) ? C.prefs.video.params.loras : [];
@@ -252,7 +254,7 @@ window.__startComfy = () => {
   let saveT = null;
   function savePrefs() {
     clearTimeout(saveT);
-    saveT = setTimeout(() => { const p = prefs(); const vp = p.video || { params: {}, useAdvanced: false, advanced: null }; const mp = p.music || { params: {}, useAdvanced: false, advanced: null }; L.saveSettings({ comfy_prefs: { params: { ...p.params, positive: "", init: protOn() ? null : p.params.init }, useAdvanced: p.useAdvanced, advanced: p.advanced, video: { params: { ...vp.params, positive: "", init: protOn() ? null : vp.params?.init }, useAdvanced: !!vp.useAdvanced, advanced: vp.advanced || null }, videoWorkflowIds: p.videoWorkflowIds || [], music: { params: { ...mp.params, positive: "" }, useAdvanced: !!mp.useAdvanced, advanced: mp.advanced || null }, musicWorkflowIds: p.musicWorkflowIds || [], helper: p.helper, galleryTab: p.galleryTab || "chats", expandModel: p.expandModel || "", expandSys: p.expandSys || "", expandNeg: !!p.expandNeg, ...(p.loraView ? { loraView: { layout: p.loraView.layout, sort: p.loraView.sort, cat: p.loraView.cat, base: p.loraView.base, fav: !!p.loraView.fav, ...(p.loraView.browse ? { browse: p.loraView.browse } : {}) } } : {}), ...(p.loraCreate ? { loraCreate: { form: p.loraCreate.form || {}, userBanned: p.loraCreate.userBanned || [] } } : {}) } }).catch((e) => console.warn("ComfyUI prefs:", e)); }, 700);
+    saveT = setTimeout(() => { const p = prefs(); const vp = p.video || { params: {}, useAdvanced: false, advanced: null }; const mp = p.music || { params: {}, useAdvanced: false, advanced: null }; L.saveSettings({ comfy_prefs: { params: { ...p.params, positive: "", init: protOn() ? null : p.params.init }, useAdvanced: p.useAdvanced, advanced: p.advanced, video: { params: { ...vp.params, positive: "", init: protOn() ? null : vp.params?.init }, useAdvanced: !!vp.useAdvanced, advanced: vp.advanced || null }, videoWorkflowIds: p.videoWorkflowIds || [], music: { params: (() => { const m = { ...mp.params, positive: "" }; if (C.musicDualUnset) { delete m.dualStage; delete m.unetLow; delete m.ckptLow; delete m.splitStep; delete m.cfgLow; } return m; })(), useAdvanced: !!mp.useAdvanced, advanced: mp.advanced || null }, musicWorkflowIds: p.musicWorkflowIds || [], helper: p.helper, galleryTab: p.galleryTab || "chats", expandModel: p.expandModel || "", expandSys: p.expandSys || "", expandNeg: !!p.expandNeg, ...(p.loraView ? { loraView: { layout: p.loraView.layout, sort: p.loraView.sort, cat: p.loraView.cat, base: p.loraView.base, fav: !!p.loraView.fav, ...(p.loraView.browse ? { browse: p.loraView.browse } : {}) } } : {}), ...(p.loraCreate ? { loraCreate: { form: p.loraCreate.form || {}, userBanned: p.loraCreate.userBanned || [] } } : {}) } }).catch((e) => console.warn("ComfyUI prefs:", e)); }, 700);
     paintStrip();
     if (isComfyAny()) L.updateSend?.();
   }
@@ -350,6 +352,10 @@ window.__startComfy = () => {
             if (a15.clip && (!mp.clip || !K().isAce15Clip(mp.clip))) mp.clip = a15.clip;
             if (a15.clip2 && (!mp.clip2 || !K().isAce15Clip(mp.clip2))) mp.clip2 = a15.clip2;
             if (a15.vae && (!mp.vae || !K().isAce15Vae(mp.vae))) mp.vae = a15.vae;
+            if (C.musicDualUnset && a15.hasHighLowPair && C.mobj.canDualStage) {
+              mp.dualStage = true;
+              autoPairMusicDual(mp, a15);
+            }
           }
           if (C.mobj.samplers.length && !C.mobj.samplers.includes(mp.sampler)) mp.sampler = C.mobj.samplers[0];
           if (C.mobj.schedulers.length && !C.mobj.schedulers.includes(mp.scheduler)) mp.scheduler = C.mobj.schedulers[0];
@@ -963,8 +969,9 @@ window.__startComfy = () => {
       const on = (P.params.loras || []).filter((l) => l.name && l.on !== false);
       if (on.length && LCore()) text = LCore().withTriggers(text, window.LMWLoras?.triggers?.() || []);
       const p = { ...P.params, positive: text, loras: on };
-      const { workflow, seed, engine, saveNode } = K().defaultMusicWorkflow({ ...p, seed: p.seedMode === "fixed" ? p.seed : -1 }, C.mobj, { ultra: isUltra() });
-      const params = { mode: "simple", media: "music", engine, saveNode, positive: text, negative: p.negative, lyrics: p.lyrics || "", lyricsStrength: p.lyricsStrength, ckpt: p.ckpt, unet: p.unet, clip: p.clip, vae: p.vae, sampler: p.sampler, scheduler: p.scheduler, steps: p.steps, cfg: p.cfg, seconds: p.seconds, seed, seedMode: p.seedMode, loras: on.map(loraRow), ...(engine === "acestep15" ? { loader: K().ace15LoaderFor(p, C.mobj), clip2: p.clip2 || "", bpm: p.bpm, timesignature: p.timesignature, language: p.language, keyscale: p.keyscale, generateAudioCodes: p.generateAudioCodes !== false, cfgScale: p.cfgScale, temperature: p.temperature, topP: p.topP, topK: p.topK, minP: p.minP, shift: p.shift } : {}) };
+      const builtM = K().defaultMusicWorkflow({ ...p, seed: p.seedMode === "fixed" ? p.seed : -1 }, C.mobj, { ultra: isUltra() });
+      const { workflow, seed, engine, saveNode } = builtM;
+      const params = { mode: "simple", media: "music", engine, saveNode, positive: text, negative: p.negative, lyrics: p.lyrics || "", lyricsStrength: p.lyricsStrength, ckpt: p.ckpt, unet: p.unet, clip: p.clip, vae: p.vae, sampler: p.sampler, scheduler: p.scheduler, steps: p.steps, cfg: p.cfg, seconds: p.seconds, seed, seedMode: p.seedMode, loras: on.map(loraRow), ...(engine === "acestep15" ? { loader: K().ace15LoaderFor(p, C.mobj), clip2: p.clip2 || "", ...(builtM.dualStage ? { dualStage: true, unetLow: p.unetLow || "", ckptLow: p.ckptLow || "", splitStep: Number(p.splitStep) || 0, splitUsed: builtM.splitStep, cfgLow: Number(p.cfgLow) || 0 } : { dualStage: false }), bpm: p.bpm, timesignature: p.timesignature, language: p.language, keyscale: p.keyscale, generateAudioCodes: p.generateAudioCodes !== false, cfgScale: p.cfgScale, temperature: p.temperature, topP: p.topP, topK: p.topK, minP: p.minP, shift: p.shift } : {}) };
       return { workflow, params };
     }
     if (vid) {
@@ -1452,7 +1459,7 @@ window.__startComfy = () => {
     } else {
       if (p.mode === "advanced") notes.push(hasAdv ? "It used a different imported workflow, so its settings went into Simple." : "It used an imported workflow that isn't loaded, so its settings went into Simple.");
       if (mus) {
-        const s = K().sanitizeMusicParams({ ...p, seed: p.seed, seedMode: "fixed" }, C.mobj, P.params);
+        const s = K().sanitizeMusicParams({ ...p, dualStage: typeof p.dualStage === "boolean" ? (C.musicDualUnset = false, p.dualStage) : !!P.params.dualStage, seed: p.seed, seedMode: "fixed" }, C.mobj, P.params);
         Object.assign(P.params, s.params);
         if (s.params.seedMode !== "fixed") notes.push("This song has no saved seed, so the seed is random.");
         notes.push(...s.notes);
@@ -1528,6 +1535,7 @@ window.__startComfy = () => {
       parts.push(chip(mo && !mo.ready ? "panel-advanced" : "panel-simple", `🎵 ${esc(modelLabel)}`, "Music engine", "wide"));
       parts.push(chip("panel-simple", `⏱ ${p.seconds || 30}s`, "Song duration"));
       if (engObj?.id === "acestep15" && !(P.useAdvanced && P.advanced?.workflow)) parts.push(chip("panel-simple", `♩ ${esc(p.bpm ?? 120)} BPM · ${esc(p.keyscale || "E minor")}`, "ACE-Step 1.5 tempo and key"));
+      if (engObj?.id === "acestep15" && p.dualStage && !(P.useAdvanced && P.advanced?.workflow)) parts.push(chip("panel-simple", `🎚 2-stage`, "High-Noise + Low-Noise is on (split " + K().musicDualSplitStep(p.steps, p.splitStep) + "/" + p.steps + ")"));
       parts.push(chip("panel-simple", p.lyrics && String(p.lyrics).trim() ? "📝 Lyrics" : "🎹 Instrumental", "Lyrics (click to edit)"));
       parts.push(chip("panel-steps", `${p.steps} steps · CFG ${p.cfg}`, "Steps and CFG"));
       parts.push(chip("panel-seed", p.seedMode === "fixed" ? `🌱 ${p.seed}` : "🎲 Random", "Seed"));
@@ -1826,6 +1834,23 @@ window.__startComfy = () => {
         ${showShift ? `<label class="cf-l">Shift <span class="muted small">(ModelSamplingSD3)</span><input type="number" min="0" max="20" step="0.5" data-k="shift" value="${p.shift > 0 ? esc(p.shift) : ""}" placeholder="Default (e.g. 5 or 8)"/></label>` : ""}
       </div>`;
   }
+  // 2.0.2: ACE-Step 1.5 High-Noise + Low-Noise auto-pairing (split UNETs and all-in-one checkpoints).
+  function autoPairMusicDual(p, a15) {
+    if (!a15) return;
+    const mo = C.mobj || {};
+    if (a15.unet && a15.unetLow) {
+      if (K().inferNoiseStage(p.unet) !== "high" && (!p.unetLow || a15.unet !== p.unetLow)) p.unet = a15.unet;
+      if (!p.unetLow || !(mo.unets || []).includes(p.unetLow) || p.unetLow === p.unet) p.unetLow = a15.unetLow;
+    }
+    if (a15.ckpt && a15.ckptLow) {
+      if (K().inferNoiseStage(p.ckpt) !== "high" && (!p.ckptLow || a15.ckpt !== p.ckptLow)) p.ckpt = a15.ckpt;
+      if (!p.ckptLow || !(mo.checkpoints || []).includes(p.ckptLow) || p.ckptLow === p.ckpt) p.ckptLow = a15.ckptLow;
+    }
+    if ((!p.loader || p.loader === "auto")) {
+      if (!(a15.unet && a15.unetLow) && a15.ckpt && a15.ckptLow) p.loader = "ckpt";
+      else if (a15.unet && a15.unetLow && !(a15.ckpt && a15.ckptLow)) p.loader = "split";
+    }
+  }
   function autoPairDual(p) {
     const unets = C.vobj?.unets || [];
     if (!unets.length) return;
@@ -1873,16 +1898,32 @@ window.__startComfy = () => {
       const a15opts = mo.ace15 || {};
       const langName = (c) => { try { return c === "unknown" ? "Unknown" : (new Intl.DisplayNames(["en"], { type: "language" }).of(c) || c) + ` (${c})`; } catch { return c; } };
       const selOpts = (arr, cur) => arr.map((v) => `<option value="${esc(v)}" ${String(v) === String(cur) ? "selected" : ""}>${esc(v)}</option>`).join("");
+      const mDualAvail = is15 && !!mo.canDualStage;
+      const mDual = mDualAvail && !!p.dualStage;
+      const reloadBtns2 = reloadBtns;
+      const mDualToggle = !mDualAvail ? "" : `<label class="row-check cf-dual-toggle cf-music-dual-toggle"><input type="checkbox" data-p="musicdual" ${p.dualStage ? "checked" : ""}/> High-Noise + Low-Noise (2-stage)</label>`;
+      const mSplit = K().musicDualSplitStep(p.steps, p.splitStep);
+      const mLowHtml = !mDual ? "" : loader15 === "ckpt"
+        ? `<label class="cf-l">Low-Noise checkpoint<span class="cf-inline"><select data-k="ckptLow">${mo.checkpoints.length || p.ckptLow ? `<option value="">Pick the Low-Noise checkpoint…</option>` + opt(mo.checkpoints, p.ckptLow || "") : `<option value="">No checkpoints found</option>`}</select>${reloadBtns2}</span></label>`
+        : `<label class="cf-l">Low-Noise model (UNET)<span class="cf-inline"><select data-k="unetLow">${mo.unets.length || p.unetLow ? `<option value="">Pick the Low-Noise model…</option>` + opt(mo.unets, p.unetLow || "") : `<option value="">No UNET models found</option>`}</select>${reloadBtns2}</span></label>`;
+      const mDualFields = !mDual ? "" : `<div class="cf-grid cf-music-dual-fields">
+        <label class="cf-l">Split step<input class="cf-f-split cf-f-msplit" type="number" min="0" max="199" step="1" data-k="splitStep" value="${p.splitStep > 0 ? esc(p.splitStep) : ""}" placeholder="Auto (${mSplit})"/><span class="muted small cf-msplit-hint">High: 0→${mSplit} · Low: ${mSplit}→${esc(p.steps)}</span></label>
+        <label class="cf-l">Low-Noise CFG<input type="number" min="0" max="30" step="0.5" data-k="cfgLow" value="${p.cfgLow > 0 ? esc(p.cfgLow) : ""}" placeholder="Same (${esc(p.cfg)})"/></label>
+      </div>`;
       const ace15ModelsHtml = !is15 ? "" : `
+      ${mDualToggle}
       ${eng.hasAio && eng.hasSplit ? `<div class="cf-l cf-ace15-loader"><span>Model files</span><div class="seg cf-ace15-seg" role="group" aria-label="ACE-Step 1.5 model files"><button type="button" data-p="ace15loader" data-v="ckpt" class="${loader15 === "ckpt" ? "active" : ""}" aria-pressed="${loader15 === "ckpt"}">Checkpoint (All-in-One)</button><button type="button" data-p="ace15loader" data-v="split" class="${loader15 === "split" ? "active" : ""}" aria-pressed="${loader15 === "split"}">Split files</button></div></div>` : `<p class="muted small cf-ace15-note">${loader15 === "ckpt" ? "Using the all-in-one ACE-Step 1.5 checkpoint." : "Using split ACE-Step 1.5 files (diffusion model + text encoders + VAE)."}</p>`}
       ${loader15 === "ckpt"
-        ? `<label class="cf-l">Checkpoint (All-in-One)<span class="cf-inline"><select class="cf-f-ckpt" data-k="ckpt">${mo.checkpoints.length || p.ckpt ? opt(mo.checkpoints, p.ckpt) : `<option value="">${C.mobj ? "No checkpoints found" : "Loading…"}</option>`}</select>${reloadBtns}</span></label>`
-        : `<label class="cf-l">Diffusion model (UNET)<span class="cf-inline"><select data-k="unet">${mo.unets.length || p.unet ? opt(mo.unets, p.unet) : `<option value="">${C.mobj ? "No UNET models found" : "Loading…"}</option>`}</select>${reloadBtns}</span></label>
+        ? `<label class="cf-l">${mDual ? "High-Noise checkpoint" : "Checkpoint (All-in-One)"}<span class="cf-inline"><select class="cf-f-ckpt" data-k="ckpt">${mo.checkpoints.length || p.ckpt ? opt(mo.checkpoints, p.ckpt) : `<option value="">${C.mobj ? "No checkpoints found" : "Loading…"}</option>`}</select>${reloadBtns}</span></label>
+      ${mLowHtml}`
+        : `<label class="cf-l">${mDual ? "High-Noise model (UNET)" : "Diffusion model (UNET)"}<span class="cf-inline"><select data-k="unet">${mo.unets.length || p.unet ? opt(mo.unets, p.unet) : `<option value="">${C.mobj ? "No UNET models found" : "Loading…"}</option>`}</select>${reloadBtns}</span></label>
+           ${mLowHtml}
            <div class="cf-grid">
              <label class="cf-l">${eng.hasDualClip ? "Text encoder 1" : "Text encoder (CLIP)"}<select data-k="clip">${mo.clips.length || p.clip ? opt(mo.clips, p.clip) : `<option value="">None found</option>`}</select></label>
              ${eng.hasDualClip ? `<label class="cf-l">Text encoder 2<select data-k="clip2">${mo.clips.length || p.clip2 ? opt(mo.clips, p.clip2 || a15opts.clip2 || "") : `<option value="">None found</option>`}</select></label>` : ""}
              <label class="cf-l">VAE<select data-k="vae">${mo.vaes.length || p.vae ? opt(mo.vaes, p.vae) : `<option value="">None found</option>`}</select></label>
-           </div>`}`;
+           </div>`}
+      ${mDualFields}`;
       const ace15SongHtml = !is15 ? "" : `
       <div class="cf-sec cf-ace15-song"><div class="cf-sec-h">Song details <span class="muted small">ACE-Step 1.5</span></div>
         <div class="cf-grid">
@@ -2067,6 +2108,7 @@ window.__startComfy = () => {
         const v = k === "splitStep" ? parseInt(t.value, 10) : parseFloat(t.value);
         p[k] = Number.isFinite(v) ? (k === "splitStep" ? Math.max(0, Math.min(199, v)) : k === "shift" ? Math.max(0, Math.min(20, v)) : Math.max(0, Math.min(30, v))) : 0;
         if (k === "splitStep") { const h = C.panel?.pop.querySelector(".cf-split-hint"); if (h) { const sp = K().dualSplitStep(p.steps, p.splitStep); h.textContent = "High: 0→" + sp + " · Low: " + sp + "→" + p.steps; } }
+        if (k === "splitStep") { const h = C.panel?.pop.querySelector(".cf-msplit-hint"); if (h) { const sp = K().musicDualSplitStep(p.steps, p.splitStep); h.textContent = "High: 0→" + sp + " · Low: " + sp + "→" + p.steps; } }
         return savePrefs();
       }
       else if (k === "cfg" || k === "denoise" || k === "fps" || k === "lyricsStrength") { const v = parseFloat(t.value); if (Number.isFinite(v)) p[k] = k === "fps" ? Math.max(1, Math.min(120, v)) : k === "lyricsStrength" ? Math.max(0, Math.min(2, v)) : v; const dn = C.panel.pop.querySelector(".cf-dn"); if (dn && k === "denoise") dn.textContent = v.toFixed(2); const ls = C.panel.pop.querySelector(".cf-ls"); if (ls && k === "lyricsStrength" && Number.isFinite(v)) ls.textContent = v.toFixed(2); }
@@ -2140,6 +2182,7 @@ window.__startComfy = () => {
     else if (t.dataset.aup && t.files?.[0]) { try { if (protOn()) C.fupBlobs.set(t.dataset.aup, t.files[0]); const up = await uploadAudio(t.files[0], t.files[0].name); P.advanced.values = { ...(P.advanced.values || {}), [t.dataset.aup]: up.subfolder ? `${up.subfolder}/${up.name}` : up.name }; savePrefs(); paintPanel(); toast("Audio uploaded"); } catch (err) { toast(err.message, true); } }
     else if (t.dataset.p === "wffile" && t.files?.[0]) { importWorkflow(await t.files[0].text(), t.files[0].name.replace(/\.json$/i, "")); }
     else if (t.dataset.p === "ace15codes") { p.generateAudioCodes = t.checked; return savePrefs(); }
+    else if (t.dataset.p === "musicdual") { p.dualStage = t.checked; C.musicDualUnset = false; if (p.dualStage) autoPairMusicDual(p, C.mobj?.ace15); savePrefs(); paintPanel(); }
     else if (t.dataset.p === "dualstage") { p.dualStage = t.checked; if (p.dualStage) autoPairDual(p); savePrefs(); paintPanel(); }
     else if (t.dataset.p === "useadv") { P.useAdvanced = t.checked; savePrefs(); paintPanel(); }
     else if (t.dataset.p === "i2itarget") { P.advanced.i2iTarget = t.value || ""; savePrefs(); }

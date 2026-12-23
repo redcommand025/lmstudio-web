@@ -1,4 +1,5 @@
 // Self-contained headless Chromium e2e test for ACE-Step 1.5 in Simple Music mode (v2.0.1)
+// v2.0.2: also covers High-Noise + Low-Noise (2-stage) for split UNETs and all-in-one checkpoints.
 // Covers: Desktop, 390px Mobile (zero overflow), No-Storage Chrome, Low Data tap-to-load, and Privacy Vault lock/unlock.
 import fs from "node:fs";
 import os from "node:os";
@@ -76,6 +77,8 @@ const comfyHistory = {};
 let promptSeq = 0;
 const submitted = [];
 let audioViewFetches = 0;
+// 2.0.2: switched on for the High-Noise + Low-Noise section (adds KSamplerAdvanced + high/low pairs).
+let dualModels = false;
 const mockComfy = http.createServer((req, res) => {
   const u = new URL(req.url, "http://127.0.0.1");
   if (u.pathname === "/system_stats") {
@@ -89,8 +92,8 @@ const mockComfy = http.createServer((req, res) => {
   if (u.pathname === "/object_info") {
     res.writeHead(200, { "Content-Type": "application/json" });
     return res.end(JSON.stringify({
-      CheckpointLoaderSimple: { input: { required: { ckpt_name: [["ace_step_v1_3.5b.safetensors", "ace_step_1.5_turbo_aio.safetensors"]] } } },
-      UNETLoader: { input: { required: { unet_name: [["acestep_v1.5_turbo.safetensors", "acestep_v1.5_xl_turbo_bf16.safetensors"]] } } },
+      CheckpointLoaderSimple: { input: { required: { ckpt_name: [dualModels ? ["ace_step_v1_3.5b.safetensors", "ace_step_1.5_low_noise_aio.safetensors", "ace_step_1.5_turbo_aio.safetensors", "ace_step_1.5_high_noise_aio.safetensors"] : ["ace_step_v1_3.5b.safetensors", "ace_step_1.5_turbo_aio.safetensors"]] } } },
+      UNETLoader: { input: { required: { unet_name: [dualModels ? ["acestep_v1.5_low_noise.safetensors", "acestep_v1.5_turbo.safetensors", "acestep_v1.5_high_noise.safetensors"] : ["acestep_v1.5_turbo.safetensors", "acestep_v1.5_xl_turbo_bf16.safetensors"]] } } },
       CLIPLoader: { input: { required: { clip_name: [["qwen_0.6b_ace15.safetensors", "qwen_1.7b_ace15.safetensors", "qwen_4b_ace15.safetensors"]] } } },
       DualCLIPLoader: { input: { required: { clip_name1: [["qwen_0.6b_ace15.safetensors", "qwen_1.7b_ace15.safetensors", "qwen_4b_ace15.safetensors"]], clip_name2: [["qwen_0.6b_ace15.safetensors", "qwen_1.7b_ace15.safetensors", "qwen_4b_ace15.safetensors"]], type: [["sdxl", "ace"]] } } },
       VAELoader: { input: { required: { vae_name: [["ace_1.5_vae.safetensors"]] } } },
@@ -105,6 +108,7 @@ const mockComfy = http.createServer((req, res) => {
       SaveAudioOpus: { input: { required: { audio: ["AUDIO"], filename_prefix: ["STRING"] } } },
       SaveAudio: { input: { required: { audio: ["AUDIO"], filename_prefix: ["STRING"] } } },
       KSampler: { input: { required: { sampler_name: [["euler", "dpmpp_2m"]], scheduler: [["simple", "normal"]] } } },
+      ...(dualModels ? { KSamplerAdvanced: { input: { required: {} } }, LoraLoader: { input: { required: { lora_name: [["ace_style.safetensors"]] } } } } : {}),
     }));
   }
   if (u.pathname === "/upload/image" && req.method === "POST") {
@@ -336,6 +340,16 @@ const panelState = (page) => page.evaluate(() => {
     language: q("select[data-k='language']")?.value ?? null,
     codes: q("input[data-p='ace15codes']")?.checked ?? null,
     lyricsStrength: !!q("input[data-k='lyricsStrength']"),
+    dualToggle: q("input[data-p='musicdual']") ? q("input[data-p='musicdual']").checked : null,
+    dualLabel: q(".cf-music-dual-toggle")?.textContent.trim() ?? null,
+    ckptLabel: q("select[data-k='ckpt']")?.closest("label")?.childNodes[0]?.textContent.trim() ?? null,
+    unetLabel: q("select[data-k='unet']")?.closest("label")?.childNodes[0]?.textContent.trim() ?? null,
+    unetLow: q("select[data-k='unetLow']")?.value ?? null,
+    ckptLow: q("select[data-k='ckptLow']")?.value ?? null,
+    splitStep: q("input[data-k='splitStep']") ? q("input[data-k='splitStep']").value : null,
+    splitPh: q("input[data-k='splitStep']")?.placeholder ?? null,
+    cfgLow: q("input[data-k='cfgLow']") ? q("input[data-k='cfgLow']").value : null,
+    cfgLowPh: q("input[data-k='cfgLow']")?.placeholder ?? null,
     overflowPanel: (() => { const b = document.querySelector(".cf-panel-body"); return b ? b.scrollWidth - b.clientWidth : 0; })(),
     overflowDoc: document.documentElement.scrollWidth - window.innerWidth,
   };
@@ -459,6 +473,111 @@ try {
   const nsStrip = await ns.$eval("#comfy-strip", (el) => el.textContent);
   check("No-Storage Chrome: ACE-Step 1.5 loads", nsStrip.includes("ACE-Step 1.5"), nsStrip.slice(0, 80));
   await ns.close();
+
+
+  // ===== 4. 2.0.2: HIGH-NOISE + LOW-NOISE (2-STAGE) =====
+  dualModels = true;
+  const reloadModels = async (pg) => { await pg.click('#comfy-strip button[data-a="panel"]'); await pg.waitForSelector(".cf-panel-body button[data-p='reloadinfo']", { timeout: 5000 }); await pg.click(".cf-panel-body button[data-p='reloadinfo']"); await sleep(800); };
+  const closePanel = async (pg) => { await pg.click(".cf-panel-foot button[data-p='close']"); await sleep(150); };
+  const ksAdv = (wf) => Object.entries(wf || {}).filter(([, n]) => n.class_type === "KSamplerAdvanced");
+  {
+    const pg = await browser.newPage();
+    await pg.setViewport({ width: 1280, height: 820 });
+    watchPage(pg);
+    await installMockSupabase(pg, { helperUrl: HELPER_URL, token: TOKEN });
+    await pg.goto(SITE_URL, { waitUntil: "networkidle2" });
+    await switchToMusic(pg);
+    await reloadModels(pg);
+    let ds = await panelState(pg);
+    check("2-stage desktop: toggle shown and auto-enabled for a High-Noise + Low-Noise pair", ds.dualToggle === true && /High-Noise \+ Low-Noise \(2-stage\)/.test(ds.dualLabel || ""), JSON.stringify({ t: ds.dualToggle, l: ds.dualLabel }));
+    check("2-stage desktop: All-in-One shows High-Noise checkpoint + Low-Noise checkpoint", ds.ckptLabel === "High-Noise checkpoint" && ds.ckpt === "ace_step_1.5_high_noise_aio.safetensors" && ds.ckptLow === "ace_step_1.5_low_noise_aio.safetensors", JSON.stringify({ l: ds.ckptLabel, c: ds.ckpt, lo: ds.ckptLow }));
+    check("2-stage desktop: Split step placeholder Auto (25) and Low-Noise CFG placeholder Same (5)", ds.splitPh === "Auto (25)" && ds.cfgLowPh === "Same (5)" && ds.splitStep === "" && ds.cfgLow === "", JSON.stringify({ s: ds.splitPh, c: ds.cfgLowPh }));
+    await shot(pg, "dual-desktop-aio");
+    let stripD = await pg.$eval("#comfy-strip", (el) => el.textContent);
+    check("2-stage desktop: strip shows 2-stage chip", stripD.includes("2-stage"), stripD.slice(0, 140));
+    await closePanel(pg);
+    const n0 = submitted.length;
+    let w = await generate(pg, "dual aio song", n0 + 1);
+    let hi = w?.["3"], lo = w?.["17"];
+    check("2-stage desktop: AIO run submits two CheckpointLoaderSimple (high + low) and two KSamplerAdvanced passes", w?.["4"]?.inputs.ckpt_name === "ace_step_1.5_high_noise_aio.safetensors" && w?.["14"]?.inputs.ckpt_name === "ace_step_1.5_low_noise_aio.safetensors" && hi?.class_type === "KSamplerAdvanced" && lo?.class_type === "KSamplerAdvanced" && hi.inputs.add_noise === "enable" && hi.inputs.end_at_step === 25 && hi.inputs.return_with_leftover_noise === "enable" && lo.inputs.add_noise === "disable" && lo.inputs.start_at_step === 25 && JSON.stringify(lo.inputs.latent_image) === '["3",0]' && JSON.stringify(w?.["8"]?.inputs.samples) === '["17",0]' && JSON.stringify(w?.["18"]?.inputs.model) === '["14",0]', Object.keys(w || {}).map((k) => k + ":" + w[k].class_type).join(","));
+
+    // Split files with custom split step + Low-Noise CFG
+    await pg.click('#comfy-strip button[data-a="panel"]');
+    await pg.waitForSelector(".cf-panel-body .cf-ace15-seg button[data-v='split']", { timeout: 5000 });
+    await pg.click(".cf-panel-body .cf-ace15-seg button[data-v='split']");
+    await sleep(200);
+    ds = await panelState(pg);
+    check("2-stage desktop: Split files shows High-Noise model (UNET) + Low-Noise model (UNET)", ds.unetLabel === "High-Noise model (UNET)" && ds.unet === "acestep_v1.5_high_noise.safetensors" && ds.unetLow === "acestep_v1.5_low_noise.safetensors" && ds.ckptLow === null, JSON.stringify({ l: ds.unetLabel, u: ds.unet, lo: ds.unetLow }));
+    await setVal(pg, ".cf-panel-body input[data-k='splitStep']", "20");
+    await setVal(pg, ".cf-panel-body input[data-k='cfgLow']", "1.5");
+    await sleep(100);
+    await shot(pg, "dual-desktop-split");
+    await closePanel(pg);
+    w = await generate(pg, "dual split song", n0 + 2);
+    hi = w?.["3"]; lo = w?.["17"];
+    check("2-stage desktop: split run submits two UNETLoaders + shared DualCLIPLoader/VAELoader, split 20, Low-Noise CFG 1.5", w?.["4"]?.inputs.unet_name === "acestep_v1.5_high_noise.safetensors" && w?.["14"]?.inputs.unet_name === "acestep_v1.5_low_noise.safetensors" && w?.["10"]?.class_type === "DualCLIPLoader" && w?.["11"]?.class_type === "VAELoader" && hi?.inputs.end_at_step === 20 && lo?.inputs.start_at_step === 20 && lo?.inputs.cfg === 1.5 && JSON.stringify(w?.["8"]?.inputs.samples) === '["17",0]', Object.keys(w || {}).map((k) => k + ":" + w[k].class_type + JSON.stringify(w[k].inputs.unet_name || "")).join(","));
+
+    // Turn 2-stage off -> single KSampler; choice sticks
+    await pg.click('#comfy-strip button[data-a="panel"]');
+    await pg.waitForSelector(".cf-panel-body input[data-p='musicdual']", { timeout: 5000 });
+    await pg.click(".cf-panel-body input[data-p='musicdual']");
+    await sleep(200);
+    ds = await panelState(pg);
+    check("2-stage desktop: turning the toggle off hides Low-Noise picker and restores 'Diffusion model (UNET)'", ds.dualToggle === false && ds.unetLow === null && ds.unetLabel === "Diffusion model (UNET)", JSON.stringify({ t: ds.dualToggle, lo: ds.unetLow, l: ds.unetLabel }));
+    await closePanel(pg);
+    stripD = await pg.$eval("#comfy-strip", (el) => el.textContent);
+    check("2-stage desktop: strip chip gone when off", !stripD.includes("2-stage"));
+    w = await generate(pg, "single pass song", n0 + 3);
+    check("2-stage desktop: off -> single KSampler graph", w?.["3"]?.class_type === "KSampler" && ksAdv(w).length === 0, Object.keys(w || {}).map((k) => w[k].class_type).join(","));
+
+    // Reuse settings from the 2-stage split song (card n0+2)
+    const cards2 = await pg.$$(".cf-card");
+    const rb = [];
+    for (const c of cards2) { const b = await c.$('button[data-a="reuse"]'); if (b) rb.push(b); }
+    // cards are newest first: newest is the single-pass song, then the split 2-stage song
+    await rb[1].evaluate((b) => b.click());
+    await sleep(400);
+    await pg.click('#comfy-strip button[data-a="panel"]');
+    await pg.waitForSelector(".cf-panel-body select[data-k='engine']", { timeout: 5000 });
+    ds = await panelState(pg);
+    check("2-stage desktop: Reuse settings restores 2-stage on, split loader, Low-Noise UNET, split step 20, Low-Noise CFG 1.5", ds.dualToggle === true && ds.seg[1]?.on === "true" && ds.unetLow === "acestep_v1.5_low_noise.safetensors" && ds.splitStep === "20" && ds.cfgLow === "1.5", JSON.stringify({ t: ds.dualToggle, seg: ds.seg, lo: ds.unetLow, s: ds.splitStep, c: ds.cfgLow }));
+    await closePanel(pg);
+    await pg.close();
+  }
+  // Mobile 390 / 360 with 2-stage on, plus no-storage Chrome
+  for (const w of [390, 360]) {
+    const mob = await browser.newPage();
+    await mob.setViewport({ width: w, height: 844, isMobile: true, hasTouch: true });
+    watchPage(mob);
+    await installMockSupabase(mob, { helperUrl: HELPER_URL, token: TOKEN });
+    await mob.goto(SITE_URL, { waitUntil: "networkidle2" });
+    await switchToMusic(mob);
+    await reloadModels(mob);
+    let ms = await panelState(mob);
+    check("2-stage mobile " + w + "px: AIO 2-stage settings auto-on, zero horizontal overflow", ms.dualToggle === true && ms.ckptLow !== null && ms.overflowPanel <= 0 && ms.overflowDoc <= 0, JSON.stringify({ t: ms.dualToggle, lo: ms.ckptLow, p: ms.overflowPanel, d: ms.overflowDoc }));
+    const mainOv = await mob.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+    check("2-stage mobile " + w + "px: strip with 2-stage chip zero horizontal overflow", mainOv <= 0, "diff=" + mainOv);
+    await shot(mob, "dual-mobile-" + w + "-aio");
+    await mob.click(".cf-panel-body .cf-ace15-seg button[data-v='split']");
+    await sleep(200);
+    ms = await panelState(mob);
+    check("2-stage mobile " + w + "px: split 2-stage settings zero horizontal overflow", ms.unetLow !== null && ms.overflowPanel <= 0 && ms.overflowDoc <= 0, JSON.stringify({ lo: ms.unetLow, p: ms.overflowPanel, d: ms.overflowDoc }));
+    await shot(mob, "dual-mobile-" + w + "-split");
+    await mob.close();
+  }
+  {
+    const ns = await browser.newPage();
+    await ns.setViewport({ width: 1024, height: 768 });
+    watchPage(ns);
+    await installMockSupabase(ns, { helperUrl: HELPER_URL, token: TOKEN, nullLS: true });
+    await ns.goto(SITE_URL, { waitUntil: "networkidle2" });
+    await switchToMusic(ns);
+    await reloadModels(ns);
+    const nsS = await panelState(ns);
+    const nsStrip = await ns.$eval("#comfy-strip", (el) => el.textContent);
+    check("2-stage No-Storage Chrome: toggle auto-on with Low-Noise model, 2-stage chip", nsS.dualToggle === true && nsStrip.includes("2-stage"), JSON.stringify({ t: nsS.dualToggle, strip: nsStrip.slice(0, 120) }));
+    await ns.close();
+  }
 
   check("Zero console errors", consoleErrors.length === 0, consoleErrors.slice(0, 3).join(" | "));
   check("Zero uncaught page errors", pageErrors.length === 0, pageErrors.slice(0, 3).join(" | "));

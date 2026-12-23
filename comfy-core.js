@@ -162,6 +162,8 @@ export const DEFAULT_MUSIC_PARAMS = Object.freeze({
   // 2.0.1: ACE-Step 1.5
   loader: "auto", clip2: "", bpm: 120, timesignature: "4", language: "en", keyscale: "E minor",
   generateAudioCodes: true, cfgScale: 2, temperature: 0.85, topP: 0.9, topK: 0, minP: 0, shift: 3,
+  // 2.0.2: High-Noise + Low-Noise (2-stage KSamplerAdvanced) for ACE-Step 1.5. "unet"/"ckpt" is the High-Noise file when dualStage is on.
+  dualStage: false, unetLow: "", ckptLow: "", splitStep: 0, cfgLow: 0,
 });
 
 // ---------- 2.0.1: ACE-Step 1.5 ----------
@@ -239,6 +241,23 @@ function ace15Fields(s, d, mobj) {
   };
 }
 
+// 2.0.2: High-Noise / Low-Noise ACE-Step 1.5 pair among the installed files of one kind (UNETs or checkpoints).
+// Returns the preferred High-Noise file and its matching Low-Noise file (names that agree apart from high/low first).
+function ace15HighLowPair(files, isAce) {
+  const cands = (Array.isArray(files) ? files : []).filter((n) => typeof n === "string" && isAce(n));
+  const highs = cands.filter((n) => inferNoiseStage(n) === "high"), lows = cands.filter((n) => inferNoiseStage(n) === "low");
+  if (!highs.length || !lows.length) return { high: "", low: "" };
+  const pair = inferDualStageModels(cands, highs[0]);
+  return { high: pair.high || highs[0], low: pair.low && pair.low !== (pair.high || highs[0]) ? pair.low : (lows.find((l) => l !== highs[0]) || "") };
+}
+// Split step for the ACE-Step 1.5 2-stage pass: 0 = auto (Math.ceil(steps / 2)), else clamped to 1 .. steps - 1.
+export function musicDualSplitStep(steps, splitStep) {
+  const n = Math.max(1, Math.round(Number(steps) || 50));
+  if (n <= 1) return 1;
+  const want = Number(splitStep) > 0 ? Math.round(Number(splitStep)) : Math.ceil(n / 2);
+  return Math.max(1, Math.min(n - 1, want));
+}
+
 export function parseMusicObjectInfo(info = {}) {
   const req = (n) => info[n]?.input?.required || {};
   const ks = req("KSampler");
@@ -286,6 +305,12 @@ export function parseMusicObjectInfo(info = {}) {
       vae: findName(vaes, /ace[_ .-]?1[._]?5[_ .-]?vae/i),
     };
     if (!ace15.clip2) ace15.clip2 = ace15.clip;
+    // 2.0.2: High-Noise + Low-Noise pairs (e.g. acestep_v1.5_high_noise + acestep_v1.5_low_noise).
+    const up = ace15HighLowPair(unets, isAce15Unet);
+    if (up.high && up.low) { ace15.unet = up.high; ace15.unetLow = up.low; } else ace15.unetLow = "";
+    const cp = ace15HighLowPair(checkpoints, isAce15Checkpoint);
+    if (cp.high && cp.low) { ace15.ckpt = cp.high; ace15.ckptLow = cp.low; } else ace15.ckptLow = "";
+    ace15.hasHighLowPair = !!((ace15.unet && ace15.unetLow && ace15.unet !== ace15.unetLow) || (ace15.ckpt && ace15.ckptLow && ace15.ckpt !== ace15.ckptLow));
     engines.push({ id: "acestep15", label: "ACE-Step 1.5 (Songs & Lyrics)", supportsLyrics: true, useCkpt: hasAio15 && !hasSplit15, hasAio: hasAio15, hasSplit: hasSplit15, hasDualClip: !!info.DualCLIPLoader, hasSingleClip: !!info.CLIPLoader, hasAuraFlow: !!info.ModelSamplingAuraFlow, hasCondZeroOut: !!info.ConditioningZeroOut });
   }
   const has15Models = !!(ace15 && (ace15.ckpt || ace15.unet || checkpoints.some(isAceStep15Model) || unets.some(isAceStep15Model)));
@@ -311,6 +336,9 @@ export function parseMusicObjectInfo(info = {}) {
     hasLoraModelOnly: !!info.LoraLoaderModelOnly,
     samplers: list(ks.sampler_name),
     schedulers: list(ks.scheduler),
+    // 2.0.2: 2-stage High-Noise + Low-Noise needs KSamplerAdvanced and the ACE-Step 1.5 engine.
+    hasKSamplerAdvanced: !!info.KSamplerAdvanced,
+    canDualStage: !!(info.KSamplerAdvanced && engines.some((e) => e.id === "acestep15")),
   };
 }
 
@@ -324,8 +352,8 @@ export function sanitizeMusicParams(src = {}, mobj = null, fb = DEFAULT_MUSIC_PA
   if (engines.length && !engines.includes(engine)) engine = engines[0];
   let saveNode = typeof s.saveNode === "string" && s.saveNode && s.saveNode !== "auto" ? s.saveNode : (mobj?.bestSave || d.saveNode || "auto");
   if (saveNodes.length && !saveNodes.includes(saveNode)) saveNode = saveNodes[0];
-  const ckpt = pick(s.ckpt, mobj?.checkpoints, d.ckpt, "Checkpoint", notes);
-  const unet = pick(s.unet, mobj?.unets, d.unet, "UNET", notes);
+  let ckpt = pick(s.ckpt, mobj?.checkpoints, d.ckpt, "Checkpoint", notes);
+  let unet = pick(s.unet, mobj?.unets, d.unet, "UNET", notes);
   const clip = pick(s.clip, mobj?.clips, d.clip, "CLIP", notes);
   const vae = pick(s.vae, mobj?.vaes, d.vae, "VAE", notes);
   const sampler = pick(s.sampler, mobj?.samplers, d.sampler, "Sampler", notes);
@@ -343,6 +371,34 @@ export function sanitizeMusicParams(src = {}, mobj = null, fb = DEFAULT_MUSIC_PA
   const a15 = ace15Fields(s, d, mobj);
   const clip2List = mobj?.dualClips2?.length ? uniq([...mobj.dualClips2, ...(mobj.clips || [])]) : mobj?.clips;
   const clip2 = pick(s.clip2 ?? (s.clip2 === undefined ? d.clip2 : ""), clip2List, d.clip2 || mobj?.ace15?.clip2, "Text encoder 2", notes);
+  // 2.0.2: High-Noise + Low-Noise (2-stage) for ACE-Step 1.5.
+  const a15o = mobj?.ace15 || null;
+  const pairOk = engine === "acestep15" && !!a15o?.hasHighLowPair;
+  let dualStage;
+  if (s.dualStage === undefined) dualStage = pairOk && (!mobj || mobj.hasKSamplerAdvanced !== false);
+  else if (s.dualStage === null && d.dualStage === undefined) dualStage = pairOk; // prefs that never stored the choice
+  else dualStage = s.dualStage === true || s.dualStage === "true";
+  const validLow = (v, avail) => typeof v === "string" && v && (!Array.isArray(avail) || !avail.length || avail.includes(v)) ? v : "";
+  let unetLow = validLow(s.unetLow, mobj?.unets) || (s.unetLow === undefined || s.unetLow === "" ? validLow(d.unetLow, mobj?.unets) : "");
+  let ckptLow = validLow(s.ckptLow, mobj?.checkpoints) || (s.ckptLow === undefined || s.ckptLow === "" ? validLow(d.ckptLow, mobj?.checkpoints) : "");
+  // Nothing chosen yet (falls back to the first installed file): start from the detected High-Noise file.
+  if (dualStage && a15o) {
+    const chose = (v) => typeof v === "string" && !!v;
+    if (a15o.unet && !chose(s.unet) && !chose(d.unet) && unet !== a15o.unet && isAce15Unet(a15o.unet)) unet = a15o.unet;
+    if (a15o.ckpt && !chose(s.ckpt) && !chose(d.ckpt) && ckpt !== a15o.ckpt && isAce15Checkpoint(a15o.ckpt)) ckpt = a15o.ckpt;
+  }
+  if (dualStage && !unetLow) {
+    const cand = a15o?.unetLow || (Array.isArray(mobj?.unets) ? inferDualStageModels(mobj.unets.filter(isAce15Unet), unet).low : "");
+    if (cand && cand !== unet) unetLow = cand;
+  }
+  if (dualStage && !ckptLow) {
+    const cand = a15o?.ckptLow || (Array.isArray(mobj?.checkpoints) ? inferDualStageModels(mobj.checkpoints.filter(isAce15Checkpoint), ckpt).low : "");
+    if (cand && cand !== ckpt) ckptLow = cand;
+  }
+  let splitStep = numIn(s.splitStep, numIn(d.splitStep, 0, 0, 199, true), 0, 199, true);
+  if (splitStep > 0) splitStep = steps > 1 ? Math.max(1, Math.min(steps - 1, splitStep)) : 0;
+  let cfgLow = numIn(s.cfgLow, numIn(d.cfgLow, 0, 0, 30), 0, 30);
+  if (cfgLow > 0) cfgLow = Math.max(0.1, Math.min(30, cfgLow));
   return {
     params: {
       positive: typeof s.positive === "string" ? s.positive : "",
@@ -352,6 +408,7 @@ export function sanitizeMusicParams(src = {}, mobj = null, fb = DEFAULT_MUSIC_PA
       engine, saveNode, ckpt, unet, clip, vae, sampler, scheduler, steps, cfg, seconds, seed, seedMode, loras,
       prefix: typeof s.prefix === "string" && s.prefix ? s.prefix : d.prefix,
       ...a15, clip2,
+      dualStage, unetLow, ckptLow, splitStep, cfgLow,
     },
     notes,
   };
@@ -372,6 +429,98 @@ function attachAudioSave(wf, audioLink, p, saveNode) {
   }
 }
 
+// 2.0.2: ACE-Step 1.5 High-Noise + Low-Noise two-pass song: the High-Noise model runs steps 0 -> split, then the
+// Low-Noise model continues split -> end with KSamplerAdvanced, keeping the leftover noise between passes.
+// Works with split files (two UNETLoaders sharing DualCLIPLoader/CLIPLoader + VAELoader) and all-in-one checkpoints.
+function dualStageMusicWorkflow(wf, p, mobj, eng, d) {
+  const { seed, steps, cfg, seconds, saveNode, useCkpt } = d;
+  if (mobj && !mobj.hasKSamplerAdvanced) throw new Error("High-Noise + Low-Noise needs ComfyUI's KSamplerAdvanced node, which this ComfyUI doesn't have. Update ComfyUI or turn off 2-stage.");
+  let clipLink, vaeLink, highSrc, lowSrc;
+  if (useCkpt) {
+    if (!p.ckpt) throw new Error("Pick a High-Noise ACE-Step 1.5 checkpoint first (in Settings).");
+    if (!p.ckptLow) throw new Error("Pick a Low-Noise ACE-Step 1.5 checkpoint in Settings -> Simple.");
+    wf["4"] = { class_type: "CheckpointLoaderSimple", inputs: { ckpt_name: p.ckpt }, _meta: { title: "Load High-Noise Checkpoint" } };
+    wf["14"] = { class_type: "CheckpointLoaderSimple", inputs: { ckpt_name: p.ckptLow }, _meta: { title: "Load Low-Noise Checkpoint" } };
+    highSrc = ["4", 0]; lowSrc = ["14", 0]; clipLink = ["4", 1]; vaeLink = ["4", 2];
+  } else {
+    if (!p.unet) throw new Error("Pick a High-Noise ACE-Step 1.5 model (UNET) in Settings -> Simple.");
+    if (!p.unetLow) throw new Error("Pick a Low-Noise ACE-Step 1.5 model (UNET) in Settings -> Simple.");
+    if (!p.clip || !p.vae) throw new Error("Pick the text encoders and VAE for the 2-stage ACE-Step 1.5 models in Settings -> Simple.");
+    wf["4"] = { class_type: "UNETLoader", inputs: { unet_name: p.unet, weight_dtype: "default" }, _meta: { title: "Load High-Noise Model" } };
+    wf["14"] = { class_type: "UNETLoader", inputs: { unet_name: p.unetLow, weight_dtype: "default" }, _meta: { title: "Load Low-Noise Model" } };
+    const dual = eng ? eng.hasDualClip !== false : true;
+    if (dual) wf["10"] = { class_type: "DualCLIPLoader", inputs: { clip_name1: p.clip, clip_name2: p.clip2 || p.clip, type: "ace" }, _meta: { title: "Load ACE-Step 1.5 Text Encoders" } };
+    else wf["10"] = { class_type: "CLIPLoader", inputs: { clip_name: p.clip, type: "ace" }, _meta: { title: "Load CLIP" } };
+    wf["11"] = { class_type: "VAELoader", inputs: { vae_name: p.vae }, _meta: { title: "Load VAE" } };
+    highSrc = ["4", 0]; lowSrc = ["14", 0]; clipLink = ["10", 0]; vaeLink = ["11", 0];
+  }
+  // LoRAs on both branches: the High-Noise branch patches the shared CLIP like the single-stage graph, the Low-Noise
+  // branch is model-only so the text encoders are patched once. Per-stage LoRAs ("high"/"low") only go on that pass.
+  const active = (Array.isArray(p.loras) ? p.loras : []).filter((l) => l && l.name && l.on !== false);
+  const hasLoader = mobj ? mobj.hasLoraLoader !== false : true;
+  const hasModelOnly = mobj ? !!mobj.hasLoraModelOnly : false;
+  const highModelOnly = !clipLink || (!hasLoader && hasModelOnly);
+  const lowModelOnly = hasModelOnly || !hasLoader;
+  const forStage = (st) => active.filter((l) => !l.stage || l.stage === "both" || l.stage === st);
+  const chain = (start, list, tag) => {
+    let model = start, nid = tag === "high" ? 20 : 40;
+    const tl = tag === "high" ? "High" : "Low";
+    for (const l of list) {
+      const id = String(nid++), sm = Number(l.strength ?? l.strength_model ?? 1);
+      if (tag === "high" && !highModelOnly) {
+        const cs = Number(l.clipStrength ?? l.strength_clip ?? sm);
+        wf[id] = { class_type: "LoraLoader", inputs: { lora_name: l.name, strength_model: sm, strength_clip: cs, model, clip: clipLink }, _meta: { title: "LoRA (High) " + l.name } };
+        clipLink = [id, 1];
+      } else if (tag === "low" ? lowModelOnly : highModelOnly) {
+        wf[id] = { class_type: "LoraLoaderModelOnly", inputs: { lora_name: l.name, strength_model: sm, model }, _meta: { title: "LoRA (" + tl + ") " + l.name } };
+      } else {
+        wf[id] = { class_type: "LoraLoader", inputs: { lora_name: l.name, strength_model: sm, strength_clip: 0, model, clip: clipLink }, _meta: { title: "LoRA (Low) " + l.name } };
+      }
+      model = [id, 0];
+    }
+    return model;
+  };
+  let highModel = chain(highSrc, forStage("high"), "high");
+  let lowModel = chain(lowSrc, forStage("low"), "low");
+  if (!eng || eng.hasAuraFlow !== false || mobj?.hasAuraFlow) {
+    const shift = Math.max(0.01, Math.min(100, Number(p.shift) || 3));
+    wf["13"] = { class_type: "ModelSamplingAuraFlow", inputs: { model: highModel, shift }, _meta: { title: "Model Sampling (AuraFlow, High-Noise)" } };
+    wf["18"] = { class_type: "ModelSamplingAuraFlow", inputs: { model: lowModel, shift }, _meta: { title: "Model Sampling (AuraFlow, Low-Noise)" } };
+    highModel = ["13", 0]; lowModel = ["18", 0];
+  }
+  const f = ace15Fields(p, DEFAULT_MUSIC_PARAMS, mobj);
+  const schema = mobj?.ace15?.inputs;
+  const has = (k) => !schema || schema.includes(k);
+  const enc = (tags, lyrics, codes, title) => {
+    const all = {
+      clip: clipLink, tags, lyrics, seed: Math.min(seed, 2 ** 50), bpm: f.bpm, duration: seconds,
+      timesignature: f.timesignature, language: f.language, keyscale: f.keyscale,
+      generate_audio_codes: codes, cfg_scale: f.cfgScale, temperature: f.temperature,
+      top_p: f.topP, top_k: f.topK, min_p: f.minP,
+    };
+    const inputs = {};
+    for (const k of ACE15_ENC_INPUTS) if (k in all && (k === "clip" || k === "tags" || k === "lyrics" || has(k))) inputs[k] = all[k];
+    return { class_type: "TextEncodeAceStepAudio1.5", inputs, _meta: { title } };
+  };
+  wf["6"] = enc(p.positive || "", p.lyrics || "", f.generateAudioCodes, "ACE-Step 1.5 Prompt & Lyrics");
+  if (p.negative && String(p.negative).trim()) {
+    wf["7"] = enc(String(p.negative), "", false, "Negative Prompt");
+  } else if (!eng || eng.hasCondZeroOut) {
+    wf["7"] = { class_type: "ConditioningZeroOut", inputs: { conditioning: ["6", 0] }, _meta: { title: "Zero Out Negative" } };
+  } else {
+    wf["7"] = enc("", "", false, "Negative Prompt");
+  }
+  wf["5"] = { class_type: "EmptyAceStep1.5LatentAudio", inputs: { seconds, batch_size: 1 }, _meta: { title: "Empty ACE-Step 1.5 Latent Audio" } };
+  const split = musicDualSplitStep(steps, p.splitStep);
+  const cfgLow = Number(p.cfgLow) > 0 ? Math.max(0.1, Math.min(30, Number(p.cfgLow))) : cfg;
+  const samp = p.sampler || "euler", sched = p.scheduler || "simple";
+  wf["3"] = { class_type: "KSamplerAdvanced", inputs: { model: highModel, add_noise: "enable", noise_seed: seed, steps, cfg, sampler_name: samp, scheduler: sched, positive: ["6", 0], negative: ["7", 0], latent_image: ["5", 0], start_at_step: 0, end_at_step: split, return_with_leftover_noise: "enable" }, _meta: { title: "High-Noise pass" } };
+  wf["17"] = { class_type: "KSamplerAdvanced", inputs: { model: lowModel, add_noise: "disable", noise_seed: seed, steps, cfg: cfgLow, sampler_name: samp, scheduler: sched, positive: ["6", 0], negative: ["7", 0], latent_image: ["3", 0], start_at_step: split, end_at_step: 10000, return_with_leftover_noise: "disable" }, _meta: { title: "Low-Noise pass" } };
+  wf["8"] = { class_type: "VAEDecodeAudio", inputs: { samples: ["17", 0], vae: vaeLink }, _meta: { title: "VAE Decode Audio" } };
+  attachAudioSave(wf, ["8", 0], p, saveNode);
+  return { workflow: wf, seed, engine: "acestep15", saveNode, loader: useCkpt ? "ckpt" : "split", dualStage: true, splitStep: split };
+}
+
 export function defaultMusicWorkflow(p, mobj = null, opts = {}) {
   p = { ...DEFAULT_MUSIC_PARAMS, ...p };
   const seed = p.seedMode === "fixed" && Number(p.seed) >= 0 ? Math.floor(Number(p.seed)) : randomSeed();
@@ -387,6 +536,10 @@ export function defaultMusicWorkflow(p, mobj = null, opts = {}) {
   const kind = eng?.id || (p.engine && p.engine !== "auto" ? p.engine : "acestep");
   const wf = {};
   const useCkpt = kind === "acestep15" ? ace15LoaderFor(p, mobj) === "ckpt" : eng ? eng.useCkpt : !!p.ckpt;
+  // 2.0.2: ACE-Step 1.5 High-Noise + Low-Noise (2-stage KSamplerAdvanced).
+  if (kind === "acestep15" && (p.dualStage === true || p.dualStage === "true")) {
+    return dualStageMusicWorkflow(wf, p, mobj, eng, { seed, steps, cfg, seconds, saveNode, useCkpt });
+  }
   let modelLink, clipLink, vaeLink;
   if (useCkpt) {
     if (!p.ckpt) throw new Error("Pick a checkpoint first (in Settings).");
