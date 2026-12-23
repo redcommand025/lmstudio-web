@@ -3495,3 +3495,12 @@ select,
   .rt-actions .btn.xs { min-height: 38px; padding: 6px 11px; }
   .cl-head { min-height: 44px; }
 }
+
+/* 2.0.1: ACE-Step 1.5 Simple Music controls */
+.cf-ace15-loader { display: flex; flex-direction: column; gap: 6px; }
+.cf-ace15-seg { display: flex; width: 100%; }
+.cf-ace15-seg button { flex: 1 1 0; min-width: 0; padding: 7px 8px; white-space: normal; line-height: 1.25; }
+.cf-ace15-note { margin: 2px 0 6px; }
+.cf-ace15-song .cf-grid { margin-top: 4px; }
+.cf-ace15-codes { margin-top: 8px; }
+@media (max-width: 480px) { .cf-ace15-seg button { font-size: 12px; min-height: 40px; } }

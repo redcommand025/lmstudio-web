@@ -42,6 +42,17 @@ const cases = [
   ["flux1-dev-aio.safetensors", "", "checkpoints"],
   ["ponyDiffusionV6XL_v6.safetensors", "", "checkpoints"],
   ["ace_step_v1_3.5b.safetensors", "", "checkpoints"],
+  // 2.0.1: ACE-Step 1.5
+  ["ace_step_1.5_turbo_aio.safetensors", "", "checkpoints"],
+  ["ace_step_1.5_turbo_aio.safetensors", "checkpoints/ace_step_1.5_turbo_aio.safetensors", "checkpoints"],
+  ["acestep_v1.5_turbo.safetensors", "", "diffusion_models"],
+  ["acestep_v1.5_base.safetensors", "", "diffusion_models"],
+  ["acestep_v1.5_xl_base_bf16.safetensors", "", "diffusion_models"],
+  ["acestep_v1.5_xl_sft_bf16.safetensors", "split_files/diffusion_models/acestep_v1.5_xl_sft_bf16.safetensors", "diffusion_models"],
+  ["qwen_0.6b_ace15.safetensors", "", "text_encoders"],
+  ["qwen_1.7b_ace15.safetensors", "", "text_encoders"],
+  ["qwen_4b_ace15.safetensors", "split_files/text_encoders/qwen_4b_ace15.safetensors", "text_encoders"],
+  ["ace_1.5_vae.safetensors", "", "vae"],
   ["sd_xl_base_1.0.safetensors", "", "checkpoints"],
   ["illustriousXL_v01.safetensors", "", "checkpoints"],
 ];

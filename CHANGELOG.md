@@ -4,6 +4,14 @@ All notable changes to [LM Studio Web](README.md). Newest first.
 
 Entries from 1.6.1 to 1.7.42 are the detailed release notes that used to live in the README, kept word for word. Earlier versions had no separate release notes: the next part keeps the feature descriptions the old README carried for them (also word for word), and the last part lists every commit from the git history.
 
+## 2.0.1: ACE-Step 1.5 support in Simple Music mode
+
+- **ACE-Step 1.5 engine:** Simple Music now detects ACE-Step 1.5 (`EmptyAceStep1.5LatentAudio` + `TextEncodeAceStepAudio1.5`) for both the all-in-one checkpoint (`ace_step_1.5_turbo_aio.safetensors`) and split files (`acestep_v1.5_*` diffusion model + `DualCLIPLoader` with `qwen_0.6b_ace15` + `qwen_1.7b`/`qwen_4b_ace15`, type `ace`, + `ace_1.5_vae`). When 1.5 model files are installed it is picked automatically; ACE-Step 1.0 and Stable Audio Open stay selectable.
+- **Workflow:** follows ComfyUI's official ACE-Step 1.5 templates: `ModelSamplingAuraFlow` (shift 3), `TextEncodeAceStepAudio1.5` (tags, lyrics, seed, BPM, duration, time signature, language, key/scale, audio codes), `ConditioningZeroOut` for an empty negative prompt, `EmptyAceStep1.5LatentAudio`, LoRA chaining, and the 600 kbps Opus/MP3 save preference. Only inputs the installed node declares are sent.
+- **Controls:** a **Checkpoint (All-in-One)** / **Split files** toggle, Text encoder 1 and 2 pickers, and a **Song details** section with BPM (10-300), time signature, key, language, and a **Generate audio codes** toggle. The top strip shows BPM and key. **Reuse settings** restores all of these. The 1.5 nodes also get clean progress labels and a BPM field in Advanced mode.
+- **Helper:** the slim `object_info` list now includes the ACE-Step 1.5 nodes, `DualCLIPLoader`, and `ModelSamplingAuraFlow`. Model downloads route `acestep_v1.5_*` to `diffusion_models` and `qwen_*_ace15` to `text_encoders` (the all-in-one stays in `checkpoints`, `ace_1.5_vae` in `vae`).
+- Needs a page refresh and a helper restart.
+
 ## 2.0.0: Assistant-level Agent mode (Routines, Live Checklists, Memory Tools, Sub-Tasks & Web/Browser v2)
 
 - **Scheduled routines on the rig (`agent-server/routines.js`):** Create, edit, pause/resume, run on demand, and delete recurring prompts stored in `~/.lmstudio-agent/routines.json`. Supports `@every Nm/Nh`, `@hourly`, `@daily HH:MM`, `@weekly MON HH:MM`, and 5-field cron in the rig's local timezone while the browser is closed. Includes agent tools (`create_routine`, `list_routines`, `update_routine`, `delete_routine`, `run_routine_now`), capped run history, unread badge in the Agent topbar, a dedicated **Routines** tab in Agent settings, strict dangerous-command blocking, and Panic/shutdown abort.

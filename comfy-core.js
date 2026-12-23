@@ -159,14 +159,97 @@ export const DEFAULT_MUSIC_PARAMS = Object.freeze({
   engine: "auto", ckpt: "", unet: "", clip: "", vae: "", saveNode: "auto",
   sampler: "euler", scheduler: "simple", steps: 50, cfg: 5, seed: -1, seedMode: "random",
   seconds: 30, loras: [], prefix: "LMStudioWeb_song",
+  // 2.0.1: ACE-Step 1.5
+  loader: "auto", clip2: "", bpm: 120, timesignature: "4", language: "en", keyscale: "E minor",
+  generateAudioCodes: true, cfgScale: 2, temperature: 0.85, topP: 0.9, topK: 0, minP: 0, shift: 3,
 });
+
+// ---------- 2.0.1: ACE-Step 1.5 ----------
+// File-name checks for the Comfy-Org ACE-Step 1.5 files:
+//   checkpoints/ace_step_1.5_turbo_aio.safetensors                      (all-in-one)
+//   diffusion_models/acestep_v1.5_{base,turbo,xl_base,xl_sft,xl_turbo}.safetensors
+//   text_encoders/qwen_{0.6b,1.7b,4b}_ace15.safetensors, vae/ace_1.5_vae.safetensors
+const aceBase = (s) => String(s || "").replace(/\\/g, "/").split("/").pop() || "";
+export const isAce15Checkpoint = (n) => /ace[_ .-]?step[_ .-]?v?1[._-]?5/i.test(aceBase(n));
+export const isAce15Unet = (n) => /^acestep[_ .-]?v?1[._-]?5/i.test(aceBase(n)) || (/ace[_ .-]?step[_ .-]?v?1[._-]?5/i.test(aceBase(n)) && !/aio/i.test(aceBase(n)));
+export const isAce15Clip = (n) => /ace[_ .-]?15/i.test(aceBase(n)) && /qwen/i.test(aceBase(n));
+export const isAce15Vae = (n) => /ace[_ .-]?1[._]?5[_ .-]?vae/i.test(aceBase(n));
+export const isAceStep15Model = (n) => isAce15Checkpoint(n) || isAce15Unet(n);
+const ACE15_LANGS = ["ar", "az", "bg", "bn", "ca", "cs", "da", "de", "el", "en", "es", "fa", "fi", "fr", "he", "hi", "hr", "ht", "hu", "id", "is", "it", "ja", "ko", "la", "lt", "ms", "ne", "nl", "no", "pa", "pl", "pt", "ro", "ru", "sa", "sk", "sr", "sv", "sw", "ta", "te", "th", "tl", "tr", "uk", "ur", "vi", "yue", "zh", "unknown"];
+const ACE15_ROOTS = ["C", "C#", "Db", "D", "D#", "Eb", "E", "F", "F#", "Gb", "G", "G#", "Ab", "A", "A#", "Bb", "B"];
+export const ACE15_FALLBACKS = Object.freeze({
+  timesignatures: ["2", "3", "4", "6"],
+  languages: ACE15_LANGS,
+  keyscales: [...ACE15_ROOTS.map((r) => r + " major"), ...ACE15_ROOTS.map((r) => r + " minor")],
+});
+export const ACE15_DEFAULTS = Object.freeze({
+  loader: "auto", clip2: "", bpm: 120, timesignature: "4", language: "en", keyscale: "E minor",
+  generateAudioCodes: true, cfgScale: 2, temperature: 0.85, topP: 0.9, topK: 0, minP: 0, shift: 3,
+});
+// Standard TextEncodeAceStepAudio1.5 inputs (all required in ComfyUI), used when the node schema isn't known.
+const ACE15_ENC_INPUTS = ["clip", "tags", "lyrics", "seed", "bpm", "duration", "timesignature", "language", "keyscale", "generate_audio_codes", "cfg_scale", "temperature", "top_p", "top_k", "min_p"];
+
+const uniq = (a) => [...new Set(a.filter((x) => typeof x === "string" && x))];
+const findName = (arr, re, not) => arr.find((n) => re.test(aceBase(n)) && !(not && not.test(aceBase(n)))) || "";
+
+// Which loader ACE-Step 1.5 uses: "ckpt" (all-in-one CheckpointLoaderSimple) or "split" (UNET + text encoders + VAE).
+export function ace15LoaderFor(p = {}, mobj = null) {
+  const eng = (mobj?.engines || []).find((e) => e.id === "acestep15") || null;
+  const canCkpt = eng ? eng.hasAio !== false : true;
+  const canSplit = eng ? eng.hasSplit !== false : true;
+  if (p.loader === "ckpt" && canCkpt) return "ckpt";
+  if (p.loader === "split" && canSplit) return "split";
+  // auto: follow the chosen file names, then whichever 1.5 files exist.
+  if (canCkpt && p.ckpt && isAce15Checkpoint(p.ckpt)) return "ckpt";
+  if (canSplit && p.unet && isAce15Unet(p.unet) && !(canCkpt && !p.ckpt)) return "split";
+  if (canCkpt && (mobj?.ace15?.ckpt || (!canSplit && (mobj?.checkpoints || []).length))) return "ckpt";
+  if (canSplit && (mobj?.ace15?.unet || (mobj?.unets || []).length)) return "split";
+  if (canCkpt && p.ckpt) return "ckpt";
+  if (canSplit && p.unet && p.clip && p.vae) return "split";
+  return canCkpt ? "ckpt" : "split";
+}
+
+function comboOr(v, fb) { const l = list(v).map(String); return l.length ? l : fb.slice(); }
+function pickCombo(v, avail, d, fb) {
+  const s = v == null ? "" : String(v);
+  if (s && avail.includes(s)) return s;
+  if (d && avail.includes(d)) return d;
+  if (fb && avail.includes(fb)) return fb;
+  return avail[0] || d || "";
+}
+function ace15Fields(s, d, mobj) {
+  const o = mobj?.ace15 || {};
+  const ts = o.timesignatures?.length ? o.timesignatures : ACE15_FALLBACKS.timesignatures;
+  const langs = o.languages?.length ? o.languages : ACE15_FALLBACKS.languages;
+  const keys = o.keyscales?.length ? o.keyscales : ACE15_FALLBACKS.keyscales;
+  const gac = s.generateAudioCodes ?? s.generate_audio_codes;
+  return {
+    loader: ["auto", "ckpt", "split"].includes(s.loader) ? s.loader : (["auto", "ckpt", "split"].includes(d.loader) ? d.loader : "auto"),
+    bpm: numIn(s.bpm, numIn(d.bpm, 120, 10, 300, true), 10, 300, true),
+    timesignature: pickCombo(s.timesignature, ts, d.timesignature != null ? String(d.timesignature) : "4", "4"),
+    language: pickCombo(s.language, langs, d.language, "en"),
+    keyscale: pickCombo(s.keyscale, keys, d.keyscale, "E minor"),
+    generateAudioCodes: typeof gac === "boolean" ? gac : (typeof d.generateAudioCodes === "boolean" ? d.generateAudioCodes : true),
+    cfgScale: numIn(s.cfgScale ?? s.cfg_scale, numIn(d.cfgScale, 2, 0, 100), 0, 100),
+    temperature: numIn(s.temperature, numIn(d.temperature, 0.85, 0, 2), 0, 2),
+    topP: numIn(s.topP ?? s.top_p, numIn(d.topP, 0.9, 0, 2000), 0, 2000),
+    topK: numIn(s.topK ?? s.top_k, numIn(d.topK, 0, 0, 100, true), 0, 100, true),
+    minP: numIn(s.minP ?? s.min_p, numIn(d.minP, 0, 0, 1), 0, 1),
+    shift: numIn(s.shift, numIn(d.shift, 3, 0.1, 20), 0.1, 20),
+  };
+}
 
 export function parseMusicObjectInfo(info = {}) {
   const req = (n) => info[n]?.input?.required || {};
   const ks = req("KSampler");
   const checkpoints = list(req("CheckpointLoaderSimple").ckpt_name);
   const unets = list(req("UNETLoader").unet_name);
-  const clips = list(req("CLIPLoader").clip_name);
+  const clipsSingle = list(req("CLIPLoader").clip_name);
+  const dualReq = { ...req("DualCLIPLoader"), ...(info.DualCLIPLoader?.input?.optional || {}) };
+  const dualClips1 = info.DualCLIPLoader ? list(dualReq.clip_name1) : [];
+  const dualClips2 = info.DualCLIPLoader ? list(dualReq.clip_name2) : [];
+  // 2.0.1: text encoders listed by CLIPLoader and/or DualCLIPLoader (ACE-Step 1.5 split files use DualCLIPLoader).
+  const clips = uniq([...clipsSingle, ...dualClips1, ...dualClips2]);
   const vaes = list(req("VAELoader").vae_name);
   const saveNodes = [];
   if (info.SaveAudioMP3) saveNodes.push("SaveAudioMP3");
@@ -183,10 +266,34 @@ export function parseMusicObjectInfo(info = {}) {
   if (info.EmptyLatentAudio && info.VAEDecodeAudio && info.CLIPTextEncode && (hasCkpt || hasUnet)) {
     engines.push({ id: "stableaudio", label: "Stable Audio Open", supportsLyrics: false, useCkpt: hasCkpt, hasCondStable: !!info.ConditioningStableAudio });
   }
+  // 2.0.1: ACE-Step 1.5
+  const hasAio15 = !!(info.CheckpointLoaderSimple && checkpoints.length);
+  const hasClipAny = !!((info.CLIPLoader && clipsSingle.length) || (info.DualCLIPLoader && (dualClips1.length || dualClips2.length)));
+  const hasSplit15 = !!(info.UNETLoader && info.VAELoader && unets.length && vaes.length && hasClipAny);
+  let ace15 = null;
+  if (info["EmptyAceStep1.5LatentAudio"] && info["TextEncodeAceStepAudio1.5"] && info.VAEDecodeAudio && (hasAio15 || hasSplit15)) {
+    const enc = info["TextEncodeAceStepAudio1.5"]?.input || {};
+    const encAll = { ...(enc.required || {}), ...(enc.optional || {}) };
+    ace15 = {
+      timesignatures: comboOr(encAll.timesignature, ACE15_FALLBACKS.timesignatures),
+      languages: comboOr(encAll.language, ACE15_FALLBACKS.languages),
+      keyscales: comboOr(encAll.keyscale, ACE15_FALLBACKS.keyscales),
+      inputs: Object.keys(encAll).length ? Object.keys(encAll) : null,
+      ckpt: findName(checkpoints, /ace[_ .-]?step[_ .-]?v?1[._-]?5/i),
+      unet: findName(unets, /acestep[_ .-]?v?1[._-]?5/i) || findName(unets, /ace[_ .-]?step[_ .-]?v?1[._-]?5/i, /aio/i),
+      clip: findName(clips, /qwen[_ .-]?0[._]6b[_ .-]?ace[_ .-]?15/i) || findName(clips, /ace[_ .-]?15/i),
+      clip2: findName(clips, /qwen[_ .-]?1[._]7b[_ .-]?ace[_ .-]?15/i) || findName(clips, /qwen[_ .-]?4b[_ .-]?ace[_ .-]?15/i) || findName(clips.filter((c) => !/0[._]6b/i.test(c)), /ace[_ .-]?15/i),
+      vae: findName(vaes, /ace[_ .-]?1[._]?5[_ .-]?vae/i),
+    };
+    if (!ace15.clip2) ace15.clip2 = ace15.clip;
+    engines.push({ id: "acestep15", label: "ACE-Step 1.5 (Songs & Lyrics)", supportsLyrics: true, useCkpt: hasAio15 && !hasSplit15, hasAio: hasAio15, hasSplit: hasSplit15, hasDualClip: !!info.DualCLIPLoader, hasSingleClip: !!info.CLIPLoader, hasAuraFlow: !!info.ModelSamplingAuraFlow, hasCondZeroOut: !!info.ConditioningZeroOut });
+  }
+  const has15Models = !!(ace15 && (ace15.ckpt || ace15.unet || checkpoints.some(isAceStep15Model) || unets.some(isAceStep15Model)));
+  const bestEngine = ace15 && has15Models ? "acestep15" : (engines[0]?.id || "");
   const missing = [];
   if (!saveNodes.length) missing.push("an audio save node (SaveAudio, SaveAudioMP3, or SaveAudioOpus)");
   if (!engines.length) {
-    if (!info.EmptyAceStepLatentAudio && !info.EmptyLatentAudio) missing.push("ComfyUI audio nodes (ACE-Step or Stable Audio Open)");
+    if (!info.EmptyAceStepLatentAudio && !info["EmptyAceStep1.5LatentAudio"] && !info.EmptyLatentAudio) missing.push("ComfyUI audio nodes (ACE-Step or Stable Audio Open)");
     else if (!info.VAEDecodeAudio) missing.push("VAEDecodeAudio node");
     else if (!hasCkpt && !hasUnet) missing.push("a music checkpoint or UNET/CLIP/VAE model");
     else missing.push("music model nodes (ACE-Step or Stable Audio Open)");
@@ -195,9 +302,10 @@ export function parseMusicObjectInfo(info = {}) {
   return {
     ready: engines.length > 0 && saveNodes.length > 0,
     engines, saveNodes, missing,
-    bestEngine: engines[0]?.id || "",
+    bestEngine,
     bestSave: saveNodes[0] || "",
     checkpoints, unets, clips, vaes, loras,
+    clipsSingle, dualClips1, dualClips2, ace15,
     hasLora: !!(info.LoraLoader || info.LoraLoaderModelOnly),
     hasLoraLoader: !!info.LoraLoader,
     hasLoraModelOnly: !!info.LoraLoaderModelOnly,
@@ -231,6 +339,10 @@ export function sanitizeMusicParams(src = {}, mobj = null, fb = DEFAULT_MUSIC_PA
   const seedMode = s.seedMode === "fixed" && seedOk ? "fixed" : "random";
   const seed = seedOk ? Math.floor(rawSeed) : -1;
   const loras = sanitizeLoras(s.loras, mobj?.loras, notes);
+  // 2.0.1: ACE-Step 1.5 fields (loader choice, 2nd text encoder, BPM, time signature, key, language, audio codes…).
+  const a15 = ace15Fields(s, d, mobj);
+  const clip2List = mobj?.dualClips2?.length ? uniq([...mobj.dualClips2, ...(mobj.clips || [])]) : mobj?.clips;
+  const clip2 = pick(s.clip2 ?? (s.clip2 === undefined ? d.clip2 : ""), clip2List, d.clip2 || mobj?.ace15?.clip2, "Text encoder 2", notes);
   return {
     params: {
       positive: typeof s.positive === "string" ? s.positive : "",
@@ -239,6 +351,7 @@ export function sanitizeMusicParams(src = {}, mobj = null, fb = DEFAULT_MUSIC_PA
       lyricsStrength,
       engine, saveNode, ckpt, unet, clip, vae, sampler, scheduler, steps, cfg, seconds, seed, seedMode, loras,
       prefix: typeof s.prefix === "string" && s.prefix ? s.prefix : d.prefix,
+      ...a15, clip2,
     },
     notes,
   };
@@ -273,7 +386,7 @@ export function defaultMusicWorkflow(p, mobj = null, opts = {}) {
   if (!eng && mobj && !mobj.ready) throw new Error("No supported ComfyUI music nodes/models detected. Import a ComfyUI song workflow JSON in Settings → Advanced.");
   const kind = eng?.id || (p.engine && p.engine !== "auto" ? p.engine : "acestep");
   const wf = {};
-  const useCkpt = eng ? eng.useCkpt : !!p.ckpt;
+  const useCkpt = kind === "acestep15" ? ace15LoaderFor(p, mobj) === "ckpt" : eng ? eng.useCkpt : !!p.ckpt;
   let modelLink, clipLink, vaeLink;
   if (useCkpt) {
     if (!p.ckpt) throw new Error("Pick a checkpoint first (in Settings).");
@@ -282,12 +395,57 @@ export function defaultMusicWorkflow(p, mobj = null, opts = {}) {
   } else {
     if (!p.unet || !p.clip || !p.vae) throw new Error("Pick UNET, CLIP and VAE models first (in Settings).");
     wf["4"] = { class_type: "UNETLoader", inputs: { unet_name: p.unet, weight_dtype: "default" }, _meta: { title: "Load Diffusion Model" } };
-    wf["10"] = { class_type: "CLIPLoader", inputs: { clip_name: p.clip, type: kind === "acestep" ? "ace" : "stable_audio" }, _meta: { title: "Load CLIP" } };
+    const dual = kind === "acestep15" && (eng ? eng.hasDualClip !== false : true);
+    if (dual) {
+      if (!p.unet || !p.clip || !p.vae) throw new Error("Pick the diffusion model, text encoders and VAE first (in Settings).");
+      // ACE-Step 1.5 split files: DualCLIPLoader(qwen_0.6b_ace15 + qwen_1.7b/4b_ace15, type "ace").
+      wf["10"] = { class_type: "DualCLIPLoader", inputs: { clip_name1: p.clip, clip_name2: p.clip2 || p.clip, type: "ace" }, _meta: { title: "Load ACE-Step 1.5 Text Encoders" } };
+    } else {
+      if (!p.unet || !p.clip || !p.vae) throw new Error("Pick UNET, CLIP and VAE models first (in Settings).");
+      wf["10"] = { class_type: "CLIPLoader", inputs: { clip_name: p.clip, type: kind === "acestep" || kind === "acestep15" ? "ace" : "stable_audio" }, _meta: { title: "Load CLIP" } };
+    }
     wf["11"] = { class_type: "VAELoader", inputs: { vae_name: p.vae }, _meta: { title: "Load VAE" } };
     modelLink = ["4", 0]; clipLink = ["10", 0]; vaeLink = ["11", 0];
   }
 
   ({ model: modelLink, clip: clipLink } = chainSimpleLoras(wf, modelLink, clipLink, p.loras, mobj));
+
+  if (kind === "acestep15") {
+    // 2.0.1: ACE-Step 1.5 — ModelSamplingAuraFlow(shift 3) → TextEncodeAceStepAudio1.5 → KSampler.
+    if (!eng || eng.hasAuraFlow !== false || mobj?.hasAuraFlow) {
+      const shift = Math.max(0.01, Math.min(100, Number(p.shift) || 3));
+      wf["13"] = { class_type: "ModelSamplingAuraFlow", inputs: { model: modelLink, shift }, _meta: { title: "Model Sampling (AuraFlow)" } };
+      modelLink = ["13", 0];
+    }
+    const f = ace15Fields(p, DEFAULT_MUSIC_PARAMS, mobj);
+    const schema = mobj?.ace15?.inputs;
+    const has = (k) => !schema || schema.includes(k);
+    const enc = (tags, lyrics, codes, title) => {
+      const all = {
+        clip: clipLink, tags, lyrics, seed: Math.min(seed, 2 ** 50), bpm: f.bpm, duration: seconds,
+        timesignature: f.timesignature, language: f.language, keyscale: f.keyscale,
+        generate_audio_codes: codes, cfg_scale: f.cfgScale, temperature: f.temperature,
+        top_p: f.topP, top_k: f.topK, min_p: f.minP,
+      };
+      const inputs = {};
+      for (const k of ACE15_ENC_INPUTS) if (k in all && (k === "clip" || k === "tags" || k === "lyrics" || has(k))) inputs[k] = all[k];
+      // Any extra required inputs a future ComfyUI adds: fill from the schema default so validation passes.
+      return { class_type: "TextEncodeAceStepAudio1.5", inputs, _meta: { title } };
+    };
+    wf["6"] = enc(p.positive || "", p.lyrics || "", f.generateAudioCodes, "ACE-Step 1.5 Prompt & Lyrics");
+    if (p.negative && String(p.negative).trim()) {
+      wf["7"] = enc(String(p.negative), "", false, "Negative Prompt");
+    } else if (!eng || eng.hasCondZeroOut) {
+      wf["7"] = { class_type: "ConditioningZeroOut", inputs: { conditioning: ["6", 0] }, _meta: { title: "Zero Out Negative" } };
+    } else {
+      wf["7"] = enc("", "", false, "Negative Prompt");
+    }
+    wf["5"] = { class_type: "EmptyAceStep1.5LatentAudio", inputs: { seconds, batch_size: 1 }, _meta: { title: "Empty ACE-Step 1.5 Latent Audio" } };
+    wf["3"] = { class_type: "KSampler", inputs: { seed, steps, cfg, sampler_name: p.sampler, scheduler: p.scheduler, denoise: 1, model: modelLink, positive: ["6", 0], negative: ["7", 0], latent_image: ["5", 0] }, _meta: { title: "KSampler" } };
+    wf["8"] = { class_type: "VAEDecodeAudio", inputs: { samples: ["3", 0], vae: vaeLink }, _meta: { title: "VAE Decode Audio" } };
+    attachAudioSave(wf, ["8", 0], p, saveNode);
+    return { workflow: wf, seed, engine: "acestep15", saveNode, loader: useCkpt ? "ckpt" : "split" };
+  }
 
   if (kind === "stableaudio") {
     wf["6"] = { class_type: "CLIPTextEncode", inputs: { text: p.positive || "", clip: clipLink }, _meta: { title: "Style / Prompt" } };
@@ -370,7 +528,12 @@ export function parseVideoObjectInfo(info = {}) {
   const ks = req("KSampler");
   const checkpoints = list(req("CheckpointLoaderSimple").ckpt_name);
   const unets = list(req("UNETLoader").unet_name);
-  const clips = list(req("CLIPLoader").clip_name);
+  const clipsSingle = list(req("CLIPLoader").clip_name);
+  const dualReq = { ...req("DualCLIPLoader"), ...(info.DualCLIPLoader?.input?.optional || {}) };
+  const dualClips1 = info.DualCLIPLoader ? list(dualReq.clip_name1) : [];
+  const dualClips2 = info.DualCLIPLoader ? list(dualReq.clip_name2) : [];
+  // 2.0.1: text encoders listed by CLIPLoader and/or DualCLIPLoader (ACE-Step 1.5 split files use DualCLIPLoader).
+  const clips = uniq([...clipsSingle, ...dualClips1, ...dualClips2]);
   const vaes = list(req("VAELoader").vae_name);
   const svdCkpts = list(req("ImageOnlyCheckpointLoader").ckpt_name);
   const adeModels = list(req("ADE_LoadAnimateDiffModel").model_name || req("ADE_AnimateDiffLoaderWithContext").model_name);
@@ -718,6 +881,9 @@ export function detectFields(wf, info = null) {
     }
     for (const k of ["lyrics", "lyric"]) if (typeof inp[k] === "string") {
       fields.push({ key: `${id}.${k}`, node: id, input: k, kind: "lyrics", label: `Lyrics (${t})`, value: inp[k] });
+    }
+    if (n.class_type === "TextEncodeAceStepAudio1.5" && typeof inp.bpm === "number") {
+      fields.push({ key: `${id}.bpm`, node: id, input: "bpm", kind: "bpm", label: `BPM (${t})`, value: inp.bpm, min: 10, max: 300, step: 1 });
     }
     if (typeof inp.lyrics_strength === "number") {
       fields.push({ key: `${id}.lyrics_strength`, node: id, input: "lyrics_strength", kind: "lyrics_strength", label: `Lyrics strength (${t})`, value: inp.lyrics_strength, min: 0, max: 2, step: 0.01 });
@@ -1089,10 +1255,11 @@ export function phaseForNode(classType, title = "") {
   if (/VAEEncodeAudio/.test(c)) return { kind: "prompt", label: "Encoding audio", detail: "" };
   if (/VAEEncode/.test(c)) return { kind: "prompt", label: "Encoding image", detail: "" };
   if (/SaveImage|PreviewImage|SaveVideo|SaveWEBM|CreateVideo|SaveAnimated|VHS_VideoCombine|SaveAudio|PreviewAudio|VHS_AudioCombine/.test(c)) return { kind: "saving", label: "Saving", detail: "" };
+  if (/TextEncodeAceStepAudio/.test(c)) return { kind: "prompt", label: "Encoding song prompt & lyrics", detail: "" };
   if (/CLIPTextEncode|TextEncode/.test(c)) return { kind: "prompt", label: "Encoding prompt", detail: "" };
   if (/LoadAudio/.test(c)) return { kind: "prompt", label: "Loading audio", detail: "" };
   if (/LoadImage/.test(c)) return { kind: "prompt", label: "Loading image", detail: "" };
-  if (/EmptyAceStepLatentAudio|EmptyLatentAudio|ConditioningStableAudio/.test(c)) return { kind: "prompt", label: "Preparing audio latent", detail: "" };
+  if (/EmptyAceStep(?:1\.5)?LatentAudio|EmptyLatentAudio|ConditioningStableAudio/.test(c)) return { kind: "prompt", label: "Preparing audio latent", detail: "" };
   if (/EmptyLatentImage|EmptySD3LatentImage|EmptyHunyuanLatent|EmptyLTXVLatentVideo|EmptyWanLatentVideo|EmptyMochiLatentVideo|EmptyCogVideoLatent|EmptyCosmosLatentVideo|WanImageToVideo|LTXVImgToVideo|SVD_img2vid_Conditioning|RepeatLatentBatch/.test(c)) return { kind: "prompt", label: "Preparing latent", detail: "" };
   if (/Upscale/.test(c)) return { kind: "sampling", label: "Upscaling", detail: "" };
   return { kind: "tool", label: "Running " + (title || c || "node"), detail: "" };

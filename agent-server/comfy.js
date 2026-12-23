@@ -43,6 +43,8 @@ export const SLIM_OBJECT_INFO_NODES = new Set([
   "VHS_VideoCombine", "SaveVideo", "CreateVideo", "SaveWEBM", "SaveAnimatedWEBP", "SaveAnimatedPNG",
   // Simple Music
   "EmptyAceStepLatentAudio", "TextEncodeAceStepAudio", "ConditioningZeroOut",
+  // 2.0.1: ACE-Step 1.5 (all-in-one checkpoint or split UNET + DualCLIPLoader + VAE)
+  "EmptyAceStep1.5LatentAudio", "TextEncodeAceStepAudio1.5", "DualCLIPLoader", "ModelSamplingAuraFlow",
   "EmptyLatentAudio", "ConditioningStableAudio", "VAEDecodeAudio", "LoadAudio",
   "SaveAudio", "SaveAudioMP3", "SaveAudioOpus", "SaveAudioFLAC", "SaveAudioWAV",
 ]);

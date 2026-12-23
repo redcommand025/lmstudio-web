@@ -44,6 +44,8 @@ A pure static site (HTML/CSS/JS) hosted on GitHub Pages. The multi-step work run
 
 **New in v2.0.0:** Assistant-level Agent mode with **Scheduled routines on the rig** (`@every`, `@hourly`, `@daily`, `@weekly`, 5-field cron), **Live task checklists** (`plan_tasks`), **Agent-driven Memory tools** (`save_memory`, `recall_memory`, `forget_memory`), **Background sub-tasks** (`spawn_subtask`, `check_subtask`, `list_subtasks`), and **Built-in `web_search` + upgraded Playwright browser automation** (persistent profile, `browser_click_text`, `browser_fill_form`, `browser_wait`, `browser_extract`, and 600 kbps progressive screenshots).
 
+**New in v2.0.1:** Simple Music mode supports **ACE-Step 1.5**, both the all-in-one checkpoint (`ace_step_1.5_turbo_aio`) and split files (`acestep_v1.5_*` + `qwen_0.6b_ace15` + `qwen_1.7b`/`qwen_4b_ace15` + `ace_1.5_vae`). It is selected automatically when 1.5 models are installed, with a Checkpoint / Split files toggle and BPM, time signature, key, language, and audio-code controls.
+
 - ⚡ Cline-style agent: read, write and edit files (with a diff preview), search code, run terminal commands, fetch web pages, drive a headless browser and use **any MCP server** on your rig.
 - Per-action **Approve / Reject**, **Plan** (read-only) and **Act** modes, auto-approve rules (dangerous commands always ask), saved task history.
 - 🧰 MCP catalog with guided setup for GitHub, Google Workspace, Slack, Notion, databases and more, including OAuth sign-in.
@@ -57,6 +59,7 @@ A pure static site (HTML/CSS/JS) hosted on GitHub Pages. The multi-step work run
 - 🔍 **Promptless workflows** such as upscale workflows (Load Image → upscale → Save Image) run with an empty message box.
 - Live progress (queue position, sampling step with preview, decoding, saving), **Interrupt**, a queue view, results in the chat thread, and a **Gallery** with filters, favorites, lightbox with zoom, and zip download. Jobs finish with the tab closed.
 - 🖼 **Let the AI make images:** the `generate_image` and `list_loras` tools let the model draw on your ComfyUI in chat and agent mode, picking LoRAs and trigger words from your library.
+- 🎵 **Music:** Simple Music mode builds ACE-Step 1.0, **ACE-Step 1.5** (all-in-one or split files, with BPM, time signature, key, language and lyrics), and Stable Audio Open workflows, with duration presets and MP3/Opus/FLAC/WAV output.
 - 🧠 **GPU sharing:** Unload / Load ComfyUI, measured VRAM readout, free GPU when idle, and optional automatic "make room" between LM Studio and ComfyUI. The helper can start, stop and restart ComfyUI.
 
 ### Models browser: LoRAs & checkpoints

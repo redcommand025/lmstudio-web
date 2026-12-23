@@ -129,6 +129,10 @@ export function inferModelSubdir(filename, repoPath = "", kind = "checkpoint") {
   if (kind === "lora") return "loras";
   const fn = String(filename || "").replace(/\\/g, "/").split("/").pop() || "";
   const rp = String(repoPath || filename || "").replace(/\\/g, "/");
+  // 2.0.1: ACE-Step 1.5 split files (Comfy-Org/ace_step_1.5_ComfyUI_files). The all-in-one
+  // ace_step_1.5_*_aio*.safetensors stays a checkpoint (handled by the default below).
+  if (/^acestep[_ .-]?v?1[._-]?5(?:[_ .-]|$)/i.test(fn) && !/(?:^|[_ .-])aio(?:[_ .-]|\.|$)/i.test(fn)) return "diffusion_models";
+  if (/^qwen[_ .-]?(?:0[._]6b|1[._]7b|4b)[_ .-]?ace[_ .-]?15/i.test(fn)) return "text_encoders";
   if (/(?:^|\/)vae\//i.test(rp) || /(?:^|[_.\-/ ])vae(?:[_.\-/ ]|\.)|^ae\.(?:safetensors|sft|pt|ckpt)$/i.test(fn)) return "vae";
   if (/(?:^|\/)clip_vision\//i.test(rp) || /clip[_ -]?vision|sigclip[_ -]?vision/i.test(fn)) return "clip_vision";
   if (/(?:^|\/)(?:text_encoders?|clip)\//i.test(rp) || /(?:^|[_.\-/ ])(umt5|t5[_ -]?xxl|clip[_ -]?[lg]|open[_ -]?clip|qwen[_ -]?2\.5[_ -]?vl|llava|text[_ -]?encoder)(?:[_.\-/ ]|\.)/i.test(fn)) return "text_encoders";
