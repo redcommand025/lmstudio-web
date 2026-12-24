@@ -4,6 +4,16 @@ All notable changes to [LM Studio Web](README.md). Newest first.
 
 Entries from 1.6.1 to 1.7.42 are the detailed release notes that used to live in the README, kept word for word. Earlier versions had no separate release notes: the next part keeps the feature descriptions the old README carried for them (also word for word), and the last part lists every commit from the git history.
 
+## 2.0.5: Simple Image mode works with diffusion_models when there are no checkpoints
+
+- **Fixed:** Simple Image mode only knew about `ComfyUI/models/checkpoints`. If your image model was in `ComfyUI/models/diffusion_models`, making an image stopped with "ComfyUI has no checkpoints. Put a model in ComfyUI/models/checkpoints and press ↻ in ⚙ Settings."
+- **Split files in Simple Image:** like Simple Video and Simple Music, Simple Image can now load a diffusion model (`UNETLoader`) with its text encoder(s) (`CLIPLoader`, or `DualCLIPLoader` when a second encoder is set) and VAE (`VAELoader`). When ComfyUI has no checkpoints but has diffusion models, split files are used automatically. When it has both, Image Settings shows a **Model files** switch: **Checkpoint (All-in-One)** or **Split files (diffusion_models)**.
+- **Split-file settings:** Diffusion model (with ↻ and Models), Text encoder 1, optional Text encoder 2, Text encoder type (Auto, guessed from the model name: Flux, SD3, Qwen-Image, Lumina2/Z-Image, Chroma, SDXL, SD 1.5), VAE and Weight dtype. Sensible defaults are paired automatically (Flux → clip_l + t5xxl + ae, Qwen-Image → qwen_2.5_vl + qwen_image_vae), and image models are preferred over Wan / ACE-Step diffusion models when auto-picking.
+- **Workflows:** txt2img (16-channel models use EmptySD3LatentImage), img2img (VAEEncode uses the loaded VAE), and LoRAs all work with split files, including progress, mid-run images and Privacy Lock.
+- **UI:** the top strip and result cards name the diffusion model in split mode, Reuse settings restores the split-file choices, and missing files get a specific message instead of "no checkpoints". The "no models" message names both folders only when neither has a model.
+- **Music guard:** the "no checkpoints" check no longer applies to Simple Music, so split-file music with no checkpoints isn't refused.
+- Refresh the page to update. No rig helper restart is needed.
+
 ## 2.0.4: ACE-Step 1.5 uses its own models, not models from other modes
 
 - **Fixed:** in ACE-Step 1.5 mode, Simple Music could keep or fall back to models from other modes. For example, the first installed checkpoint `Face model-00001-of-00002` was used as the all-in-one checkpoint, and image/video text encoders such as `qwen_2.5_vl_7b` or `qwen_3_4b` could land in Text encoder 1/2. The music settings share one set of model slots across engines, and empty slots fell back to the first installed file of any kind. A 1.7B encoder paired with a 4B encoder then failed with `Error(s) in loading state_dict for Qwen3_4B_ACE15_lm … size mismatch`.

@@ -323,6 +323,7 @@ window.__startComfy = () => {
         C.obj = K().parseObjectInfo(raw); C.vobj = K().parseVideoObjectInfo(raw); C.mobj = K().parseMusicObjectInfo(raw); C.objInfo = raw; C.objAt = Date.now();
         const p = prefs().params;
         if (!p.ckpt || (C.obj.checkpoints.length && !C.obj.checkpoints.includes(p.ckpt))) { p.ckpt = C.obj.checkpoints[0] || ""; }
+        if (K().imageSplitAvailable(C.obj)) K().fillImageSplit(p, C.obj);
         if (C.obj.samplers.length && !C.obj.samplers.includes(p.sampler)) p.sampler = C.obj.samplers[0];
         if (C.obj.schedulers.length && !C.obj.schedulers.includes(p.scheduler)) p.scheduler = C.obj.schedulers[0];
         const vp = prefs().video.params;
@@ -959,7 +960,7 @@ window.__startComfy = () => {
     const bits = [];
     if (p.mode === "advanced") bits.push("🧩 " + (p.workflowName || "custom workflow"));
     // 2.0.4: ACE-Step 1.5 split files: the card names the diffusion model actually used, not the checkpoint slot.
-    const mShown = p.media === "music" && p.engine === "acestep15" && p.loader === "split" && p.unet ? p.unet : p.ckpt;
+    const mShown = (p.media === "music" && p.engine === "acestep15" || (!p.media && p.mode !== "advanced")) && p.loader === "split" && p.unet ? p.unet : p.ckpt;
     if (mShown) bits.push(String(mShown).replace(/\.(safetensors|ckpt|pt|gguf)$/i, ""));
     if (p.media === "video" && p.dualStage) bits.push("High/Low · split " + (p.splitUsed || K().dualSplitStep(p.steps || 20, p.splitStep || 0)) + "/" + (p.steps || 20) + (Number(p.shift) > 0 ? " · shift " + p.shift : ""));
     if (p.width && p.height && (!p.init || p.media === "video")) bits.push(`${p.width}×${p.height}`);
@@ -1042,8 +1043,10 @@ window.__startComfy = () => {
     const on = (P.params.loras || []).filter((l) => l.name && l.on !== false);
     if (on.length && LCore()) text = LCore().withTriggers(text, window.LMWLoras?.triggers?.() || []);
     const p = { ...P.params, positive: text, loras: on };
-    const { workflow, seed } = K().defaultWorkflow({ ...p, seed: p.seedMode === "fixed" ? p.seed : -1 });
-    const params = { mode: "simple", positive: text, negative: p.negative, ckpt: p.ckpt, sampler: p.sampler, scheduler: p.scheduler, steps: p.steps, cfg: p.cfg, width: p.width, height: p.height, batch: p.batch, seed, seedMode: p.seedMode, loras: on.map(loraRow), denoise: p.denoise, init: p.init ? { name: p.init.name, subfolder: p.init.subfolder, preview: p.init.preview } : null };
+    const splitImg = imgSplitOn(P.params);
+    const { workflow, seed } = K().defaultWorkflow({ ...p, loader: splitImg ? "split" : p.loader === "ckpt" ? "ckpt" : p.ckpt ? "ckpt" : p.loader, seed: p.seedMode === "fixed" ? p.seed : -1 }, splitImg ? C.obj : null);
+    const splitP = splitImg ? { loader: "split", unet: p.unet || "", weightDtype: p.weightDtype || "default", clip: p.clip || "", clip2: p.clip2 || "", clipType: p.clipType || "", clipTypeUsed: K().imageClipTypeFor(p, C.obj), vae: p.vae || "" } : { loader: "ckpt" };
+    const params = { mode: "simple", ...splitP, positive: text, negative: p.negative, ckpt: splitImg ? "" : p.ckpt, sampler: p.sampler, scheduler: p.scheduler, steps: p.steps, cfg: p.cfg, width: p.width, height: p.height, batch: p.batch, seed, seedMode: p.seedMode, loras: on.map(loraRow), denoise: p.denoise, init: p.init ? { name: p.init.name, subfolder: p.init.subfolder, preview: p.init.preview } : null };
     if (!params.init) delete params.denoise;
     return { workflow, params };
   }
@@ -1136,7 +1139,18 @@ window.__startComfy = () => {
       const bad = await advI2iCheck();
       if (bad) return false;
     }
-    if (!vid && !(P.useAdvanced && P.advanced?.workflow) && !P.params.ckpt) { toast("ComfyUI has no checkpoints. Put a model in ComfyUI/models/checkpoints and press ↻ in ⚙ Settings.", true); return false; }
+    // 2.0.5: only Simple Image needs this check. Music used to reach it too, and split-file music/ACE-Step 1.5 with no checkpoints was refused.
+    if (!vid && !mus && !(P.useAdvanced && P.advanced?.workflow)) {
+      const ip = P.params;
+      if (imgSplitOn(ip)) {
+        const miss = !ip.unet ? "a diffusion model (ComfyUI/models/diffusion_models)" : !ip.clip ? "a text encoder (ComfyUI/models/text_encoders)" : !ip.vae ? "a VAE (ComfyUI/models/vae)" : "";
+        if (miss) { toast("Split files needs " + miss + ". Pick it in ⚙ Settings → Simple, or press ↻ there after adding the file.", true); openPanel("simple"); return false; }
+      } else if (!ip.ckpt) {
+        if (C.obj && !C.obj.checkpoints.length && !K().imageSplitAvailable(C.obj)) toast("ComfyUI has no image models. Put a checkpoint in ComfyUI/models/checkpoints or a diffusion model in ComfyUI/models/diffusion_models (with its text encoder and VAE) and press ↻ in ⚙ Settings.", true);
+        else toast("ComfyUI has no checkpoints. Put a model in ComfyUI/models/checkpoints and press ↻ in ⚙ Settings.", true);
+        return false;
+      }
+    }
     if (protOn()) {
       // Protected inputs are wiped after each prompt, so upload the start image(s) fresh for every run.
       try {
@@ -1581,6 +1595,8 @@ window.__startComfy = () => {
   // 1.7.26: GPU numbers repaint the strip about once a second while an image is made; patch it in place (LMWUI.morph)
   // and hold the repaint while a finger is down, so a chip tapped mid-tick still opens.
   const setHtml = (node, html) => { if (window.LMWUI) window.LMWUI.morph(node, html); else node.innerHTML = html; };
+  // 2.0.5: Simple Image uses split files (diffusion_models) when chosen, or automatically when ComfyUI has no checkpoints.
+  const imgSplitOn = (p = prefs().params) => !!C.obj && K().imageLoaderFor(p, C.obj) === "split";
   function paintStrip() { if (window.LMWUI) window.LMWUI.defer("comfy-strip", paintStripNow); else paintStripNow(); }
   function paintStripNow() {
     const el = $("#comfy-strip");
@@ -1620,7 +1636,8 @@ window.__startComfy = () => {
       if (p.init) parts.push(chip("panel-img2img", `${p.init.preview && !vLocked() && !ldOn() ? `<img src="${esc(p.init.preview)}" alt=""/>` : "🖼"} I2V`, "Start image (I2V)"));
     }
     else {
-      parts.push(chip("panel-ckpt", `🖼 ${esc((p.ckpt || (C.obj ? "No checkpoint" : "Checkpoint…")).replace(/\.(safetensors|ckpt|pt)$/i, ""))}`, "Checkpoint", "wide"));
+      if (imgSplitOn(p)) parts.push(chip("panel-ckpt", `🖼 ${esc((p.unet || "Diffusion model…").replace(/\.(safetensors|ckpt|pt|gguf)$/i, ""))}`, "Diffusion model (split files)", "wide"));
+      else parts.push(chip("panel-ckpt", `🖼 ${esc((p.ckpt || (C.obj ? "No checkpoint" : "Checkpoint…")).replace(/\.(safetensors|ckpt|pt)$/i, ""))}`, "Checkpoint", "wide"));
       parts.push(p.init ? chip("panel-img2img", `${p.init.preview && !vLocked() && !ldOn() ? `<img src="${esc(p.init.preview)}" alt=""/>` : "🖼"} img2img ${Number(p.denoise).toFixed(2)}`, "Image to image") : chip("panel-size", `⬚ ${p.width}×${p.height}`, "Size"));
       parts.push(chip("panel-steps", `${p.steps} steps · CFG ${p.cfg}`, "Steps and CFG"));
       parts.push(chip("panel-seed", p.seedMode === "fixed" ? `🌱 ${p.seed}` : "🎲 Random", "Seed"));
@@ -1952,6 +1969,28 @@ window.__startComfy = () => {
     const eng = (C.vobj?.engines || []).find((e) => e.id === p.engine) || (C.vobj?.engines || [])[0];
     return !!p.dualStage && (!eng || eng.id === "wan" || eng.id === "ltx");
   }
+  // 2.0.5: Simple Image model picker: Checkpoint (All-in-One) or Split files (diffusion_models + text encoders + VAE).
+  function imgModelHtml(p, o) {
+    const reload = `<button type="button" class="btn sm" data-p="reloadinfo" title="Reload models from ComfyUI">↻</button><button type="button" class="btn sm" data-p="ckptlib" title="View and download checkpoints">Models</button>`;
+    const splitAvail = K().imageSplitAvailable(o), hasCk = o.checkpoints.length > 0;
+    const split = !!C.obj && K().imageLoaderFor(p, C.obj) === "split";
+    const none = (what) => `<option value="">${C.obj ? "No " + what + " found" : "Loading…"}</option>`;
+    let h = "";
+    if (splitAvail && hasCk) h += `<div class="cf-l cf-img-loader"><span>Model files</span><div class="seg cf-img-seg" role="group" aria-label="Image model files"><button type="button" data-p="imgloader" data-v="ckpt" class="${!split ? "active" : ""}" aria-pressed="${!split}">Checkpoint (All-in-One)</button><button type="button" data-p="imgloader" data-v="split" class="${split ? "active" : ""}" aria-pressed="${split}">Split files (diffusion_models)</button></div></div>`;
+    else if (split) h += `<p class="muted small cf-img-note">ComfyUI has no checkpoints, so split files are used: diffusion model (ComfyUI/models/diffusion_models) + text encoder + VAE.</p>`;
+    if (!split) return h + `<label class="cf-l">Checkpoint <span class="cf-inline"><select class="cf-f-ckpt" data-k="ckpt">${o.checkpoints.length || p.ckpt ? opt(o.checkpoints, p.ckpt) : none("checkpoints")}</select>${reload}</span></label>`;
+    const types = o.clipTypes || [];
+    const auto = K().inferImageClipType(p.unet, p.clip, p.clip2, types.length ? types : null);
+    const wd = o.weightDtypes || [];
+    return h + `<label class="cf-l">Diffusion model (diffusion_models)<span class="cf-inline"><select class="cf-f-unet" data-k="unet">${o.unets?.length || p.unet ? opt(o.unets || [], p.unet || "") : none("diffusion models")}</select>${reload}</span></label>
+      <div class="cf-grid">
+        <label class="cf-l">Text encoder 1<select data-k="clip">${o.clips?.length || p.clip ? opt(o.clips || [], p.clip || "") : none("text encoders")}</select></label>
+        <label class="cf-l">Text encoder 2 (optional)<select data-k="clip2"><option value="" ${!p.clip2 ? "selected" : ""}>None (single encoder)</option>${(o.clips || []).map((v) => `<option value="${esc(v)}" ${v === p.clip2 ? "selected" : ""}>${esc(v)}</option>`).join("")}${p.clip2 && !(o.clips || []).includes(p.clip2) ? `<option value="${esc(p.clip2)}" selected>${esc(p.clip2)}</option>` : ""}</select></label>
+        <label class="cf-l">Text encoder type<select data-k="clipType"><option value="" ${!p.clipType ? "selected" : ""}>Auto (${esc(auto)})</option>${types.map((v) => `<option value="${esc(v)}" ${v === p.clipType ? "selected" : ""}>${esc(v)}</option>`).join("")}</select></label>
+        <label class="cf-l">VAE<select data-k="vae">${o.vaes?.length || p.vae ? opt(o.vaes || [], p.vae || "") : none("VAEs")}</select></label>
+        ${wd.length > 1 ? `<label class="cf-l">Weight dtype<select data-k="weightDtype">${opt(wd, p.weightDtype || "default")}</select></label>` : ""}
+      </div>`;
+  }
   function loraSecHtml(p, o) {
     const stageOn = loraStageOn();
     const LW = window.LMWLoras, stacks = LW?.stacks || [];
@@ -2089,7 +2128,7 @@ window.__startComfy = () => {
       ${loraSecHtml(p, { ...o, loras: vo.loras?.length ? vo.loras : o.loras, hasLora: vo.hasLora || o.hasLora })}`;
     } else if (tab === "simple") body = `
       <label class="cf-l">Negative prompt<textarea class="cf-f-neg" rows="2" data-k="negative">${esc(p.negative || "")}</textarea></label>
-      <label class="cf-l">Checkpoint <span class="cf-inline"><select class="cf-f-ckpt" data-k="ckpt">${o.checkpoints.length || p.ckpt ? opt(o.checkpoints, p.ckpt) : `<option value="">${C.obj ? "No checkpoints found" : "Loading…"}</option>`}</select><button type="button" class="btn sm" data-p="reloadinfo" title="Reload models from ComfyUI">↻</button><button type="button" class="btn sm" data-p="ckptlib" title="View and download checkpoints">Models</button></span></label>
+      ${imgModelHtml(p, o)}
       <div class="cf-grid">
         <label class="cf-l">Size<select class="cf-f-size" data-k="size">${K().SIZE_PRESETS.map((s) => `<option value="${s.w}x${s.h}" ${preset === s ? "selected" : ""}>${esc(s.label)}</option>`).join("")}<option value="custom" ${preset ? "" : "selected"}>Custom</option></select></label>
         <label class="cf-l">Width<input type="number" min="64" max="4096" step="8" data-k="width" value="${esc(p.width)}"/></label>
@@ -2182,6 +2221,14 @@ window.__startComfy = () => {
         if (el && el.value !== want && [...el.options].some((o) => o.value === want)) el.value = want;
       }
     }
+    // 2.0.5: same for Simple Image when switching Checkpoint ↔ Split files.
+    if (!isMusic() && !isVideo() && tab === "simple") {
+      for (const k of ["ckpt", "unet", "clip", "clip2", "clipType", "vae", "weightDtype", "sampler", "scheduler"]) {
+        const el = pn.pop.querySelector(`.cf-panel-body select[data-k="${k}"]`);
+        const want = p[k] ?? "";
+        if (el && el.value !== String(want) && [...el.options].some((o) => o.value === String(want))) el.value = String(want);
+      }
+    }
     if (!sheet()) placePanel();
     function sheet() { return pn.pop.classList.contains("sheet"); }
   }
@@ -2210,6 +2257,8 @@ window.__startComfy = () => {
       }
       else if (k === "cfg" || k === "denoise" || k === "fps" || k === "lyricsStrength") { const v = parseFloat(t.value); if (Number.isFinite(v)) p[k] = k === "fps" ? Math.max(1, Math.min(120, v)) : k === "lyricsStrength" ? Math.max(0, Math.min(2, v)) : v; const dn = C.panel.pop.querySelector(".cf-dn"); if (dn && k === "denoise") dn.textContent = v.toFixed(2); const ls = C.panel.pop.querySelector(".cf-ls"); if (ls && k === "lyricsStrength" && Number.isFinite(v)) ls.textContent = v.toFixed(2); }
       else if (k === "seedMode") { p.seedMode = t.value; if (p.seedMode === "fixed" && !(p.seed >= 0)) p.seed = K().randomSeed(); paintPanel(); }
+      else if (k === "clip2" && !isMusic() && !isVideo()) { p.clip2 = t.value; if (t.value) delete p.clip2None; else p.clip2None = true; }
+      else if (k === "unet" && !isMusic() && !isVideo()) { p.unet = t.value; if (C.obj) K().fillImageSplit(p, C.obj, { repair: true }); if (e.type === "change") { savePrefs(); paintStrip(); return paintPanel(); } }
       else if (k === "engine") {
         p.engine = t.value;
         // 2.0.1 / 2.0.4: switching to ACE-Step 1.5 selects its own model files, never the previous engine's models.
@@ -2317,6 +2366,7 @@ window.__startComfy = () => {
     if (a === "expandreset") { rootP.expandSys = ""; savePrefs(); paintPanel(); toast("Instruction reset to the default"); return; }
     if (a.startsWith("v")) return privacyClick(a, b);
     if (a === "dice") { p.seed = K().randomSeed(); p.seedMode = "fixed"; savePrefs(); paintPanel(); }
+    else if (a === "imgloader") { const v = b.dataset.v; if (v === "ckpt" || v === "split") { p.loader = v; if (v === "split" && C.obj) K().fillImageSplit(p, C.obj); savePrefs(); paintPanel(); paintStrip(); } }
     else if (a === "ace15loader") { const v = b.dataset.v; if (v === "ckpt" || v === "split") { p.loader = v; syncAce15Models(p); savePrefs(); paintPanel(); } }
     else if (a === "durpreset") { const s = parseInt(b.dataset.s, 10); if (Number.isFinite(s)) { p.seconds = Math.max(1, Math.min(600, s)); savePrefs(); paintPanel(); } }
     else if (a === "addlora") { p.loras.push({ name: "", strength: 1, clipStrength: 1 }); savePrefs(); paintPanel(); C.panel?.pop.querySelector(`.cf-lora[data-i="${p.loras.length - 1}"] select`)?.focus(); }
@@ -3156,7 +3206,8 @@ window.__startComfy = () => {
       add("CFG", p.cfg);
       add("Sampler", p.sampler ? p.sampler + (p.scheduler ? "/" + p.scheduler : "") : "");
       add("Size", p.width && p.height ? `${p.width}×${p.height}` : "");
-      add("Checkpoint", galCkptName(p.ckpt));
+      if (p.loader === "split" && p.unet && !p.media && p.mode !== "advanced") { add("Diffusion model", galCkptName(p.unet)); add("Text encoder", [p.clip, p.clip2].filter(Boolean).map(galCkptName).join(" + ")); add("VAE", galCkptName(p.vae)); }
+      else add("Checkpoint", galCkptName(p.ckpt));
       if (p.loras?.length) add("LoRAs", p.loras.map((l) => `${galCkptName(l.name)} ${l.strength}`).join(", "));
       add("Workflow", p.workflowName || (p.mode === "advanced" ? "custom workflow" : ""));
       add("Date", gg.created_at ? new Date(gg.created_at).toLocaleString() : "");
@@ -3555,6 +3606,7 @@ window.__startComfy = () => {
       const P = scope();
       if (P.useAdvanced && P.advanced?.workflow) return `${label} ${C.info.version || ""} · ${P.advanced.name || "workflow"}`;
       if (isVideo()) return `${label} ${C.info.version || ""} · ${P.params.width}×${P.params.height} · ${P.params.frames}f`;
+      if (!isMusic() && imgSplitOn(P.params)) return `${label} ${C.info.version || ""} · ${(P.params.unet || "no diffusion model").replace(/\.(safetensors|ckpt|pt|gguf)$/i, "")}`;
       return `${label} ${C.info.version || ""} · ${(P.params.ckpt || "no checkpoint").replace(/\.(safetensors|ckpt|pt)$/i, "")}`;
     },
     activate() { closePanel(); const P = prefs(); paintStrip(); probe(true); $("#empty")?.classList.add("hidden"); galActivate(); const hasLoras = (scope()?.params?.loras || []).some((l) => l && l.name); if ((window.LMWLazy?.ready?.("loras") || !window.LMWLoras?.__lazy || hasLoras) && window.LMWLoras?.load) window.LMWLoras.load().then(() => paintStrip()).catch(() => {}); },

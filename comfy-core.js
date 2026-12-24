@@ -11,7 +11,9 @@ export const SIZE_PRESETS = [
   { label: "Square 1024", w: 1024, h: 1024 }, { label: "Portrait 832×1216", w: 832, h: 1216 }, { label: "Landscape 1216×832", w: 1216, h: 832 },
   { label: "Wide 1344×768", w: 1344, h: 768 }, { label: "Tall 768×1344", w: 768, h: 1344 },
 ];
-export const DEFAULT_PARAMS = Object.freeze({ positive: "", negative: "blurry, low quality, watermark, text", ckpt: "", sampler: "euler", scheduler: "normal", steps: 20, cfg: 7, seed: -1, seedMode: "random", width: 1024, height: 1024, batch: 1, loras: [], init: null, denoise: 0.75, prefix: "LMStudioWeb" });
+export const DEFAULT_PARAMS = Object.freeze({ positive: "", negative: "blurry, low quality, watermark, text", ckpt: "", sampler: "euler", scheduler: "normal", steps: 20, cfg: 7, seed: -1, seedMode: "random", width: 1024, height: 1024, batch: 1, loras: [], init: null, denoise: 0.75, prefix: "LMStudioWeb",
+  // 2.0.5: split files (diffusion_models)
+  loader: "auto", unet: "", weightDtype: "default", clip: "", clip2: "", clipType: "", vae: "" });
 export const MAX_SEED = 2 ** 48;
 export const randomSeed = (rng = Math.random) => Math.floor(rng() * MAX_SEED);
 const list = (v) => (Array.isArray(v) && Array.isArray(v[0]) ? v[0] : Array.isArray(v?.[1]?.options) ? v[1].options : Array.isArray(v) && v[0] === "COMBO" && Array.isArray(v[1]?.options) ? v[1].options : []);
@@ -23,16 +25,38 @@ export function parseObjectInfo(info = {}) {
     checkpoints: list(req("CheckpointLoaderSimple").ckpt_name),
     samplers: list(ks.sampler_name),
     schedulers: list(ks.scheduler),
-    loras: list(req("LoraLoader").lora_name),
-    hasLora: !!info.LoraLoader,
+    loras: list(req("LoraLoader").lora_name || req("LoraLoaderModelOnly").lora_name),
+    hasLora: !!(info.LoraLoader || info.LoraLoaderModelOnly),
+    hasLoraLoader: !!info.LoraLoader,
+    hasLoraModelOnly: !!info.LoraLoaderModelOnly,
     hasImg2img: !!(info.LoadImage && info.VAEEncode),
     nodeCount: Object.keys(info).length,
+    // 2.0.5: split files for Simple Image (diffusion_models + text_encoders + vae)
+    ...imageSplitInfo(info),
+  };
+}
+function imageSplitInfo(info) {
+  const req = (n) => info[n]?.input?.required || {};
+  const opt = (n) => info[n]?.input?.optional || {};
+  const unets = list(req("UNETLoader").unet_name);
+  const single = info.CLIPLoader ? list(req("CLIPLoader").clip_name) : [];
+  const dreq = { ...req("DualCLIPLoader"), ...opt("DualCLIPLoader") };
+  const dual = info.DualCLIPLoader ? [...new Set([...list(dreq.clip_name1), ...list(dreq.clip_name2)])] : [];
+  const vaes = list(req("VAELoader").vae_name);
+  const types = [...new Set([...list(req("CLIPLoader").type), ...list(req("DualCLIPLoader").type)].map(String))];
+  return {
+    unets, clips: [...new Set([...single, ...dual])], vaes, clipTypes: types,
+    weightDtypes: list(req("UNETLoader").weight_dtype).map(String),
+    hasUnetLoader: !!info.UNETLoader, hasClipLoader: !!info.CLIPLoader, hasDualClipLoader: !!info.DualCLIPLoader, hasVaeLoader: !!info.VAELoader,
+    hasSD3Latent: !!info.EmptySD3LatentImage,
   };
 }
 
 // The bundled workflow: Checkpoint → (LoRAs) → CLIP encode ± → KSampler(Empty latent | LoadImage→VAEEncode) → VAEDecode → SaveImage.
-export function defaultWorkflow(p = {}) {
+export function defaultWorkflow(p = {}, obj = null) {
   p = { ...DEFAULT_PARAMS, ...p };
+  // 2.0.5: split files (UNETLoader + CLIPLoader/DualCLIPLoader + VAELoader)
+  if (p.loader === "split" || (obj && imageLoaderFor(p, obj) === "split" && !p.ckpt)) return splitImageWorkflow(p, obj);
   const seed = Number(p.seed) >= 0 ? Math.floor(Number(p.seed)) : randomSeed();
   const wf = {
     "4": { class_type: "CheckpointLoaderSimple", inputs: { ckpt_name: p.ckpt }, _meta: { title: "Load Checkpoint" } },
@@ -62,6 +86,152 @@ export function defaultWorkflow(p = {}) {
   wf["3"].inputs.model = model; wf["6"].inputs.clip = clip; wf["7"].inputs.clip = clip;
   return { workflow: wf, seed };
 }
+// ---------- 2.0.5: Simple Image mode with split files (ComfyUI/models/diffusion_models + text_encoders + vae) ----------
+// loader: "auto" (Checkpoint when ComfyUI has checkpoints, else Split files when it has diffusion models), "ckpt", or "split".
+export const IMAGE_SPLIT_DEFAULTS = Object.freeze({ loader: "auto", unet: "", weightDtype: "default", clip: "", clip2: "", clipType: "", vae: "" });
+const imgBase = (s) => String(s || "").replace(/\\/g, "/").split("/").pop() || "";
+// Diffusion models that belong to Video or Music, not images (still selectable, just not auto-picked first).
+const NON_IMAGE_UNET = /(?:^|[^a-z])(?:wan[_ .-]?2|wanvideo|hunyuan[_ .-]?video|ltx[_ .-]?v|acestep|ace[_ .-]?step|stable[_ .-]?audio|svd|mochi|cosmos[_ .-]?predict)/i;
+export const isNonImageUnet = (n) => NON_IMAGE_UNET.test(String(n || "").replace(/\\/g, "/"));
+export function imageSplitAvailable(obj) {
+  return !!(obj && obj.hasUnetLoader && obj.hasVaeLoader && (obj.hasClipLoader || obj.hasDualClipLoader) && obj.unets?.length && obj.clips?.length && obj.vaes?.length);
+}
+export function imageLoaderFor(p = {}, obj = null) {
+  const hasCk = !!(obj?.checkpoints?.length);
+  const hasSplit = imageSplitAvailable(obj);
+  if (!obj) return p.loader === "split" ? "split" : "ckpt";
+  if (p.loader === "split") return hasSplit || !hasCk ? "split" : "ckpt";
+  if (p.loader === "ckpt") return hasCk || !hasSplit ? "ckpt" : "split";
+  return !hasCk && hasSplit ? "split" : "ckpt";
+}
+// Model family from the diffusion model (and text encoder) file names.
+export function inferImageFamily(unet, clip = "", clip2 = "") {
+  const u = String(unet || "").replace(/\\/g, "/").toLowerCase();
+  const all = (u + " " + String(clip || "") + " " + String(clip2 || "")).toLowerCase();
+  if (/qwen[_ .-]?image/.test(u) || (!u && /qwen[_ .-]?image/.test(all))) return "qwen_image";
+  if (/chroma/.test(u)) return "chroma";
+  if (/z[_ .-]?image|lumina/.test(u)) return "lumina2";
+  if (/flux/.test(u)) return "flux";
+  if (/sd[_ .-]?3|stable[_ .-]?diffusion[_ .-]?3/.test(u)) return "sd3";
+  if (/sdxl|sd[_ .-]?xl|illustrious|pony|noob/.test(u)) return "sdxl";
+  if (/qwen[_ .-]?2[._]?5[_ .-]?vl/.test(all) && !u) return "qwen_image";
+  return "";
+}
+export function inferImageClipType(unet, clip = "", clip2 = "", types = null) {
+  const fam = inferImageFamily(unet, clip, clip2);
+  const want = fam || (clip2 ? "sdxl" : "stable_diffusion");
+  if (!Array.isArray(types) || !types.length || types.includes(want)) return want;
+  if (want === "stable_diffusion" && types.includes("sd")) return "sd";
+  return types[0];
+}
+const pickBy = (arr, res) => { for (const re of res) { const hit = (arr || []).find((n) => re.test(imgBase(n))); if (hit) return hit; } return ""; };
+// Sensible text encoder(s) + VAE for a diffusion model. Returns { clip, clip2, vae } ("" when nothing fits).
+export function pairImageSplit(unet, obj = {}) {
+  const clips = obj.clips || [], vaes = obj.vaes || [];
+  const fam = inferImageFamily(unet);
+  const dualOk = !!obj.hasDualClipLoader;
+  let clip = "", clip2 = "", vae = "";
+  const clipL = () => pickBy(clips, [/^clip[_ .-]?l\b/i, /clip[_ .-]?l[_.-]/i]);
+  const t5 = () => pickBy(clips, [/^t5[_ .-]?xxl/i, /t5/i]);
+  const clipG = () => pickBy(clips, [/^clip[_ .-]?g\b/i, /clip[_ .-]?g[_.-]/i]);
+  if (fam === "flux") {
+    if (dualOk && t5() && clipL()) { clip = clipL(); clip2 = t5(); }
+    else { clip = t5() || clipL(); clip2 = ""; }
+    vae = pickBy(vaes, [/^ae\.(safetensors|sft|pt)$/i, /flux.*vae|vae.*flux/i, /^ae[_ .-]/i]);
+  } else if (fam === "sd3") {
+    const c1 = clipG() || clipL();
+    clip = c1; clip2 = dualOk && t5() && c1 ? t5() : "";
+    vae = pickBy(vaes, [/sd3.*vae|vae.*sd3/i]);
+  } else if (fam === "sdxl") {
+    clip = clipL(); clip2 = dualOk && clip && clipG() ? clipG() : "";
+    vae = pickBy(vaes, [/sdxl.*vae|vae.*sdxl/i]);
+  } else if (fam === "qwen_image") {
+    clip = pickBy(clips, [/qwen[_ .-]?2[._]?5[_ .-]?vl[_ .-]?7b/i, /qwen.*vl/i, /qwen[_ .-]?image/i]);
+    vae = pickBy(vaes, [/qwen[_ .-]?image[_ .-]?vae/i, /qwen.*vae/i]);
+  } else if (fam === "lumina2") {
+    clip = pickBy(clips, [/qwen[_ .-]?3[_ .-]?4b/i, /qwen/i, /gemma/i]);
+    vae = pickBy(vaes, [/^ae\.(safetensors|sft|pt)$/i, /flux.*vae/i]);
+  } else if (fam === "chroma") {
+    clip = t5();
+    vae = pickBy(vaes, [/^ae\.(safetensors|sft|pt)$/i, /flux.*vae/i]);
+  }
+  if (!clip) {
+    // Unknown family: a text encoder that isn't plainly for video/music, else the first one.
+    clip = clips.find((n) => !/(?:^|[^a-z])(?:umt5|ace15|ace[_ .-]?step)/i.test(imgBase(n))) || clips[0] || "";
+  }
+  if (!vae) vae = vaes.find((n) => !/(?:^|[^a-z])(?:wan|ace[_ .-]?1|hunyuan[_ .-]?video|ltx)/i.test(imgBase(n))) || vaes[0] || "";
+  return { clip, clip2, vae };
+}
+export function defaultImageUnet(obj = {}) {
+  const unets = obj.unets || [];
+  return unets.find((n) => !isNonImageUnet(n)) || unets[0] || "";
+}
+// Fills the split-file slots of simple image params in place (keeps valid choices, pairs missing ones). Returns p.
+export function fillImageSplit(p, obj, { repair = false } = {}) {
+  if (!obj) return p;
+  const unets = obj.unets || [], clips = obj.clips || [], vaes = obj.vaes || [];
+  const unetChanged = !p.unet || (unets.length && !unets.includes(p.unet));
+  if (unetChanged) p.unet = defaultImageUnet(obj);
+  const pair = pairImageSplit(p.unet, obj);
+  if (repair || !p.clip || (clips.length && !clips.includes(p.clip))) p.clip = pair.clip;
+  if (repair) p.clip2 = pair.clip2;
+  // clip2 "" means "single encoder". It is only auto-paired when the slot was never set, or when the diffusion model changed (repair).
+  else if (p.clip2 == null || (unetChanged && !p.clip2None)) p.clip2 = pair.clip2;
+  else if (p.clip2 && clips.length && !clips.includes(p.clip2)) p.clip2 = "";
+  if (repair || !p.vae || (vaes.length && !vaes.includes(p.vae))) p.vae = pair.vae;
+  if (p.clipType && Array.isArray(obj.clipTypes) && obj.clipTypes.length && !obj.clipTypes.includes(p.clipType)) p.clipType = "";
+  if (obj.weightDtypes?.length && !obj.weightDtypes.includes(p.weightDtype)) p.weightDtype = obj.weightDtypes.includes("default") ? "default" : obj.weightDtypes[0];
+  return p;
+}
+export function imageClipTypeFor(p, obj) {
+  const types = obj?.clipTypes?.length ? obj.clipTypes : null;
+  if (p.clipType && (!types || types.includes(p.clipType))) return p.clipType;
+  return inferImageClipType(p.unet, p.clip, p.clip2, types);
+}
+
+// 2.0.5: Simple Image with split files. UNETLoader → CLIPLoader (one encoder) or DualCLIPLoader (two) → (LoRAs) →
+// CLIP encode ± → KSampler (Empty latent | LoadImage → VAEEncode) → VAEDecode → SaveImage, VAE from VAELoader.
+const SD3_LATENT_TYPES = new Set(["sd3", "flux", "chroma", "lumina2", "qwen_image", "auraflow", "hunyuan_image", "hidream", "flux2", "omnigen2", "pixart", "cosmos"]);
+function splitImageWorkflow(p, obj) {
+  const q = { ...p };
+  if (obj) fillImageSplit(q, obj);
+  if (!q.unet) throw new Error("Pick a diffusion model first (ComfyUI/models/diffusion_models) in ⚙ Settings → Simple.");
+  if (!q.clip) throw new Error("Pick a text encoder first (ComfyUI/models/text_encoders or clip) in ⚙ Settings → Simple.");
+  if (!q.vae) throw new Error("Pick a VAE first (ComfyUI/models/vae) in ⚙ Settings → Simple.");
+  const seed = Number(q.seed) >= 0 ? Math.floor(Number(q.seed)) : randomSeed();
+  const type = imageClipTypeFor(q, obj);
+  const useDual = !!q.clip2 && (!obj || obj.hasDualClipLoader !== false);
+  const wf = {
+    "4": { class_type: "UNETLoader", inputs: { unet_name: q.unet, weight_dtype: q.weightDtype || "default" }, _meta: { title: "Load Diffusion Model" } },
+    "11": useDual
+      ? { class_type: "DualCLIPLoader", inputs: { clip_name1: q.clip, clip_name2: q.clip2, type }, _meta: { title: "Load Text Encoders" } }
+      : { class_type: "CLIPLoader", inputs: { clip_name: q.clip, type }, _meta: { title: "Load Text Encoder" } },
+    "10": { class_type: "VAELoader", inputs: { vae_name: q.vae }, _meta: { title: "Load VAE" } },
+    "6": { class_type: "CLIPTextEncode", inputs: { text: q.positive, clip: ["11", 0] }, _meta: { title: "Positive prompt" } },
+    "7": { class_type: "CLIPTextEncode", inputs: { text: q.negative || "", clip: ["11", 0] }, _meta: { title: "Negative prompt" } },
+    "3": { class_type: "KSampler", inputs: { seed, steps: Math.max(1, Math.round(Number(q.steps) || 20)), cfg: Number(q.cfg) || 7, sampler_name: q.sampler, scheduler: q.scheduler, denoise: 1, model: ["4", 0], positive: ["6", 0], negative: ["7", 0], latent_image: ["5", 0] }, _meta: { title: "KSampler" } },
+    "8": { class_type: "VAEDecode", inputs: { samples: ["3", 0], vae: ["10", 0] }, _meta: { title: "VAE Decode" } },
+    "9": { class_type: "SaveImage", inputs: { filename_prefix: q.prefix || "LMStudioWeb", images: ["8", 0] }, _meta: { title: "Save Image" } },
+  };
+  if (q.init && q.init.name) {
+    wf["12"] = { class_type: "LoadImage", inputs: { image: q.init.subfolder ? `${q.init.subfolder}/${q.init.name}` : q.init.name }, _meta: { title: "Load Image" } };
+    wf["13"] = { class_type: "VAEEncode", inputs: { pixels: ["12", 0], vae: ["10", 0] }, _meta: { title: "VAE Encode" } };
+    wf["3"].inputs.latent_image = ["13", 0];
+    wf["3"].inputs.denoise = Math.max(0.01, Math.min(1, Number(q.denoise) || 0.75));
+    if ((Number(q.batch) || 1) > 1) { wf["14"] = { class_type: "RepeatLatentBatch", inputs: { samples: ["13", 0], amount: Math.min(8, Math.round(q.batch)) } }; wf["3"].inputs.latent_image = ["14", 0]; }
+  } else {
+    // 16-channel models (Flux, SD3, Qwen-Image, Lumina2/Z-Image, Chroma) need EmptySD3LatentImage when ComfyUI has it.
+    const sd3 = SD3_LATENT_TYPES.has(type); // core ComfyUI node; sent even when the helper's slim object_info leaves it out
+    wf["5"] = sd3
+      ? { class_type: "EmptySD3LatentImage", inputs: { width: Math.round(Number(q.width) || 1024), height: Math.round(Number(q.height) || 1024), batch_size: Math.max(1, Math.min(8, Math.round(Number(q.batch) || 1))) }, _meta: { title: "Empty Latent Image" } }
+      : { class_type: "EmptyLatentImage", inputs: { width: Math.round(Number(q.width) || 1024), height: Math.round(Number(q.height) || 1024), batch_size: Math.max(1, Math.min(8, Math.round(Number(q.batch) || 1))) }, _meta: { title: "Empty Latent Image" } };
+  }
+  const cap = obj ? { hasLoraLoader: obj.hasLoraLoader !== false, hasLoraModelOnly: !!obj.hasLoraModelOnly } : null;
+  const { model, clip } = chainSimpleLoras(wf, ["4", 0], ["11", 0], q.loras, cap);
+  wf["3"].inputs.model = model; wf["6"].inputs.clip = clip || ["11", 0]; wf["7"].inputs.clip = clip || ["11", 0];
+  return { workflow: wf, seed };
+}
+
 export const usesImg2img = (wf) => Object.values(wf || {}).some((n) => n.class_type === "LoadImage");
 
 // ---------- video mode & outputs (1.8.0) ----------
@@ -1072,6 +1242,26 @@ export function sanitizeParams(src = {}, obj = null, fb = DEFAULT_PARAMS) {
   }
   if (gone.length) notes.push(`LoRA${gone.length > 1 ? "s" : ""} ${gone.map((n) => '"' + n + '"').join(", ")} ${obj && !obj.hasLora ? "can't be used (this ComfyUI has no LoRA loader)" : gone.length > 1 ? "aren't installed" : "isn't installed"} and ${gone.length > 1 ? "were" : "was"} left out.`);
   out.loras = loras;
+  // 2.0.5: split files (diffusion_models). Kept as saved; missing or uninstalled files are filled/paired for this ComfyUI.
+  out.loader = s.loader === "split" || s.loader === "ckpt" ? s.loader : f.loader === "split" || f.loader === "ckpt" ? f.loader : "auto";
+  for (const k of ["unet", "clip", "clip2", "clipType", "vae", "weightDtype"]) out[k] = typeof s[k] === "string" ? s[k] : typeof f[k] === "string" ? f[k] : IMAGE_SPLIT_DEFAULTS[k];
+  if (typeof s.clip2 !== "string" && typeof f.clip2 !== "string") out.clip2 = null;
+  if (s.clip2None === true || (s.clip2None == null && f.clip2None === true)) out.clip2None = true;
+  if (!out.weightDtype) out.weightDtype = "default";
+  if (obj && imageSplitAvailable(obj)) {
+    const resolved = imageLoaderFor({ loader: out.loader }, obj);
+    if (out.loader !== "auto" && out.loader !== resolved) {
+      notes.push(resolved === "split" ? "ComfyUI has no checkpoints, so Split files (diffusion_models) is used." : "ComfyUI has no split files (diffusion_models), so the checkpoint is used.");
+      out.loader = resolved;
+    }
+    if (resolved === "split") {
+      const before = { unet: out.unet, clip: out.clip, vae: out.vae };
+      fillImageSplit(out, obj);
+      for (const [k, label] of [["unet", "Diffusion model"], ["clip", "Text encoder"], ["vae", "VAE"]]) {
+        if (before[k] && before[k] !== out[k]) notes.push(`${label} "${base(before[k])}" isn't installed in ComfyUI, using "${base(out[k])}".`);
+      }
+    }
+  }
   return { params: out, notes };
 }
 

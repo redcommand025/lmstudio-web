@@ -44,6 +44,8 @@ A pure static site (HTML/CSS/JS) hosted on GitHub Pages. The multi-step work run
 
 **New in v2.0.0:** Assistant-level Agent mode with **Scheduled routines on the rig** (`@every`, `@hourly`, `@daily`, `@weekly`, 5-field cron), **Live task checklists** (`plan_tasks`), **Agent-driven Memory tools** (`save_memory`, `recall_memory`, `forget_memory`), **Background sub-tasks** (`spawn_subtask`, `check_subtask`, `list_subtasks`), and **Built-in `web_search` + upgraded Playwright browser automation** (persistent profile, `browser_click_text`, `browser_fill_form`, `browser_wait`, `browser_extract`, and 600 kbps progressive screenshots).
 
+**New in v2.0.5:** Simple Image mode can use models in `ComfyUI/models/diffusion_models` (split files: diffusion model + text encoder(s) + VAE), so image models there work even when `ComfyUI/models/checkpoints` is empty. When ComfyUI has both, Image Settings has a **Model files** switch between Checkpoint and Split files.
+
 **New in v2.0.4:** ACE-Step 1.5 mode now always uses ACE-Step 1.5 model files. Models left over from Image, Video or ACE-Step 1.0 settings are replaced by the detected ACE-Step 1.5 checkpoint / diffusion model / `qwen_*_ace15` text encoders / `ace_1.5_vae`, and the dropdowns list ACE-Step 1.5 files first with other files under **Other files**.
 
 **New in v2.0.3:** When ComfyUI produces an image before the workflow is finished, it now appears right away **below the progress bar** while the job keeps running. Several images from one job are shown in **first-produced order** in a **sideways-scrolling strip**, and each preview keeps the single-image size. Works with Privacy Lock. Needs a page refresh and a helper restart.
