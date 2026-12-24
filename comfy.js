@@ -340,21 +340,20 @@ window.__startComfy = () => {
         if (C.mobj) {
           if (!mp.engine || mp.engine === "auto" || (C.mobj.engines.length && !C.mobj.engines.some((e) => e.id === mp.engine))) mp.engine = C.mobj.bestEngine || "auto";
           if (!mp.saveNode || mp.saveNode === "auto" || (C.mobj.saveNodes.length && !C.mobj.saveNodes.includes(mp.saveNode))) mp.saveNode = (C.mobj.saveNodes.length ? K().bestAudioSaveNode(C.mobj.saveNodes, isUltra()) : C.mobj.bestSave) || "auto";
-          if (!mp.ckpt && C.mobj.checkpoints.length) mp.ckpt = C.mobj.checkpoints[0];
-          if (!mp.unet && C.mobj.unets.length) mp.unet = C.mobj.unets[0];
-          if (!mp.clip && C.mobj.clips.length) mp.clip = C.mobj.clips[0];
-          if (!mp.vae && C.mobj.vaes.length) mp.vae = C.mobj.vaes[0];
-          // 2.0.1: ACE-Step 1.5 — preselect its own files (AIO checkpoint, or split UNET + qwen_0.6b_ace15 + qwen_1.7b/4b_ace15 + ace_1.5_vae).
+          // 2.0.4: the shared music model slots default to music files, but ACE-Step 1.5 gets its own files (see syncAce15Models).
+          if (mp.engine !== "acestep15") {
+            if (!mp.ckpt && C.mobj.checkpoints.length) mp.ckpt = C.mobj.checkpoints[0];
+            if (!mp.unet && C.mobj.unets.length) mp.unet = C.mobj.unets[0];
+            if (!mp.clip && C.mobj.clips.length) mp.clip = C.mobj.clips[0];
+            if (!mp.vae && C.mobj.vaes.length) mp.vae = C.mobj.vaes[0];
+          }
           const a15 = C.mobj.ace15;
           if (a15 && mp.engine === "acestep15") {
-            if (a15.ckpt && (!mp.ckpt || !K().isAce15Checkpoint(mp.ckpt))) mp.ckpt = a15.ckpt;
-            if (a15.unet && (!mp.unet || !K().isAce15Unet(mp.unet))) mp.unet = a15.unet;
-            if (a15.clip && (!mp.clip || !K().isAce15Clip(mp.clip))) mp.clip = a15.clip;
-            if (a15.clip2 && (!mp.clip2 || !K().isAce15Clip(mp.clip2))) mp.clip2 = a15.clip2;
-            if (a15.vae && (!mp.vae || !K().isAce15Vae(mp.vae))) mp.vae = a15.vae;
+            syncAce15Models(mp);
             if (C.musicDualUnset && a15.hasHighLowPair && C.mobj.canDualStage) {
               mp.dualStage = true;
               autoPairMusicDual(mp, a15);
+              syncAce15Models(mp);
             }
           }
           if (C.mobj.samplers.length && !C.mobj.samplers.includes(mp.sampler)) mp.sampler = C.mobj.samplers[0];
@@ -959,7 +958,9 @@ window.__startComfy = () => {
   function summaryOf(p) {
     const bits = [];
     if (p.mode === "advanced") bits.push("🧩 " + (p.workflowName || "custom workflow"));
-    if (p.ckpt) bits.push(String(p.ckpt).replace(/\.(safetensors|ckpt|pt)$/i, ""));
+    // 2.0.4: ACE-Step 1.5 split files: the card names the diffusion model actually used, not the checkpoint slot.
+    const mShown = p.media === "music" && p.engine === "acestep15" && p.loader === "split" && p.unet ? p.unet : p.ckpt;
+    if (mShown) bits.push(String(mShown).replace(/\.(safetensors|ckpt|pt|gguf)$/i, ""));
     if (p.media === "video" && p.dualStage) bits.push("High/Low · split " + (p.splitUsed || K().dualSplitStep(p.steps || 20, p.splitStep || 0)) + "/" + (p.steps || 20) + (Number(p.shift) > 0 ? " · shift " + p.shift : ""));
     if (p.width && p.height && (!p.init || p.media === "video")) bits.push(`${p.width}×${p.height}`);
     if (p.frames) bits.push(`${p.frames}f`);
@@ -1883,6 +1884,17 @@ window.__startComfy = () => {
     (f && pop.querySelector(f) || pop.querySelector("select, input, textarea, button"))?.focus();
   }
   function closePanel() { if (!C.panel) return; C.panel.pop.remove(); C.panel.scrim.remove(); C.panel = null; paintStrip(); }
+  // 2.0.4: ACE-Step 1.5 dropdowns list the ACE-Step 1.5 files first; files from other modes go under "Other files".
+  const ACE15_SLOT = { ckpt: "isAce15Checkpoint", ckptLow: "isAce15Checkpoint", unet: "isAce15Unet", unetLow: "isAce15Unet", clip: "isAce15Clip", clip2: "isAce15Clip", vae: "isAce15Vae" };
+  const ACE15_SLOT_LABEL = { ckpt: "checkpoint", ckptLow: "checkpoint", unet: "diffusion model", unetLow: "diffusion model", clip: "text encoder", clip2: "text encoder", vae: "VAE" };
+  const opt15 = (list, cur, slot) => {
+    const isAce = K()[ACE15_SLOT[slot]];
+    const l = list.includes(cur) || !cur ? list : [cur, ...list];
+    const ace = l.filter((v) => isAce(v)), other = l.filter((v) => !isAce(v));
+    const o = (v) => '<option value="' + esc(v) + '"' + (v === cur ? " selected" : "") + '>' + esc(v) + '</option>';
+    const none = !cur ? '<option value="" selected>' + (ace.length ? "Pick an ACE-Step 1.5 file…" : "(no ACE-Step 1.5 " + ACE15_SLOT_LABEL[slot] + " found)") + '</option>' : "";
+    return none + (ace.length ? '<optgroup label="ACE-Step 1.5">' + ace.map(o).join("") + '</optgroup>' : "") + (other.length ? '<optgroup label="Other files (other modes)">' + other.map(o).join("") + '</optgroup>' : "");
+  };
   const opt = (list, cur) => { const l = list.includes(cur) || !cur ? list : [cur, ...list]; return l.map((v) => `<option value="${esc(v)}" ${v === cur ? "selected" : ""}>${esc(v)}</option>`).join(""); };
   // LoRAs for the next image: on/off, file, model + CLIP strength, base-model warning, stacks and trigger words.
   // 1.9.4: per-LoRA stage (Both | High | Low) only in Simple Video with High-Noise + Low-Noise on.
@@ -1917,6 +1929,14 @@ window.__startComfy = () => {
       if (!(a15.unet && a15.unetLow) && a15.ckpt && a15.ckptLow) p.loader = "ckpt";
       else if (a15.unet && a15.unetLow && !(a15.ckpt && a15.ckptLow)) p.loader = "split";
     }
+  }
+  // 2.0.4: ACE-Step 1.5 model slots follow the ACE-Step 1.5 files (never Image / Video / ACE-Step 1.0 files left in the
+  // shared music settings), unless the user explicitly picked a file from "Other files" in ACE-Step 1.5 mode.
+  function syncAce15Models(p) {
+    if (!p || !C.mobj || p.engine !== "acestep15") return;
+    const f = K().sanitizeMusicParams(p, C.mobj, K().DEFAULT_MUSIC_PARAMS).params;
+    for (const k of ["ckpt", "unet", "clip", "clip2", "vae", "unetLow", "ckptLow", "loader"]) if (f[k] !== undefined) p[k] = f[k];
+    if (f.ace15Other) p.ace15Other = true; else delete p.ace15Other;
   }
   function autoPairDual(p) {
     const unets = C.vobj?.unets || [];
@@ -1957,6 +1977,7 @@ window.__startComfy = () => {
     const preset = presets.find((s) => s.w === Number(p.width) && s.h === Number(p.height));
     let body = "";
     if (tab === "simple" && mus) {
+      if (p.engine === "acestep15" && C.mobj) syncAce15Models(p);
       const eng = mo.engines.find((e) => e.id === p.engine) || mo.engines[0] || null;
       const is15 = eng?.id === "acestep15";
       const loader15 = is15 ? K().ace15LoaderFor(p, mo) : "";
@@ -1971,8 +1992,8 @@ window.__startComfy = () => {
       const mDualToggle = !mDualAvail ? "" : `<label class="row-check cf-dual-toggle cf-music-dual-toggle"><input type="checkbox" data-p="musicdual" ${p.dualStage ? "checked" : ""}/> High-Noise + Low-Noise (2-stage)</label>`;
       const mSplit = K().musicDualSplitStep(p.steps, p.splitStep);
       const mLowHtml = !mDual ? "" : loader15 === "ckpt"
-        ? `<label class="cf-l">Low-Noise checkpoint<span class="cf-inline"><select data-k="ckptLow">${mo.checkpoints.length || p.ckptLow ? `<option value="">Pick the Low-Noise checkpoint…</option>` + opt(mo.checkpoints, p.ckptLow || "") : `<option value="">No checkpoints found</option>`}</select>${reloadBtns2}</span></label>`
-        : `<label class="cf-l">Low-Noise model (UNET)<span class="cf-inline"><select data-k="unetLow">${mo.unets.length || p.unetLow ? `<option value="">Pick the Low-Noise model…</option>` + opt(mo.unets, p.unetLow || "") : `<option value="">No UNET models found</option>`}</select>${reloadBtns2}</span></label>`;
+        ? `<label class="cf-l">Low-Noise checkpoint<span class="cf-inline"><select data-k="ckptLow">${mo.checkpoints.length || p.ckptLow ? opt15(mo.checkpoints, p.ckptLow || "", "ckptLow") : `<option value="">No checkpoints found</option>`}</select>${reloadBtns2}</span></label>`
+        : `<label class="cf-l">Low-Noise model (UNET)<span class="cf-inline"><select data-k="unetLow">${mo.unets.length || p.unetLow ? opt15(mo.unets, p.unetLow || "", "unetLow") : `<option value="">No UNET models found</option>`}</select>${reloadBtns2}</span></label>`;
       const mDualFields = !mDual ? "" : `<div class="cf-grid cf-music-dual-fields">
         <label class="cf-l">Split step<input class="cf-f-split cf-f-msplit" type="number" min="0" max="199" step="1" data-k="splitStep" value="${p.splitStep > 0 ? esc(p.splitStep) : ""}" placeholder="Auto (${mSplit})"/><span class="muted small cf-msplit-hint">High: 0→${mSplit} · Low: ${mSplit}→${esc(p.steps)}</span></label>
         <label class="cf-l">Low-Noise CFG<input type="number" min="0" max="30" step="0.5" data-k="cfgLow" value="${p.cfgLow > 0 ? esc(p.cfgLow) : ""}" placeholder="Same (${esc(p.cfg)})"/></label>
@@ -1981,14 +2002,14 @@ window.__startComfy = () => {
       ${mDualToggle}
       ${eng.hasAio && eng.hasSplit ? `<div class="cf-l cf-ace15-loader"><span>Model files</span><div class="seg cf-ace15-seg" role="group" aria-label="ACE-Step 1.5 model files"><button type="button" data-p="ace15loader" data-v="ckpt" class="${loader15 === "ckpt" ? "active" : ""}" aria-pressed="${loader15 === "ckpt"}">Checkpoint (All-in-One)</button><button type="button" data-p="ace15loader" data-v="split" class="${loader15 === "split" ? "active" : ""}" aria-pressed="${loader15 === "split"}">Split files</button></div></div>` : `<p class="muted small cf-ace15-note">${loader15 === "ckpt" ? "Using the all-in-one ACE-Step 1.5 checkpoint." : "Using split ACE-Step 1.5 files (diffusion model + text encoders + VAE)."}</p>`}
       ${loader15 === "ckpt"
-        ? `<label class="cf-l">${mDual ? "High-Noise checkpoint" : "Checkpoint (All-in-One)"}<span class="cf-inline"><select class="cf-f-ckpt" data-k="ckpt">${mo.checkpoints.length || p.ckpt ? opt(mo.checkpoints, p.ckpt) : `<option value="">${C.mobj ? "No checkpoints found" : "Loading…"}</option>`}</select>${reloadBtns}</span></label>
+        ? `<label class="cf-l">${mDual ? "High-Noise checkpoint" : "Checkpoint (All-in-One)"}<span class="cf-inline"><select class="cf-f-ckpt" data-k="ckpt">${mo.checkpoints.length || p.ckpt ? opt15(mo.checkpoints, p.ckpt, "ckpt") : `<option value="">${C.mobj ? "No checkpoints found" : "Loading…"}</option>`}</select>${reloadBtns}</span></label>
       ${mLowHtml}`
-        : `<label class="cf-l">${mDual ? "High-Noise model (UNET)" : "Diffusion model (UNET)"}<span class="cf-inline"><select data-k="unet">${mo.unets.length || p.unet ? opt(mo.unets, p.unet) : `<option value="">${C.mobj ? "No UNET models found" : "Loading…"}</option>`}</select>${reloadBtns}</span></label>
+        : `<label class="cf-l">${mDual ? "High-Noise model (UNET)" : "Diffusion model (UNET)"}<span class="cf-inline"><select data-k="unet">${mo.unets.length || p.unet ? opt15(mo.unets, p.unet, "unet") : `<option value="">${C.mobj ? "No UNET models found" : "Loading…"}</option>`}</select>${reloadBtns}</span></label>
            ${mLowHtml}
            <div class="cf-grid">
-             <label class="cf-l">${eng.hasDualClip ? "Text encoder 1" : "Text encoder (CLIP)"}<select data-k="clip">${mo.clips.length || p.clip ? opt(mo.clips, p.clip) : `<option value="">None found</option>`}</select></label>
-             ${eng.hasDualClip ? `<label class="cf-l">Text encoder 2<select data-k="clip2">${mo.clips.length || p.clip2 ? opt(mo.clips, p.clip2 || a15opts.clip2 || "") : `<option value="">None found</option>`}</select></label>` : ""}
-             <label class="cf-l">VAE<select data-k="vae">${mo.vaes.length || p.vae ? opt(mo.vaes, p.vae) : `<option value="">None found</option>`}</select></label>
+             <label class="cf-l">${eng.hasDualClip ? "Text encoder 1" : "Text encoder (CLIP)"}<select data-k="clip">${mo.clips.length || p.clip ? opt15(mo.clips, p.clip, "clip") : `<option value="">None found</option>`}</select></label>
+             ${eng.hasDualClip ? `<label class="cf-l">Text encoder 2<select data-k="clip2">${mo.clips.length || p.clip2 ? opt15(mo.clips, p.clip2 || "", "clip2") : `<option value="">None found</option>`}</select></label>` : ""}
+             <label class="cf-l">VAE<select data-k="vae">${mo.vaes.length || p.vae ? opt15(mo.vaes, p.vae, "vae") : `<option value="">None found</option>`}</select></label>
            </div>`}
       ${mDualFields}`;
       const ace15SongHtml = !is15 ? "" : `
@@ -2152,6 +2173,15 @@ window.__startComfy = () => {
     setHtml(pn.pop, `<div class="cf-panel-head"><div class="as-tabs cf-tabs" role="tablist">${[["simple", "Simple"], ["advanced", "Advanced"], ["conn", "Connection"], ["gpu", "GPU"], ["privacy", protOn() ? "🔒 Privacy" : "Privacy"]].map(([k, n]) => `<button type="button" class="as-tab ${tab === k ? "active" : ""}" role="tab" aria-selected="${tab === k}" data-p="tab" data-t="${k}">${n}</button>`).join("")}</div><button type="button" class="icon-btn" data-p="close" aria-label="Close">✕</button></div>
       <div class="cf-panel-body">${body}</div>
       <div class="cf-panel-foot"><span class="muted small">${P.useAdvanced && P.advanced?.workflow ? "Using: " + esc(P.advanced.name || "imported workflow") : "Using: simple mode"}</span><button type="button" class="btn primary sm" data-p="close">Done</button></div>`);
+    // 2.0.4: the DOM morph keeps a reused <select>'s previous choice when the panel layout changes (e.g. All-in-One → Split files),
+    // so ACE-Step 1.5 model dropdowns are set explicitly to the stored value.
+    if (isMusic() && p.engine === "acestep15" && tab === "simple") {
+      for (const k of ["ckpt", "unet", "clip", "clip2", "vae", "unetLow", "ckptLow"]) {
+        const el = pn.pop.querySelector(`.cf-panel-body select[data-k="${k}"]`);
+        const want = p[k] || "";
+        if (el && el.value !== want && [...el.options].some((o) => o.value === want)) el.value = want;
+      }
+    }
     if (!sheet()) placePanel();
     function sheet() { return pn.pop.classList.contains("sheet"); }
   }
@@ -2168,8 +2198,8 @@ window.__startComfy = () => {
       const presets = isVideo() ? K().VIDEO_SIZE_PRESETS : K().SIZE_PRESETS;
       if (k === "size") { if (t.value !== "custom") { const [w, h] = t.value.split("x").map(Number); p.width = w; p.height = h; if (e.type === "change") paintPanel(); } }
       else if (k === "bpm") { const v = parseInt(t.value, 10); if (Number.isFinite(v)) p.bpm = Math.max(10, Math.min(300, v)); }
-      else if (k === "ckpt" && isMusic() && p.engine === "acestep15") { p.ckpt = t.value; p.loader = "ckpt"; if (e.type === "change") { savePrefs(); return paintPanel(); } }
-      else if (k === "unet" && isMusic() && p.engine === "acestep15") { p.unet = t.value; p.loader = "split"; if (e.type === "change") { savePrefs(); return paintPanel(); } }
+      else if (k === "ckpt" && isMusic() && p.engine === "acestep15") { p.ckpt = t.value; p.loader = "ckpt"; if (t.value && !K().isAce15Checkpoint(t.value)) p.ace15Other = true; if (e.type === "change") { savePrefs(); return paintPanel(); } }
+      else if (k === "unet" && isMusic() && p.engine === "acestep15") { p.unet = t.value; p.loader = "split"; if (t.value && !K().isAce15Unet(t.value)) p.ace15Other = true; if (e.type === "change") { savePrefs(); return paintPanel(); } }
       else if (["width", "height", "steps", "batch", "seed", "frames", "seconds"].includes(k)) { const v = parseInt(t.value, 10); if (Number.isFinite(v)) p[k] = k === "batch" ? Math.max(1, Math.min(8, v)) : k === "frames" ? Math.max(1, Math.min(1024, v)) : k === "seconds" ? Math.max(1, Math.min(600, v)) : v; if (k === "width" || k === "height") { const s = C.panel.pop.querySelector(".cf-f-size"); if (s) s.value = presets.some((x) => x.w === p.width && x.h === p.height) ? `${p.width}x${p.height}` : "custom"; } }
       else if (k === "splitStep" || k === "cfgLow" || k === "shift") {
         const v = k === "splitStep" ? parseInt(t.value, 10) : parseFloat(t.value);
@@ -2182,18 +2212,21 @@ window.__startComfy = () => {
       else if (k === "seedMode") { p.seedMode = t.value; if (p.seedMode === "fixed" && !(p.seed >= 0)) p.seed = K().randomSeed(); paintPanel(); }
       else if (k === "engine") {
         p.engine = t.value;
-        // 2.0.1: switching to ACE-Step 1.5 preselects its own model files.
-        const a15 = isMusic() ? C.mobj?.ace15 : null;
-        if (a15 && p.engine === "acestep15") {
-          if (a15.ckpt && (!p.ckpt || !K().isAce15Checkpoint(p.ckpt))) p.ckpt = a15.ckpt;
-          if (a15.unet && (!p.unet || !K().isAce15Unet(p.unet))) p.unet = a15.unet;
-          if (a15.clip && (!p.clip || !K().isAce15Clip(p.clip))) p.clip = a15.clip;
-          if (a15.clip2 && (!p.clip2 || !K().isAce15Clip(p.clip2))) p.clip2 = a15.clip2;
-          if (a15.vae && (!p.vae || !K().isAce15Vae(p.vae))) p.vae = a15.vae;
-        }
+        // 2.0.1 / 2.0.4: switching to ACE-Step 1.5 selects its own model files, never the previous engine's models.
+        if (isMusic() && p.engine === "acestep15") { delete p.ace15Other; syncAce15Models(p); if (p.dualStage) { autoPairMusicDual(p, C.mobj?.ace15); syncAce15Models(p); } }
         if (e.type === "change") paintPanel();
       }
-      else p[k] = t.value;
+      else {
+        p[k] = t.value;
+        // 2.0.4: remember an explicit "Other files" pick in ACE-Step 1.5 so it isn't swapped back to the detected file.
+        if (isMusic() && p.engine === "acestep15" && t.value) {
+          const kk = K();
+          if ((k === "clip" || k === "clip2") && !kk.isAce15Clip(t.value)) p.ace15Other = true;
+          else if (k === "vae" && !kk.isAce15Vae(t.value)) p.ace15Other = true;
+          else if (k === "unetLow" && !kk.isAce15Unet(t.value)) p.ace15Other = true;
+          else if (k === "ckptLow" && !kk.isAce15Checkpoint(t.value)) p.ace15Other = true;
+        }
+      }
       return savePrefs();
     }
     if (t.dataset.lk) {
@@ -2249,7 +2282,7 @@ window.__startComfy = () => {
     else if (t.dataset.aup && t.files?.[0]) { try { if (protOn()) C.fupBlobs.set(t.dataset.aup, t.files[0]); const up = await uploadAudio(t.files[0], t.files[0].name); P.advanced.values = { ...(P.advanced.values || {}), [t.dataset.aup]: up.subfolder ? `${up.subfolder}/${up.name}` : up.name }; savePrefs(); paintPanel(); toast("Audio uploaded"); } catch (err) { toast(err.message, true); } }
     else if (t.dataset.p === "wffile" && t.files?.[0]) { importWorkflow(await t.files[0].text(), t.files[0].name.replace(/\.json$/i, "")); }
     else if (t.dataset.p === "ace15codes") { p.generateAudioCodes = t.checked; return savePrefs(); }
-    else if (t.dataset.p === "musicdual") { p.dualStage = t.checked; C.musicDualUnset = false; if (p.dualStage) autoPairMusicDual(p, C.mobj?.ace15); savePrefs(); paintPanel(); }
+    else if (t.dataset.p === "musicdual") { p.dualStage = t.checked; C.musicDualUnset = false; if (p.dualStage) autoPairMusicDual(p, C.mobj?.ace15); syncAce15Models(p); savePrefs(); paintPanel(); }
     else if (t.dataset.p === "dualstage") { p.dualStage = t.checked; if (p.dualStage) autoPairDual(p); savePrefs(); paintPanel(); }
     else if (t.dataset.p === "useadv") { P.useAdvanced = t.checked; savePrefs(); paintPanel(); }
     else if (t.dataset.p === "i2itarget") { P.advanced.i2iTarget = t.value || ""; savePrefs(); }
@@ -2284,7 +2317,7 @@ window.__startComfy = () => {
     if (a === "expandreset") { rootP.expandSys = ""; savePrefs(); paintPanel(); toast("Instruction reset to the default"); return; }
     if (a.startsWith("v")) return privacyClick(a, b);
     if (a === "dice") { p.seed = K().randomSeed(); p.seedMode = "fixed"; savePrefs(); paintPanel(); }
-    else if (a === "ace15loader") { const v = b.dataset.v; if (v === "ckpt" || v === "split") { p.loader = v; savePrefs(); paintPanel(); } }
+    else if (a === "ace15loader") { const v = b.dataset.v; if (v === "ckpt" || v === "split") { p.loader = v; syncAce15Models(p); savePrefs(); paintPanel(); } }
     else if (a === "durpreset") { const s = parseInt(b.dataset.s, 10); if (Number.isFinite(s)) { p.seconds = Math.max(1, Math.min(600, s)); savePrefs(); paintPanel(); } }
     else if (a === "addlora") { p.loras.push({ name: "", strength: 1, clipStrength: 1 }); savePrefs(); paintPanel(); C.panel?.pop.querySelector(`.cf-lora[data-i="${p.loras.length - 1}"] select`)?.focus(); }
     else if (a === "lorainfo") { window.LMWLoras?.openInfo?.(b.dataset.name, b); }

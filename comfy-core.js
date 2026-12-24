@@ -172,10 +172,26 @@ export const DEFAULT_MUSIC_PARAMS = Object.freeze({
 //   diffusion_models/acestep_v1.5_{base,turbo,xl_base,xl_sft,xl_turbo}.safetensors
 //   text_encoders/qwen_{0.6b,1.7b,4b}_ace15.safetensors, vae/ace_1.5_vae.safetensors
 const aceBase = (s) => String(s || "").replace(/\\/g, "/").split("/").pop() || "";
-export const isAce15Checkpoint = (n) => /ace[_ .-]?step[_ .-]?v?1[._-]?5/i.test(aceBase(n));
-export const isAce15Unet = (n) => /^acestep[_ .-]?v?1[._-]?5/i.test(aceBase(n)) || (/ace[_ .-]?step[_ .-]?v?1[._-]?5/i.test(aceBase(n)) && !/aio/i.test(aceBase(n)));
-export const isAce15Clip = (n) => /ace[_ .-]?15/i.test(aceBase(n)) && /qwen/i.test(aceBase(n));
-export const isAce15Vae = (n) => /ace[_ .-]?1[._]?5[_ .-]?vae/i.test(aceBase(n));
+// 2.0.4: ACE-Step 1.5 name checks. "ace" must start the name or follow a non-letter, so names that merely contain "ace"
+// inside a word (e.g. "Face model-00001-of-00002", "surface", "space", "replace") never count as ACE-Step.
+// Accepts ace_step_1.5, acestep_v1.5, ace-step-1.5, ace_step1.5, ace1.5, ace_15, ace15 … (but not ACE-Step 1.0 like ace_step_v1_3.5b).
+const ACE15_RE = /(?:^|[^a-z])ace(?:[_ .-]?step)?[_ .-]?(?:v?1[._-]?5|15)(?![0-9])/i;
+const aceHit = (n) => { const full = String(n || "").replace(/\\/g, "/"); return ACE15_RE.test(aceBase(full)) || ACE15_RE.test(full); };
+// Size tag of an ACE-Step 1.5 text encoder: "06" (Qwen3-0.6B text encoder), "17" (1.7B LM), "4" (4B LM) or "".
+export function ace15ClipSize(n) {
+  const b = aceBase(n);
+  if (/0[._]?6[_ .-]?b/i.test(b)) return "06";
+  if (/1[._]?7[_ .-]?b/i.test(b)) return "17";
+  if (/(?:^|[^0-9.])4[_ .-]?b/i.test(b)) return "4";
+  return "";
+}
+const isAioName = (n) => /(?:^|[^a-z])aio(?:[^a-z]|$)|all[_ .-]?in[_ .-]?one/i.test(aceBase(n));
+export const isAce15Checkpoint = (n) => aceHit(n);
+export const isAce15Unet = (n) => aceHit(n) && !isAioName(n) && !/vae/i.test(aceBase(n));
+// Text encoders: any ACE-Step 1.5 encoder (qwen_0.6b_ace15, qwen_1.7b_ace15, qwen_4b_ace15, ace_step_1.5 text encoders…).
+// Non-ACE Qwen encoders from image/video modes (qwen_2.5_vl_7b, qwen_3_4b, umt5…) never match.
+export const isAce15Clip = (n) => aceHit(n) && !/vae/i.test(aceBase(n)) && !isAioName(n);
+export const isAce15Vae = (n) => aceHit(n) && /vae/i.test(aceBase(n));
 export const isAceStep15Model = (n) => isAce15Checkpoint(n) || isAce15Unet(n);
 const ACE15_LANGS = ["ar", "az", "bg", "bn", "ca", "cs", "da", "de", "el", "en", "es", "fa", "fi", "fr", "he", "hi", "hr", "ht", "hu", "id", "is", "it", "ja", "ko", "la", "lt", "ms", "ne", "nl", "no", "pa", "pl", "pt", "ro", "ru", "sa", "sk", "sr", "sv", "sw", "ta", "te", "th", "tl", "tr", "uk", "ur", "vi", "yue", "zh", "unknown"];
 const ACE15_ROOTS = ["C", "C#", "Db", "D", "D#", "Eb", "E", "F", "F#", "Gb", "G", "G#", "Ab", "A", "A#", "Bb", "B"];
@@ -199,7 +215,9 @@ export function ace15LoaderFor(p = {}, mobj = null) {
   const eng = (mobj?.engines || []).find((e) => e.id === "acestep15") || null;
   const canCkpt = eng ? eng.hasAio !== false : true;
   const canSplit = eng ? eng.hasSplit !== false : true;
-  if (p.loader === "ckpt" && canCkpt) return "ckpt";
+  // 2.0.4: a saved "ckpt" choice only counts when an ACE-Step 1.5 all-in-one checkpoint exists.
+  const aioOk = canCkpt && (!mobj?.ace15 || !!mobj.ace15.ckpt || p.ace15Other === true);
+  if (p.loader === "ckpt" && aioOk) return "ckpt";
   if (p.loader === "split" && canSplit) return "split";
   // auto: follow the chosen file names, then whichever 1.5 files exist.
   if (canCkpt && p.ckpt && isAce15Checkpoint(p.ckpt)) return "ckpt";
@@ -286,9 +304,11 @@ export function parseMusicObjectInfo(info = {}) {
     engines.push({ id: "stableaudio", label: "Stable Audio Open", supportsLyrics: false, useCkpt: hasCkpt, hasCondStable: !!info.ConditioningStableAudio });
   }
   // 2.0.1: ACE-Step 1.5
+  // 2.0.4: "All-in-one" is only offered when an ACE-Step 1.5 checkpoint is installed (not just any image/other checkpoint).
   const hasAio15 = !!(info.CheckpointLoaderSimple && checkpoints.length);
   const hasClipAny = !!((info.CLIPLoader && clipsSingle.length) || (info.DualCLIPLoader && (dualClips1.length || dualClips2.length)));
-  const hasSplit15 = !!(info.UNETLoader && info.VAELoader && unets.length && vaes.length && hasClipAny);
+  const aceSplitFiles = unets.some(isAce15Unet);
+  const hasSplit15 = !!(info.UNETLoader && info.VAELoader && unets.length && vaes.length && hasClipAny && (aceSplitFiles || !checkpoints.some(isAce15Checkpoint)));
   let ace15 = null;
   if (info["EmptyAceStep1.5LatentAudio"] && info["TextEncodeAceStepAudio1.5"] && info.VAEDecodeAudio && (hasAio15 || hasSplit15)) {
     const enc = info["TextEncodeAceStepAudio1.5"]?.input || {};
@@ -298,11 +318,11 @@ export function parseMusicObjectInfo(info = {}) {
       languages: comboOr(encAll.language, ACE15_FALLBACKS.languages),
       keyscales: comboOr(encAll.keyscale, ACE15_FALLBACKS.keyscales),
       inputs: Object.keys(encAll).length ? Object.keys(encAll) : null,
-      ckpt: findName(checkpoints, /ace[_ .-]?step[_ .-]?v?1[._-]?5/i),
-      unet: findName(unets, /acestep[_ .-]?v?1[._-]?5/i) || findName(unets, /ace[_ .-]?step[_ .-]?v?1[._-]?5/i, /aio/i),
-      clip: findName(clips, /qwen[_ .-]?0[._]6b[_ .-]?ace[_ .-]?15/i) || findName(clips, /ace[_ .-]?15/i),
-      clip2: findName(clips, /qwen[_ .-]?1[._]7b[_ .-]?ace[_ .-]?15/i) || findName(clips, /qwen[_ .-]?4b[_ .-]?ace[_ .-]?15/i) || findName(clips.filter((c) => !/0[._]6b/i.test(c)), /ace[_ .-]?15/i),
-      vae: findName(vaes, /ace[_ .-]?1[._]?5[_ .-]?vae/i),
+      ckpt: checkpoints.find(isAce15Checkpoint) || "",
+      unet: unets.find((n) => isAce15Unet(n) && /^acestep/i.test(aceBase(n))) || unets.find(isAce15Unet) || "",
+      clip: clips.find((n) => isAce15Clip(n) && ace15ClipSize(n) === "06") || clips.find(isAce15Clip) || "",
+      clip2: clips.find((n) => isAce15Clip(n) && ace15ClipSize(n) === "17") || clips.find((n) => isAce15Clip(n) && ace15ClipSize(n) === "4") || clips.find((n) => isAce15Clip(n) && ace15ClipSize(n) !== "06") || "",
+      vae: vaes.find(isAce15Vae) || "",
     };
     if (!ace15.clip2) ace15.clip2 = ace15.clip;
     // 2.0.2: High-Noise + Low-Noise pairs (e.g. acestep_v1.5_high_noise + acestep_v1.5_low_noise).
@@ -342,9 +362,61 @@ export function parseMusicObjectInfo(info = {}) {
   };
 }
 
+// 2.0.4: keep ACE-Step 1.5 model slots on ACE-Step 1.5 files. Mutates and returns m (a sanitized music params object).
+export function fixAce15Models(m, mobj, s = m, fillLow = true) {
+  let { ckpt, unet, clip, clip2, vae, unetLow, ckptLow } = m;
+  const a15o = mobj?.ace15 || null;
+  const clip2List = mobj?.dualClips2?.length ? uniq([...mobj.dualClips2, ...(mobj.clips || [])]) : mobj?.clips;
+  const dualStage = !!m.dualStage;
+  const a15 = m;
+// 2.0.4: ACE-Step 1.5 never silently uses models from other modes (Image / Video / ACE-Step 1.0). Every model slot that
+// holds a non-ACE-Step-1.5 file (saved prefs from another engine, the first-installed-file fallback, …) is replaced by the
+// detected ACE-Step 1.5 file, or cleared when none is installed. A file from "Other files" is kept only when the user
+// explicitly picked it in ACE-Step 1.5 mode (ace15Other).
+let ace15Other = s.ace15Other === true || s.ace15Other === "true";
+  if (mobj) {
+  const fixSlot = (cur, isAce, detected, avail) => {
+    if (cur && isAce(cur)) return cur;
+    if (cur && ace15Other && (!Array.isArray(avail) || !avail.length || avail.includes(cur))) return cur;
+    return detected || "";
+  };
+  ckpt = fixSlot(ckpt, isAce15Checkpoint, a15o?.ckpt, mobj.checkpoints);
+  unet = fixSlot(unet, isAce15Unet, a15o?.unet, mobj.unets);
+  clip = fixSlot(clip, isAce15Clip, a15o?.clip, mobj.clips);
+  clip2 = fixSlot(clip2, isAce15Clip, a15o?.clip2 || a15o?.clip, clip2List);
+  vae = fixSlot(vae, isAce15Vae, a15o?.vae, mobj.vaes);
+  const badLowU = !!unetLow && !isAce15Unet(unetLow) && !ace15Other, badLowC = !!ckptLow && !isAce15Checkpoint(ckptLow) && !ace15Other;
+  unetLow = fixSlot(unetLow, isAce15Unet, "", mobj.unets);
+  ckptLow = fixSlot(ckptLow, isAce15Checkpoint, "", mobj.checkpoints);
+  if ((fillLow || badLowU) && dualStage && !unetLow && unet) {
+    const cand = a15o?.unetLow || (Array.isArray(mobj.unets) ? inferDualStageModels(mobj.unets.filter(isAce15Unet), unet).low : "");
+    if (cand && cand !== unet) unetLow = cand;
+  }
+  if ((fillLow || badLowC) && dualStage && !ckptLow && ckpt) {
+    const cand = a15o?.ckptLow || (Array.isArray(mobj.checkpoints) ? inferDualStageModels(mobj.checkpoints.filter(isAce15Checkpoint), ckpt).low : "");
+    if (cand && cand !== ckpt) ckptLow = cand;
+  }
+  // Text encoder pairing: DualCLIPLoader(type "ace") builds the 4B LM when either file is a 4B encoder, and loads every
+  // non-0.6B file into it. A 1.7B (2048-wide) file next to a 4B (2560-wide) file fails with a size mismatch, so a mixed
+  // 1.7B + 4B pair (or a lone 1.7B/4B without the 0.6B encoder) goes back to the detected pair.
+  if (clip && clip2 && isAce15Clip(clip) && isAce15Clip(clip2)) {
+    const a = ace15ClipSize(clip), b = ace15ClipSize(clip2);
+    const mixed = (a === "17" && b === "4") || (a === "4" && b === "17");
+    const noSmall = a && b && a !== "06" && b !== "06" && clip !== clip2 && a15o?.clip && ace15ClipSize(a15o.clip) === "06";
+    if ((mixed || noSmall) && a15o?.clip) { clip = a15o.clip; clip2 = a15o.clip2 || a15o.clip; }
+  }
+  if (a15.loader === "ckpt" && a15o && !a15o.ckpt && !ace15Other && a15o.unet) a15.loader = "split";
+}
+  Object.assign(m, { ckpt, unet, clip, clip2, vae, unetLow, ckptLow, ace15Other });
+  if (!ace15Other) delete m.ace15Other;
+  return m;
+}
+
 export function sanitizeMusicParams(src = {}, mobj = null, fb = DEFAULT_MUSIC_PARAMS) {
   const s = src && typeof src === "object" ? src : {};
   const notes = [];
+  const holder = {};
+  let ace15Other = false;
   const d = fb || DEFAULT_MUSIC_PARAMS;
   const engines = (mobj?.engines || []).map((e) => e.id);
   const saveNodes = mobj?.saveNodes || [];
@@ -354,8 +426,8 @@ export function sanitizeMusicParams(src = {}, mobj = null, fb = DEFAULT_MUSIC_PA
   if (saveNodes.length && !saveNodes.includes(saveNode)) saveNode = saveNodes[0];
   let ckpt = pick(s.ckpt, mobj?.checkpoints, d.ckpt, "Checkpoint", notes);
   let unet = pick(s.unet, mobj?.unets, d.unet, "UNET", notes);
-  const clip = pick(s.clip, mobj?.clips, d.clip, "CLIP", notes);
-  const vae = pick(s.vae, mobj?.vaes, d.vae, "VAE", notes);
+  let clip = pick(s.clip, mobj?.clips, d.clip, "CLIP", notes);
+  let vae = pick(s.vae, mobj?.vaes, d.vae, "VAE", notes);
   const sampler = pick(s.sampler, mobj?.samplers, d.sampler, "Sampler", notes);
   const scheduler = pick(s.scheduler, mobj?.schedulers, d.scheduler, "Scheduler", notes);
   const steps = numIn(s.steps, d.steps, 1, 200, true);
@@ -370,7 +442,7 @@ export function sanitizeMusicParams(src = {}, mobj = null, fb = DEFAULT_MUSIC_PA
   // 2.0.1: ACE-Step 1.5 fields (loader choice, 2nd text encoder, BPM, time signature, key, language, audio codes…).
   const a15 = ace15Fields(s, d, mobj);
   const clip2List = mobj?.dualClips2?.length ? uniq([...mobj.dualClips2, ...(mobj.clips || [])]) : mobj?.clips;
-  const clip2 = pick(s.clip2 ?? (s.clip2 === undefined ? d.clip2 : ""), clip2List, d.clip2 || mobj?.ace15?.clip2, "Text encoder 2", notes);
+  let clip2 = pick(s.clip2 ?? (s.clip2 === undefined ? d.clip2 : ""), clip2List, d.clip2 || mobj?.ace15?.clip2, "Text encoder 2", notes);
   // 2.0.2: High-Noise + Low-Noise (2-stage) for ACE-Step 1.5.
   const a15o = mobj?.ace15 || null;
   const pairOk = engine === "acestep15" && !!a15o?.hasHighLowPair;
@@ -395,6 +467,8 @@ export function sanitizeMusicParams(src = {}, mobj = null, fb = DEFAULT_MUSIC_PA
     const cand = a15o?.ckptLow || (Array.isArray(mobj?.checkpoints) ? inferDualStageModels(mobj.checkpoints.filter(isAce15Checkpoint), ckpt).low : "");
     if (cand && cand !== ckpt) ckptLow = cand;
   }
+  if (engine === "acestep15" && mobj) fixAce15Models(Object.assign(holder, { ckpt, unet, clip, clip2, vae, unetLow, ckptLow, dualStage, loader: a15.loader }), mobj, s);
+  if (engine === "acestep15" && mobj) { ({ ckpt, unet, clip, clip2, vae, unetLow, ckptLow } = holder); if (holder.loader) a15.loader = holder.loader; ace15Other = !!holder.ace15Other; }
   let splitStep = numIn(s.splitStep, numIn(d.splitStep, 0, 0, 199, true), 0, 199, true);
   if (splitStep > 0) splitStep = steps > 1 ? Math.max(1, Math.min(steps - 1, splitStep)) : 0;
   let cfgLow = numIn(s.cfgLow, numIn(d.cfgLow, 0, 0, 30), 0, 30);
@@ -409,6 +483,7 @@ export function sanitizeMusicParams(src = {}, mobj = null, fb = DEFAULT_MUSIC_PA
       prefix: typeof s.prefix === "string" && s.prefix ? s.prefix : d.prefix,
       ...a15, clip2,
       dualStage, unetLow, ckptLow, splitStep, cfgLow,
+      ...(ace15Other ? { ace15Other: true } : {}),
     },
     notes,
   };
@@ -523,6 +598,10 @@ function dualStageMusicWorkflow(wf, p, mobj, eng, d) {
 
 export function defaultMusicWorkflow(p, mobj = null, opts = {}) {
   p = { ...DEFAULT_MUSIC_PARAMS, ...p };
+  // 2.0.4: with object info available, ACE-Step 1.5 runs only use ACE-Step 1.5 files unless the user explicitly chose "Other files".
+  if (mobj && (p.engine === "acestep15" || ((!p.engine || p.engine === "auto") && mobj.bestEngine === "acestep15"))) {
+    p = fixAce15Models({ ...p, engine: "acestep15" }, mobj, p, false);
+  }
   const seed = p.seedMode === "fixed" && Number(p.seed) >= 0 ? Math.floor(Number(p.seed)) : randomSeed();
   const steps = Math.max(1, Math.min(200, Math.round(Number(p.steps) || 50)));
   const cfg = Math.max(0, Math.min(30, Number(p.cfg) || 5));

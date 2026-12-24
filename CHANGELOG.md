@@ -4,6 +4,16 @@ All notable changes to [LM Studio Web](README.md). Newest first.
 
 Entries from 1.6.1 to 1.7.42 are the detailed release notes that used to live in the README, kept word for word. Earlier versions had no separate release notes: the next part keeps the feature descriptions the old README carried for them (also word for word), and the last part lists every commit from the git history.
 
+## 2.0.4: ACE-Step 1.5 uses its own models, not models from other modes
+
+- **Fixed:** in ACE-Step 1.5 mode, Simple Music could keep or fall back to models from other modes. For example, the first installed checkpoint `Face model-00001-of-00002` was used as the all-in-one checkpoint, and image/video text encoders such as `qwen_2.5_vl_7b` or `qwen_3_4b` could land in Text encoder 1/2. The music settings share one set of model slots across engines, and empty slots fell back to the first installed file of any kind. A 1.7B encoder paired with a 4B encoder then failed with `Error(s) in loading state_dict for Qwen3_4B_ACE15_lm … size mismatch`.
+- **ACE-Step 1.5 files win:** when ACE-Step 1.5 is active, every model slot (checkpoint, diffusion model, Text encoder 1/2, VAE, Low-Noise models) that holds a non-ACE-Step-1.5 file is switched to the detected ACE-Step 1.5 file. This happens on load, when switching to ACE-Step 1.5 from ACE-Step 1.0, when toggling All-in-One / Split files, and again when a song is built. If no ACE-Step 1.5 file exists for a slot, the slot is left empty with a clear message instead of silently using another mode's model.
+- **Dropdowns:** ACE-Step 1.5 model dropdowns list **ACE-Step 1.5** files first and put files from other modes under **Other files (other modes)**. A file picked there on purpose is kept.
+- **Saved "Checkpoint" choice:** a saved All-in-One choice with no ACE-Step 1.5 all-in-one checkpoint installed falls back to the split ACE-Step 1.5 files.
+- **Name matching:** ACE-Step 1.5 names are matched with a boundary before "ace", so names that only contain "ace" inside a word ("Face model…", "surface", "space") never count. More 1.5 spellings are recognised (`ace_step_1.5`, `acestep_v1.5`, `ace-step-1.5`, `ace1.5`, `ace15`, Windows `\` or `/` subfolders, `.safetensors` / `.gguf`). ACE-Step 1.0 (`ace_step_v1_3.5b`) is still not treated as 1.5.
+- **Song card:** a split-files ACE-Step 1.5 song now names the diffusion model it used instead of the checkpoint slot.
+- Needs a page refresh only (no helper restart).
+
 ## 2.0.3: Mid-workflow ComfyUI images, in first-produced order, in a sideways-scrolling strip
 
 - **Images while the workflow runs:** when ComfyUI finishes an output node (for example a SaveImage before a later detailer or upscaler) while the rest of the workflow is still running, that image now appears on the job card right away, directly **below the progress bar**. The job stays running until ComfyUI finishes the whole workflow.
