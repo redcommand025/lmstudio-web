@@ -4,6 +4,15 @@ All notable changes to [LM Studio Web](README.md). Newest first.
 
 Entries from 1.6.1 to 1.7.42 are the detailed release notes that used to live in the README, kept word for word. Earlier versions had no separate release notes: the next part keeps the feature descriptions the old README carried for them (also word for word), and the last part lists every commit from the git history.
 
+## 2.1.0: Chat mode web search, web browsing, and reference images
+
+- **Web & image-gathering tools in Chat mode:** Chat mode now includes `web_search`, `web_browse` (reads page text, links, and notable image URLs), `search_images` (zero-API-key DuckDuckGo + Wikimedia Commons fallback, or custom SearXNG endpoint), and `grab_image` (downloads 1–6 images per call and attaches them to the chat as `ref_1`, `ref_2`, …). On by default whenever the rig helper is connected, with a toggle in **Settings → Long chats & memory**.
+- **Automatic prompt references with graceful vision fallback:** Active grabbed images are automatically included on subsequent turns (and mid-loop after `grab_image`) as both concise system metadata and OpenAI-compatible `image_url` vision attachments (resized ≤ 1024 px JPEG for slow connections). If the loaded LM Studio model doesn't support vision inputs, both rig-side and browser-side chat runs transparently fall back to text-only reference context without failing.
+- **ComfyUI `generate_image` references:** `generate_image` now accepts `reference_image` (e.g. `"ref_1"` or `"latest"`) and optional `denoise` to use a grabbed chat reference image as the ComfyUI img2img start image.
+- **In-chat References button & viewer:** Whenever the bot grabs one or more images, a **References (N)** button with compressed mini thumbnails appears right above the chat composer (hidden when 0 images are attached). Clicking it (or any grabbed-reference chip) opens a responsive Obsidian Slate viewer (bottom sheet on mobile) where you can preview full images, remove individual images in one tap, or clear all. Removing an image immediately omits it from the next prompt turn and persists across reloads.
+- **Privacy Lock compliant:** When Privacy Lock is active, grabbed reference images are sealed immediately via `vault.sealBuffer()` and never written to disk in plaintext (no plaintext originals or thumbnails); viewing requires unlocking the vault session.
+- Refresh the page and restart the rig helper to update.
+
 ## 2.0.6: Cleaner Gallery on desktop and mobile
 
 - **Less clutter above the thumbnails:** the Gallery header is now two slim rows: the media tabs (All · Images · Videos · Music) on one line, then Search with a **Filters** button, **★** and **Select**. The chat, model and sort dropdowns moved into a **Filters** panel that stays closed until you press Filters. On desktop the Gallery controls went from about 236 px to 72 px tall, and on a 390 px phone from about 145 px to 84 px, so the thumbnails start much higher.

@@ -36,6 +36,9 @@ window.__startLong = () => {
     const m = L.rigImage, v = prefs().imageTool;
     return !!(m?.cap && Cx() && (v === "on" || (v !== "off" && m.ready)));
   }
+  function webOn() {
+    return !!(L.rigChatWebRefs && Cx() && prefs().webTools !== false);
+  }
   function imageSettings() {
     const p = window.LMWComfy?.prefs?.() || state.settings.comfy_prefs || {}, q = p.params || {}, a = p.advanced;
     return { params: { ckpt: q.ckpt, sampler: q.sampler, scheduler: q.scheduler, steps: q.steps, cfg: q.cfg, negative: q.negative, width: q.width, height: q.height },
@@ -176,7 +179,11 @@ window.__startLong = () => {
     if (C.MEMORY_TOOLS.includes(name)) await loadMemories();
     return C.execTool(name, args, { msgs: (msgs || []).filter((m) => m.role !== "system"), memories: state.memories || [], memoryIO: memoryOn(convId) ? siteMemoryIO(convId) : null,
       imageIO: name === "generate_image" && imageOn() ? async (a) => { if (!window.LMWAiImage) await L.lazy.need("aiimg"); return window.LMWAiImage.generate(convId, a, imageSettings()); } : null,
-      loraIO: imageOn() ? (a) => loraList(a) : null });
+      loraIO: imageOn() ? (a) => loraList(a) : null,
+      webIO: webOn() ? async (n, a) => {
+        const res = await L.rigApi("/api/chat-web/exec", { method: "POST", headers: L.vaultHeaders?.() || {}, body: JSON.stringify({ convId, name: n, args: a }), timeout: 30000 });
+        return res;
+      } : null });
   }
 
   // ---------- prompt building (in-tab fallback; the helper runs the same core) ----------
@@ -188,19 +195,27 @@ window.__startLong = () => {
     const [, cks] = await Promise.all([memOn ? loadMemories() : null, loadCkpts(convId)]);
     const mem = memBlock(convId, st);
     let mode = chatMode(model);
-    const allNames = mode === "off" ? [] : C.toolNames({ history: true, memory: memOn, image: imageOn() });
+    const wOn = webOn();
+    const allNames = mode === "off" ? [] : C.toolNames({ history: true, memory: memOn, image: imageOn(), web: wOn });
     // LoRA catalog no longer injected into prompts (it was a permanent block in every request; the unknown-LoRA error lists what's available).
     const cat = "";
-    const base = (state.settings.system_prompt || "").trim();
+    const webNote = wOn ? C.webToolsPrompt(imageOn()) : "";
+    const base = C.composeSystem((state.settings.system_prompt || "").trim(), webNote);
     const sysT = C.est(C.composeSystem(base, mode === "text" ? C.textToolPrompt(allNames, cat) : ""));
     const toolsT = mode === "native" ? C.est(JSON.stringify(C.openAiDefs(allNames, cat))) : 0;
     const msgs = messages.filter((m) => m.role === "user" || m.role === "assistant");
     const res = await C.prepare({ msgs, checkpoints: cks, ctxLen: len, settings: st, agent: false, model, fixedFor: (cp) => sysT + mem.tokens + C.est(C.summaryBlock(cp)) + toolsT, io: siteIO(convId, model, run) });
     if (convId) state.ckpts.set(convId, res.checkpoints);
-    const names = mode === "off" ? [] : C.chatToolNames({ hasCheckpoint: !!res.cpInfo, memoryOn: memOn, imageOn: imageOn() });
+    const names = mode === "off" ? [] : C.chatToolNames({ hasCheckpoint: !!res.cpInfo, memoryOn: memOn, imageOn: imageOn(), webOn: wOn });
     if (!names.length) mode = "off";
     const sys = C.composeSystem(base, mode === "text" ? C.textToolPrompt(names, cat) : "", mem.text, C.summaryBlock(res.cpInfo));
-    const history = [...(sys ? [{ role: "system", content: sys }] : []), ...C.withLeadingUser(res.list).map((m) => ({ role: m.role, content: m.role === "assistant" ? C.stripThink(m.content) : m.content }))];
+    let history = [...(sys ? [{ role: "system", content: sys }] : []), ...C.withLeadingUser(res.list).map((m) => ({ role: m.role, content: m.role === "assistant" ? C.stripThink(m.content) : m.content }))];
+    if (convId && L.rigChatWebRefs) {
+      try {
+        const refData = await L.rigApi(`/api/chat-refs/${encodeURIComponent(convId)}/prompt-data`, { headers: L.vaultHeaders?.() || {}, dedup: false });
+        if (refData?.refs?.length) history = C.attachPromptRefs(history, refData);
+      } catch {}
+    }
     setBreak(run, { ctxLen: len, system: sysT, memory: mem.tokens, summary: C.est(C.summaryBlock(res.cpInfo)), messages: res.messageTokens, tools: mode === "native" ? C.est(JSON.stringify(C.openAiDefs(names, cat))) : 0, covered: res.cpInfo ? res.cpInfo.idx + 1 : 0, dropped: res.dropped });
     if (res.compacted && run?.pane) decorate(run.pane);
     return { history, names, mode, res, loraCatalog: cat };
@@ -213,6 +228,7 @@ window.__startLong = () => {
       memories: memOn ? (state.memories || []).slice(0, 300) : [],
       memoryOn: memOn, chatMode: kind === "chat" ? chatMode(model) : "off",
       ...((kind === "chat" ? imageOn() : agentImageOn()) ? { imageOn: true, image: imageSettings() } : {}),
+      ...(kind === "chat" ? { webOn: webOn() } : {}),
     };
   }
   function rigChatPayload(convId, msgs, model) {
@@ -307,9 +323,12 @@ window.__startLong = () => {
     if (!bubble) return;
     let box = bubble.querySelector(":scope > .ctx-chips");
     if (!box) { box = document.createElement("div"); box.className = "ctx-chips"; bubble.prepend(box); }
-    const c = document.createElement("span");
-    c.className = "ctx-chip";
-    c.textContent = (/^(Remembered|Forgot)/.test(label) ? "🧠 " : /^Image/.test(label) ? "🖼 " : "🔎 ") + label;
+    const isRef = /^Grabbed (\d+ )?reference/.test(label);
+    const c = document.createElement(isRef ? "button" : "span");
+    c.className = "ctx-chip" + (isRef ? " ctx-chip-btn" : "");
+    if (isRef) { c.type = "button"; c.title = "View reference images"; c.addEventListener("click", () => L.openChatRefsModal?.()); }
+    const ico = /^(Remembered|Forgot|Saved memory)/.test(label) ? "🧠 " : (/^(Image|Grabbed (\d+ )?reference)/.test(label) ? "🖼 " : /^(Searched web|Browsed|Searched images)/.test(label) ? "🌐 " : "🔎 ");
+    c.textContent = ico + label;
     box.appendChild(c);
   }
   function decorate(pane) {
@@ -451,11 +470,11 @@ window.__startLong = () => {
   }
 
   // ---------- Settings → Long chats & memory ----------
-  const F = { auto: "#lc-auto", threshold: "#lc-threshold", keep: "#lc-keep", keeppct: "#lc-keeppct", memory: "#lc-memory", memcap: "#lc-memcap", chattools: "#lc-chattools", suggest: "#lc-suggest", image: "#lc-image" };
+  const F = { auto: "#lc-auto", threshold: "#lc-threshold", keep: "#lc-keep", keeppct: "#lc-keeppct", memory: "#lc-memory", memcap: "#lc-memcap", chattools: "#lc-chattools", suggest: "#lc-suggest", webtools: "#lc-webtools", image: "#lc-image" };
   function fillLong() {
     const p = prefs();
     $(F.auto).checked = p.autoCompact; $(F.threshold).value = p.threshold; $(F.keep).value = p.keepMessages; $(F.keeppct).value = p.keepPct;
-    $(F.memory).checked = p.memory; $(F.memcap).value = p.memoryCap; $(F.chattools).value = p.chatTools; $(F.suggest).checked = p.suggestMemories;
+    $(F.memory).checked = p.memory; $(F.memcap).value = p.memoryCap; $(F.chattools).value = p.chatTools; $(F.suggest).checked = p.suggestMemories; $(F.webtools).checked = p.webTools !== false;
     $(F.image).value = p.imageTool; $("#lc-image-row").classList.toggle("hidden", !L.rigImage?.cap);
     $("#lc-image-note").textContent = L.rigImage?.cap ? (p.imageTool === "auto" ? (L.rigImage.ready ? "Auto: on now, ComfyUI answers." : "Auto: off right now, ComfyUI isn't reachable.") : "") : "";
   }
@@ -464,7 +483,7 @@ window.__startLong = () => {
   const saveLong = () => {
     clearTimeout(saveT);
     saveT = setTimeout(async () => {
-      const patch = { autoCompact: $(F.auto).checked, threshold: Number($(F.threshold).value), keepMessages: Number($(F.keep).value), keepPct: Number($(F.keeppct).value), memory: $(F.memory).checked, memoryCap: Number($(F.memcap).value), chatTools: $(F.chattools).value, imageTool: $(F.image).value, suggestMemories: $(F.suggest).checked };
+      const patch = { autoCompact: $(F.auto).checked, threshold: Number($(F.threshold).value), keepMessages: Number($(F.keep).value), keepPct: Number($(F.keeppct).value), memory: $(F.memory).checked, memoryCap: Number($(F.memcap).value), chatTools: $(F.chattools).value, imageTool: $(F.image).value, suggestMemories: $(F.suggest).checked, webTools: $(F.webtools).checked };
       try { await savePrefs(Cx() ? Cx().normSettings(patch) : patch); $("#lc-saved").textContent = "Saved"; setTimeout(() => ($("#lc-saved").textContent = ""), 1500); refreshEstimate(); }
       catch (e) { $("#lc-saved").textContent = "Couldn't save: " + e.message; }
     }, 300);

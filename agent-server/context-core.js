@@ -12,6 +12,7 @@ export const DEFAULTS = Object.freeze({
   memoryCap: 600,        // max tokens of memory per prompt
   suggestMemories: true, // after a compaction, propose durable facts (the user approves them in Settings → Memory)
   chatTools: "auto",     // history/memory tools in chat mode: auto | native | text | off
+  webTools: true,        // web search, browsing & reference images in chat mode (v2.1.0)
   toolHead: 1500,        // old tool results keep this many characters from the start...
   toolTail: 600,         // ...and this many from the end
 });
@@ -28,6 +29,7 @@ export function normSettings(s = {}) {
     suggestMemories: s.suggestMemories !== false,
     chatTools: ["auto", "native", "text", "off"].includes(s.chatTools) ? s.chatTools : DEFAULTS.chatTools,
     imageTool: ["auto", "on", "off"].includes(s.imageTool) ? s.imageTool : "auto",   // "Let AI make images" (helper 1.6.5+)
+    webTools: s.webTools !== false,
     toolHead: clamp(s.toolHead, 200, 20000, DEFAULTS.toolHead),
     toolTail: clamp(s.toolTail, 100, 20000, DEFAULTS.toolTail),
   };
@@ -367,15 +369,17 @@ export const TOOL_DEFS = {
 };
 // generate_image runs on the rig helper (ComfyUI). Short on purpose: it is sent with every request.
 TOOL_DEFS.generate_image = {
-  description: "Make an AI image with the user's ComfyUI and show it in the chat. Use when the user asks for a picture, or an image would clearly help. Write the prompt as a detailed Stable Diffusion style description. For a specific character or style, call list_loras first for the exact LoRA name.",
+  description: "Make an AI image with ComfyUI and show it in chat. Write a detailed Stable Diffusion style prompt. Call list_loras first for a character or style LoRA.",
   parameters: { type: "object", properties: {
-    prompt: { type: "string", description: "What to draw: subject, style, lighting, details" },
-    negative_prompt: { type: "string", description: "What to avoid (optional)" },
-    aspect: { type: "string", enum: ["square", "portrait", "landscape"], description: "Shape (default square)" },
-    width: { type: "integer", description: "Pixels, optional (overrides aspect)" }, height: { type: "integer", description: "Pixels, optional" },
-    loras: { type: "array", items: { type: "object", properties: { name: { type: "string" }, strength: { type: "number", description: "Optional; default is the strength saved in the library" }, trigger: { type: "string", description: "One of this LoRA's trigger words (optional)" } }, required: ["name"] }, description: "LoRAs to use (optional). One per character; repeats are ignored." },
-    seed: { type: "integer", description: "Fixed seed (optional)" },
-    count: { type: "integer", description: "1-4 images (default 1)" },
+    prompt: { type: "string", description: "Subject, style, lighting, details" },
+    negative_prompt: { type: "string", description: "What to avoid" },
+    aspect: { type: "string", enum: ["square", "portrait", "landscape"], description: "Default square" },
+    width: { type: "integer", description: "Pixels" }, height: { type: "integer", description: "Pixels" },
+    loras: { type: "array", items: { type: "object", properties: { name: { type: "string" }, strength: { type: "number" }, trigger: { type: "string" } }, required: ["name"] }, description: "Optional LoRAs (one per character)" },
+    seed: { type: "integer", description: "Fixed seed" },
+    count: { type: "integer", description: "1-4 (default 1)" },
+    reference_image: { type: "string", description: "Grabbed ref id (ref_1/latest) for img2img" },
+    denoise: { type: "number", description: "img2img denoise 0.1-1" },
   }, required: ["prompt"] },
   readOnly: false,
 };
@@ -391,12 +395,48 @@ TOOL_DEFS.list_loras = {
   } },
   readOnly: true,
 };
+// Chat-mode web search, web browsing, image search, and reference-image gathering (v2.1.0).
+TOOL_DEFS.web_search = {
+  description: "Search the public web and return titles, URLs, and snippets. Use web_browse to open and read a result page (including images on that page).",
+  parameters: { type: "object", properties: {
+    query: { type: "string", description: "Search query" },
+    max_results: { type: "integer", description: "Number of results (1-12, default 6)" },
+  }, required: ["query"] },
+  readOnly: true,
+};
+TOOL_DEFS.web_browse = {
+  description: "Open and read a webpage URL, returning its title, readable text, links, and notable image URLs found on the page (which you can pass to grab_image).",
+  parameters: { type: "object", properties: {
+    url: { type: "string", description: "Full http(s) URL to open and read" },
+    max_chars: { type: "integer", description: "Max characters of page text (default 10000)" },
+  }, required: ["url"] },
+  readOnly: true,
+};
+TOOL_DEFS.search_images = {
+  description: "Search the web for images and return candidate image URLs, titles, dimensions, and source pages. Call grab_image with the best image URL(s) to attach them to this chat as prompt references.",
+  parameters: { type: "object", properties: {
+    query: { type: "string", description: "Image search query" },
+    max_results: { type: "integer", description: "Number of image results (1-12, default 6)" },
+  }, required: ["query"] },
+  readOnly: true,
+};
+TOOL_DEFS.grab_image = {
+  description: "Download one or more images from web URLs and attach them to this chat as prompt references (ref_1, ref_2, ...). Grabbed images appear in the user's References button (where they can view or remove them) and are automatically included as visual/prompt references on subsequent turns and usable via generate_image(reference_image).",
+  parameters: { type: "object", properties: {
+    url: { type: "string", description: "Single http(s) image URL to grab" },
+    urls: { type: "array", items: { type: "string" }, description: "Multiple http(s) image URLs to grab at once (up to 6)" },
+    caption: { type: "string", description: "Short descriptive label for the reference image (optional)" },
+    page_url: { type: "string", description: "Source webpage URL where the image was found (optional)" },
+  } },
+  readOnly: true,
+};
 export const HISTORY_TOOLS = ["search_history", "read_history"];
 export const IMAGE_TOOLS = ["generate_image", "list_loras"]; // list_loras rides along with image mode: it's only useful when generate_image is on.
 export const MEMORY_TOOLS = ["save_memory", "recall_memory", "forget_memory", "remember", "forget"];
 export const PLAN_TOOLS = ["plan_tasks"];
+export const WEB_TOOLS = ["web_search", "web_browse", "search_images", "grab_image"];
 export const isContextTool = (name) => Object.prototype.hasOwnProperty.call(TOOL_DEFS, name);
-export function toolNames({ history = true, memory = true, image = false, plan = false } = {}) { return [...(plan ? PLAN_TOOLS : []), ...(history ? HISTORY_TOOLS : []), ...(memory ? MEMORY_TOOLS : []), ...(image ? IMAGE_TOOLS : [])]; }
+export function toolNames({ history = true, memory = true, image = false, web = false, plan = false } = {}) { return [...(plan ? PLAN_TOOLS : []), ...(history ? HISTORY_TOOLS : []), ...(memory ? MEMORY_TOOLS : []), ...(web ? WEB_TOOLS : []), ...(image ? IMAGE_TOOLS : [])]; }
 // imageCatalog: the compact LoRA list (helper 1.6.6) appended to the generate_image description.
 const LORA_MARK = "LoRAs in the user's library";
 const descOf = (n, imageCatalog) => TOOL_DEFS[n].description + (n === "generate_image" && imageCatalog ? " " + imageCatalog : "");
@@ -428,6 +468,10 @@ export function toolLabel(name, args = {}) {
   if (name === "forget" || name === "forget_memory") return `Forgot memory ${a.id || a.query || ""}`;
   if (name === "list_loras") { const q = String(a.query ?? a.q ?? a.search ?? a.name ?? "").trim(); return q ? "Listed LoRAs matching “" + q.slice(0, 60) + "”" : "Listed available LoRAs"; }
   if (name === "generate_image") return `Image: ${String(a.prompt || "").replace(/\s+/g, " ").slice(0, 70)}`;
+  if (name === "web_search") return `Searched web for “${String(a.query || "").slice(0, 60)}”`;
+  if (name === "web_browse") { let h = String(a.url || ""); try { h = new URL(h).hostname; } catch {} return `Browsed ${h.slice(0, 60)}`; }
+  if (name === "search_images") return `Searched images for “${String(a.query || "").slice(0, 60)}”`;
+  if (name === "grab_image") { const c = String(a.caption || a.label || "").trim(); const n = Array.isArray(a.urls) ? a.urls.length : 1; return c ? `Grabbed reference: ${c.slice(0, 60)}` : (n > 1 ? `Grabbed ${n} reference images` : "Grabbed reference image"); }
   return name;
 }
 
@@ -472,7 +516,7 @@ export function readHistory(msgs, args = {}) {
   return cap(out.join("\n\n"));
 }
 // Run a context tool. memoryIO: { add(fact) → row, remove(id) }. imageIO: (args) → { ok, content, image? }. loraIO: (args) → LoRA list text (args: list_loras filters). Returns { ok, content, label, memory? }.
-export async function execTool(name, args, { msgs = [], memories = [], memoryIO = null, imageIO = null, loraIO = null } = {}) {
+export async function execTool(name, args, { msgs = [], memories = [], memoryIO = null, imageIO = null, loraIO = null, webIO = null } = {}) {
   const a = args && typeof args === "object" ? args : {};
   const label = toolLabel(name, a);
   try {
@@ -571,6 +615,14 @@ export async function execTool(name, args, { msgs = [], memories = [], memoryIO 
       const r = await imageIO(a);   // { ok, content, image? }  (the helper's answer, already short)
       return { ok: !!r.ok, content: r.content, label: r.ok ? (r.image?.priv ? "Image (prompt hidden)" : label) : "Image failed: " + String(r.content || "").replace(/^Error:\s*/, "").slice(0, 80), ...(r.image ? { image: r.image } : {}) };
     }
+    if (WEB_TOOLS.includes(name)) {
+      if (!webIO) return { ok: false, content: "Error: web and image reference tools are turned off or require the rig helper.", label };
+      const r = await webIO(name, a);
+      const outLabel = name === "grab_image" && r.ok && Array.isArray(r.grabbed) && r.grabbed.length
+        ? (r.grabbed.length === 1 ? `Grabbed reference ${r.grabbed[0].id}: ${String(r.grabbed[0].label || "").slice(0, 50)}` : `Grabbed ${r.grabbed.length} reference images (${r.grabbed.map((g) => g.id).join(", ")})`)
+        : label;
+      return { ok: !!r.ok, content: String(r.content || ""), label: outLabel, ...(r.refs ? { refs: r.refs } : {}), ...(r.grabbed ? { grabbed: r.grabbed } : {}) };
+    }
     return { ok: false, content: `Error: unknown tool "${name}".`, label };
   } catch (e) {
     return { ok: false, content: `Error: ${e.message || e}`, label };
@@ -599,7 +651,7 @@ export const stripToolCalls = (t) => String(t || "").replace(/<tool_call>[\s\S]*
 // Chat-mode tool loop (history + memory tools), shared by in-tab and rig-side chat runs.
 //   callOnce(messages, { native: bool, round }) → { content, reasoning, toolCalls, usage }
 //   exec(name, args) → { ok, content, label, memory? };  onTool({ name, args, label, result })
-export async function chatToolRounds({ messages, mode, names, callOnce, exec, onTool, maxRounds = 4 }) {
+export async function chatToolRounds({ messages, mode, names, callOnce, exec, onTool, onAfterRound = null, maxRounds = 8 }) {
   const msgs = messages.slice();
   const log = [];
   let res;
@@ -612,21 +664,82 @@ export async function chatToolRounds({ messages, mode, names, callOnce, exec, on
     const text = stripToolCalls(stripThink(res.content));
     if (mode === "native") msgs.push({ role: "assistant", content: text, tool_calls: calls.map((c) => ({ id: c.id, type: "function", function: { name: c.function.name, arguments: c.function.arguments || "{}" } })) });
     else msgs.push({ role: "assistant", content: text + calls.map((c) => `\n<tool_call>\n${JSON.stringify({ name: c.function.name, arguments: safeParse(c.function.arguments) ?? {} })}\n</tool_call>`).join("") });
+    const roundResults = [];
     for (const c of calls) {
       const args = safeParse(c.function.arguments) || {};
       const r = await exec(c.function.name, args);
-      log.push({ name: c.function.name, label: r.label, ok: r.ok, ...(r.image ? { image: r.image } : {}) });
+      const entry = { name: c.function.name, label: r.label, ok: r.ok, ...(r.image ? { image: r.image } : {}), ...(r.grabbed ? { grabbed: r.grabbed } : {}) };
+      log.push(entry);
+      roundResults.push({ name: c.function.name, args, result: r });
       onTool?.({ name: c.function.name, args, label: r.label, result: r });
       if (mode === "native") msgs.push({ role: "tool", tool_call_id: c.id, content: r.content });
       else msgs.push({ role: "user", content: `<tool_result name="${c.function.name}">\n${r.content}\n</tool_result>` });
     }
+    if (onAfterRound) await onAfterRound(msgs, roundResults);
   }
   return { ...res, content: stripToolCalls(res.content || ""), log, messages: msgs };
 }
 
 // Which context tools a chat gets: memory tools when memory is on; history tools once older messages are summarized
-// (before that, the whole conversation is already in the prompt).
-export function chatToolNames({ hasCheckpoint, memoryOn, imageOn }) { return toolNames({ history: !!hasCheckpoint, memory: !!memoryOn, image: !!imageOn }); }
+// (before that, the whole conversation is already in the prompt); web tools when helper web/reference tools are on.
+export function chatToolNames({ hasCheckpoint, memoryOn, imageOn, webOn = false }) { return toolNames({ history: !!hasCheckpoint, memory: !!memoryOn, image: !!imageOn, web: !!webOn }); }
+
+// Concise guidance for Chat mode web & reference image tools (v2.1.0).
+export function webToolsPrompt(hasImageGen = false) {
+  return [
+    "WEB & REFERENCE IMAGE TOOLS",
+    "You can search the web (web_search), open and read pages including their image URLs (web_browse), search for images (search_images), and download images as prompt references for this chat (grab_image).",
+    "When the user asks you to find, gather, or use reference images, call search_images or web_browse and then grab_image on the best image URL(s). Grabbed images stay attached to this chat (ref_1, ref_2, ...) until the user removes them." + (hasImageGen ? " You can also pass reference_image=\"ref_1\" (or \"latest\") to generate_image to use a grabbed image as the starting reference." : ""),
+  ].join("\n");
+}
+
+// Attach active chat reference images to an OpenAI chat messages array:
+// - Adds textNote to the system message (always visible, even on text-only models).
+// - Attaches imageParts as OpenAI multimodal image_url parts on the last user message.
+export function attachPromptRefs(messages, refData) {
+  if (!refData || (!refData.textNote && !(refData.imageParts && refData.imageParts.length))) return messages;
+  const out = messages.map((m) => ({ ...m }));
+  if (refData.textNote) {
+    if (out.length && out[0].role === "system") out[0] = { ...out[0], content: composeSystem(out[0].content, refData.textNote) };
+    else out.unshift({ role: "system", content: refData.textNote });
+  }
+  const parts = Array.isArray(refData.imageParts) ? refData.imageParts.filter((p) => p && p.dataUrl) : [];
+  if (parts.length) {
+    let idx = -1;
+    for (let i = out.length - 1; i >= 0; i--) { if (out[i].role === "user") { idx = i; break; } }
+    if (idx >= 0) {
+      const m = out[idx];
+      const existing = Array.isArray(m.content) ? m.content.slice() : [{ type: "text", text: String(m.content || "") }];
+      const haveUrls = new Set(existing.filter((x) => x?.type === "image_url").map((x) => x.image_url?.url));
+      for (const p of parts) {
+        if (!haveUrls.has(p.dataUrl)) existing.push({ type: "image_url", image_url: { url: p.dataUrl } });
+      }
+      out[idx] = { ...m, content: existing };
+    }
+  }
+  return out;
+}
+
+export function hasImageUrls(messages) {
+  return Array.isArray(messages) && messages.some((m) => Array.isArray(m?.content) && m.content.some((p) => p?.type === "image_url"));
+}
+
+// Graceful fallback for text-only LM Studio models that reject OpenAI multimodal image_url content.
+export function stripImageUrls(messages) {
+  if (!Array.isArray(messages)) return messages;
+  return messages.map((m) => {
+    if (!Array.isArray(m?.content)) return m;
+    const hasImg = m.content.some((p) => p?.type === "image_url");
+    if (!hasImg) return m;
+    const texts = m.content.filter((p) => p?.type === "text" && p.text != null).map((p) => String(p.text));
+    return { ...m, content: texts.join("\n") };
+  });
+}
+
+export function isVisionRejectError(msg) {
+  const s = String(msg || "");
+  return /vision|multimodal|image_url|image input|mmproj|does not support image|cannot.*image|content.*must be.*string|expected.*string|invalid.*content.*type|not.*vision|no.*projector/i.test(s);
+}
 
 // Some chat templates require the first non-system message to be the user's. When a checkpoint ends in the middle of
 // an agent task (one user message, many steps), start the sent list with a short placeholder user turn.

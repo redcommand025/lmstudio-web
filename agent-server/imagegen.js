@@ -76,7 +76,10 @@ export function normArgs(a = {}, base = {}) {
   if (!prompt) throw new Error("prompt is required: describe what to draw in the \"prompt\" argument.");
   const seedN = numOf(a.seed);
   const loras = normLoras(a.loras ?? a.lora ?? a.lora_names);
-  return { prompt, negative: firstStr(a.negative_prompt, a.negative, a.negativePrompt).trim().slice(0, MAX_PROMPT), ...pickSize(a, base), loras, seed: Number.isFinite(seedN) && seedN >= 0 ? Math.floor(seedN) % K.MAX_SEED : -1, count: clampInt(numOf(a.count ?? a.n ?? a.num_images ?? a.batch), 1, 4, 1) };
+  const denN = numOf(a.denoise);
+  const denoise = Number.isFinite(denN) ? Math.max(0.05, Math.min(1, denN)) : 0.72;
+  const referenceImage = firstStr(a.reference_image, a.referenceImage, a.ref).trim().slice(0, 80);
+  return { prompt, negative: firstStr(a.negative_prompt, a.negative, a.negativePrompt).trim().slice(0, MAX_PROMPT), ...pickSize(a, base), loras, seed: Number.isFinite(seedN) && seedN >= 0 ? Math.floor(seedN) % K.MAX_SEED : -1, count: clampInt(numOf(a.count ?? a.n ?? a.num_images ?? a.batch), 1, 4, 1), referenceImage, denoise };
 }
 // What the user's ComfyUI settings (sent by the site) contribute. Only plain values are kept.
 export function normSettings(s = {}) {
@@ -162,7 +165,19 @@ export function makeImageGen({ comfyBase, vault = null, gpu = null, loras = null
     return text;
   }
 
-  function buildWorkflow(n, st, info, lr) {
+  async function uploadInitImage(initBuf) {
+    const fd = new FormData();
+    const blob = new Blob([initBuf.buf], { type: initBuf.mime || "image/jpeg" });
+    fd.append("image", blob, initBuf.filename || "ref.jpg");
+    fd.append("type", "input");
+    fd.append("overwrite", "true");
+    const r = await fetch(base() + "/upload/image", { method: "POST", body: fd, signal: AbortSignal.timeout(30000) });
+    const j = await r.json().catch(() => null);
+    if (!r.ok || !j?.name) throw new Error(`ComfyUI refused the reference image upload (HTTP ${r.status})`);
+    return { name: j.name, subfolder: j.subfolder || "" };
+  }
+
+  function buildWorkflow(n, st, info, lr, init = null) {
     const prompt = AL.addOneTrigger(n.prompt, lr.used).prompt;
     const adv = st.advanced;
     if (adv) {
@@ -187,7 +202,7 @@ export function makeImageGen({ comfyBase, vault = null, gpu = null, loras = null
     let ckpt = st.params.ckpt;
     if (!info.checkpoints.length) throw new Error("ComfyUI has no checkpoints. Tell the user to put a model in ComfyUI/models/checkpoints.");
     if (!info.checkpoints.includes(ckpt)) ckpt = info.checkpoints[0];
-    const p = { ...st.params, ckpt, positive: prompt, negative: n.negative || st.params.negative, width: n.width, height: n.height, batch: n.count, loras: lr.list, seed: n.seed, prefix: "LMStudioWeb-AI" };
+    const p = { ...st.params, ckpt, positive: prompt, negative: n.negative || st.params.negative, width: n.width, height: n.height, batch: n.count, loras: lr.list, seed: n.seed, prefix: "LMStudioWeb-AI", ...(init ? { init, denoise: n.denoise } : {}) };
     const { workflow, seed } = K.defaultWorkflow(p);
     return { workflow, seed, ckpt, mode: "simple", positive: prompt, negative: p.negative, width: n.width, height: n.height, steps: p.steps, cfg: p.cfg, sampler: p.sampler, scheduler: p.scheduler };
   }
@@ -251,7 +266,13 @@ export function makeImageGen({ comfyBase, vault = null, gpu = null, loras = null
       const info = K.parseObjectInfo(oi.j || {});
       let lr; try { lr = await resolveLoras(n.loras, info, st); } catch (e) { return fail(e.message); }
       if (lr.list.length && !info.hasLora) return fail("This ComfyUI has no LoraLoader node, so LoRAs can't be used.");
-      let b; try { b = buildWorkflow(n, st, info, lr); } catch (e) { return fail(e.message); }
+      let init = null;
+      if (opts.initBuffer?.buf) {
+        if (!info.hasImg2img) return fail("This ComfyUI lacks LoadImage/VAEEncode nodes for reference-image generation.");
+        phase("queued", "Uploading reference image…");
+        init = await uploadInitImage(opts.initBuffer);
+      }
+      let b; try { b = buildWorkflow(n, st, info, lr, init); } catch (e) { return fail(e.message); }
       phase("queued", "Sending to ComfyUI…");
       pid = await submit(b.workflow, cid);
       gpu?.noteActivity?.("ai");

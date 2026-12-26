@@ -8,7 +8,7 @@
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' rx='14' fill='%236d5efc'/><text x='50%25' y='56%25' font-size='30' text-anchor='middle' fill='white' font-family='Arial' font-weight='700' dominant-baseline='middle'>LM</text></svg>" />
   <!-- build:head -->
   <link rel="preconnect" href="https://dqdktavmuhvntftrjqgi.supabase.co" crossorigin />
-  <link rel="stylesheet" href="min/styles.css?v=9e78e642c6" />
+  <link rel="stylesheet" href="min/styles.css?v=f940302e04" />
   <script defer src="vendor/supabase.slim.min.js?v=ff454de7ff"></script>
   <script defer src="vendor/marked.umd.min.js?v=4d31a4e7ba"></script>
   <script defer src="vendor/purify.min.js?v=f69a46022a"></script>
@@ -197,6 +197,7 @@
 
       <footer class="composer-wrap">
         <div id="comfy-strip" class="comfy-strip comfy-only"></div>
+        <div id="chat-refs-bar" class="chat-refs-bar hidden" role="region" aria-label="Chat reference images"></div>
         <form id="composer" class="composer">
           <div class="plan-act agent-only" role="tablist" title="Plan: read-only exploration and a plan. Act: the agent can change things.">
             <button type="button" class="pa-btn" data-pa="plan">Plan</button>
@@ -260,6 +261,7 @@
           </label>
         </div>
         <label class="row-check"><input id="lc-suggest" type="checkbox" /> Suggest memories when a chat is summarized (you approve them)</label>
+        <label class="row-check"><input id="lc-webtools" type="checkbox" checked /> Web search, browsing &amp; reference images in chat</label>
         <label id="lc-image-row" class="hidden">Let AI make images <span class="muted">(uses your ComfyUI)</span>
           <select id="lc-image"><option value="auto">Auto (on when ComfyUI is reachable)</option><option value="on">On</option><option value="off">Off</option></select>
           <small class="muted">Models get a <code>generate_image</code> tool in chat and agent mode. Size, LoRAs and seed are up to the model; checkpoint and sampler come from ComfyUI mode. <span id="lc-image-note"></span></small>
@@ -529,6 +531,31 @@
     </div>
   </div>
 
+  <!-- Chat Reference Images modal (v2.1.0) -->
+  <div id="refs-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="refs-title">
+    <div class="modal-card wide refs-modal-card">
+      <div class="modal-head">
+        <h2 id="refs-title">Reference images</h2>
+        <div class="refs-head-actions">
+          <button id="refs-clear-all" class="btn sm danger hidden" type="button">Clear all</button>
+          <button id="refs-close" class="icon-btn" type="button" title="Close" aria-label="Close">✕</button>
+        </div>
+      </div>
+      <p class="muted small refs-sub">Images grabbed by the bot for this chat. Active images are sent as prompt references on your next message and can be used with <code>generate_image</code>. Remove any you don't want used.</p>
+      <div id="refs-locked" class="refs-locked hidden">
+        <span>🔒 Reference images are protected by Privacy Lock.</span>
+        <button id="refs-unlock-btn" class="btn sm primary" type="button">Unlock</button>
+      </div>
+      <div id="refs-grid" class="refs-grid"></div>
+      <div id="refs-empty" class="muted small refs-empty hidden">No reference images attached to this chat.</div>
+    </div>
+    <div id="refs-lightbox" class="refs-lightbox hidden" role="dialog" aria-label="Image preview">
+      <button id="refs-lb-close" class="icon-btn refs-lb-close" type="button" title="Close preview" aria-label="Close preview">✕</button>
+      <img id="refs-lb-img" alt="" />
+      <div id="refs-lb-cap" class="refs-lb-cap"></div>
+    </div>
+  </div>
+
   <div id="storage-notice" class="storage-notice hidden" role="status">
     <span>Your device storage is full (or blocked), so you'll need to sign in again next time. Everything else works normally.</span>
     <button type="button" class="icon-btn" aria-label="Dismiss" onclick="this.parentNode.classList.add('hidden')">✕</button>
@@ -537,15 +564,15 @@
   <div id="mode-scrim" class="ma-scrim hidden"></div>
   <div id="mode-menu" class="mode-menu hidden" role="listbox" aria-label="Mode"></div>
   <!-- build:body -->
-  <script>window.__LMW_V={"config.js":"97d99e6a62","ui-guard.js":"a6aebaecda","recover.js":"5752d7701c","app.js":"db3463e1d0","models.js":"2b3f3bd6b3","actions.js":"4d03a1a655","longchat.js":"440cb0fbc6","outbox.js":"a9b0ea8628","mcp-catalog.js":"d1f729256d","skills-catalog.js":"d05fa2c8bf","agent.js":"298e19fab4","comfy.js":"a8e3e9cade","comfygpu.js":"cdaddca7f1","lorapage.js":"c6deefedaa","loracreate.js":"f8d9e0fce2","sillytavern.js":"0f15e50ed2","aiimage.js":"4a9f17b4a3","agent-server/context-core.js":"b1740652ef","agent-server/phases.js":"c8fca795fd","agent-server/effort.js":"0fae41008f","comfy-core.js":"8d253d8d7c","agent-server/lora-core.js":"02fc3b0134","agent-server/dataset-core.js":"d99edd68d4"};window.__LMW_ASSET=function(f){var v=window.__LMW_V[f];return v?"min/"+f+"?v="+v:f};</script>
-  <script type="module">import * as C from "./min/agent-server/context-core.js?v=b1740652ef"; window.LMWContext = C; import * as P from "./min/agent-server/phases.js?v=c8fca795fd"; window.LMWPhases = P; import * as E from "./min/agent-server/effort.js?v=0fae41008f"; window.LMWEffort = E;</script>
+  <script>window.__LMW_V={"config.js":"97d99e6a62","ui-guard.js":"a6aebaecda","recover.js":"5752d7701c","app.js":"a76c9726e6","models.js":"2b3f3bd6b3","actions.js":"4d03a1a655","longchat.js":"2cbcdc8242","outbox.js":"a9b0ea8628","mcp-catalog.js":"d1f729256d","skills-catalog.js":"d05fa2c8bf","agent.js":"298e19fab4","comfy.js":"a96f13b533","comfygpu.js":"cdaddca7f1","lorapage.js":"c6deefedaa","loracreate.js":"f8d9e0fce2","sillytavern.js":"0f15e50ed2","aiimage.js":"67f6038b8c","agent-server/context-core.js":"9fe2f2bc67","agent-server/phases.js":"f7f0caf023","agent-server/effort.js":"0fae41008f","comfy-core.js":"8d253d8d7c","agent-server/lora-core.js":"02fc3b0134","agent-server/dataset-core.js":"d99edd68d4"};window.__LMW_ASSET=function(f){var v=window.__LMW_V[f];return v?"min/"+f+"?v="+v:f};</script>
+  <script type="module">import * as C from "./min/agent-server/context-core.js?v=9fe2f2bc67"; window.LMWContext = C; import * as P from "./min/agent-server/phases.js?v=f7f0caf023"; window.LMWPhases = P; import * as E from "./min/agent-server/effort.js?v=0fae41008f"; window.LMWEffort = E;</script>
   <script defer src="min/ui-guard.js?v=a6aebaecda"></script>
   <script defer src="min/recover.js?v=5752d7701c"></script>
   <script defer src="min/models.js?v=2b3f3bd6b3"></script>
   <script defer src="min/actions.js?v=4d03a1a655"></script>
-  <script defer src="min/longchat.js?v=440cb0fbc6"></script>
+  <script defer src="min/longchat.js?v=2cbcdc8242"></script>
   <script defer src="min/outbox.js?v=a9b0ea8628"></script>
-  <script defer src="min/app.js?v=db3463e1d0"></script>
+  <script defer src="min/app.js?v=a76c9726e6"></script>
   <!-- /build:body -->
 </body>
 </html>

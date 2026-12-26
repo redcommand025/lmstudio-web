@@ -25,7 +25,8 @@ window.__startAiImage = () => {
     let result = null;
     try {
       bump();
-      const res = await fetch(base + "/api/images/generate", { method: "POST", headers: { ...hdr(), "Content-Type": "application/json" }, body: JSON.stringify({ args, settings }), signal: ctl.signal });
+      const vsec = window.LMWComfy?.vaultSecret?.() || "";
+      const res = await fetch(base + "/api/images/generate", { method: "POST", headers: { ...hdr(), ...(vsec ? { "X-LMW-Vault": vsec } : {}), "Content-Type": "application/json" }, body: JSON.stringify({ args, settings, convId }), signal: ctl.signal });
       if (res.status === 404 || res.status === 405) return { ok: false, content: "Error: this helper can't make images. Restart it to get version 1.6.5." };
       if (!res.ok) return { ok: false, content: "Error: the helper answered " + res.status + "." };
       const reader = res.body.getReader(), dec = new TextDecoder(); let buf = "";

@@ -38,6 +38,9 @@ export function toolPhase(name, args = {}) {
   if (name === "recall_memory") return { kind: "memory", label: "Recalling memory", detail: clip(a.query, 60) };
   if (name === "forget" || name === "forget_memory") return { kind: "memory", label: "Removing from memory", detail: clip(a.id || a.query, 60) };
   if (name === "web_search") return { kind: "tool", label: "Searching web", detail: clip(a.query, 70) };
+  if (name === "web_browse") return { kind: "tool", label: "Browsing webpage", detail: clip(a.url, 70) };
+  if (name === "search_images") return { kind: "tool", label: "Searching images", detail: clip(a.query, 70) };
+  if (name === "grab_image") return { kind: "tool", label: "Grabbing reference image", detail: clip(a.caption || a.url || (Array.isArray(a.urls) ? `${a.urls.length} images` : ""), 70) };
   if (name === "spawn_subtask") return { kind: "tool", label: "Starting sub-task", detail: clip(a.title, 70) };
   if (name === "check_subtask" || name === "list_subtasks") return { kind: "tool", label: name === "check_subtask" ? "Checking sub-task" : "Listing sub-tasks", detail: clip(a.id, 60) };
   if (name.includes("routine")) return { kind: "tool", label: "Managing routines", detail: clip(a.name || a.id, 60) };

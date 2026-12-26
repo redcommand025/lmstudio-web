@@ -447,7 +447,7 @@ function startApp() {
     const calls = opts.calls || [];
     // An older helper proxy turns an LM Studio 400 into a 200 stream whose first event is the error. If that error says
     // reasoning_effort was refused, send the same request once more without the field.
-    let effortDropped = false;
+    let effortDropped = false, visionDropped = false;
     const effortRefused = (m) => !effortDropped && "reasoning_effort" in body && /reasoning_effort/i.test(String(m || ""));
     const dropEffort = () => { effortDropped = true; const b = { ...body }; delete b.reasoning_effort; return b; };
     for (;;) {
@@ -456,6 +456,13 @@ function startApp() {
       const em = await readError(res);
       if (window.LMWRecover?.isPeg(em)) throw window.LMWRecover.pegError(em);
       if (effortRefused(em) && res.status >= 400 && res.status < 500) { body = dropEffort(); continue; }
+      const C = window.LMWContext;
+      if (!visionDropped && res.status >= 400 && res.status < 500 && C?.hasImageUrls?.(body.messages) && C?.isVisionRejectError?.(em)) {
+        visionDropped = true;
+        body = { ...body, messages: C.stripImageUrls(body.messages) };
+        toast("Model doesn't support vision — sent reference images as text context.");
+        continue;
+      }
       throw new RigError(`The model returned an error: ${em}`, "http");
     }
     const reader = res.body.getReader();
@@ -1345,7 +1352,7 @@ function startApp() {
     const base = helperBase();
     if (!base || !isHelperPassthrough()) { rig.ok = false; rig.base = base; return false; }
     if (!force && rig.base === base && Date.now() - rig.checkedAt < 60000) return rig.ok;
-    try { const { json } = await probeJson(base + "/health", "", 6000); window.LMWOutbox?.seen(true); rig.ok = !!(json && json.runs); rig.longchat = !!(json && json.longchat); rig.aiImage = !!(json && json.aiImage); rig.aiImageReady = !!(json && json.aiImageReady); rig.phases = !!(json && json.phases); rig.serverLoops = !!(json && json.runs && json.serverLoops); rig.keepAwake = !!(json && json.keepAwake); }
+    try { const { json } = await probeJson(base + "/health", "", 6000); window.LMWOutbox?.seen(true); rig.ok = !!(json && json.runs); rig.longchat = !!(json && json.longchat); rig.aiImage = !!(json && json.aiImage); rig.aiImageReady = !!(json && json.aiImageReady); rig.phases = !!(json && json.phases); rig.serverLoops = !!(json && json.runs && json.serverLoops); rig.keepAwake = !!(json && json.keepAwake); rig.chatWebRefs = !!(json && json.chatWebRefs); }
     catch { window.LMWOutbox?.seen(false); if (rig.base !== base) rig.ok = false; } // keep the last answer through a network blip
     rig.base = base; rig.checkedAt = Date.now();
     return rig.ok;
@@ -1472,7 +1479,7 @@ function startApp() {
       const payload = h.rigBuilds ? window.LMWLong.rigChatPayload(h.convId, threadMsgs, h.model) : {};
       if (lite && payload.thread) payload.thread = payload.thread.slice(-6);
       const display = lite ? [] : run.messages.filter((m) => m !== h.asst).map((m) => ({ role: m.role, content: m.content, model: m.model || null }));
-      started = (await rigApi("/api/runs", { method: "POST", timeout: 20000, body: JSON.stringify({
+      started = (await rigApi("/api/runs", { method: "POST", timeout: 20000, headers: vaultHeaders(), body: JSON.stringify({
         kind: "chat", convId: h.convId, model: h.model, clientId: h.clientId || undefined, temperature: Number(state.settings.temperature ?? 0.7), effort: run.effortReq || undefined,
         ...(lite ? { lite: true } : { messages: h.history }), display, afterTs: h.afterTs || null, session,
         ...(h.cont ? { cont: h.cont } : {}),
@@ -1567,6 +1574,7 @@ function startApp() {
         case "ctool":
           ensureRow(); window.LMWLong?.addChip(row, d.label);
           if (d.image) showAiImage(row, d.image, run.id);
+          if (Array.isArray(d.refs)) updateChatRefs(run.id, d.refs, false);
           break;
         case "init":
           if (ui.replay && d.lite) {
@@ -1944,6 +1952,7 @@ function startApp() {
     else if (state.mode === "st") window.LMWST?.mount(pane);
     else renderMessages();
     setUsage(0, false);
+    renderChatRefsBar();
     renderSidebar();
     updateSend();
     $("#input").focus();
@@ -1960,6 +1969,8 @@ function startApp() {
     leaveCurrent();
     state.currentId = id;
     window.LMWModels?.onConversationChange();
+    renderChatRefsBar();
+    if (!isComfyMode(convMode(cm)) && convMode(cm) === "chat") loadChatRefs(id);
     const c = state.conversations.find((x) => x.id === id);
     const r = runs.get(id);
     markSeen(id);
@@ -2306,7 +2317,19 @@ function startApp() {
         const res = await C.chatToolRounds({
           messages: history, mode, names, callOnce,
           exec: (n, a) => { noteRunEvent(run, { type: "tool", data: { name: n, args: a } }); return window.LMWLong.execTool(convId, messages.filter((m) => m !== asst), n, a); },
-          onTool: (t) => { toolLog.push({ name: t.name, label: t.label, ok: t.result.ok, ...(t.result.image ? { image: t.result.image } : {}) }); window.LMWLong.addChip(row, t.label); if (t.result.image) showAiImage(row, t.result.image, convId); },
+          onTool: (t) => { toolLog.push({ name: t.name, label: t.label, ok: t.result.ok, ...(t.result.image ? { image: t.result.image } : {}), ...(t.result.grabbed ? { grabbed: t.result.grabbed } : {}) }); window.LMWLong.addChip(row, t.label); if (t.result.image) showAiImage(row, t.result.image, convId); if (Array.isArray(t.result.refs)) updateChatRefs(convId, t.result.refs, false); },
+          onAfterRound: async (msgs, roundResults) => {
+            const grabbedNow = roundResults.flatMap((x) => (x.name === "grab_image" && x.result?.ok && Array.isArray(x.result.grabbed) ? x.result.grabbed : []));
+            if (!grabbedNow.length || !rig.chatWebRefs) return;
+            try {
+              const refData = await rigApi(`/api/chat-refs/${encodeURIComponent(convId)}/prompt-data`, { headers: vaultHeaders(), dedup: false });
+              const newIds = new Set(grabbedNow.map((g) => g.id));
+              const newParts = (refData?.imageParts || []).filter((p) => newIds.has(p.id));
+              if (newParts.length) {
+                msgs.push({ role: "user", content: [{ type: "text", text: `Attached reference image${newParts.length === 1 ? "" : "s"} (${newParts.map((p) => p.id).join(", ")}) for your visual reference.` }, ...newParts.map((p) => ({ type: "image_url", image_url: { url: p.dataUrl } }))] });
+              }
+            } catch {}
+          },
         });
         content = res.content;
       } else await callOnce(history, { native: false, round: 0 });
@@ -2811,9 +2834,191 @@ function startApp() {
     else if (mode === "st") window.LMWST?.activate?.();
     else { $("#empty h1").textContent = "What can I help with?"; $("#empty-hint").textContent = "Pick a model above and start chatting."; setModel(state.model, false); }
     setUsage(0, false);
+    renderChatRefsBar();
     updateSend();
     paintModeActivity();
   }
+  // ---------- Chat Reference Images UI (v2.1.0) ----------
+  const chatRefsMap = new Map(); // convId -> { refs: [...], locked: boolean }
+  const refBlobCache = new Map(); // "convId:refId:thumb" -> blobUrl
+  let refsModalConv = null;
+
+  function vaultHeaders() {
+    const s = window.LMWComfy?.vaultSecret?.() || "";
+    return s ? { "X-LMW-Vault": s } : {};
+  }
+  function revokeRefBlobs(convId, refId = "") {
+    const pfx = refId ? `${convId}:${refId}:` : `${convId}:`;
+    for (const [k, u] of [...refBlobCache.entries()]) {
+      if (k.startsWith(pfx)) { try { URL.revokeObjectURL(u); } catch {} refBlobCache.delete(k); }
+    }
+  }
+  async function fetchRefBlobUrl(convId, refId, thumb = true) {
+    const key = `${convId}:${refId}:${thumb ? 1 : 0}`;
+    if (refBlobCache.has(key)) return refBlobCache.get(key);
+    const base = helperBase();
+    if (!base) return null;
+    try {
+      const res = await fetch(`${base}/api/chat-refs/${encodeURIComponent(convId)}/${encodeURIComponent(refId)}/image${thumb ? "?thumb=1" : ""}`, {
+        headers: { Authorization: "Bearer " + helperToken(), ...vaultHeaders() },
+      });
+      if (res.status === 423) {
+        const cur = chatRefsMap.get(convId);
+        if (cur) { cur.locked = true; renderChatRefsBar(); }
+        return null;
+      }
+      if (!res.ok) return null;
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      refBlobCache.set(key, url);
+      return url;
+    } catch { return null; }
+  }
+  function updateChatRefs(convId, refs, locked = false) {
+    if (!convId) return;
+    chatRefsMap.set(convId, { refs: Array.isArray(refs) ? refs : [], locked: !!locked });
+    if (convId === state.currentId) renderChatRefsBar();
+    if (refsModalConv === convId && !$("#refs-modal")?.classList.contains("hidden")) renderRefsModal(convId);
+  }
+  async function loadChatRefs(convId) {
+    if (!convId || !helperBase() || !isHelperPassthrough()) return;
+    try {
+      const r = await rigApi(`/api/chat-refs/${encodeURIComponent(convId)}`, { headers: vaultHeaders(), dedup: false });
+      if (r && Array.isArray(r.refs)) updateChatRefs(convId, r.refs, !!r.locked);
+    } catch {}
+  }
+  function renderChatRefsBar() {
+    const bar = $("#chat-refs-bar");
+    if (!bar) return;
+    const convId = state.currentId;
+    const entry = convId ? chatRefsMap.get(convId) : null;
+    const refs = entry?.refs || [];
+    if (state.mode !== "chat" || !convId || !refs.length) {
+      bar.classList.add("hidden");
+      bar.innerHTML = "";
+      return;
+    }
+    bar.classList.remove("hidden");
+    const locked = !!entry?.locked;
+    bar.innerHTML = `<button type="button" id="chat-refs-btn" class="chat-refs-btn" title="View or remove grabbed reference images">
+      <span class="chat-refs-thumbs" aria-hidden="true">${locked ? '<span class="chat-refs-ico">🔒</span>' : '<span class="chat-refs-ico">🖼</span>'}</span>
+      <span class="chat-refs-label">References</span>
+      <span class="chat-refs-count">${refs.length}</span>
+    </button>`;
+    const btn = $("#chat-refs-btn");
+    btn.addEventListener("click", () => openChatRefsModal(convId));
+    if (!locked) {
+      const thumbsBox = btn.querySelector(".chat-refs-thumbs");
+      const previewRefs = refs.slice(-3);
+      Promise.all(previewRefs.map((r) => fetchRefBlobUrl(convId, r.id, true))).then((urls) => {
+        if (state.currentId !== convId || !thumbsBox.isConnected) return;
+        const okUrls = urls.filter(Boolean);
+        if (!okUrls.length) return;
+        thumbsBox.innerHTML = okUrls.map((u) => `<img class="chat-refs-mini" src="${u}" alt="" />`).join("");
+      });
+    }
+  }
+  async function removeChatRef(convId, refId) {
+    try {
+      const r = await rigApi(`/api/chat-refs/${encodeURIComponent(convId)}/${encodeURIComponent(refId)}`, { method: "DELETE", headers: vaultHeaders() });
+      revokeRefBlobs(convId, refId);
+      updateChatRefs(convId, r?.refs || [], chatRefsMap.get(convId)?.locked || false);
+      toast(`Removed ${refId}`);
+    } catch (e) { toast(e.message || "Couldn't remove reference image", true); }
+  }
+  async function clearChatRefs(convId) {
+    try {
+      await rigApi(`/api/chat-refs/${encodeURIComponent(convId)}`, { method: "DELETE", headers: vaultHeaders() });
+      revokeRefBlobs(convId);
+      updateChatRefs(convId, [], false);
+      toast("Cleared all reference images");
+    } catch (e) { toast(e.message || "Couldn't clear reference images", true); }
+  }
+  function closeRefsLightbox() {
+    const lb = $("#refs-lightbox");
+    if (!lb) return;
+    lb.classList.add("hidden");
+    const img = $("#refs-lb-img");
+    if (img) img.src = "";
+  }
+  async function openRefsLightbox(convId, ref) {
+    const lb = $("#refs-lightbox"), img = $("#refs-lb-img"), cap = $("#refs-lb-cap");
+    if (!lb || !img) return;
+    cap.textContent = `${ref.id} · ${ref.label || ""}${ref.sourceDomain ? " · " + ref.sourceDomain : ""}`;
+    lb.classList.remove("hidden");
+    const url = await fetchRefBlobUrl(convId, ref.id, false);
+    if (url && !lb.classList.contains("hidden")) img.src = url;
+  }
+  function renderRefsModal(convId) {
+    const entry = chatRefsMap.get(convId) || { refs: [], locked: false };
+    const refs = entry.refs || [];
+    const locked = !!entry.locked;
+    $("#refs-title").textContent = `Reference images (${refs.length})`;
+    $("#refs-clear-all").classList.toggle("hidden", refs.length < 2);
+    $("#refs-locked").classList.toggle("hidden", !locked);
+    $("#refs-empty").classList.toggle("hidden", refs.length > 0);
+    const grid = $("#refs-grid");
+    grid.innerHTML = "";
+    for (const ref of refs) {
+      const card = document.createElement("div");
+      card.className = "ref-card";
+      card.dataset.refId = ref.id;
+      const dims = ref.w && ref.h ? `${ref.w}×${ref.h}` : "";
+      card.innerHTML = `
+        <button type="button" class="ref-thumb-btn" title="Preview full image">
+          <div class="ref-thumb-ph">${ref.vaulted && locked ? "🔒" : "🖼"}</div>
+        </button>
+        <div class="ref-meta">
+          <div class="ref-meta-top">
+            <span class="ref-id-badge">${esc(ref.id)}</span>
+            ${dims ? `<span class="ref-dims muted">${esc(dims)}</span>` : ""}
+          </div>
+          <div class="ref-label" title="${esc(ref.label || ref.id)}">${esc(ref.label || ref.id)}</div>
+          ${ref.sourceDomain ? `<div class="ref-domain muted">${esc(ref.sourceDomain)}</div>` : ""}
+        </div>
+        <button type="button" class="btn sm ref-remove-btn" data-remove-ref="${esc(ref.id)}" title="Remove ${esc(ref.id)}">× Remove</button>
+      `;
+      card.querySelector(".ref-remove-btn").addEventListener("click", () => removeChatRef(convId, ref.id));
+      const thumbBtn = card.querySelector(".ref-thumb-btn");
+      if (!locked) {
+        thumbBtn.addEventListener("click", () => openRefsLightbox(convId, ref));
+        fetchRefBlobUrl(convId, ref.id, true).then((url) => {
+          if (!url || !thumbBtn.isConnected) return;
+          thumbBtn.innerHTML = `<img class="ref-thumb-img" src="${url}" alt="${esc(ref.label || ref.id)}" loading="lazy" />`;
+        });
+      } else {
+        thumbBtn.disabled = true;
+      }
+      grid.appendChild(card);
+    }
+  }
+  async function openChatRefsModal(convId = state.currentId) {
+    if (!convId) return;
+    refsModalConv = convId;
+    closeRefsLightbox();
+    show("#refs-modal", true);
+    renderRefsModal(convId);
+    await loadChatRefs(convId);
+  }
+  $("#refs-close")?.addEventListener("click", () => { closeRefsLightbox(); show("#refs-modal", false); });
+  $("#refs-clear-all")?.addEventListener("click", () => { if (refsModalConv) clearChatRefs(refsModalConv); });
+  $("#refs-lb-close")?.addEventListener("click", closeRefsLightbox);
+  $("#refs-lightbox")?.addEventListener("click", (e) => { if (e.target.id === "refs-lightbox") closeRefsLightbox(); });
+  $("#refs-modal")?.addEventListener("click", (e) => { if (e.target.id === "refs-modal") { closeRefsLightbox(); show("#refs-modal", false); } });
+  $("#refs-unlock-btn")?.addEventListener("click", async () => {
+    show("#refs-modal", false);
+    if (!lazy.ready("comfy")) await lazy.need("comfy").catch(() => {});
+    if (window.LMWComfy?.openVaultUnlock) window.LMWComfy.openVaultUnlock();
+    else { await setMode("comfy"); toast("Unlock Privacy Lock in ComfyUI mode, then return to this chat."); }
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    const lb = $("#refs-lightbox");
+    if (lb && !lb.classList.contains("hidden")) { closeRefsLightbox(); return; }
+    const rm = $("#refs-modal");
+    if (rm && !rm.classList.contains("hidden")) show("#refs-modal", false);
+  });
+
   window.LMW = {
     sb, state, $, esc, toast, show, setMsg, renderMarkdown, stripThink, decorateCode, nearBottom,
     rigFetch, baseUrl, readError, pollDelay, setUsage, estimateTokens, renderCtx, RigError, refreshModels, saveSettings, createConversation, insertMessage,
@@ -2823,7 +3028,7 @@ function startApp() {
     noteRunEvent, setProgress, paintStage, hideStage, initProg, toolProgressLabel, notePrompt, renderBar, pushPhase,
     get serverLoops() { return !!(rig.serverLoops && rigRunsUsable()); }, get watchLive() { return watch.live; }, get dlJobs() { return dl.jobs; }, dlPush: applyDl,
     renderModelList, setModel, loadModelPlain: loadModel, rigRunsUsable, detectRigRuns, rigApi, clearRigCache, rigRunSettled, addRetryButton, sessionPayload, attachRunStream, markSeen, pollSoon,
-    send, submitPrompt, renderMessages, get rigLongchat() { return !!rig.longchat; }, get rigImage() { return { cap: !!rig.aiImage, ready: !!rig.aiImageReady }; }, get lazy() { return lazy; }, get currentRun() { return currentRun(); }, openConversation, loadMessages, copyText, downloadText, decorateCode, messageRow, replyMeta, estTok, CONTINUE_PROMPT,
+    send, submitPrompt, renderMessages, get rigLongchat() { return !!rig.longchat; }, get rigImage() { return { cap: !!rig.aiImage, ready: !!rig.aiImageReady }; }, get rigChatWebRefs() { return !!rig.chatWebRefs; }, vaultHeaders, openChatRefsModal, loadChatRefs, get lazy() { return lazy; }, get currentRun() { return currentRun(); }, openConversation, loadMessages, copyText, downloadText, decorateCode, messageRow, replyMeta, estTok, CONTINUE_PROMPT,
     get rigBase() { return helperBase(); }, get rigPhases() { return !!rig.phases; }, helperToken, MODES, setMode, setModeStatus, convMode, closeModeMenu, isPhoneUi, leaveCurrent, autosize, newChat,
     get currentModel() { return state.models.find((m) => m.key === state.model) || null; },
   };

@@ -406,7 +406,7 @@ export class RunEngine {
     return before - r.pendingSave.length;
   }
 
-  start(body) {
+  start(body, { vaultSecret = "" } = {}) {
     const kind = body.kind === "agent" ? "agent" : body.kind === "chat" ? "chat" : null;
     if (!kind) throw Object.assign(new Error('kind must be "chat" or "agent"'), { status: 400 });
     if (!body.convId || !/^[0-9a-f-]{36}$/i.test(body.convId)) throw Object.assign(new Error("convId is required"), { status: 400 });
@@ -431,6 +431,7 @@ export class RunEngine {
     }
     const r = this._newRun({ convId: body.convId, kind, userId, model: String(body.model), init });
     r.opts = body;
+    r.vaultSecret = vaultSecret || "";
     r.cont = cont;
     r.effort = cleanEffort(body.effort);
     r.ctx = this._ctxInit(body);
@@ -625,7 +626,7 @@ export class RunEngine {
     if (this.cfg.lmstudioToken) headers.Authorization = "Bearer " + this.cfg.lmstudioToken;
     let res;
     try {
-      res = await longFetch(this.cfg.lmstudioUrl.replace(/\/+$/, "") + "/v1/chat/completions", { method: "POST", headers, body: JSON.stringify(Object.fromEntries(Object.entries(body).filter(([k]) => k !== "_effortRetried" && k !== "_replayRetried"))), signal: ctrl.signal });
+      res = await longFetch(this.cfg.lmstudioUrl.replace(/\/+$/, "") + "/v1/chat/completions", { method: "POST", headers, body: JSON.stringify(Object.fromEntries(Object.entries(body).filter(([k]) => k !== "_effortRetried" && k !== "_replayRetried" && k !== "_visionRetried"))), signal: ctrl.signal });
     } catch (e) {
       if (e.name === "AbortError") throw e;
       const why = describeUpstreamError(e) || e.message;
@@ -647,6 +648,11 @@ export class RunEngine {
       if (replayless) {
         this.log.warn?.(`[runs] ${r.id} LM Studio rejected the replayed reasoning fields (${String(msg).slice(0, 120)}); retrying without them`);
         return this._stream(r, { ...replayless, _replayRetried: true }, onDelta);
+      }
+      if (!body._visionRetried && res.status >= 400 && res.status < 500 && C.hasImageUrls(body.messages) && C.isVisionRejectError(msg)) {
+        this.log.warn?.(`[runs] ${r.id} loaded model does not support vision inputs (${String(msg).slice(0, 120)}); retrying with text-only reference context`);
+        this._emit(r, "notice", { text: "This model doesn't support vision inputs — reference images were sent as text context instead." });
+        return this._stream(r, { ...body, messages: C.stripImageUrls(body.messages), _visionRetried: true }, onDelta);
       }
       if (isPegError(msg)) { this.log.warn?.(`[runs] ${r.id} LM Studio output-format error (HTTP ${res.status}, ${errShape(msg)})`); throw Object.assign(new Error(`The model returned an error: ${String(msg).slice(0, 500)}`), { peg: true, raw: String(msg) }); }
       throw new Error(`The model returned an error: ${String(msg).slice(0, 500) || res.status}`);
@@ -717,12 +723,13 @@ export class RunEngine {
       const x = r.ctx, thread = r.thread || [];
       mode = x.chatMode;
       // cat stays "": the LoRA catalog is no longer injected into prompts (was a permanent block in every request).
-      const textP = mode === "text" ? C.textToolPrompt(C.toolNames({ history: true, memory: x.memoryOn, image: x.imageOn }), cat) : "";
-      const base = C.composeSystem(String(o.system || ""), textP);
-      const b = await this._prepareCtx(r, thread, base, mode === "native" ? C.est(JSON.stringify(C.openAiDefs(C.toolNames({ history: true, memory: x.memoryOn, image: x.imageOn }), cat))) : 0, false);
+      const webNote = x.webOn ? C.webToolsPrompt(x.imageOn) : "";
+      const textP = mode === "text" ? C.textToolPrompt(C.toolNames({ history: true, memory: x.memoryOn, image: x.imageOn, web: x.webOn }), cat) : "";
+      const base = C.composeSystem(String(o.system || ""), webNote, textP);
+      const b = await this._prepareCtx(r, thread, base, mode === "native" ? C.est(JSON.stringify(C.openAiDefs(C.toolNames({ history: true, memory: x.memoryOn, image: x.imageOn, web: x.webOn }), cat))) : 0, false);
       if (r.stage === "compacting") this._stage(r, "thinking");
-      names = mode === "off" ? [] : C.chatToolNames({ hasCheckpoint: !!b.cpInfo, memoryOn: x.memoryOn, imageOn: x.imageOn });
-      const sys = C.composeSystem(String(o.system || ""), mode === "text" ? C.textToolPrompt(names, cat) : "", b.memText, C.summaryBlock(b.cpInfo));
+      names = mode === "off" ? [] : C.chatToolNames({ hasCheckpoint: !!b.cpInfo, memoryOn: x.memoryOn, imageOn: x.imageOn, webOn: x.webOn });
+      const sys = C.composeSystem(String(o.system || ""), webNote, mode === "text" ? C.textToolPrompt(names, cat) : "", b.memText, C.summaryBlock(b.cpInfo));
       messages = [...(sys ? [{ role: "system", content: sys }] : []), ...C.withLeadingUser(b.list.filter((m) => m.role === "user" || m.role === "assistant")).map((m) => ({ role: m.role, content: m.role === "assistant" ? C.stripThink(m.content) : m.content }))];
       if (!names.length) mode = "off";
       // Continue (1.7.4): the reply being continued is the thread's last message; send what's there so far, then ask to go on.
@@ -732,6 +739,12 @@ export class RunEngine {
         else messages.push({ role: "assistant", content: prev });
         messages.push({ role: "user", content: r.cont.prompt });
       }
+    }
+    if (this.hooks?.chatRefs && r.convId) {
+      try {
+        const refData = await this.hooks.chatRefs.promptData(r.convId, { vaultSecret: r.vaultSecret });
+        if (refData?.refs?.length) messages = C.attachPromptRefs(messages, refData);
+      } catch (e) { this.log.warn?.(`[runs] ${r.id} chat refs load failed: ${e.message}`); }
     }
     if (r.stopRequested) return this._finish(r, "stopped");
     // One model call (with the same silent peg-native retries as before; the last try drops effort and native tools).
@@ -779,7 +792,19 @@ export class RunEngine {
       const res = await C.chatToolRounds({
         messages, mode, names, callOnce,
         exec: (name, args) => this._ctxTool(r, name, args),
-        onTool: (t) => { this._emit(r, "ctool", { name: t.name, label: t.label, ok: t.result.ok, ...(t.result.image ? { image: t.result.image } : {}) }); },
+        onTool: (t) => { this._emit(r, "ctool", { name: t.name, label: t.label, ok: t.result.ok, ...(t.result.image ? { image: t.result.image } : {}), ...(t.result.refs ? { refs: t.result.refs } : {}), ...(t.result.grabbed ? { grabbed: t.result.grabbed } : {}) }); },
+        onAfterRound: async (msgs, roundResults) => {
+          const grabbedNow = roundResults.flatMap((x) => (x.name === "grab_image" && x.result?.ok && Array.isArray(x.result.grabbed) ? x.result.grabbed : []));
+          if (!grabbedNow.length || !this.hooks?.chatRefs) return;
+          try {
+            const refData = await this.hooks.chatRefs.promptData(r.convId, { vaultSecret: r.vaultSecret });
+            const newIds = new Set(grabbedNow.map((g) => g.id));
+            const newParts = (refData?.imageParts || []).filter((p) => newIds.has(p.id));
+            if (newParts.length) {
+              msgs.push({ role: "user", content: [{ type: "text", text: `Attached reference image${newParts.length === 1 ? "" : "s"} (${newParts.map((p) => p.id).join(", ")}) for your visual reference.` }, ...newParts.map((p) => ({ type: "image_url", image_url: { url: p.dataUrl } }))] });
+            }
+          } catch {}
+        },
       });
       content = res.content; log = res.log;
     } catch (e) {
@@ -830,6 +855,7 @@ export class RunEngine {
       memories: Array.isArray(c.memories) ? c.memories.slice(0, 500) : [],
       memoryOn: !!c.memoryOn, chatMode: ["native", "text"].includes(c.chatMode) ? c.chatMode : "off", loaded: false,
       imageOn: !!c.imageOn && !!this.hooks?.image, image: c.image && typeof c.image === "object" && JSON.stringify(c.image).length < 600000 ? c.image : null,
+      webOn: !!c.webOn && !!this.hooks?.chatWeb,
     };
   }
   async _get(r, pathq) {
@@ -938,7 +964,7 @@ export class RunEngine {
   async _ctxTool(r, name, args) {
     const msgs = r.kind === "agent" ? (r.history || []) : (r.thread || []);
     { const t = toolPhase(name, args); this._phase(r, t.kind, t.label, { detail: t.detail, tool: name }); }
-    return C.execTool(name, args, { msgs, memories: r.ctx?.memories || [], memoryIO: this._memoryIO(r), imageIO: r.ctx?.imageOn ? (a) => this._image(r, a) : null, loraIO: r.ctx?.imageOn ? (a) => this._loraList(r, a) : null });
+    return C.execTool(name, args, { msgs, memories: r.ctx?.memories || [], memoryIO: this._memoryIO(r), imageIO: r.ctx?.imageOn ? (a) => this._image(r, a) : null, loraIO: r.ctx?.imageOn ? (a) => this._loraList(r, a) : null, webIO: r.ctx?.webOn && this.hooks?.chatWeb ? (n, a) => this.hooks.chatWeb(r.convId, n, a, { signal: r.ctrl?.signal }) : null });
   }
   // generate_image (helper 1.6.5): make the image on ComfyUI with the user's settings, save it as a gallery row under this
   // conversation (so it shows in the ComfyUI gallery and vault), and hand the model a short text. Stopping the run
@@ -953,7 +979,12 @@ export class RunEngine {
     let res;
     try {
       this._stage(r, "working", { toolLabel: "Making an image" });
-      res = await io.generate(args, r.ctx?.image || {}, { signal: ctrl.signal, onPhase: (kind, label, detail) => this._phase(r, "sampling", kind === "generating" ? "Making an image" : label, { detail: kind === "generating" ? "" : detail || "", tool: "generate_image" }) });
+      let initBuffer = null;
+      if (args?.reference_image && this.hooks?.chatRefs && r.convId) {
+        try { initBuffer = await this.hooks.chatRefs.resolveRef(r.convId, args.reference_image, { vaultSecret: r.vaultSecret }); }
+        catch (e) { await this._gpuReady(r); return { ok: false, content: `Error: ${e.message || e}` }; }
+      }
+      res = await io.generate(args, r.ctx?.image || {}, { signal: ctrl.signal, initBuffer, onPhase: (kind, label, detail) => this._phase(r, "sampling", kind === "generating" ? "Making an image" : label, { detail: kind === "generating" ? "" : detail || "", tool: "generate_image" }) });
     } finally { r.imaging = false; if (own) r.ctrl = null; }
     if (!res.ok) { await this._gpuReady(r); return { ok: false, content: res.content, comfyDown: !!res.comfyDown }; }
     let pk;

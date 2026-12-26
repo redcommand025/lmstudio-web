@@ -11,6 +11,7 @@ import { parseArgs, loadConfig, saveConfig, expandHome } from "./config.js";
 import { builtinTools, makeSandbox, readRules, classifyCommand, scanWorkspace } from "./tools.js";
 import { browserTools, browserAvailable, browserProfileInfo, installBrowser } from "./browser.js";
 import { webSearchTool } from "./websearch.js";
+import { createChatRefStore } from "./chatrefs.js";
 import { makeRoutines } from "./routines.js";
 import { makeSubtasks } from "./subtasks.js";
 import { McpManager } from "./mcp.js";
@@ -40,7 +41,7 @@ import { makePanic, panicArgs } from "./panic.js";
 import { makeLoraCreate } from "./loracreate.js";
 import { makeKeepAwake } from "./keepawake.js";
 
-const VERSION = "2.0.6";
+const VERSION = "2.1.0";
 // 1.6.3: which code is this? A stale npx cache can keep running an older helper. npx github:… unpacks the repo tarball,
 // whose package.json has no commit, so the commit is stamped here on each release (and read from git when run from a clone).
 const RELEASE_COMMIT = "";
@@ -100,7 +101,8 @@ if (panicOpts.force) { // `--panic-window` while a helper is already running: as
 
 const sandbox = makeSandbox(cfg);
 const browserHandle = cfg.browser?.enabled !== false ? browserTools(cfg) : null;
-const builtins = { ...builtinTools(cfg, sandbox), ...webSearchTool(cfg), ...(browserHandle || {}) };
+const webSearch = webSearchTool(cfg);
+const builtins = { ...builtinTools(cfg, sandbox), ...webSearch, ...(browserHandle || {}) };
 const mcp = new McpManager({ info: (m) => console.log(m), warn: (m) => console.warn(m) }, {
   oauthDir: path.join(path.dirname(CONFIG_FILE), "oauth"),
   defaultRedirect: () => `http://localhost:${cfg.port}/oauth/callback`,
@@ -333,7 +335,20 @@ const imageIO = {
   // Row for the gallery (comfy_generations) + the small record kept in the chat message. With "hide all prompts" the prompt is sealed.
   pack: async (res) => { const vs = vault.status(""); const hide = !!(vs.active && vs.allPrompts); let sealed = null; if (hide) sealed = vault.seal([JSON.stringify({ positive: res.params.positive, negative: res.params.negative, workflow: null })]).sealed[0]; return packResult(res, { hide, sealed }); },
 };
-runEngine.hooks = { beforeLm: (o) => gpu.beforeLm(o), image: imageIO };
+const chatRefs = createChatRefStore({
+  dir: path.join(path.dirname(CONFIG_FILE), "chat-refs"),
+  vault,
+  cfg,
+  allowPrivate: process.env.LMW_ALLOW_PRIVATE_FETCH === "1",
+  log: { info: (m) => console.log(m), warn: (m) => console.warn(m) },
+});
+runEngine.hooks = {
+  ...(runEngine.hooks || {}),
+  beforeLm: (o) => gpu.beforeLm(o),
+  image: imageIO,
+  chatRefs,
+  chatWeb: (convId, name, args, opts) => chatRefs.execChatWebTool(convId, name, args, { ...opts, webSearch }),
+};
 modelJobs.hooks = { beforeLoad: (job) => gpu.beforeLm({ model: job.model, kind: "load", src: "load" }) };
 
 // ---------- ComfyUI image vault ----------
@@ -481,7 +496,8 @@ async function handleToolCall(req, res, cors) {
 
 // Image tool for chats that run in the browser tab (the rig runs call imageIO directly). NDJSON: {type:"phase"} lines, then one {type:"result"}.
 async function handleImageGenerate(req, res, cors) {
-  const { args = {}, settings = {} } = await readJson(req);
+  const { args = {}, settings = {}, convId = "" } = await readJson(req);
+  const vaultSecret = String(req.headers["x-lmw-vault"] || "");
   res.writeHead(200, { "Content-Type": "application/x-ndjson", "Cache-Control": "no-cache", "X-Accel-Buffering": "no", ...cors });
   const emit = (o) => { try { res.write(JSON.stringify(o) + "\n"); } catch {} };
   const ctrl = new AbortController();
@@ -489,7 +505,11 @@ async function handleImageGenerate(req, res, cors) {
   const hb = setInterval(() => emit({ type: "hb" }), 10000);
   console.log(`[image] generate_image from the site${args.width && args.height ? ` (${Number(args.width)}×${Number(args.height)})` : ""}`); // never the prompt: it shows on the rig
   try {
-    const r = await imageIO.generate(args, settings, { signal: ctrl.signal, onPhase: (kind, label, detail) => emit({ type: "phase", kind, label, detail }) });
+    let initBuffer = null;
+    if (args?.reference_image && convId) {
+      initBuffer = await chatRefs.resolveRef(convId, args.reference_image, { vaultSecret });
+    }
+    const r = await imageIO.generate(args, settings, { signal: ctrl.signal, initBuffer, onPhase: (kind, label, detail) => emit({ type: "phase", kind, label, detail }) });
     if (!r.ok) return emit({ type: "result", ok: false, content: r.content, comfyDown: !!r.comfyDown });
     const pk = await imageIO.pack(r);
     emit({ type: "result", ok: true, content: r.content, image: pk.meta, row: pk.row });
@@ -626,7 +646,7 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://x");
   const p = url.pathname.replace(/\/+$/, "") || "/";
   try {
-    if (p === "/health" || p === "/") return send(res, 200, { ok: true, name: "lmstudio-web-agent", version: VERSION, commit: COMMIT, runs: true, stages: true, phases: true, modelJobs: true, effort: true, recover: true, longchat: true, comfyui: true, comfyVault: true, comfyGpu: true, previews: true, sillytavern: true, loras: true, checkpoints: true, modelscope: true, dedupe: true, serverLoops: true, aiImage: true, loraDownloads: true, createLora: true, keepAwake: true, aiImageReady: (imagegen.ready().catch(() => {}), imagegen.lastReady()), tailscale: tailscaleCheck.health() }, cors);
+    if (p === "/health" || p === "/") return send(res, 200, { ok: true, name: "lmstudio-web-agent", version: VERSION, commit: COMMIT, runs: true, stages: true, phases: true, modelJobs: true, effort: true, recover: true, longchat: true, comfyui: true, comfyVault: true, comfyGpu: true, previews: true, sillytavern: true, loras: true, checkpoints: true, modelscope: true, dedupe: true, serverLoops: true, aiImage: true, loraDownloads: true, createLora: true, keepAwake: true, chatWebRefs: true, aiImageReady: (imagegen.ready().catch(() => {}), imagegen.lastReady()), tailscale: tailscaleCheck.health() }, cors);
     if (p === "/oauth/callback" && req.method === "GET") {
       // Browser redirect from an OAuth provider. Validated by the one-time "state" value, not the helper token.
       const code = url.searchParams.get("code"), state = url.searchParams.get("state"), err = url.searchParams.get("error");
@@ -752,7 +772,7 @@ const server = http.createServer(async (req, res) => {
         mcp: mcp.status().map((s) => ({ name: s.name, status: s.status, error: s.error, toolCount: s.tools.length })),
         configFile: CONFIG_FILE,
         prereqs: { node: process.version, npx: hasExe("npx"), uvx: hasExe("uvx"), docker: hasExe("docker") },
-        features: ["mcp-test", "mcp-oauth", "mcp-mask", "mcp-patch", "workspace-scan", "runs", "stages", "model-load", "effort", "longchat", "comfyui", "comfy-vault", "comfy-gpu", "sillytavern", "ai-image", "server-loops", "keep-awake", "agent-v2", "routines", "subtasks", "web-search", "browser-v2"],
+        features: ["mcp-test", "mcp-oauth", "mcp-mask", "mcp-patch", "workspace-scan", "runs", "stages", "model-load", "effort", "longchat", "comfyui", "comfy-vault", "comfy-gpu", "sillytavern", "ai-image", "server-loops", "keep-awake", "agent-v2", "routines", "subtasks", "web-search", "browser-v2", "chat-web-refs"],
       }, cors);
     }
     if (p === "/api/session" && req.method === "POST") {
@@ -785,7 +805,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (p === "/api/runs" && req.method === "GET") return send(res, 200, { runs: runEngine.list(url.searchParams.get("user") || null) }, cors);
     if (p === "/api/runs" && req.method === "POST") {
-      try { return send(res, 200, { run: runEngine.start(await readJson(req)) }, cors); }
+      try { return send(res, 200, { run: runEngine.start(await readJson(req), { vaultSecret: String(req.headers["x-lmw-vault"] || "") }) }, cors); }
       catch (e) { return send(res, e.status || 500, { error: e.message || String(e) }, cors); }
     }
     if (p === "/api/runs/watch" && req.method === "GET") return runWatch(req, res, cors, url.searchParams.get("user") || null);
@@ -848,6 +868,40 @@ const server = http.createServer(async (req, res) => {
     // 1.6.6: the compact LoRA list (one entry per character, with trigger words) for chats that run in the tab.
     if (p === "/api/images/loras" && req.method === "GET") { const q = Object.fromEntries(url.searchParams); const filtered = ["query", "q", "search", "category", "base", "limit", "offset"].some((k) => q[k] != null && q[k] !== "");
       return send(res, 200, { ok: true, text: filtered ? await imagegen.listLoras(q, q.ckpt || "") : await imagegen.catalog(q.ckpt || "") }, cors); }
+    // ---------- Chat mode web tools & reference images (v2.1.0) ----------
+    if (p === "/api/chat-web/exec" && req.method === "POST") {
+      const nc = { ...cors, "Cache-Control": "private, no-store" };
+      try {
+        const b = await readJson(req);
+        const convId = String(b.convId || "").trim();
+        const name = String(b.name || "").trim();
+        const a = b.args && typeof b.args === "object" ? b.args : {};
+        const r = await chatRefs.execChatWebTool(convId, name, a, { webSearch });
+        return send(res, 200, r, nc);
+      } catch (e) { return send(res, e.status || 400, { ok: false, error: e.message || String(e), content: "Error: " + (e.message || e) }, nc); }
+    }
+    const crm = p.match(/^\/api\/chat-refs\/([a-zA-Z0-9_-]{4,80})(?:\/(prompt-data|(ref_\d{1,6})(?:\/(image))?))?$/);
+    if (crm) {
+      const nc = { ...cors, "Cache-Control": "private, no-store", "Pragma": "no-cache" };
+      const sid = String(req.headers["x-lmw-vault"] || "");
+      const convId = crm[1], sub = crm[2] || "", refId = crm[3] || "", isImg = !!crm[4];
+      try {
+        if (!sub && req.method === "GET") return send(res, 200, chatRefs.list(convId, sid), nc);
+        if (!sub && req.method === "DELETE") return send(res, 200, await chatRefs.clear(convId), nc);
+        if (sub === "prompt-data" && req.method === "GET") return send(res, 200, await chatRefs.promptData(convId, { vaultSecret: sid }), nc);
+        if (refId && isImg && (req.method === "GET" || req.method === "HEAD")) {
+          const thumb = url.searchParams.get("thumb") === "1";
+          const img = await chatRefs.readImage(convId, refId, { thumb, vaultSecret: sid });
+          const h = { ...nc, "Content-Type": img.mime, "Content-Length": img.buf.length, "X-Content-Type-Options": "nosniff" };
+          res.writeHead(200, h);
+          return res.end(req.method === "HEAD" ? undefined : img.buf);
+        }
+        if (refId && !isImg && req.method === "DELETE") return send(res, 200, await chatRefs.remove(convId, refId), nc);
+        return send(res, 405, { error: "Method not allowed" }, nc);
+      } catch (e) {
+        return send(res, e.status || 500, { error: e.message || String(e), locked: !!e.locked }, nc);
+      }
+    }
     if (p === "/api/tools/preview" && req.method === "POST") return await handlePreview(req, res, cors);
     if (p === "/api/tools/abort" && req.method === "POST") {
       const { id } = await readJson(req);

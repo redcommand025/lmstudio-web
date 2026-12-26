@@ -3607,7 +3607,7 @@ window.__startComfy = () => {
   // ---------- module API ----------
   window.LMWComfy = {
     imageUrl: (im, mode) => imageUrl(im, mode), vaultLocked: () => vLocked(), convTitle,
-    vaultOpen: () => vaultOpen(),
+    vaultOpen: () => vaultOpen(), vaultSecret: () => C.vsess || "",
     // The sealed prompt of a gallery row (AI image cards whose chat record has no prompt). → { positive, negative } or null.
     async recordPrompt(genId) {
       if (!genId || !vaultOpen()) return null;
