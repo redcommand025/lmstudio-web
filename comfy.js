@@ -2704,7 +2704,7 @@ window.__startComfy = () => {
     tab: "chats", rows: [], done: false, loading: false, offset: 0, req: 0,
     q: "", scope: "all", ckpt: "", favOnly: false, sort: "newest",
     selectOn: false, selected: new Set(), missing: new Set(),
-    ckpts: [], wired: false, observer: null,
+    ckpts: [], wired: false, observer: null, filtersOpen: false,
   };
   function galKey(g, i) { return g.id + "#" + i; }
   function galDay(iso) {
@@ -2793,12 +2793,17 @@ window.__startComfy = () => {
     let qT = null;
     $("#gallery-search")?.addEventListener("input", (e) => { G.q = e.target.value; clearTimeout(qT); qT = setTimeout(() => galLoad(true), 200); });
     $("#gallery-media")?.addEventListener("click", (e) => { const b = e.target.closest("button[data-gm]"); if (b) setGalMedia(b.dataset.gm, true); });
-    $("#gallery-scope")?.addEventListener("change", (e) => { G.scope = e.target.value; galLoad(true); });
-    $("#gallery-ckpt")?.addEventListener("change", (e) => { G.ckpt = e.target.value; galLoad(true); });
-    $("#gallery-sort")?.addEventListener("change", (e) => { G.sort = e.target.value; galLoad(true); });
+    $("#gallery-scope")?.addEventListener("change", (e) => { G.scope = e.target.value; galPaintFilterBadge(); galLoad(true); });
+    $("#gallery-ckpt")?.addEventListener("change", (e) => { G.ckpt = e.target.value; galPaintFilterBadge(); galLoad(true); });
+    $("#gallery-sort")?.addEventListener("change", (e) => { G.sort = e.target.value; galPaintFilterBadge(); galLoad(true); });
+    $("#gallery-filters-btn")?.addEventListener("click", () => galSetFiltersOpen(!G.filtersOpen));
+    $("#gallery-filter-panel")?.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && G.filtersOpen) { e.stopPropagation(); galSetFiltersOpen(false); $("#gallery-filters-btn")?.focus(); }
+    });
     $("#gallery-fav")?.addEventListener("click", () => {
       G.favOnly = !G.favOnly;
       $("#gallery-fav").setAttribute("aria-pressed", G.favOnly ? "true" : "false");
+      galPaintFilterBadge();
       galLoad(true);
     });
     $("#gallery-select")?.addEventListener("click", () => galSetSelect(!G.selectOn));
@@ -2815,6 +2820,31 @@ window.__startComfy = () => {
     });
     $("#gallery-list")?.addEventListener("click", onGalClick);
     document.addEventListener("visibilitychange", () => { if (!document.hidden && G.tab === "gallery" && isComfyAny()) galLoad(true); });
+  }
+  function galSetFiltersOpen(on) {
+    G.filtersOpen = !!on;
+    $("#gallery-filter-panel")?.classList.toggle("hidden", !G.filtersOpen);
+    $("#gallery-filters-btn")?.setAttribute("aria-expanded", G.filtersOpen ? "true" : "false");
+  }
+  // Count of filters that differ from their defaults (chat scope, model, sort, favorites only).
+  function galActiveFilters() {
+    return (G.scope !== "all" ? 1 : 0) + (G.ckpt ? 1 : 0) + (G.sort !== "newest" ? 1 : 0) + (G.favOnly ? 1 : 0);
+  }
+  function galPaintFilterBadge() {
+    const n = galActiveFilters();
+    const b = $("#gallery-filters-n");
+    if (b) { b.textContent = n ? String(n) : ""; b.classList.toggle("hidden", !n); }
+    const btn = $("#gallery-filters-btn");
+    if (btn) {
+      btn.classList.toggle("on", n > 0);
+      btn.dataset.active = String(n);
+      btn.setAttribute("aria-label", n ? "Filters, " + n + " active" : "Filters");
+      btn.title = n ? "Filters (" + n + " active)" : "Filters";
+    }
+    $("#gallery-filter-panel")?.querySelectorAll("select").forEach((sel) => {
+      const def = sel.id === "gallery-scope" ? "all" : sel.id === "gallery-sort" ? "newest" : "";
+      sel.classList.toggle("gal-changed", sel.value !== def);
+    });
   }
   function galSetSelect(on) {
     G.selectOn = !!on;
@@ -2909,6 +2939,7 @@ window.__startComfy = () => {
     const opts = [`<option value="">All checkpoints</option>`].concat(G.ckpts.map((c) => `<option value="${esc(c)}"${c === cur ? " selected" : ""}>${esc(galCkptName(c))}</option>`));
     if (cur && !G.ckpts.includes(cur)) opts.push(`<option value="${esc(cur)}" selected>${esc(galCkptName(cur))}</option>`);
     sel.innerHTML = opts.join("");
+    galPaintFilterBadge();
   }
   function galItems(rows) {
     const out = [];
@@ -2982,7 +3013,7 @@ window.__startComfy = () => {
     const n = (g.images || []).length;
     if (locked) return `<button type="button" class="${cls.join(" ")}" data-k="${esc(k)}" data-id="${esc(g.id)}" data-i="${i}" title="Locked" aria-label="Locked"><div class="gal-lock">${LOCK_SVG}</div>${g.favorited ? `<span class="gal-star" title="Favorite">★</span>` : ""}<span class="gal-check" aria-hidden="true">✓</span></button>`;
     return `<button type="button" class="${cls.join(" ")}" data-k="${esc(k)}" data-id="${esc(g.id)}" data-i="${i}" title="${alt}" aria-label="${held ? alt + " (not loaded, Load)" : alt}">
-      ${held ? ldPhHtml(im, g, false) : audOut ? (() => { const pp = prm(g), bdg = audioFormatBadge(im), dur = pp.seconds ? `${pp.seconds}s` : "", hasLyr = !pp.hidden && typeof pp.lyrics === "string" && pp.lyrics.trim(); return `<div class="gal-aud-thumb"><span aria-hidden="true">🎵</span><div class="gal-tile-meta"><span class="gal-tile-badge">${esc(bdg)}</span>${dur ? `<span class="gal-tile-badge">${esc(dur)}</span>` : ""}${hasLyr ? `<span class="gal-tile-badge">Lyrics</span>` : ""}</div><div class="gal-tile-name">${esc((pp.hidden ? "Protected audio" : (pp.positive || im.filename || "Song")).slice(0, 28))}</div></div>`; })() : vidOut ? (() => { const pp = prm(g), ext = (String(im.filename || "").match(/\.([a-z0-9]+)$/i)?.[1] || "MP4").toUpperCase(); return `<div class="gal-vid-thumb"><span aria-hidden="true">🎬</span><div class="gal-tile-meta"><span class="gal-tile-badge">${esc(ext)}</span></div><div class="gal-tile-name">${esc((pp.hidden ? "Protected video" : (pp.positive || im.filename || "Video")).slice(0, 28))}</div></div>`; })() : src ? `<img alt="${alt}" src="${esc(src)}" ${src.startsWith("data:") || src.startsWith("blob:") ? "" : `data-fill="1"`} loading="lazy"/>` : (im ? `<img alt="${alt}" data-fill="1" loading="lazy"/>` : "")}
+      ${held ? ldPhHtml(im, g, false) : audOut ? (() => { const pp = prm(g), dur = pp.seconds ? `${pp.seconds}s` : ""; return `<div class="gal-aud-thumb"><span class="gal-kind-ic" aria-hidden="true"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg></span><div class="gal-tile-name">${esc((pp.hidden ? "Protected audio" : (pp.positive || im.filename || "Song")).slice(0, 40))}</div>${dur ? `<span class="gal-corner">${esc(dur)}</span>` : ""}</div>`; })() : vidOut ? `<div class="gal-vid-thumb"><span class="gal-kind-ic gal-play-ic" aria-hidden="true"><svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="M8 5.5v13a1 1 0 0 0 1.5.86l10.5-6.5a1 1 0 0 0 0-1.72L9.5 4.64A1 1 0 0 0 8 5.5z"/></svg></span></div>` : src ? `<img alt="${alt}" src="${esc(src)}" ${src.startsWith("data:") || src.startsWith("blob:") ? "" : `data-fill="1"`} loading="lazy"/>` : (im ? `<img alt="${alt}" data-fill="1" loading="lazy"/>` : "")}
       ${pending ? `<div class="gal-pending">${g.live?.preview ? "" : `<span class="spinner sm"></span>`}<span class="gal-pl">${esc(live)}</span></div><div class="gal-prog"><i style="width:${pct}%"></i></div>` : ""}
       ${!pending && im && G.missing.has(imKey(im)) ? `<div class="gal-miss">Missing on PC</div>` : ""}
       ${g.favorited ? `<span class="gal-star" title="Favorite">★</span>` : ""}

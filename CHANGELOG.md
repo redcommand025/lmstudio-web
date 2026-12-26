@@ -4,6 +4,15 @@ All notable changes to [LM Studio Web](README.md). Newest first.
 
 Entries from 1.6.1 to 1.7.42 are the detailed release notes that used to live in the README, kept word for word. Earlier versions had no separate release notes: the next part keeps the feature descriptions the old README carried for them (also word for word), and the last part lists every commit from the git history.
 
+## 2.0.6: Cleaner Gallery on desktop and mobile
+
+- **Less clutter above the thumbnails:** the Gallery header is now two slim rows: the media tabs (All · Images · Videos · Music) on one line, then Search with a **Filters** button, **★** and **Select**. The chat, model and sort dropdowns moved into a **Filters** panel that stays closed until you press Filters. On desktop the Gallery controls went from about 236 px to 72 px tall, and on a 390 px phone from about 145 px to 84 px, so the thumbnails start much higher.
+- **Active filter count:** the Filters button shows a small count when the chat scope, model, sort or ★ favorites differ from their defaults, so a hidden filter is never a surprise. Escape closes the panel.
+- **Quieter tiles:** song tiles show a small music icon, the title and one small duration badge instead of a stack of format, duration and lyrics badges. Video tiles show a single play button. Favorite stars and the ×N badge for multi-image batches stay.
+- **More room:** while the Gallery tab is open, the **＋ New …** button is hidden (it comes back on the Chats tab), and on desktop the sidebar widens slightly while the Gallery is open.
+- Search, media tabs, chat scope, model filter, favorites, sort, Select with bulk download/delete, Privacy Lock, 600 kbps tap-to-load and the viewer all work as before. All existing Gallery control IDs are unchanged.
+- Refresh the page to update. No rig helper restart is needed.
+
 ## 2.0.5: Simple Image mode works with diffusion_models when there are no checkpoints
 
 - **Fixed:** Simple Image mode only knew about `ComfyUI/models/checkpoints`. If your image model was in `ComfyUI/models/diffusion_models`, making an image stopped with "ComfyUI has no checkpoints. Put a model in ComfyUI/models/checkpoints and press ↻ in ⚙ Settings."

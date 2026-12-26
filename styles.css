@@ -3521,3 +3521,123 @@ select,
 .cf-images.cf-strip::-webkit-scrollbar-thumb:hover { background: var(--muted); }
 .cf-live .cf-preview { margin: 8px 0 0; }
 .cf-images.cf-mid { margin-top: 10px; }
+
+/* ========== v2.0.6: Gallery declutter (desktop sidebar + mobile drawer) ==========
+   Two slim rows above the thumbnails: media pills, then Search · Filters · ★ · Select.
+   Chat / Model / Sort live in a Filters panel that stays closed until asked for. */
+body.gallery-on #new-chat { display: none !important; }
+@media (min-width: 821px) {
+  body.gallery-on .sidebar { width: 312px; }
+}
+.gallery-tools { gap: 6px; }
+.gallery-tools .gal-media,
+.sidebar .gal-media {
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 2px; padding: 2px; margin: 0;
+  flex-wrap: nowrap; overflow: visible;
+  -webkit-mask-image: none; mask-image: none;
+}
+.gallery-tools .gal-media button,
+.sidebar .gal-media button {
+  flex: none; min-width: 0; min-height: 28px; padding: 3px 2px;
+  font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.gal-bar { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.gal-bar #gallery-search {
+  flex: 1 1 auto; width: auto; min-width: 0; min-height: 32px; height: 32px;
+  padding: 4px 10px !important; font-size: 12.5px;
+}
+.gal-bar .gal-chip {
+  flex: 0 0 auto; width: auto; height: 32px; min-height: 32px;
+  display: inline-flex; align-items: center; justify-content: center;
+  padding: 0 10px; border-radius: var(--r-sm, 8px);
+  background: var(--bg); border: 1px solid var(--border); color: var(--text-2);
+  font-size: 12px; font-weight: 600; cursor: pointer; position: relative;
+}
+.gal-bar .gal-icon-btn, .gal-bar #gallery-fav { width: 32px !important; min-width: 32px; padding: 0; }
+.gal-bar #gallery-select { width: auto !important; }
+.gal-bar #gallery-search { flex: 1 1 0 !important; }
+.gal-bar #gallery-fav { font-size: 15px; line-height: 1; }
+.gal-bar .gal-chip:hover { color: #fff; border-color: var(--border-strong, #444858); }
+.gal-bar .gal-chip[aria-pressed="true"],
+.gal-bar .gal-chip.on,
+.gal-bar #gallery-filters-btn[aria-expanded="true"] {
+  background: var(--accent-soft, var(--panel-2)); border-color: var(--accent-border, #6d5efc66); color: #fff;
+}
+.gal-bar #gallery-fav[aria-pressed="true"] { color: var(--amber); border-color: #f5a52466; background: #f5a52414; }
+.gal-bar .gal-chip:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.gal-filters-n {
+  position: absolute; top: -5px; right: -5px;
+  min-width: 15px; height: 15px; padding: 0 4px; border-radius: 999px;
+  background: var(--accent, #6d5efc); color: #fff; font-size: 10px; font-weight: 700; line-height: 15px;
+  text-align: center; box-shadow: 0 0 0 2px var(--panel);
+}
+.gal-filters-n.hidden { display: none; }
+
+/* Filters panel (closed by default) */
+.gallery-tools .gal-filter-panel,
+.sidebar .gal-filter-panel {
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px;
+  padding: 8px; margin: 0;
+  background: var(--bg); border: 1px solid var(--border); border-radius: var(--r-md, 10px);
+  overflow: visible;
+  -webkit-mask-image: none; mask-image: none;
+}
+.gallery-tools .gal-filter-panel.hidden { display: none; }
+.gal-fl { display: grid; grid-template-columns: 46px minmax(0, 1fr); align-items: center; gap: 8px; min-width: 0; }
+.gal-fl > span { font-size: 11.5px; color: var(--muted); font-weight: 600; }
+.gallery-tools .gal-filter-panel select,
+.sidebar .gal-filter-panel select {
+  width: 100% !important; max-width: none !important; min-width: 0;
+  height: 30px; font-size: 12px;
+}
+.gal-filter-panel select.gal-changed { border-color: var(--accent-border, #6d5efc88); color: #fff; }
+.gallery-tools .gal-bulk { padding: 2px 2px 0; }
+.gallery-tools .gal-note { padding: 5px 8px; font-size: 11px; }
+
+/* Grid: calm spacing, quiet day labels */
+.gallery-list { padding: 0 2px 8px; }
+.gallery-list .gal-day { padding: 10px 2px 6px; font-size: 10.5px; letter-spacing: .08em; opacity: .85; }
+.gallery-list .gal-day:first-of-type { padding-top: 4px; }
+.gallery-list .gal-grid { gap: 6px; }
+.gallery-list .gal-tile { border-radius: 10px; border-color: var(--border-subtle, var(--border)); }
+
+/* Tiles: at most one small corner hint */
+.gal-tile.is-audio .gal-aud-thumb span.gal-corner, .gal-tile .gal-corner {
+  position: absolute; right: 5px; bottom: 5px; z-index: 1;
+  font-size: 10px; font-weight: 650; line-height: 1; padding: 3px 5px; border-radius: 6px;
+  background: #0009; color: #fff; pointer-events: none;
+}
+.gal-badge { font-size: 10px; padding: 2px 5px; border-radius: 6px; background: #0009; }
+.gal-tile.is-audio .gal-aud-thumb,
+.gal-tile.is-video .gal-vid-thumb {
+  width: 100%; height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 6px; padding: 8px 8px 10px; text-align: center;
+}
+.gal-tile.is-audio .gal-aud-thumb { background: linear-gradient(160deg, #14241f, #1a1d2b); color: #6ee7b7; }
+.gal-tile.is-video .gal-vid-thumb { background: linear-gradient(160deg, #1b1e2b, #231a2b); }
+.gal-tile .gal-aud-thumb .gal-kind-ic, .gal-kind-ic { display: inline-flex; align-items: center; justify-content: center; }
+.gal-play-ic {
+  width: 34px; height: 34px; border-radius: 50%;
+  background: #ffffff1f; color: #fff; border: 1px solid #ffffff2e;
+  padding-left: 2px;
+}
+.gal-tile.is-audio .gal-tile-name {
+  font-size: 11px; line-height: 1.3; color: var(--text-2, var(--text));
+  max-width: 100%; max-height: 2.6em; overflow: hidden;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; white-space: normal;
+}
+.gal-star { opacity: .95; }
+
+@media (max-width: 820px) {
+  .gallery-tools .gal-media button, .sidebar .gal-media button { min-height: 34px; font-size: 13px; }
+  .gal-bar #gallery-search { height: 38px; min-height: 38px; font-size: 14px; }
+  .gal-bar .gal-chip { height: 38px; min-height: 38px; font-size: 13px; }
+  .gal-bar .gal-icon-btn, .gal-bar #gallery-fav { width: 38px !important; min-width: 38px; }
+  .gallery-tools .gal-filter-panel select, .sidebar .gal-filter-panel select { height: 38px; font-size: 13.5px; }
+  .sidebar .gallery-tools { gap: 6px; }
+  .gallery-list .gal-grid { gap: 6px; }
+}
+@media (max-width: 340px) {
+  .gal-bar #gallery-select { padding: 0 8px; }
+}
