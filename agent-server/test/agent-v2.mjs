@@ -10,7 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { parseSchedule, nextRunTime, makeRoutines, MAX_HISTORY } from "../routines.js";
 import { makeSubtasks, MAX_CONCURRENT_SUBTASKS } from "../subtasks.js";
-import { parseDdgHtml, parseSearxngJson, unwrapDdgUrl, webSearchTool } from "../websearch.js";
+import { parseDdgHtml, parseSearxngJson, unwrapDdgUrl, webSearchTool, isDdgChallenge, parseBingRss, parseBingHtml, unwrapBingUrl, parseWikipediaJson, SEARCH_CHALLENGED_MESSAGE } from "../websearch.js";
 import { browserTools, browserProfileInfo } from "../browser.js";
 import * as C from "../context-core.js";
 import { toolPhase } from "../phases.js";
@@ -242,6 +242,212 @@ await test("web_search parses DuckDuckGo HTML, Lite, and SearXNG JSON via mocked
   const out = await ws.web_search.run({ query: "nodejs" }, {});
   assert.ok(out.content.includes("Node.js & Docs"));
   assert.equal(out.display?.searchResults?.length, 1);
+});
+
+// ---------- 5b. web_search fallbacks when DuckDuckGo bot-challenges (v2.1.1) ----------
+const DDG_CHALLENGE_HTML = `<!DOCTYPE html><html><body><div class="anomaly-modal__mask"></div>
+<div class="anomaly-modal__modal"><div class="anomaly-modal__title">Unfortunately, bots use DuckDuckGo too.</div>
+<form id="challenge-form"></form></div></body></html>`;
+const BING_RSS_XML = `<?xml version="1.0" encoding="utf-8" ?><rss version="2.0"><channel><title>Bing: ComfyUI</title><link>http://www.bing.com:80/search?q=ComfyUI</link>
+<item><title>Comfy - Professional Control of Visual AI</title><link>https://comfy.org/</link><description>Comfy is the AI creation engine &amp; more.</description></item>
+<item><title><![CDATA[GitHub - Comfy-Org/ComfyUI]]></title><link>https://www.bing.com/ck/a?!&amp;&amp;p=abc&amp;u=a1aHR0cHM6Ly9naXRodWIuY29tL0NvbWZ5LU9yZy9Db21meVVJ&amp;ntb=1</link><description><![CDATA[Modular diffusion model GUI.]]></description></item>
+</channel></rss>`;
+const bingCk = (dest) => `https://www.bing.com/ck/a?!&amp;&amp;p=16bf&amp;ptn=3&amp;ver=2&amp;hsh=4&amp;fclid=3517&amp;u=a1${Buffer.from(dest).toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "")}&amp;ntb=1`;
+const BING_HTML = `<ol id="b_results"><li class="b_algo" data-id><div class="b_tpcn"><a class="tilk" href="${bingCk("https://comfy.org/download")}"><cite>https://comfy.org › download</cite></a></div>
+<h2><a target="_blank" href="${bingCk("https://comfy.org/download")}" h="ID=SERP,1.2">Download Comfy Desktop - Run AI on Your Hardware</a></h2>
+<div class="b_caption"><p class="b_lineclamp2">Download ComfyUI for Windows, macOS, or Linux. …<a class="b_algoReadMore" href="#">Read more</a></p></div></li>
+<li class="b_algo"><h2><a href="https://docs.comfy.org/">ComfyUI Official <strong>Documentation</strong></a></h2><div class="b_caption"><p>Official documentation &amp; guides.</p></div></li></ol>`;
+const WIKI_JSON = { query: { search: [
+  { title: "ComfyUI", snippet: 'node-based <span class="searchmatch">ComfyUI</span> program' },
+  { title: "Stable Diffusion", snippet: "a model" },
+] } };
+
+function routedFetch(routes, calls = []) {
+  return {
+    calls,
+    fetchImpl: async (url, init = {}) => {
+      const u = String(url);
+      calls.push(u);
+      for (const [needle, resp] of routes) {
+        if (u.includes(needle)) {
+          const r = typeof resp === "function" ? await resp(u, init) : resp;
+          if (r instanceof Error) throw r;
+          const status = r.status ?? 200;
+          return { ok: status >= 200 && status < 300, status, text: async () => r.body ?? "", json: async () => JSON.parse(r.body ?? "null") };
+        }
+      }
+      throw new Error(`unexpected URL in test: ${u}`);
+    },
+  };
+}
+const hostOf = (u) => new URL(u).hostname + new URL(u).pathname;
+
+await test("web_search detects DuckDuckGo HTTP 202 / anomaly challenge pages", async () => {
+  assert.equal(isDdgChallenge(202, DDG_CHALLENGE_HTML), true);
+  assert.equal(isDdgChallenge(200, DDG_CHALLENGE_HTML), true);
+  assert.equal(isDdgChallenge(429, ""), true);
+  assert.equal(isDdgChallenge(200, `<a class="result__a" href="https://example.com">x</a>`), false);
+  assert.equal(isDdgChallenge(200, "<div>No results.</div>"), false);
+});
+
+await test("web_search falls back to Bing RSS when DuckDuckGo HTML and Lite return HTTP 202 challenges", async () => {
+  const { fetchImpl, calls } = routedFetch([
+    ["html.duckduckgo.com", { status: 202, body: DDG_CHALLENGE_HTML }],
+    ["lite.duckduckgo.com", { status: 202, body: DDG_CHALLENGE_HTML }],
+    ["bing.com/search", (u) => (u.includes("format=rss") ? { status: 200, body: BING_RSS_XML } : { status: 200, body: BING_HTML })],
+  ]);
+  const ws = webSearchTool({}, { minIntervalMs: 0, fetchImpl });
+  const out = await ws.web_search.run({ query: "ComfyUI" }, {});
+  assert.ok(out.content.includes("Comfy - Professional Control of Visual AI"), out.content);
+  assert.ok(!out.content.includes("No web search results"));
+  assert.equal(out.display.searchResults.length, 2);
+  assert.equal(out.display.searchResults[0].url, "https://comfy.org/");
+  assert.equal(out.display.searchResults[0].snippet, "Comfy is the AI creation engine & more.");
+  // Bing ck/a redirect inside RSS is unwrapped to the real destination.
+  assert.equal(out.display.searchResults[1].url, "https://github.com/Comfy-Org/ComfyUI");
+  assert.equal(out.display.searchResults[1].title, "GitHub - Comfy-Org/ComfyUI");
+  assert.deepEqual(calls.map(hostOf), ["html.duckduckgo.com/html/", "lite.duckduckgo.com/lite/", "www.bing.com/search"]);
+  assert.ok(calls[2].includes("format=rss"));
+});
+
+await test("web_search falls back when DuckDuckGo returns a 200 challenge page or errors, and on zero DDG results", async () => {
+  // 200 with anomaly markup
+  let rt = routedFetch([
+    ["duckduckgo.com", { status: 200, body: DDG_CHALLENGE_HTML }],
+    ["format=rss", { status: 200, body: BING_RSS_XML }],
+  ]);
+  let out = await webSearchTool({}, { minIntervalMs: 0, fetchImpl: rt.fetchImpl }).web_search.run({ query: "ComfyUI" }, {});
+  assert.equal(out.display.searchResults.length, 2);
+
+  // network errors on DDG
+  rt = routedFetch([
+    ["duckduckgo.com", new Error("fetch failed")],
+    ["format=rss", { status: 200, body: BING_RSS_XML }],
+  ]);
+  out = await webSearchTool({}, { minIntervalMs: 0, fetchImpl: rt.fetchImpl }).web_search.run({ query: "ComfyUI" }, {});
+  assert.equal(out.display.searchResults.length, 2);
+
+  // DDG answers normally but with zero results -> still tries fallbacks
+  rt = routedFetch([
+    ["duckduckgo.com", { status: 200, body: "<html><body>No results found.</body></html>" }],
+    ["format=rss", { status: 200, body: BING_RSS_XML }],
+  ]);
+  out = await webSearchTool({}, { minIntervalMs: 0, fetchImpl: rt.fetchImpl }).web_search.run({ query: "ComfyUI" }, {});
+  assert.equal(out.display.searchResults.length, 2);
+
+  // DDG HTML challenged but Lite works -> Lite results, no Bing call
+  const lite = `<a rel="nofollow" href="https://example.org/lite" class='result-link'>Lite Hit</a><td class='result-snippet'>Lite snippet</td>`;
+  rt = routedFetch([
+    ["html.duckduckgo.com", { status: 202, body: DDG_CHALLENGE_HTML }],
+    ["lite.duckduckgo.com", { status: 200, body: lite }],
+  ]);
+  out = await webSearchTool({}, { minIntervalMs: 0, fetchImpl: rt.fetchImpl }).web_search.run({ query: "lite" }, {});
+  assert.equal(out.display.searchResults[0].url, "https://example.org/lite");
+  assert.equal(rt.calls.length, 2);
+});
+
+await test("web_search falls back to Bing HTML (unwrapping ck/a redirects) and then Wikipedia", async () => {
+  const parsed = parseBingHtml(BING_HTML, 5);
+  assert.equal(parsed.length, 2);
+  assert.equal(parsed[0].url, "https://comfy.org/download");
+  assert.equal(parsed[0].title, "Download Comfy Desktop - Run AI on Your Hardware");
+  assert.equal(parsed[0].snippet, "Download ComfyUI for Windows, macOS, or Linux. …");
+  assert.equal(parsed[1].url, "https://docs.comfy.org/");
+  assert.equal(parsed[1].title, "ComfyUI Official Documentation");
+  assert.equal(parsed[1].snippet, "Official documentation & guides.");
+  assert.equal(unwrapBingUrl(bingCk("https://example.com/a?b=c&d=é")), "https://example.com/a?b=c&d=é");
+  assert.equal(unwrapBingUrl("https://example.com/plain"), "https://example.com/plain");
+  assert.equal(parseBingRss(BING_RSS_XML, 1).length, 1);
+
+  let rt = routedFetch([
+    ["duckduckgo.com", { status: 202, body: DDG_CHALLENGE_HTML }],
+    ["format=rss", { status: 200, body: `<?xml version="1.0"?><rss version="2.0"><channel><title>Bing</title></channel></rss>` }],
+    ["bing.com/search", { status: 200, body: BING_HTML }],
+  ]);
+  let out = await webSearchTool({}, { minIntervalMs: 0, fetchImpl: rt.fetchImpl }).web_search.run({ query: "ComfyUI download" }, {});
+  assert.equal(out.display.searchResults[0].url, "https://comfy.org/download");
+  assert.ok(rt.calls.some((u) => u.includes("bing.com/search") && !u.includes("format=rss")));
+
+  // Bing RSS errors (HTTP 500) -> Bing HTML
+  rt = routedFetch([
+    ["duckduckgo.com", { status: 202, body: DDG_CHALLENGE_HTML }],
+    ["format=rss", { status: 500, body: "oops" }],
+    ["bing.com/search", { status: 200, body: BING_HTML }],
+  ]);
+  out = await webSearchTool({}, { minIntervalMs: 0, fetchImpl: rt.fetchImpl }).web_search.run({ query: "ComfyUI download" }, {});
+  assert.equal(out.display.searchResults.length, 2);
+
+  // Wikipedia last resort
+  const wiki = parseWikipediaJson(WIKI_JSON, 5);
+  assert.equal(wiki.length, 2);
+  assert.equal(wiki[0].url, "https://en.wikipedia.org/wiki/ComfyUI");
+  assert.equal(wiki[0].title, "ComfyUI - Wikipedia");
+  assert.equal(wiki[0].snippet, "node-based ComfyUI program");
+  assert.equal(wiki[1].url, "https://en.wikipedia.org/wiki/Stable_Diffusion");
+  rt = routedFetch([
+    ["duckduckgo.com", { status: 202, body: DDG_CHALLENGE_HTML }],
+    ["bing.com/search", { status: 429, body: "Too many requests" }],
+    ["wikipedia.org", { status: 200, body: JSON.stringify(WIKI_JSON) }],
+  ]);
+  out = await webSearchTool({}, { minIntervalMs: 0, fetchImpl: rt.fetchImpl }).web_search.run({ query: "ComfyUI" }, {});
+  assert.equal(out.display.searchResults[0].url, "https://en.wikipedia.org/wiki/ComfyUI");
+  assert.deepEqual(rt.calls.map(hostOf), ["html.duckduckgo.com/html/", "lite.duckduckgo.com/lite/", "www.bing.com/search", "www.bing.com/search", "en.wikipedia.org/w/api.php"]);
+});
+
+await test("web_search reports a clear rate-limit/challenge message when every provider is challenged", async () => {
+  const rt = routedFetch([
+    ["duckduckgo.com", { status: 202, body: DDG_CHALLENGE_HTML }],
+    ["bing.com/search", { status: 429, body: "captcha" }],
+    ["wikipedia.org", { status: 503, body: "" }],
+  ]);
+  const out = await webSearchTool({}, { minIntervalMs: 0, fetchImpl: rt.fetchImpl }).web_search.run({ query: "ComfyUI" }, {});
+  assert.equal(out.content, SEARCH_CHALLENGED_MESSAGE);
+  assert.ok(/rate-limited or bot-challenged/.test(out.content));
+  assert.ok(/web_browse/.test(out.content));
+  assert.ok(!out.content.includes("No web search results found"));
+  assert.equal(out.display?.searchChallenged, true);
+  assert.equal(rt.calls.length, 5);
+
+  // Genuine zero results everywhere (no challenge) still says no results.
+  const rt2 = routedFetch([
+    ["duckduckgo.com", { status: 200, body: "<html>No results.</html>" }],
+    ["format=rss", { status: 200, body: `<rss><channel></channel></rss>` }],
+    ["bing.com/search", { status: 200, body: "<ol id=\"b_results\"></ol>" }],
+    ["wikipedia.org", { status: 200, body: JSON.stringify({ query: { search: [] } }) }],
+  ]);
+  const out2 = await webSearchTool({}, { minIntervalMs: 0, fetchImpl: rt2.fetchImpl }).web_search.run({ query: "zzqxv" }, {});
+  assert.equal(out2.content, 'No web search results found for "zzqxv".');
+
+  // Every provider erroring (no challenge) still throws the failure error.
+  const rt3 = routedFetch([["", new Error("offline")]]);
+  await assert.rejects(() => webSearchTool({}, { minIntervalMs: 0, fetchImpl: rt3.fetchImpl }).web_search.run({ query: "x" }, {}), /Web search failed/);
+});
+
+await test("web_search respects ctx.signal abort and keeps custom SearXNG searchEndpoint behavior", async () => {
+  const ac = new AbortController();
+  const rt = routedFetch([["", (u, init) => new Promise((_, rej) => {
+    init.signal.addEventListener("abort", () => rej(init.signal.reason || new Error("aborted")));
+    ac.abort();
+  })]]);
+  await assert.rejects(() => webSearchTool({}, { minIntervalMs: 0, fetchImpl: rt.fetchImpl }).web_search.run({ query: "ComfyUI" }, { signal: ac.signal }));
+  assert.equal(rt.calls.length, 1, "abort must stop the fallback chain");
+
+  const seen = [];
+  const sx = webSearchTool({ searchEndpoint: "https://searx.example/search" }, {
+    minIntervalMs: 0,
+    fetchImpl: async (url) => {
+      seen.push(String(url));
+      return { ok: true, status: 200, json: async () => ({ results: [{ title: "LM Studio", url: "https://lmstudio.ai", content: "Run local LLMs" }] }) };
+    },
+  });
+  const out = await sx.web_search.run({ query: "lm studio" }, {});
+  assert.equal(seen.length, 1);
+  assert.ok(seen[0].startsWith("https://searx.example/search?"));
+  assert.ok(seen[0].includes("format=json"));
+  assert.equal(out.display.searchResults[0].url, "https://lmstudio.ai");
+
+  const bad = webSearchTool({ searchEndpoint: "https://searx.example/search" }, { minIntervalMs: 0, fetchImpl: async () => ({ ok: false, status: 502 }) });
+  await assert.rejects(() => bad.web_search.run({ query: "x" }, {}), /Search endpoint returned HTTP 502/);
 });
 
 await test("upgraded browserTools exposes semantic actions and profile helpers", async () => {

@@ -4,6 +4,14 @@ All notable changes to [LM Studio Web](README.md). Newest first.
 
 Entries from 1.6.1 to 1.7.42 are the detailed release notes that used to live in the README, kept word for word. Earlier versions had no separate release notes: the next part keeps the feature descriptions the old README carried for them (also word for word), and the last part lists every commit from the git history.
 
+## 2.1.1: web_search keeps working when DuckDuckGo shows a bot challenge
+
+- **Fixed `web_search` coming back empty:** DuckDuckGo's HTML and Lite endpoints sometimes answer with HTTP 202 and an "anomaly" bot-challenge page. Because 202 counts as a successful response, the helper treated that page as zero results and said "No web search results found".
+- **Automatic fallbacks (no API key):** `web_search` now recognizes the HTTP 202 / anomaly challenge (and 403/429) and moves on to the next provider whenever DuckDuckGo is challenged, errors, or returns no results. Order: DuckDuckGo HTML → DuckDuckGo Lite → Bing RSS → Bing HTML → Wikipedia search (last resort, encyclopedia results only). Bing `ck/a` redirect links are unwrapped to the real destination URL.
+- **Clear message when everything is blocked:** if no provider returns results and at least one rate-limited or bot-challenged the request, the model and chat get a message saying search providers temporarily rate-limited/challenged the request, suggesting a retry in a moment, a simpler query, or `web_browse` on a known URL, instead of "No web search results found".
+- Each provider gets at most ~9 s, and one search spends at most ~24 s across all providers; cancelling the chat still stops the search. A custom SearXNG `searchEndpoint` behaves exactly as before. Search queries, URLs and results are still never logged on the rig.
+- Restart the rig helper to update.
+
 ## 2.1.0: Chat mode web search, web browsing, and reference images
 
 - **Web & image-gathering tools in Chat mode:** Chat mode now includes `web_search`, `web_browse` (reads page text, links, and notable image URLs), `search_images` (zero-API-key DuckDuckGo + Wikimedia Commons fallback, or custom SearXNG endpoint), and `grab_image` (downloads 1–6 images per call and attaches them to the chat as `ref_1`, `ref_2`, …). On by default whenever the rig helper is connected, with a toggle in **Settings → Long chats & memory**.
