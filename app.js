@@ -751,7 +751,10 @@ function startApp() {
   function restoreScroll(snap, again = true) {
     if (!snap) return;
     // content-visibility rows use a placeholder height until they are rendered; correct again after layout settles.
-    if (again) { requestAnimationFrame(() => restoreScroll(snap, 2)); setTimeout(() => restoreScroll(snap, false), 120); }
+    // 2.3.4: only the first call schedules the follow-ups. The follow-up passes 2, and "if (again)" treated 2 as true,
+    // so it re-scheduled itself on every animation frame forever and kept pinning the view: after scrolling up loaded
+    // older messages, or after deleting a prompt / reply / image, the user could no longer scroll.
+    if (again === true) { requestAnimationFrame(() => restoreScroll(snap, 2)); setTimeout(() => restoreScroll(snap, false), 120); }
     const box = $("#messages");
     const prev = box.style.scrollBehavior; box.style.scrollBehavior = "auto";
     const a = snap.anchor;

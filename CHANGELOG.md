@@ -4,6 +4,12 @@ All notable changes to [LM Studio Web](README.md). Newest first.
 
 Entries from 1.6.1 to 1.7.42 are the detailed release notes that used to live in the README, kept word for word. Earlier versions had no separate release notes: the next part keeps the feature descriptions the old README carried for them (also word for word), and the last part lists every commit from the git history.
 
+## 2.3.4: scrolling up works again after loading older messages or deleting an image prompt
+
+- **Fixed: "I can no longer scroll up on image prompts":** since 2.2.0, the code that keeps your place after deleting a prompt, reply or generated image, and after scrolling up loads older messages, kept re-applying that position on every animation frame, forever. The follow-up correction passed `2`, and the check that decides whether to schedule the next correction treated `2` as "yes", so it rescheduled itself endlessly and pinned the view. After scrolling up loaded a page of older messages, or after deleting an image prompt (or a chat prompt or reply), scrolling up (or down) did nothing until the page was reloaded.
+- **What changed:** the follow-up corrections now run only twice, as intended (on the next frame and after 120 ms), and then stop, so you can keep scrolling up through older image prompts and messages. Deleting still keeps the view steady, and recent-first loading still keeps the message you were reading in place when older messages arrive.
+- Page refresh only; the rig helper doesn't need a restart.
+
 ## 2.3.3: `list_loras` shows every LoRA, and LoRA search is forgiving
 
 - **`list_loras` shows every installed LoRA:** it used to print one line per character, so other versions of the same character (same Civitai model, same main trigger word, or the same name without version / base bits) were collapsed into "(N versions, use this one)" and hidden. It now prints one line per file, including LoRAs in subfolders, LoRAs without metadata, and files that share a name in different folders (shown with their folder so the right one can be picked).
