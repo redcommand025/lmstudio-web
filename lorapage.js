@@ -605,11 +605,22 @@ window.__startLoras = () => {
       else if (v.cat && !(it.categories || []).includes(v.cat)) return false;
       if (v.base && (it.base || "") !== (v.base === "__none" ? "" : v.base)) return false;
       if (v.inuse && !inUse(it)) return false;
-      if (q && !(`${it.name} ${it.file} ${(it.triggers || []).map((t) => t.w).join(" ")} ${(it.categories || []).join(" ")} ${it.civitai?.name || ""}`.toLowerCase().includes(q))) return false;
       return true;
     });
+    // 2.3.3: forgiving search (shared with list_loras): any word order, _ - . / spaces and camelCase ignored, plurals and
+    // small typos tolerated, matches ranked best first. Falls back to the old substring test on an older cached core.
+    const score = new Map();
+    if (q) {
+      const core = LC();
+      if (core?.searchLoras) {
+        const r = core.searchLoras(list, q);
+        for (const x of r.items) score.set(x.item, x.score);
+        list = list.filter((it) => score.has(it));
+      } else list = list.filter((it) => `${it.name} ${it.file} ${(it.triggers || []).map((t) => t.w).join(" ")} ${(it.categories || []).join(" ")} ${it.civitai?.name || ""}`.toLowerCase().includes(q));
+    }
     const by = { name: (a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base", numeric: true }), added: (a, b) => (b.addedAt || 0) - (a.addedAt || 0), used: (a, b) => (b.lastUsed || 0) - (a.lastUsed || 0), uses: (a, b) => (b.uses || 0) - (a.uses || 0), size: (a, b) => (b.size || 0) - (a.size || 0), base: (a, b) => (a.base || "~").localeCompare(b.base || "~") }[v.sort] || ((a, b) => a.name.localeCompare(b.name));
     list.sort((a, b) => (b.favorite ? 1 : 0) - (a.favorite ? 1 : 0) || by(a, b) || a.name.localeCompare(b.name));
+    if (score.size) list.sort((a, b) => (score.get(b) || 0) - (score.get(a) || 0));   // best matches first while searching
     return list;
   }
   function baseBadge(it) {

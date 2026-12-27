@@ -385,12 +385,12 @@ TOOL_DEFS.generate_image = {
 };
 // On-demand LoRA lookup: replaces the permanent catalog block that used to sit in every prompt. The model calls it only when it needs a specific character/style and isn't sure which LoRA exists; the full list is fetched then, not always.
 TOOL_DEFS.list_loras = {
-  description: "List the LoRAs in the user's library: exact name, category, base model and whether it fits the current checkpoint, saved strength, and trigger words. Call it before generate_image when you need a specific character or style. Use query to search (a character, style or trigger word).",
+  description: "List the LoRAs in the user's library, one line per file: exact name, category, base model and whether it fits the current checkpoint, saved strength, and trigger words. Call it before generate_image when you need a specific character or style. Use query to search (a character, style or trigger word); search is forgiving about spelling, word order and _ - spaces. If the answer says there are more, call again with the given offset.",
   parameters: { type: "object", properties: {
     query: { type: "string", description: "Optional search: character, style, LoRA name or trigger word" },
     category: { type: "string", description: "Optional category filter, e.g. Character or Style" },
     base: { type: "string", description: "Optional base-model filter, e.g. SDXL, Pony, Illustrious, SD 1.5" },
-    limit: { type: "integer", description: "Max lines (default 40, 20 with a query)" },
+    limit: { type: "integer", description: "Max lines (default 200, up to 500)" },
     offset: { type: "integer", description: "Skip this many lines, to see more" },
   } },
   readOnly: true,

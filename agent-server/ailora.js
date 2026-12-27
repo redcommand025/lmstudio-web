@@ -286,75 +286,85 @@ export function catalogText(lib, { ckptBase = "", maxChars = 140000000 } = {}) {
   return head + lines.join("; ") + (skipped ? `; …and ${skipped} more` : "") + ".";
 }
 
-// ---------- list_loras (1.7.35) ----------
-// One line per character (versions grouped), with the exact name to pass to generate_image, category, base model and how
-// it fits the checkpoint, the saved strength, and trigger words. Optional filters keep the answer short for local models.
+// ---------- list_loras (1.7.35, rewritten 2.3.3) ----------
+// One line per installed LoRA file (every version, every subfolder), with the exact name to pass to generate_image,
+// category, base model and how it fits the checkpoint, the saved strength, and trigger words.
+// 2.3.3: no grouping (versions used to be collapsed into one line, which hid files), generous paging, and a forgiving,
+// relevance-ranked search shared with the LoRA Library search box (lora-core.js).
 const fitWord = (it, ckptBase) => { if (!ckptBase || !it.base) return ""; const f = fitScore(it, ckptBase); return f === 3 ? "fits" : f === 2 ? "same family" : f === 0 ? "other base" : ""; };
 const strengthText = (it) => { const s = Number(it.strength ?? 1), c = Number(it.clipStrength ?? s); return (s !== 1 || c !== s) ? " · strength " + s + (c !== s ? " (clip " + c + ")" : "") : ""; };
-function entryLine(g, ckptBase) {
-  const it = g.rep;
+const relNoExt = (f) => String(f || "").replace(/\\/g, "/").replace(/\.(safetensors|ckpt|pt|pth|bin|sft|pkl)$/i, "");
+// The name the model should use: the file name, or the folder/file path when the same file name exists in two folders.
+export function listName(it, lib = []) {
+  const rel = relNoExt(it.file || it.name);
+  const base = rel.split("/").pop();
+  const dup = rel.includes("/") || lib.some((o) => o !== it && relNoExt(o.file || o.name).split("/").pop().toLowerCase() === base.toLowerCase() && relNoExt(o.file || o.name).toLowerCase() !== rel.toLowerCase());
+  return dup && rel ? rel : (base || displayName(it.name || it.file));
+}
+function itemLine(it, lib, ckptBase) {
   const fit = fitWord(it, ckptBase);
   const meta = [(it.categories || []).slice(0, 2).join("/"), it.base || "", fit].filter(Boolean).join(" · ");
   const tw = triggerWords(it).slice(0, 4);
-  const civ = civName(it) && looseKey(civName(it)) !== looseKey(it.name || it.file) ? ' "' + String(civName(it)).slice(0, 60) + '"' : "";
-  return "- " + displayName(it.name || it.file) + civ + (meta ? " [" + meta + "]" : "") + strengthText(it) + (tw.length ? " · triggers: " + tw.join(", ") : "") + (g.items.length > 1 ? " (" + g.items.length + " versions, use this one)" : "");
+  const nm = listName(it, lib);
+  const civ = civName(it) && looseKey(civName(it)) !== looseKey(nm.split("/").pop()) ? ' "' + String(civName(it)).slice(0, 60) + '"' : "";
+  return "- " + nm + civ + (meta ? " [" + meta + "]" : "") + strengthText(it) + (tw.length ? " · triggers: " + tw.join(", ") : "");
 }
 const intArg = (v, d) => { const n = Math.floor(Number(v)); return Number.isFinite(n) && n > 0 ? n : d; };
 const plural = (n, w) => n + " " + w + (n === 1 ? "" : "s");
+export const LIST_PAGE_DEFAULT = 200, LIST_PAGE_MAX = 500;
 // args: { query?, category?, base?, limit?, offset? } as the model sent them (strings are fine).
 // libKnown: false when the library couldn't be read. → text for the model
-export function listLorasText(lib, args = {}, { ckptBase = "", libKnown = true, maxChars = 6000 } = {}) {
+export function listLorasText(lib, args = {}, { ckptBase = "", libKnown = true, maxChars = 16000 } = {}) {
   args = args && typeof args === "object" ? args : typeof args === "string" ? { query: args } : {};
   const str = (v) => (v == null ? "" : Array.isArray(v) ? v.join(" ") : String(v)).trim().slice(0, 120);
   const query = str(args.query ?? args.q ?? args.search ?? args.name ?? args.character);
   const category = str(args.category ?? args.categories ?? args.type);
   const base = str(args.base ?? args.base_model ?? args.baseModel);
   if (!libKnown) return "The LoRA library couldn't be read right now. You can still call generate_image; leave out loras unless the user named one.";
+  lib = (Array.isArray(lib) ? lib : []).filter((it) => it && (it.file || it.name));
   if (!lib.length) return "The user's LoRA library is empty. Call generate_image without loras.";
-  let groups = groupCharacters(lib).map((g) => ({ ...g, rep: g.items.length > 1 ? bestOf(g.items.map((item) => ({ item })), ckptBase).item : g.items[0] }));
-  const total = groups.length;
+  const total = lib.length;
   const cats = [...new Set(lib.flatMap((i) => i.categories || []))];
-  if (category) {
-    const ck = trigKey(category);
-    if (ck) groups = groups.filter((g) => g.items.some((i) => (i.categories || []).some((c) => { const k = trigKey(c); return k === ck || k.includes(ck) || ck.includes(k); })));
-  }
+  let pool = lib;
+  if (category) pool = pool.filter((i) => LC.categoryMatches(i.categories || [], category));
   if (base) {
-    const b = LC.normBase(base) || base;
-    const same = (i) => LC.baseMatch(i.base || "", b) === "ok";
-    // Show the version made for the asked base, not the one picked for the checkpoint.
-    groups = groups.filter((g) => g.items.some((i) => ["ok", "soft"].includes(LC.baseMatch(i.base || "", b)))).map((g) => { const pool = g.items.some(same) ? g.items.filter(same) : g.items.filter((i) => LC.baseMatch(i.base || "", b) === "soft"); return pool.includes(g.rep) ? g : { ...g, rep: bestOf(pool.map((item) => ({ item })), b).item }; });
+    const m = pool.map((i) => ({ i, m: LC.baseMatches(i.base || "", base) }));
+    const ok = m.filter((x) => x.m === "ok");
+    pool = (ok.length ? ok : m.filter((x) => x.m === "soft")).map((x) => x.i);
   }
-  let scored = groups.map((g) => ({ g, sc: 0 }));
   const filters = [query ? 'matching "' + query + '"' : "", category ? 'in category "' + category + '"' : "", base ? 'for base "' + base + '"' : ""].filter(Boolean).join(" ");
+  let scored, mode = "";
   if (query) {
-    scored = groups.map((g) => ({ g, sc: Math.max(...g.items.map((i) => Math.max(closeness(query, i), (i.categories || []).some((c) => trigKey(c) && trigKey(query).includes(trigKey(c))) ? 0.5 : 0))) }));
-    const hit = scored.filter((x) => x.sc >= 0.45);
-    if (!hit.length) {
-      const near = [...groups].sort((a, b) => fitScore(b.rep, ckptBase) - fitScore(a.rep, ckptBase)).slice(0, 8).map((g) => displayName(g.rep.name || g.rep.file));
+    const r = LC.searchLoras(pool, query);
+    mode = r.mode;
+    scored = r.items.map((x) => ({ it: x.item, sc: x.score }));
+    if (!scored.length) {
+      const near = [...pool].sort((a, b) => fitScore(b, ckptBase) - fitScore(a, ckptBase)).slice(0, 8).map((it) => listName(it, lib));
       return "No LoRA " + (filters || "matches") + (filters ? " was found" : "") + ". The library has " + plural(total, "LoRA") + (cats.length ? " (categories: " + cats.join(", ") + ")" : "") + "."
-        + (near.length ? " Some names in the library: " + near.join(", ") + (total > near.length ? ", …" : "") + "." : "") + " Call list_loras with no query to see them all, or call generate_image without this LoRA.";
+        + (near.length ? " Some names in the library: " + near.join(", ") + (pool.length > near.length ? ", …" : "") + "." : "") + " Call list_loras with no query to see them all, or call generate_image without this LoRA.";
     }
-    scored = hit.sort((a, b) => b.sc - a.sc || fitScore(b.g.rep, ckptBase) - fitScore(a.g.rep, ckptBase));
   } else {
-    scored.sort((a, b) => fitScore(b.g.rep, ckptBase) - fitScore(a.g.rep, ckptBase) || (b.g.rep.favorite ? 1 : 0) - (a.g.rep.favorite ? 1 : 0));
+    scored = pool.map((it) => ({ it, sc: 0 })).sort((a, b) => fitScore(b.it, ckptBase) - fitScore(a.it, ckptBase) || (b.it.favorite ? 1 : 0) - (a.it.favorite ? 1 : 0));
   }
   const n = scored.length;
   if (!n) return "No LoRA " + filters + ". The library has " + plural(total, "LoRA") + (cats.length ? " (categories: " + cats.join(", ") + ")" : "") + ". Call list_loras with no filter to see them all.";
-  const limit = Math.min(100, intArg(args.limit, query ? 20 : 40));
+  const limit = Math.min(LIST_PAGE_MAX, intArg(args.limit, LIST_PAGE_DEFAULT));
   const offset = Math.max(0, Math.floor(Number(args.offset)) || 0);
   if (offset >= n) return "offset " + offset + " is past the end: " + plural(n, "LoRA") + " match. Use a smaller offset.";
   const lines = []; let len = 0, shown = 0;
-  for (const { g } of scored.slice(offset, offset + limit)) {
-    const line = entryLine(g, ckptBase);
+  for (const { it } of scored.slice(offset, offset + limit)) {
+    const line = itemLine(it, lib, ckptBase);
     if (len + line.length > maxChars && shown) break;
     lines.push(line); len += line.length + 1; shown++;
   }
   const end = offset + shown;
-  const head = plural(n, "LoRA") + (filters ? " " + filters : "") + " (of " + total + " in the library)" + (ckptBase ? "; checkpoint base: " + ckptBase + ", fitting ones first" : "") + "."
-    + (offset || end < n ? " Showing " + (offset + 1) + "-" + end + "." : "")
+  const head = plural(n, "LoRA") + (filters ? " " + filters : "") + " (of " + total + " in the library)" + (ckptBase ? "; checkpoint base: " + ckptBase + (query ? "" : ", fitting ones first") : "") + "."
+    + (mode === "partial" ? " No LoRA matches every word, so these are the closest matches." : "")
+    + (query && mode === "all" ? " Best matches first." : "")
+    + (offset || end < n ? " Showing " + (offset + 1) + "-" + end + " of " + n + "." : "")
     + " Use the name at the start of a line in generate_image loras (trigger words are added automatically).";
   const tail = [];
-  if (end < n) tail.push((n - end) + " more: call list_loras again with offset " + end + (query ? ' and query "' + query + '"' : "") + ", or narrow it with query / category.");
+  if (end < n) tail.push((n - end) + " more (has_more, next_offset " + end + "): call list_loras again with offset " + end + (limit !== LIST_PAGE_DEFAULT ? " and limit " + limit : "") + (query ? ' and query "' + query + '"' : "") + (category ? ' and category "' + category + '"' : "") + (base ? ' and base "' + base + '"' : "") + ", or narrow it with query / category.");
   if (!query && !category && cats.length && n > 8) tail.push("Categories: " + cats.join(", ") + ".");
   return [head, ...lines, ...tail].join("\n");
 }

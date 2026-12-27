@@ -77,7 +77,10 @@ window.__startLong = () => {
     const a = args && typeof args === "object" ? args : {};
     const qs = new URLSearchParams();
     for (const k of ["query", "q", "search", "name", "category", "base", "base_model", "limit", "offset"]) if (a[k] != null && a[k] !== "" && typeof a[k] !== "object") qs.set(k, String(a[k]).slice(0, 120));
-    if (![...qs.keys()].length || !imageOn()) return loraCatalog();
+    if (!imageOn()) return loraCatalog();
+    // 2.3.3: with no filters, ask for the full list_loras list (every file, paged generously) instead of the compact
+    // catalog, which groups versions into one entry.
+    if (![...qs.keys()].length) qs.set("list", "1");
     const hb = L.rigBase;
     if (!hb) return "";
     qs.set("ckpt", String(imageSettings().params.ckpt || ""));

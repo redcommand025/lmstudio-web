@@ -4,6 +4,15 @@ All notable changes to [LM Studio Web](README.md). Newest first.
 
 Entries from 1.6.1 to 1.7.42 are the detailed release notes that used to live in the README, kept word for word. Earlier versions had no separate release notes: the next part keeps the feature descriptions the old README carried for them (also word for word), and the last part lists every commit from the git history.
 
+## 2.3.3: `list_loras` shows every LoRA, and LoRA search is forgiving
+
+- **`list_loras` shows every installed LoRA:** it used to print one line per character, so other versions of the same character (same Civitai model, same main trigger word, or the same name without version / base bits) were collapsed into "(N versions, use this one)" and hidden. It now prints one line per file, including LoRAs in subfolders, LoRAs without metadata, and files that share a name in different folders (shown with their folder so the right one can be picked).
+- **No more 40-line cap by default:** `list_loras` shows up to 200 lines per call (up to 500 with `limit`). When more remain, it says how many are left and gives the next `offset`. In browser-tab chats, `list_loras` with no filters returned the compact catalog, which also grouped versions; it now returns the full list.
+- **More files found on the rig:** the LoRA folder scan now follows symlinked LoRA files and symlinked subfolders (common when LoRAs live on another drive), looks up to 16 folders deep (was 6), and includes `.pth` and `.sft` files. `list_loras` also adds LoRA names that ComfyUI itself lists but the folder scan didn't find, for example from another folder in `extra_model_paths.yaml`.
+- **Forgiving search:** `list_loras` query and the LoRA Library search box no longer need an exact substring. Search ignores case, `_`, `-`, `.`, `/` and spaces, splits camelCase (`VaporeonStyle`), matches words in any order (`vaporeon anthro` finds `anthro_vaporeon`), handles simple plurals (`vaporeons`, `styles`) and small typos (`vaperon`), and looks at the file name, folder, Civitai / Hugging Face title, trigger words, tags, training tags, categories, base model, description and author. When nothing matches every word, the closest partial matches are shown and marked as such. Results are ranked best match first.
+- **Forgiving filters:** `category` and `base` ignore case, separators and plurals and allow partial matches (`characters` → Character, `sdxl` → SDXL 1.0).
+- The helper and the site both changed, so restart the helper with the pinned command and refresh the page.
+
 ## 2.3.2: "Load all" loads every held preview
 
 - **"Load all" no longer skips off-screen previews:** in Low data / 600 kbps mode, **Load all (N)** on the LoRA / Checkpoint Library, Browse (Civitai, Hugging Face, ModelScope) and the Gallery only unlocked the held previews near the visible area (±200 px), so the bar stayed and previews further up or down kept their Load placeholder. It now unlocks every held preview in that list, on screen or not.

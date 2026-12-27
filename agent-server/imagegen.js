@@ -300,7 +300,8 @@ export function makeImageGen({ comfyBase, vault = null, gpu = null, loras = null
   // list_loras (1.7.35): filtered, one line per character, for the model's arguments.
   async function listLoras(args = {}, ckpt = "") {
     let lib = [], libKnown = true;
-    try { const r = await loras?.list?.(); if (!r) libKnown = false; lib = r?.items || []; } catch { libKnown = false; }
+    // 2.3.3: listForTools = every installed file plus descriptions / tags for search, and names only ComfyUI lists.
+    try { const r = await (loras?.listForTools ? loras.listForTools() : loras?.list?.()); if (!r) libKnown = false; lib = r?.items || []; } catch { libKnown = false; }
     return AL.listLorasText(lib, args, { ckptBase: await ckptBaseOf(ckpt), libKnown });
   }
   function invalidate() { catCache = { key: null, at: 0, text: "" }; }

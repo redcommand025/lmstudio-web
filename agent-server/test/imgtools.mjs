@@ -65,7 +65,7 @@ const one = (name, o = {}) => AL.resolveChoice({ wanted: [{ name }], lib, known,
 // ---------- 2) list_loras ----------
 {
   const t = AL.listLorasText(lib, {}, { ckptBase: "SDXL" });
-  ok(/^5 LoRAs \(of 5 in the library\); checkpoint base: SDXL/.test(t) && /^- asuka_xl \[Character · SDXL · fits\] · triggers: asuka langley, souryuu \(3 versions, use this one\)$/m.test(t), "list_loras: one line per character, name first, category, base, fit, triggers", t);
+  ok(/^7 LoRAs \(of 7 in the library\); checkpoint base: SDXL/.test(t) && /^- asuka_xl \[Character · SDXL · fits\] · triggers: asuka langley, souryuu$/m.test(t) && (t.match(/asuka/gi) || []).length >= 3, "list_loras: one line per installed file (every version), name first, category, base, fit, triggers", t);
   ok(/^- rei_v1 "Ayanami Rei - Evangelion"/m.test(t) && /pixel_art_sd15 \[Style · SD 1.5 · other base\] · strength 0.8/.test(t), "list_loras: Civitai name, base mismatch and saved strength are shown", t);
   const q = AL.listLorasText(lib, { query: "rei" }, { ckptBase: "SDXL" });
   ok(/matching "rei"/.test(q) && /rei_v1/.test(q) && !/asuka/.test(q), "list_loras: query filters", q);
@@ -79,8 +79,10 @@ const one = (name, o = {}) => AL.resolveChoice({ wanted: [{ name }], lib, known,
   ok(AL.listLorasText([], {}) === "The user's LoRA library is empty. Call generate_image without loras." && /couldn't be read/.test(AL.listLorasText([], {}, { libKnown: false })), "list_loras: empty library / unreadable library");
   const big = Array.from({ length: 120 }, (_, i) => ({ name: "style_" + i, file: "style_" + i + ".safetensors", categories: ["Style"], triggers: [] }));
   const p1 = AL.listLorasText(big, {}), p2 = AL.listLorasText(big, { offset: "40" });
-  ok(/Showing 1-40\./.test(p1) && /more: call list_loras again with offset 40/.test(p1) && p1.length < 6500, "list_loras: big libraries are paged (40 lines) with a hint for the next page", p1.slice(0, 300));
-  ok(/Showing 41-80\./.test(p2) && /style_/.test(p2), "list_loras: offset (as text) shows the next page", p2.slice(0, 200));
+  ok(/^120 LoRAs/.test(p1) && (p1.match(/^- style_/gm) || []).length === 120, "list_loras: a 120-LoRA library is listed in full by default (no 40-line cap)", p1.slice(0, 300));
+  const p3 = AL.listLorasText(big, { limit: 40 }), p4 = AL.listLorasText(big, { offset: "40", limit: 40 });
+  ok(/Showing 1-40 of 120\./.test(p3) && /next_offset 40/.test(p3), "list_loras: an explicit limit pages, with the next offset", p3.slice(0, 300));
+  ok(/Showing 41-80 of 120\./.test(p4) && /style_/.test(p4) && /style_/.test(p2), "list_loras: offset (as text) shows the next page", p4.slice(0, 200));
   ok(/past the end/.test(AL.listLorasText(big, { offset: 500 })), "list_loras: offset past the end");
   ok(/style_0/.test(AL.listLorasText(big, "style 0")), "list_loras: a plain string argument is taken as the query");
 }
@@ -190,7 +192,7 @@ try {
   let s = await startChat("loras for asuka?"); await waitRun(s.json.run.id);
   let tm = toolTexts().find((t) => /LoRA/.test(t));
   ok(lmLog.chats[0]?.tools?.some((t) => t.function.name === "list_loras" && t.function.parameters?.properties?.query), "rig chat: list_loras is offered with its query filter", lmLog.chats[0]?.tools?.map((t) => t.function.name));
-  ok(tm && /matching "asuka"/.test(tm) && /asuka_\w+/.test(tm) && /2 versions, use this one/.test(tm) && !/pixel_art/.test(tm), "rig chat: list_loras query returns only matching LoRAs", tm);
+  ok(tm && /matching "asuka"/.test(tm) && /asuka_\w+/.test(tm) && /asuka_pony_v2/.test(tm) && /asuka_xl/.test(tm) && !/pixel_art/.test(tm), "rig chat: list_loras query returns only matching LoRAs, each version on its own line", tm);
 
   SCEN.steps = [{ name: "list_loras", args: {} }];
   lmLog.chats.length = 0;

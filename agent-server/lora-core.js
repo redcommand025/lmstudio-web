@@ -340,3 +340,142 @@ export function msReadmeImages(readme, repo, base = "https://www.modelscope.cn",
   }
   return out.slice(0, max);
 }
+
+// ---------- forgiving search (2.3.3) ----------
+// Shared by list_loras (helper) and the LoRA Library search box (site). Case-, separator- and order-insensitive,
+// splits camelCase and letter/digit boundaries, light plural stemming, light typo tolerance, and a partial
+// fallback only when no item matches every word. Results are ranked by match quality.
+const foldText = (s) => String(s ?? "").normalize("NFKD").replace(/\p{M}+/gu, "").replace(/([\p{Ll}\p{N}])(\p{Lu})/gu, "$1 $2").replace(/(\p{L})(\p{N})/gu, "$1 $2").replace(/(\p{N})(\p{L})/gu, "$1 $2").toLowerCase();
+export function searchTokens(s) { return foldText(s).match(/[\p{L}\p{N}]+/gu) || []; }
+export function stemToken(w) {
+  w = String(w || "");
+  if (w.length > 4 && /ies$/.test(w)) return w.slice(0, -3) + "y";
+  if (w.length > 4 && /(ches|shes|sses|xes|zes)$/.test(w)) return w.slice(0, -2);
+  if (w.length > 3 && /s$/.test(w) && !/(ss|us|is)$/.test(w)) return w.slice(0, -1);
+  return w;
+}
+const compactText = (s) => searchTokens(s).join("");
+function editDist(a, b, max) {
+  if (Math.abs(a.length - b.length) > max) return max + 1;
+  let prev = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    const cur = [i]; let rowMin = i;
+    for (let j = 1; j <= b.length; j++) { cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1)); if (cur[j] < rowMin) rowMin = cur[j]; }
+    if (rowMin > max) return max + 1;
+    prev = cur;
+  }
+  return prev[b.length];
+}
+// How well one query word matches one field: 1 exact word, 0.9 prefix / joined spelling, 0.75 inside a word,
+// 0.6 typo, 0.5 joined typo, 0 none.
+function tokenInField(qt, f) {
+  const qs = stemToken(qt);
+  let best = 0;
+  for (const t of f.toks) {
+    if (t === qt || f.stems.has(t) && stemToken(t) === qs || stemToken(t) === qs) return 1;
+  }
+  if (qt.length >= 3) {
+    for (const t of f.toks) if (t.startsWith(qt) || stemToken(t).startsWith(qs) && qs.length >= 3) { best = Math.max(best, 0.9); break; }
+    if (best < 0.9 && qt.length >= 4 && f.compact.includes(qt)) best = 0.9;
+    if (best < 0.75 && qt.length >= 4) for (const t of f.toks) if (t.length > qt.length && t.includes(qt)) { best = 0.75; break; }
+  } else if (qt.length === 2 && f.compact.includes(qt) && /^\d/.test(qt)) best = Math.max(best, 0.6);
+  if (best < 0.6 && qt.length >= 4) {
+    const max = qt.length >= 7 ? 2 : 1;
+    for (const t of f.toks) {
+      if (t.length < 3) continue;
+      if (editDist(qt, t, max) <= max || editDist(qs, stemToken(t), max) <= max) { best = 0.6; break; }
+      // typo in the prefix ("vaperon" vs "vaporeon…")
+      if (t.length > qt.length + 1 && editDist(qt, t.slice(0, qt.length), 1) <= 1 && qt.length >= 5) { best = Math.max(best, 0.5); }
+    }
+    if (best < 0.5 && qt.length >= 5) {
+      // joined spelling with a typo: slide over the compact text
+      const c = f.compact;
+      for (let i = 0; i + qt.length - 1 <= c.length && best < 0.5; i++) for (const len of [qt.length - 1, qt.length, qt.length + 1]) {
+        if (i + len <= c.length && editDist(qt, c.substr(i, len), 1) <= 1) { best = 0.5; break; }
+      }
+    }
+  }
+  return best;
+}
+const mkField = (text, weight, kind) => { const toks = searchTokens(text); return toks.length ? { toks, stems: new Set(toks.map(stemToken)), compact: toks.join(""), weight, kind } : null; };
+const trigText = (t) => (Array.isArray(t) ? t : []).map((x) => String(x?.w ?? x ?? "")).join(" ");
+// Searchable fields of a LoRA (library item, slim or full) with weights.
+export function loraSearchFields(it = {}) {
+  const file = String(it.file || "").replace(/\\/g, "/").replace(/\.(safetensors|ckpt|pt|pth|bin|sft|pkl)$/i, "");
+  const c = it.civitai || {}, hf = it.hf || {}, info = it.info || {};
+  const list = [
+    mkField(file.split("/").pop(), 1, "name"), mkField(it.name, 1, "name"),
+    mkField(c.name || hf.name || info.modelName, 0.97, "title"), mkField(c.version || info.versionName, 0.8, "title"),
+    mkField(file.includes("/") ? file.split("/").slice(0, -1).join(" ") : "", 0.85, "folder"),
+    mkField(trigText(it.triggers), 0.9, "trigger"),
+    mkField([...(c.tags || []), ...(hf.tags || []), ...(info.tags || []), ...(it.tags || []), ...(it.trainTags || info.trainTags || [])].join(" "), 0.75, "tag"),
+    mkField((it.categories || []).join(" "), 0.75, "category"),
+    mkField(it.base, 0.7, "base"),
+    mkField([it.userDescription, c.description, c.info, hf.description, it.fileDescription, info.description].filter(Boolean).join(" ").slice(0, 4000), 0.6, "description"),
+    mkField([it.userAuthor, c.author, hf.author, it.fileAuthor, info.author, it.author].filter(Boolean).join(" "), 0.6, "author"),
+  ].filter(Boolean);
+  return list;
+}
+// Score one item against a query. → { score, all, matched, strong } (score 0 = no match)
+export function scoreLoraQuery(query, it, fields = null) {
+  const qTokens = [...new Set(searchTokens(query))].slice(0, 12);
+  if (!qTokens.length) return { score: 1, all: true, matched: 0, strong: 0 };
+  const fs = fields || loraSearchFields(it);
+  const per = qTokens.map((qt) => { let best = 0, w = 0, kind = ""; for (const f of fs) { const m = tokenInField(qt, f); if (!m) continue; const s = m * f.weight; if (s > best) { best = s; w = m; kind = f.kind; } } return { qt, s: best, m: w, kind }; });
+  const matched = per.filter((p) => p.s > 0).length;
+  const strong = per.filter((p) => p.m >= 0.75).length;
+  const qc = compactText(query), qcs = searchTokens(query).map(stemToken).join("");
+  let phrase = 0, namePhrase = 0;
+  for (const f of fs) {
+    const fc = f.toks.map(stemToken).join("");
+    if (fc === qcs || f.compact === qc) { phrase = Math.max(phrase, 1 * f.weight + 0.3); if (f.kind === "name" || f.kind === "title") namePhrase = 2; }
+    else if (qc.length >= 3 && (f.compact.includes(qc) || fc.includes(qcs))) { phrase = Math.max(phrase, 0.6 * f.weight); if (f.kind === "name" || f.kind === "title") namePhrase = Math.max(namePhrase, 1); }
+  }
+  const avg = per.reduce((a, p) => a + p.s, 0) / qTokens.length;
+  const all = matched === qTokens.length;
+  const score = (all ? 10 : 0) + namePhrase * 2 + phrase + avg * 3 + (strong / qTokens.length);
+  return { score: matched ? score : 0, all, matched, strong, n: qTokens.length };
+}
+// Rank items for a query. Every word must match (any order, any field) when anything does; otherwise the closest
+// partial / fuzzy matches (at least half the words, and at least one solid word match) are returned.
+// → { items: [{ item, score, all }], mode: "all" | "partial" | "none" | "empty" }
+export function searchLoras(items, query) {
+  const list = Array.isArray(items) ? items : [];
+  if (!searchTokens(query).length) return { items: list.map((item) => ({ item, score: 1, all: true })), mode: "empty" };
+  const scored = list.map((item, i) => ({ item, i, ...scoreLoraQuery(query, item) })).filter((x) => x.score > 0);
+  const full = scored.filter((x) => x.all);
+  let pick, mode;
+  if (full.length) { pick = full; mode = "all"; }
+  else {
+    pick = scored.filter((x) => x.matched * 2 >= x.n && x.strong >= 1);
+    if (!pick.length && scored.length) { const top = Math.max(...scored.map((x) => x.score)); pick = scored.filter((x) => x.strong >= 1 && x.score >= top - 0.5); }
+    mode = pick.length ? "partial" : "none";
+  }
+  pick.sort((a, b) => b.score - a.score || a.i - b.i);
+  return { items: pick.map(({ item, score, all }) => ({ item, score, all })), mode };
+}
+// Forgiving category match: case / separator / plural insensitive, partial ("char" → "Character").
+export function categoryMatches(categories, want) {
+  const w = searchTokens(want).map(stemToken);
+  if (!w.length) return true;
+  const wc = w.join("");
+  return (categories || []).some((c) => {
+    const ct = searchTokens(c).map(stemToken), cc = ct.join("");
+    if (!cc) return false;
+    if (cc === wc || cc.includes(wc) || (cc.length >= 3 && wc.includes(cc))) return true;
+    return w.every((t) => ct.some((x) => x === t || (t.length >= 3 && x.startsWith(t)) || (t.length >= 4 && editDist(t, x, 1) <= 1)));
+  });
+}
+// Forgiving base-model match: "sdxl" → "SDXL 1.0", "sd 1.5" → "SD 1.5", "pony" → "Pony". Same family
+// (Pony / Illustrious on SDXL) counts as a softer match.
+export function baseMatches(itemBase, want) {
+  const w = String(want || "").trim();
+  if (!w) return "";
+  const ib = String(itemBase || "");
+  if (!ib) return "";
+  const nw = normBase(w), nb = normBase(ib);
+  if (nw && nb) { const m = baseMatch(nb, nw); return m === "ok" ? "ok" : m === "soft" ? "soft" : ""; }
+  const a = compactText(ib), b = compactText(w);
+  if (a && b && (a.includes(b) || b.includes(a))) return "ok";
+  return "";
+}

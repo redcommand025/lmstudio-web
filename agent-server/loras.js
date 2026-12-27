@@ -23,7 +23,7 @@ import * as LC from "./lora-core.js";
 import { previewWidth, previewQuality, isProgressiveFmt, makePreview } from "./previews.js";
 
 export const STARTER_CATEGORIES = ["Pokemon_anthro", "Pokemon_feral"];
-const EXT = /\.(safetensors|pt|ckpt)$/i;
+const EXT = /\.(safetensors|sft|pt|ckpt|pth)$/i; // 2.3.3: also .pth / .sft, which ComfyUI lists as LoRAs
 const MAX_HEADER = 100 * 1024 * 1024;
 const MAX_PREVIEW = 12 * 1024 * 1024;
 export const INFO_V = 2; // bumps when the stored info (author, description, tags, preview list) gains fields
@@ -371,13 +371,22 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
     if (f !== root && !f.startsWith(root.endsWith(path.sep) ? root : root + path.sep)) throw Object.assign(new Error(`That file isn't in the ${label} folder.`), { status: 400 });
     return f;
   }
-  function walk(root, sub = "", out = [], depth = 0) {
+  // 2.3.3: follows symlinks (linked LoRA files and linked subfolders, which ComfyUI lists but Dirent.isFile() skips),
+  // guards against link loops, and goes 16 folders deep.
+  function walk(root, sub = "", out = [], depth = 0, seen = null) {
+    if (!seen) { seen = new Set(); try { seen.add(fs.realpathSync(root)); } catch {} }
     let ents = []; try { ents = fs.readdirSync(path.join(root, sub), { withFileTypes: true }); } catch { return out; }
     for (const e of ents) {
       if (e.name.startsWith(".")) continue;
       const rel = sub ? path.join(sub, e.name) : e.name;
-      if (e.isDirectory() && depth < 6) walk(root, rel, out, depth + 1);
-      else if (e.isFile() && EXT.test(e.name)) { try { const st = fs.statSync(path.join(root, rel)); out.push({ rel, size: st.size, mtimeMs: Math.round(st.mtimeMs) }); } catch {} }
+      let isDir = e.isDirectory(), isFile = e.isFile();
+      if (e.isSymbolicLink()) { try { const st = fs.statSync(path.join(root, rel)); isDir = st.isDirectory(); isFile = st.isFile(); } catch { continue; } }
+      if (isDir && depth < 16) {
+        let real = ""; try { real = fs.realpathSync(path.join(root, rel)); } catch { continue; }
+        if (seen.has(real)) continue;
+        seen.add(real);
+        walk(root, rel, out, depth + 1, seen);
+      } else if (isFile && EXT.test(e.name)) { try { const st = fs.statSync(path.join(root, rel)); out.push({ rel, size: st.size, mtimeMs: Math.round(st.mtimeMs) }); } catch {} }
     }
     return out;
   }
@@ -726,6 +735,35 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
       hashing: { pending: hashQ.length + (hashing ? 1 : 0), total: hashTotal }, looking: lookQ.length + (looking ? 1 : 0),
       civitaiKey: !!conf().civitaiKey, hfToken: !!conf().hfToken, msToken: !!conf().msToken, modelscope: true, jobs: jobsView(), vault: !!vault?.active?.(),
     };
+  }
+  // 2.3.3: the list for list_loras. Every installed LoRA file, with the extra fields the forgiving search looks at
+  // (description, tags, training tags, author, folder) that the slim page list leaves out, plus LoRA names ComfyUI
+  // itself lists that the folder scan didn't find (another loras folder, e.g. from extra_model_paths.yaml).
+  async function comfyLoraNames() {
+    try { const j = await comfyJson("/models/loras", 2500); return Array.isArray(j) ? j.map((n) => String(n).replace(/\\/g, "/")) : []; } catch { return []; }
+  }
+  async function listForTools() {
+    const base = await list();
+    const items = scan.files.map((f, k) => {
+      const h = data.files[f.rel]?.hash; const it = (h && data.items[h]) || data.items["f:" + f.rel] || {};
+      const v = base.items[k] || view(h ? { ...it, hash: h } : it, f);
+      const c = it.civitai || null;
+      return { ...v, file: String(f.rel).split(path.sep).join("/"),
+        civitai: c ? { ...(v.civitai || {}), name: c.name || "", version: c.version || "", tags: c.tags || [], description: c.info || c.description || "", author: c.author || "", modelId: c.modelId || null } : v.civitai,
+        hf: it.hf ? { name: it.hf.name || "", tags: it.hf.tags || [], description: it.hf.description || "", author: it.hf.author || "" } : undefined,
+        trainTags: (it.trainTags || []).slice(0, 60), userDescription: it.userDescription, fileDescription: it.fileDescription, userAuthor: it.userAuthor, fileAuthor: it.fileAuthor };
+    });
+    const have = new Set(items.map((i) => i.file.toLowerCase()));
+    const haveBase = new Map();
+    for (const i of items) { const b = i.file.split("/").pop().toLowerCase(); haveBase.set(b, (haveBase.get(b) || 0) + 1); }
+    for (const n of await comfyLoraNames()) {
+      if (!EXT.test(n) || have.has(n.toLowerCase())) continue;
+      // Same file name in a subfolder is the same file when ComfyUI reports it without its folder.
+      if (!n.includes("/") && haveBase.get(n.toLowerCase())) continue;
+      have.add(n.toLowerCase());
+      items.push({ id: "c:" + n, hash: "", file: n, name: n.split("/").pop().replace(EXT, ""), categories: [], triggers: [], base: LC.normBase(LC.baseFromName(n)) || "", civitai: null, favorite: false, strength: 1, clipStrength: 1, comfyOnly: true });
+    }
+    return { ...base, items };
   }
   const itemFor = (id) => {
     if (data.items[id]) return data.items[id];
@@ -2061,5 +2099,5 @@ export function makeLoras({ cfg, save, dir, vault = null, keepAwake = null, help
     return walk(d).filter((f) => /\.safetensors$/i.test(f.rel)).map((f) => ({ name: f.rel.split(path.sep).join("/"), size: f.size, full: path.join(d, f.rel) }));
   }
 
-  return { sortCkpts, route, boot, rescan, rescanCkpts, importTrained, ckptFiles, ckptDir, loraDir, list, listCkpts, ckptItemDetail, renameCkpt, removeCkpt, lookupCkpt, patch, used, categories, stacks, browse, hfRepo, msRepo, download, get, onDl, onChange, jobsView, jobAction, ckptBase, lookup, remove, rename, setConfig, itemDetail, _data: () => data, _jobs: jobs, _pump: () => Promise.all([hashing, looking]) };
+  return { sortCkpts, route, boot, rescan, rescanCkpts, importTrained, ckptFiles, ckptDir, loraDir, list, listCkpts, ckptItemDetail, renameCkpt, removeCkpt, lookupCkpt, patch, used, categories, stacks, browse, hfRepo, msRepo, download, get, onDl, onChange, jobsView, jobAction, ckptBase, lookup, listForTools, remove, rename, setConfig, itemDetail, _data: () => data, _jobs: jobs, _pump: () => Promise.all([hashing, looking]) };
 }

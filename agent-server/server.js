@@ -41,7 +41,7 @@ import { makePanic, panicArgs } from "./panic.js";
 import { makeLoraCreate } from "./loracreate.js";
 import { makeKeepAwake } from "./keepawake.js";
 
-const VERSION = "2.3.2";
+const VERSION = "2.3.3";
 // 1.6.3: which code is this? A stale npx cache can keep running an older helper. npx github:… unpacks the repo tarball,
 // whose package.json has no commit, so the commit is stamped here on each release (and read from git when run from a clone).
 const RELEASE_COMMIT = "";
@@ -912,7 +912,7 @@ const server = http.createServer(async (req, res) => {
     if (p === "/api/tools/call" && req.method === "POST") return await handleToolCall(req, res, cors);
     if (p === "/api/images/generate" && req.method === "POST") return await handleImageGenerate(req, res, cors);
     // 1.6.6: the compact LoRA list (one entry per character, with trigger words) for chats that run in the tab.
-    if (p === "/api/images/loras" && req.method === "GET") { const q = Object.fromEntries(url.searchParams); const filtered = ["query", "q", "search", "category", "base", "limit", "offset"].some((k) => q[k] != null && q[k] !== "");
+    if (p === "/api/images/loras" && req.method === "GET") { const q = Object.fromEntries(url.searchParams); const filtered = q.list === "1" || ["query", "q", "search", "category", "base", "limit", "offset"].some((k) => q[k] != null && q[k] !== ""); // 2.3.3: list=1 → the full list_loras list
       return send(res, 200, { ok: true, text: filtered ? await imagegen.listLoras(q, q.ckpt || "") : await imagegen.catalog(q.ckpt || "") }, cors); }
     // ---------- Chat mode web tools & reference images (v2.1.0) ----------
     if (p === "/api/chat-web/exec" && req.method === "POST") {
