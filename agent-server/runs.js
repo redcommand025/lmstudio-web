@@ -719,6 +719,7 @@ export class RunEngine {
     // Long-chat handling (helper 1.2.4+): the helper builds the prompt itself (summary checkpoint + memory + recent
     // messages), compacting first when needed, so it works with no browser tab open.
     let messages = o.messages || [], mode = "off", names = [], cat = "";
+    const shownAcc = []; // v2.3.0: grabbed images to display inline in this reply
     if (r.ctx) {
       await this._ctxLoad(r);
       const x = r.ctx, thread = r.thread || [];
@@ -795,7 +796,7 @@ export class RunEngine {
       const res = await C.chatToolRounds({
         messages, mode, names, callOnce,
         exec: (name, args) => this._ctxTool(r, name, args),
-        onTool: (t) => { SL.addTool(t); this._emit(r, "ctool", { name: t.name, label: t.label, ok: t.result.ok, step: SL.steps[SL.steps.length - 1], ...(t.result.image ? { image: t.result.image } : {}), ...(t.result.refs ? { refs: t.result.refs } : {}), ...(t.result.grabbed ? { grabbed: t.result.grabbed } : {}) }); },
+        onTool: (t) => { SL.addTool(t); if (t.name === "grab_image" && t.result?.ok && Array.isArray(t.result.shown)) for (const g of t.result.shown) { const sl = C.slimShownRef(g); if (sl && !shownAcc.some((x) => x.id === sl.id)) shownAcc.push(sl); } this._emit(r, "ctool", { name: t.name, label: t.label, ok: t.result.ok, step: SL.steps[SL.steps.length - 1], ...(t.result.image ? { image: t.result.image } : {}), ...(t.result.refs ? { refs: t.result.refs } : {}), ...(t.result.grabbed ? { grabbed: t.result.grabbed } : {}), ...(Array.isArray(t.result.shown) && t.result.shown.length ? { shown: t.result.shown.map((g) => C.slimShownRef(g)).filter(Boolean) } : {}) }); },
         onAfterRound: async (msgs, roundResults) => {
           const grabbedNow = roundResults.flatMap((x) => (x.name === "grab_image" && x.result?.ok && Array.isArray(x.result.grabbed) ? x.result.grabbed : []));
           if (!grabbedNow.length || !this.hooks?.chatRefs) return;
@@ -815,6 +816,21 @@ export class RunEngine {
     }
     this._flushDelta(r);
     if (usage) this._emit(r, "usage", { usage });
+
+    // v2.3.0: which grabbed refs this reply shows inline (tool show_in_chat + ![caption](ref:ref_N) in the text).
+    const shownFor = async (text, prev) => {
+      let known = null;
+      const mdIds = C.refsFromMarkdown(text);
+      if (mdIds.length && this.hooks?.chatRefs && r.convId) {
+        try { known = (this.hooks.chatRefs.list(r.convId).refs || []).map((x) => x.id); } catch { known = []; }
+      }
+      const out = [];
+      const add = (g) => { const sl = C.slimShownRef(g); if (sl && !out.some((x) => x.id === sl.id)) out.push(sl); };
+      for (const g of Array.isArray(prev) ? prev : []) add(g);
+      for (const g of shownAcc) add(g);
+      for (const g of C.collectShownRefs([], text, known || (mdIds.length ? [] : null))) add(g);
+      return out.slice(0, 12);
+    };
     const shown = C.stripToolCalls(content);
     let full = (reasoning ? `<think>${reasoning}</think>\n\n` : "") + shown;
     if (r.cont && full.trim()) {
@@ -827,7 +843,8 @@ export class RunEngine {
       catch (e) { unsaved = true; this.log.warn?.(`[runs] ${r.id} couldn't save the continued reply (${e.message}); the site will save it`); }
       const msg = { role: "assistant", content: all, id: r.cont.id };
       { const st = SL.out(); if (C.stepsWorthSaving(st)) msg.meta = { steps: st }; }
-      if (r.thread) { const t = r.thread.find((m) => m.id === r.cont.id); if (t) t.content = all; }
+      { const prevShown = r.thread?.find((m) => m.id === r.cont.id)?.meta?.shownRefs; const sh = await shownFor(all, prevShown); if (sh.length) msg.meta = { ...(msg.meta || {}), shownRefs: sh }; }
+      if (r.thread) { const t = r.thread.find((m) => m.id === r.cont.id); if (t) { t.content = all; if (msg.meta?.shownRefs) t.meta = { ...(t.meta || {}), shownRefs: msg.meta.shownRefs }; } }
       this._emit(r, "cmsg", { msg, id: r.cont.id, continued: true, ...(unsaved ? { unsaved: true } : {}) });
       full = ""; r.contSaved = true;
     }
@@ -837,6 +854,7 @@ export class RunEngine {
       const msg = { role: "assistant", content: full };
       if (log.length) msg.meta = { tools: log };
       { const st = SL.out(); if (C.stepsWorthSaving(st)) msg.meta = { ...(msg.meta || {}), steps: st }; }
+      { const sh = await shownFor(full, null); if (sh.length) msg.meta = { ...(msg.meta || {}), shownRefs: sh }; }
       const row = await this._save(r, msg);
       if (r.thread) r.thread.push(msg);
       this._emit(r, "cmsg", { msg, id: row.id });

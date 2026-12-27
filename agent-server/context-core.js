@@ -421,10 +421,12 @@ TOOL_DEFS.search_images = {
   readOnly: true,
 };
 TOOL_DEFS.grab_image = {
-  description: "Download one or more images from web URLs and attach them to this chat as prompt references (ref_1, ref_2, ...). Grabbed images appear in the user's References button (where they can view or remove them) and are automatically included as visual/prompt references on subsequent turns and usable via generate_image(reference_image).",
+  description: "Download one or more images from web URLs and attach them to this chat as prompt references (ref_1, ref_2, ...). Grabbed images appear in the user's References button (where they can view or remove them) and are automatically included as visual/prompt references on subsequent turns and usable via generate_image(reference_image). Set show_in_chat: true when the user wants to SEE the images: they are then displayed inline inside your chat reply. To show images already grabbed earlier, call with ref_ids (e.g. [\"ref_1\"]) and show_in_chat: true (no url needed).",
   parameters: { type: "object", properties: {
     url: { type: "string", description: "Single http(s) image URL to grab" },
     urls: { type: "array", items: { type: "string" }, description: "Multiple http(s) image URLs to grab at once (up to 6)" },
+    show_in_chat: { type: "boolean", description: "true = display these images inline in your chat reply (use when the user asks to see, find, or be given images). Omit or false = keep them only as references in the References button." },
+    ref_ids: { type: "array", items: { type: "string" }, description: "Already-grabbed reference ids (e.g. [\"ref_1\", \"ref_2\"]) to show inline when show_in_chat is true, without downloading again" },
     caption: { type: "string", description: "Short descriptive label for the reference image (optional)" },
     page_url: { type: "string", description: "Source webpage URL where the image was found (optional)" },
   } },
@@ -621,7 +623,7 @@ export async function execTool(name, args, { msgs = [], memories = [], memoryIO 
       const outLabel = name === "grab_image" && r.ok && Array.isArray(r.grabbed) && r.grabbed.length
         ? (r.grabbed.length === 1 ? `Grabbed reference ${r.grabbed[0].id}: ${String(r.grabbed[0].label || "").slice(0, 50)}` : `Grabbed ${r.grabbed.length} reference images (${r.grabbed.map((g) => g.id).join(", ")})`)
         : label;
-      return { ok: !!r.ok, content: String(r.content || ""), label: outLabel, ...(r.refs ? { refs: r.refs } : {}), ...(r.grabbed ? { grabbed: r.grabbed } : {}) };
+      return { ok: !!r.ok, content: String(r.content || ""), label: outLabel, ...(r.refs ? { refs: r.refs } : {}), ...(r.grabbed ? { grabbed: r.grabbed } : {}), ...(Array.isArray(r.shown) && r.shown.length ? { shown: r.shown } : {}) };
     }
     return { ok: false, content: `Error: unknown tool "${name}".`, label };
   } catch (e) {
@@ -689,7 +691,9 @@ export function webToolsPrompt(hasImageGen = false) {
   return [
     "WEB & REFERENCE IMAGE TOOLS",
     "You can search the web (web_search), open and read pages including their image URLs (web_browse), search for images (search_images), and download images as prompt references for this chat (grab_image).",
-    "When the user asks you to find, gather, or use reference images, call search_images or web_browse and then grab_image on the best image URL(s). Grabbed images stay attached to this chat (ref_1, ref_2, ...) until the user removes them." + (hasImageGen ? " You can also pass reference_image=\"ref_1\" (or \"latest\") to generate_image to use a grabbed image as the starting reference." : ""),
+    "When the user asks you to find, gather, or use reference images, call search_images or web_browse and then grab_image on the best image URL(s). Grabbed images stay attached to this chat (ref_1, ref_2, ...) until the user removes them.",
+    "SHOWING IMAGES TO THE USER: when the user asks to SEE, FIND, or be GIVEN images (e.g. \"give me images of…\", \"show me pictures of…\"), call search_images (or web_browse), then call grab_image with the best image URL(s) and show_in_chat: true so the images appear right inside your chat reply. To show images that were already grabbed earlier in this chat, call grab_image with ref_ids (e.g. [\"ref_1\"]) and show_in_chat: true. You can also write ![caption](ref:ref_1) in your reply to display a grabbed image inline. Don't paste raw image URLs instead.",
+    "When you gather images only as behind-the-scenes prompt or generation references, leave show_in_chat out (or false) so they stay tucked in the References button." + (hasImageGen ? " You can also pass reference_image=\"ref_1\" (or \"latest\") to generate_image to use a grabbed image as the starting reference." : ""),
   ].join("\n");
 }
 
@@ -822,4 +826,36 @@ export function makeStepLog() {
 export function stepsWorthSaving(steps) {
   if (!Array.isArray(steps) || !steps.length) return false;
   return steps.some((s) => s.k === "tool") || steps.filter((s) => s.k === "think").length > 1;
+}
+
+// v2.3.0: inline grabbed images shown in an assistant reply. Lightweight metadata only (never image bytes).
+export const REF_MD_RE = /!\[[^\]\n]*\]\(\s*<?ref:(ref_\d{1,6})>?(?:\s+"[^"]*")?\s*\)/gi;
+export function refsFromMarkdown(text) {
+  const out = [];
+  for (const m of String(text || "").matchAll(REF_MD_RE)) { const id = m[1].toLowerCase(); if (!out.includes(id)) out.push(id); }
+  return out;
+}
+export function slimShownRef(g) {
+  if (!g) return null;
+  const id = String(typeof g === "string" ? g : g.id || "").trim().toLowerCase();
+  if (!/^ref_\d{1,6}$/.test(id)) return null;
+  if (typeof g === "string") return { id };
+  const o = { id };
+  const label = String(g.label || g.caption || "").replace(/\s+/g, " ").trim().slice(0, 140);
+  if (label) o.label = label;
+  const dom = String(g.sourceDomain || "").trim().slice(0, 120);
+  if (dom) o.sourceDomain = dom;
+  return o;
+}
+// Merge shown refs from grab_image results (result.shown) and ![caption](ref:ref_N) written in the reply.
+// Markdown refs are only accepted when they name a reference that exists in this chat (knownIds), when known.
+export function collectShownRefs(toolResults, replyText, knownIds = null) {
+  const out = [];
+  const add = (g) => { const s = slimShownRef(g); if (s && !out.some((x) => x.id === s.id)) out.push(s); };
+  for (const t of toolResults || []) {
+    if (t && t.name === "grab_image" && t.result?.ok && Array.isArray(t.result.shown)) for (const g of t.result.shown) add(g);
+  }
+  const known = knownIds ? new Set([...knownIds].map((x) => String(x).toLowerCase())) : null;
+  for (const id of refsFromMarkdown(replyText)) if (!known || known.has(id)) add(id);
+  return out.slice(0, 12);
 }

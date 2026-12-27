@@ -181,7 +181,10 @@ function startApp() {
   function fmtBytes(b) { if (!b) return ""; const g = b / 1024 ** 3; return g >= 1 ? g.toFixed(1) + " GB" : (b / 1024 ** 2).toFixed(0) + " MB"; }
 
   marked.setOptions({ gfm: true, breaks: true });
+  // v2.3.0: ![caption](ref:ref_1) in a reply shows that grabbed image as an inline tile, not a broken <img>.
+  const stripRefMd = (t) => String(t || "").replace(/!\[[^\]\n]*\]\(\s*<?ref:ref_\d{1,6}>?(?:\s+"[^"]*")?\s*\)/gi, "");
   function renderMarkdown(text) {
+    text = stripRefMd(text);
     let html = "";
     // Split out <think>…</think> reasoning blocks into collapsibles.
     const re = /<think>([\s\S]*?)(<\/think>|$)/g;
@@ -251,7 +254,7 @@ function startApp() {
     const bubble = row.querySelector(".bubble");
     const r = renderSteps(m, live);
     { const chips = bubble?.querySelector(":scope > .ctx-chips"); if (chips) { chips.classList.toggle("steps-hidden", !!r); if (r) chips.querySelectorAll(".ctx-chip").forEach((c) => c.classList.toggle("step-keep", /reference/i.test(c.textContent || ""))); } }
-    if (!r) { mdEl.innerHTML = renderMarkdown(m.content || ""); mdEl._steps = null; return; }
+    if (!r) { mdEl.innerHTML = renderMarkdown(m.content || ""); mdEl._steps = null; paintInlineGrabs(row, m); return; }
     mdEl._steps = r.steps;
     // Keep open detail panels open across repaints while streaming.
     const openIdx = [...mdEl.querySelectorAll(".step-tool")].map((el, i) => (el.querySelector(".step-chip")?.getAttribute("aria-expanded") === "true" ? i : -1)).filter((i) => i >= 0);
@@ -264,6 +267,7 @@ function startApp() {
       if (openIdx.includes(i)) { const b = el.querySelector(".step-chip"), d = el.querySelector(".step-detail"); b.setAttribute("aria-expanded", "true"); el.classList.add("open"); d.classList.remove("hidden"); fillStepDetail(d, s); }
     });
     if (!live) [...mdEl.querySelectorAll("details.think")].forEach((d, i) => { if (openThink[i] && !d.open && openThink.length) d.open = true; });
+    paintInlineGrabs(row, m);
   }
   document.addEventListener("click", (e) => {
     const b = e.target.closest?.(".step-chip"); if (!b) return;
@@ -1809,6 +1813,7 @@ function startApp() {
           if (SL && asst) { applySteps(); paintAssistant(row, asst, true); }
           if (d.image) showAiImage(row, d.image, run.id);
           if (Array.isArray(d.refs)) updateChatRefs(run.id, d.refs, false);
+          if (Array.isArray(d.shown) && d.shown.length && asst) { addShownRefs(asst, d.shown); paintInlineGrabs(row, asst); }
           break;
         case "init":
           if (ui.replay && d.lite) {
@@ -1839,6 +1844,8 @@ function startApp() {
           if (d.continued && d.unsaved && d.id) sb.from("messages").update({ content: asst.content }).eq("id", d.id).then(({ error }) => error && toast("Couldn't save reply: " + error.message, true));
           if (d.msg?.meta?.tools) asst.meta = { ...(asst.meta || {}), tools: d.msg.meta.tools };
           if (Array.isArray(d.msg?.meta?.steps)) asst.meta = { ...(asst.meta || {}), steps: d.continued ? [...prevSteps, ...d.msg.meta.steps] : d.msg.meta.steps };
+          if (Array.isArray(d.msg?.meta?.shownRefs)) asst.meta = { ...(asst.meta || {}), shownRefs: d.msg.meta.shownRefs };
+          if (Array.isArray(d.shownRefs) && d.shownRefs.length) asst.meta = { ...(asst.meta || {}), shownRefs: d.shownRefs };
           else applySteps();
           if (d.id) { asst.id = d.id; savedId = d.id; }
           finishRow();
@@ -1882,7 +1889,7 @@ function startApp() {
           const st = ev.type === "gone" ? "error" : d.status === "done" ? (failed ? "error" : "done") : d.status === "stopped" ? "stopped" : "error";
           if (ev.type === "gone" && row && !asst?.content) { mdEl.innerHTML = `<div class="err-text">The rig no longer has this run (the helper was reinstalled or it expired).</div>`; }
           if (asst?.content?.trim() && !ui.replay) {
-            asst.meta = { ...replyMeta(run, asst.content.replace(/<think>[\s\S]*?<\/think>/g, "") || asst.content, usage, tFirst, Date.now(), failed || st === "stopped"), ...(asst.meta?.tools ? { tools: asst.meta.tools } : {}), ...(asst.meta?.steps ? { steps: asst.meta.steps } : {}) };
+            asst.meta = { ...replyMeta(run, asst.content.replace(/<think>[\s\S]*?<\/think>/g, "") || asst.content, usage, tFirst, Date.now(), failed || st === "stopped"), ...(asst.meta?.tools ? { tools: asst.meta.tools } : {}), ...(asst.meta?.steps ? { steps: asst.meta.steps } : {}), ...(asst.meta?.shownRefs?.length ? { shownRefs: asst.meta.shownRefs } : {}), ...(asst.meta?.hiddenShown?.length ? { hiddenShown: asst.meta.hiddenShown } : {}) };
             if (!tFirst) delete asst.meta.tps;
           } else if (asst?.content?.trim() && (failed || st === "stopped")) asst.meta = { ...(asst.meta || {}), partial: true };
           if (asst?.meta) asst._dirtyMeta = true;
@@ -2265,6 +2272,7 @@ function startApp() {
       row.innerHTML = `<div class="avatar">AI</div><div class="bubble"><div class="md"></div></div>`;
       for (const t of m.meta?.tools || []) { window.LMWLong?.addChip(row, t.label); if (t.image) showAiImage(row, t.image, m.conversation_id || state.currentId); }
       paintAssistant(row, m);
+      paintInlineGrabs(row, m);
       decorateCode(row);
     }
     return row;
@@ -2515,6 +2523,7 @@ function startApp() {
     const ctrl = run.ctrl;
     let reasoning = "", content = "", thinkOpen = false, timer = 0, usage = null, failed = false, tFirst = 0;
     const toolLog = [];
+    const shownAcc = []; // v2.3.0
     const SL = window.LMWContext?.makeStepLog ? window.LMWContext.makeStepLog() : null;
     const stepsMeta = () => { const st = SL ? SL.out() : []; return window.LMWContext?.stepsWorthSaving?.(st) ? st : null; };
     const shown = () => (window.LMWContext ? window.LMWContext.stripToolCalls(content) : content);
@@ -2565,7 +2574,7 @@ function startApp() {
         const res = await C.chatToolRounds({
           messages: history, mode, names, callOnce,
           exec: (n, a) => { noteRunEvent(run, { type: "tool", data: { name: n, args: a } }); return window.LMWLong.execTool(convId, messages.filter((m) => m !== asst), n, a); },
-          onTool: (t) => { SL?.addTool(t); toolLog.push({ name: t.name, label: t.label, ok: t.result.ok, ...(t.result.image ? { image: t.result.image } : {}), ...(t.result.grabbed ? { grabbed: t.result.grabbed } : {}) }); window.LMWLong.addChip(row, t.label); if (t.result.image) showAiImage(row, t.result.image, convId); if (Array.isArray(t.result.refs)) updateChatRefs(convId, t.result.refs, false); },
+          onTool: (t) => { SL?.addTool(t); toolLog.push({ name: t.name, label: t.label, ok: t.result.ok, ...(t.result.image ? { image: t.result.image } : {}), ...(t.result.grabbed ? { grabbed: t.result.grabbed } : {}) }); window.LMWLong.addChip(row, t.label); if (t.result.image) showAiImage(row, t.result.image, convId); if (Array.isArray(t.result.refs)) updateChatRefs(convId, t.result.refs, false); if (t.name === "grab_image" && t.result.ok && Array.isArray(t.result.shown) && t.result.shown.length) { addShownRefs(shownAcc, t.result.shown); addShownRefs(asst, t.result.shown); paintInlineGrabs(row, asst); } },
           onAfterRound: async (msgs, roundResults) => {
             const grabbedNow = roundResults.flatMap((x) => (x.name === "grab_image" && x.result?.ok && Array.isArray(x.result.grabbed) ? x.result.grabbed : []));
             if (!grabbedNow.length || !rig.chatWebRefs) return;
@@ -2631,6 +2640,7 @@ function startApp() {
       const meta = replyMeta(run, content || reasoning, usage, tFirst, Date.now(), partial);
       if (toolLog.length) meta.tools = toolLog;
       if (asst.meta?.steps) meta.steps = asst.meta.steps;
+      { const sh = shownRefsForSave(asst, shownAcc, convId, cont); if (sh.length) meta.shownRefs = sh; else if (asst.meta?.shownRefs && !cont) { /* none */ } if (cont && asst.meta?.hiddenShown) meta.hiddenShown = asst.meta.hiddenShown; }
       if (cont && cont.meta?.tokens && !meta.est) meta.tokens += cont.meta.tokens;
       asst.meta = { ...meta, effort: meta.effort || asst.meta?.effort };
       setProgress(run, "reviewing", { reviewText: "Saving reply…" });
@@ -3088,6 +3098,117 @@ function startApp() {
     updateSend();
     paintModeActivity();
   }
+
+  // ---------- v2.3.0: grabbed images shown inline in an assistant reply ----------
+  const slimShown = (g) => {
+    const sl = window.LMWContext?.slimShownRef ? window.LMWContext.slimShownRef(g) : null;
+    if (sl) return sl;
+    const id = String(typeof g === "string" ? g : g?.id || "").trim().toLowerCase();
+    return /^ref_\d{1,6}$/.test(id) ? { id } : null;
+  };
+  // target is a message (writes meta.shownRefs) or an array accumulator.
+  function addShownRefs(target, list) {
+    if (!target || !Array.isArray(list)) return;
+    const arr = Array.isArray(target) ? target : (target.meta = { ...(target.meta || {}), shownRefs: Array.isArray(target.meta?.shownRefs) ? target.meta.shownRefs.slice() : [] }).shownRefs;
+    for (const g of list) { const sl = slimShown(g); if (sl && !arr.some((x) => x.id === sl.id)) arr.push(sl); }
+  }
+  function mdRefIds(text) {
+    if (window.LMWContext?.refsFromMarkdown) return window.LMWContext.refsFromMarkdown(text);
+    return [...String(text || "").matchAll(/!\[[^\]\n]*\]\(\s*<?ref:(ref_\d{1,6})/gi)].map((m) => m[1].toLowerCase());
+  }
+  function inlineShownList(m, convId) {
+    if (!m || m.role === "user") return [];
+    const hidden = new Set((m.meta?.hiddenShown || []).map((x) => String(x).toLowerCase()));
+    const entry = chatRefsMap.get(convId);
+    const known = entry && Array.isArray(entry.refs) ? new Set(entry.refs.map((r) => r.id)) : null;
+    const out = [];
+    const add = (g, requireKnown) => {
+      const sl = slimShown(g); if (!sl || hidden.has(sl.id) || out.some((x) => x.id === sl.id)) return;
+      if (requireKnown && known && !known.has(sl.id)) return;
+      const meta = entry?.refs?.find((r) => r.id === sl.id);
+      out.push({ id: sl.id, label: sl.label || meta?.label || "", sourceDomain: sl.sourceDomain || meta?.sourceDomain || "" });
+    };
+    for (const g of Array.isArray(m.meta?.shownRefs) ? m.meta.shownRefs : []) add(g, true);
+    for (const id of mdRefIds(m.content)) add(id, true);
+    // Markdown refs are only shown for references known to exist in this chat.
+    return out.filter((x) => !(mdRefIds(m.content).includes(x.id) && !(m.meta?.shownRefs || []).some((g) => (g.id || g) === x.id) && !known)).slice(0, 12);
+  }
+  function shownRefsForSave(asst, acc, convId, cont) {
+    const out = [];
+    const add = (g) => { const sl = slimShown(g); if (sl && !out.some((x) => x.id === sl.id)) out.push(sl); };
+    if (cont && Array.isArray(asst.meta?.shownRefs)) asst.meta.shownRefs.forEach(add);
+    (acc || []).forEach(add);
+    const known = chatRefsMap.get(convId)?.refs;
+    for (const id of mdRefIds(asst.content)) { if (!known || known.some((r) => r.id === id)) add(known?.find((r) => r.id === id) || id); }
+    const hidden = new Set(asst.meta?.hiddenShown || []);
+    return out.filter((x) => !hidden.has(x.id)).slice(0, 12);
+  }
+  function paintInlineGrabs(row, m) {
+    const bubble = row?.querySelector?.(":scope > .bubble"); if (!bubble || !m) return;
+    const convId = m.conversation_id || row._convId || state.currentId;
+    const list = inlineShownList(m, convId);
+    let box = bubble.querySelector(":scope > .inline-grabs");
+    if (!list.length) { box?.remove(); return; }
+    if (!box) { box = document.createElement("div"); box.className = "inline-grabs"; bubble.appendChild(box); }
+    const entry = chatRefsMap.get(convId);
+    const locked = !!entry?.locked;
+    const sig = JSON.stringify([list, locked]);
+    if (box.dataset.sig === sig) return;
+    box.dataset.sig = sig;
+    box.innerHTML = "";
+    if (locked) {
+      const note = document.createElement("div");
+      note.className = "inline-grabs-locked";
+      note.innerHTML = '<span aria-hidden="true">🔒</span> ' + list.length + " image" + (list.length === 1 ? "" : "s") + " hidden while Privacy Lock is locked.";
+      box.appendChild(note);
+      return;
+    }
+    const grid = document.createElement("div");
+    grid.className = "inline-grabs-grid";
+    for (const ref of list) {
+      const tile = document.createElement("figure");
+      tile.className = "inline-grab";
+      tile.dataset.refId = ref.id;
+      tile.innerHTML = '<button type="button" class="inline-grab-btn" title="View full image"><span class="inline-grab-ph" aria-hidden="true">🖼</span></button>'
+        + '<button type="button" class="inline-grab-x" title="Remove from this reply" aria-label="Remove ' + esc(ref.id) + ' from this reply">×</button>'
+        + '<figcaption class="inline-grab-cap"><span class="inline-grab-label">' + esc(ref.label || ref.id) + '</span>' + (ref.sourceDomain ? '<span class="inline-grab-domain">' + esc(ref.sourceDomain) + '</span>' : "") + '</figcaption>';
+      const btn = tile.querySelector(".inline-grab-btn");
+      btn.addEventListener("click", () => openRefsLightbox(convId, ref));
+      tile.querySelector(".inline-grab-x").addEventListener("click", (e) => { e.stopPropagation(); removeInlineGrab(row, m, ref.id); });
+      grid.appendChild(tile);
+      fetchRefBlobUrl(convId, ref.id, true).then((url) => {
+        if (!tile.isConnected) return;
+        if (!url) {
+          const lockedNow = !!chatRefsMap.get(convId)?.locked;
+          if (lockedNow) { box.dataset.sig = ""; paintInlineGrabs(row, m); }
+          else tile.classList.add("missing");
+          return;
+        }
+        btn.innerHTML = '<img class="inline-grab-img" src="' + url + '" alt="' + esc(ref.label || ref.id) + '" loading="lazy" decoding="async" />';
+      });
+    }
+    box.appendChild(grid);
+  }
+  function repaintInlineGrabs(convId) {
+    for (const row of document.querySelectorAll(".row.assistant")) {
+      if (row._msg && (!convId || (row._msg.conversation_id || state.currentId) === convId || state.currentId === convId)) { const b = row.querySelector(":scope > .bubble > .inline-grabs"); if (b) b.dataset.sig = ""; paintInlineGrabs(row, row._msg); }
+    }
+  }
+  async function removeInlineGrab(row, m, refId) {
+    const snap = captureScroll();
+    const hidden = new Set(m.meta?.hiddenShown || []);
+    hidden.add(refId);
+    m.meta = { ...(m.meta || {}), hiddenShown: [...hidden] };
+    if (Array.isArray(m.meta.shownRefs)) m.meta.shownRefs = m.meta.shownRefs.filter((g) => (g.id || g) !== refId);
+    const b = row.querySelector(":scope > .bubble > .inline-grabs"); if (b) b.dataset.sig = "";
+    paintInlineGrabs(row, m);
+    restoreScroll(snap);
+    if (m.id) {
+      try { const { error } = await sb.from("messages").update({ meta: m.meta }).eq("id", m.id); if (error) throw new Error(error.message); }
+      catch (e) { toast("Couldn't save removal: " + e.message, true); }
+    }
+  }
+
   // ---------- Chat Reference Images UI (v2.1.0) ----------
   const chatRefsMap = new Map(); // convId -> { refs: [...], locked: boolean }
   const refBlobCache = new Map(); // "convId:refId:thumb" -> blobUrl
@@ -3115,6 +3236,7 @@ function startApp() {
       if (res.status === 423) {
         const cur = chatRefsMap.get(convId);
         if (cur) { cur.locked = true; renderChatRefsBar(); }
+        else chatRefsMap.set(convId, { refs: [], locked: true });
         return null;
       }
       if (!res.ok) return null;
@@ -3129,6 +3251,7 @@ function startApp() {
     chatRefsMap.set(convId, { refs: Array.isArray(refs) ? refs : [], locked: !!locked });
     if (convId === state.currentId) renderChatRefsBar();
     if (refsModalConv === convId && !$("#refs-modal")?.classList.contains("hidden")) renderRefsModal(convId);
+    repaintInlineGrabs(convId);
   }
   async function loadChatRefs(convId) {
     if (!convId || !helperBase() || !isHelperPassthrough()) return;
@@ -3169,18 +3292,22 @@ function startApp() {
     }
   }
   async function removeChatRef(convId, refId) {
+    const snap = captureScroll();
     try {
       const r = await rigApi(`/api/chat-refs/${encodeURIComponent(convId)}/${encodeURIComponent(refId)}`, { method: "DELETE", headers: vaultHeaders() });
       revokeRefBlobs(convId, refId);
       updateChatRefs(convId, r?.refs || [], chatRefsMap.get(convId)?.locked || false);
+      restoreScroll(snap);
       toast(`Removed ${refId}`);
     } catch (e) { toast(e.message || "Couldn't remove reference image", true); }
   }
   async function clearChatRefs(convId) {
+    const snap = captureScroll();
     try {
       await rigApi(`/api/chat-refs/${encodeURIComponent(convId)}`, { method: "DELETE", headers: vaultHeaders() });
       revokeRefBlobs(convId);
       updateChatRefs(convId, [], false);
+      restoreScroll(snap);
       toast("Cleared all reference images");
     } catch (e) { toast(e.message || "Couldn't clear reference images", true); }
   }

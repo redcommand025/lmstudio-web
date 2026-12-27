@@ -3907,3 +3907,19 @@ details.think { max-width: 100%; }
 /* 2.2.0: older messages */
 .older-bar { display: flex; justify-content: center; padding: 4px 0 10px; }
 .older-btn { font-size: 12.5px; color: var(--muted); }
+
+/* v2.3.0: grabbed images shown inline in an assistant reply */
+.inline-grabs { margin-top: 10px; max-width: 100%; min-width: 0; }
+.inline-grabs-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); gap: 8px; max-width: 100%; }
+.inline-grab { position: relative; margin: 0; min-width: 0; border: 1px solid rgba(148, 163, 184, 0.22); border-radius: 12px; overflow: hidden; background: rgba(15, 23, 42, 0.55); }
+.inline-grab-btn { display: block; width: 100%; aspect-ratio: 1 / 1; padding: 0; border: 0; background: rgba(30, 41, 59, 0.6); cursor: zoom-in; }
+.inline-grab-img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.inline-grab-ph { display: flex; align-items: center; justify-content: center; width: 100%; height: 100%; font-size: 22px; opacity: 0.6; }
+.inline-grab.missing .inline-grab-ph::after { content: " unavailable"; font-size: 11px; }
+.inline-grab-x { position: absolute; top: 6px; right: 6px; width: 26px; height: 26px; border-radius: 50%; border: 1px solid rgba(255,255,255,0.18); background: rgba(2, 6, 23, 0.72); color: #e2e8f0; font-size: 16px; line-height: 1; cursor: pointer; display: flex; align-items: center; justify-content: center; }
+.inline-grab-x:hover { background: rgba(127, 29, 29, 0.85); }
+.inline-grab-cap { display: flex; flex-direction: column; gap: 1px; padding: 5px 8px 6px; min-width: 0; }
+.inline-grab-label { font-size: 12px; color: #e2e8f0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.inline-grab-domain { font-size: 11px; color: #94a3b8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.inline-grabs-locked { display: inline-flex; align-items: center; gap: 6px; padding: 8px 10px; border-radius: 10px; border: 1px dashed rgba(148, 163, 184, 0.35); color: #94a3b8; font-size: 12.5px; }
+@media (max-width: 480px) { .inline-grabs-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }

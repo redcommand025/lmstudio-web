@@ -370,6 +370,18 @@ function safeRefId(refId) {
   return s;
 }
 
+function truthyFlag(v) {
+  return v === true || v === 1 || (typeof v === "string" && /^(true|yes|1)$/i.test(v.trim()));
+}
+function refIdArgs(args) {
+  const out = [];
+  const add = (v) => { if (typeof v === "string") for (const p of v.split(/[\s,]+/)) if (p.trim()) out.push(p.trim().replace(/^ref:/i, "")); };
+  if (Array.isArray(args.ref_ids)) args.ref_ids.forEach(add); else add(args.ref_ids);
+  if (Array.isArray(args.refIds)) args.refIds.forEach(add);
+  add(args.ref_id);
+  return [...new Set(out)].slice(0, 12);
+}
+
 export function createChatRefStore({ dir, vault = null, cfg = {}, fetchImpl = globalThis.fetch, allowPrivate = false, log = console } = {}) {
   const root = path.resolve(dir);
 
@@ -433,7 +445,26 @@ export function createChatRefStore({ dir, vault = null, cfg = {}, fetchImpl = gl
       for (const u of args.urls) if (typeof u === "string" && u.trim()) urls.push(u.trim());
     }
     const unique = [...new Set(urls)].slice(0, 6);
-    if (!unique.length) return { ok: false, grabbed: [], errors: ["url or urls is required"], refs: list(convId).refs, content: "Error: provide a url (or urls array) to grab_image." };
+    const showInChat = truthyFlag(args.show_in_chat ?? args.showInChat);
+    const wantRefs = refIdArgs(args);
+    // v2.3.0: promote already-grabbed references into the chat reply without downloading again.
+    if (!unique.length && wantRefs.length) {
+      if (!showInChat) return { ok: false, grabbed: [], shown: [], errors: ["show_in_chat must be true to show existing reference images"], refs: list(convId).refs, content: "Error: to show already-grabbed reference images in the chat, call grab_image with ref_ids and show_in_chat: true." };
+      const idx0 = loadIndex(convId);
+      const shown = [], missing = [];
+      for (const rid of wantRefs) {
+        const key = rid.toLowerCase();
+        const item = key === "latest" || key === "last" ? idx0.items[idx0.items.length - 1] : idx0.items.find((x) => x.id.toLowerCase() === key);
+        if (item) { if (!shown.some((x) => x.id === item.id)) shown.push(publicMeta(item)); } else missing.push(rid);
+      }
+      const allRefs0 = idx0.items.map(publicMeta);
+      if (!shown.length) return { ok: false, grabbed: [], shown: [], errors: missing, refs: allRefs0, content: "Error: none of those reference images exist in this chat (" + missing.join(", ") + "). Active references: " + (allRefs0.map((x) => x.id).join(", ") || "none") + "." };
+      return {
+        ok: true, grabbed: [], shown, showInChat: true, errors: missing, refs: allRefs0,
+        content: "Showing " + shown.length + " reference image" + (shown.length === 1 ? "" : "s") + " inline in your chat reply: " + shown.map((g) => g.id).join(", ") + "." + (missing.length ? " Not found: " + missing.join(", ") + "." : ""),
+      };
+    }
+    if (!unique.length) return { ok: false, grabbed: [], errors: ["url or urls is required"], refs: list(convId).refs, content: "Error: provide a url (or urls array) to grab_image, or ref_ids with show_in_chat: true to show images already grabbed." };
 
     const caption = String(args.caption || args.label || "").replace(/\s+/g, " ").trim().slice(0, 140);
     const pageUrl = String(args.page_url || args.pageUrl || "").trim().slice(0, 500);
@@ -517,12 +548,24 @@ export function createChatRefStore({ dir, vault = null, cfg = {}, fetchImpl = gl
     }
     const lines = grabbed.map((g) => `- ${g.id}: ${g.label}${g.w && g.h ? ` (${g.w}×${g.h})` : ""} from ${g.sourceDomain}`);
     const note = errors.length ? `\nSome URLs failed: ${errors.join("; ")}` : "";
+    // v2.3.0: show_in_chat also promotes any requested existing ref_ids.
+    const shown = [];
+    if (showInChat) {
+      for (const g of grabbed) shown.push(g);
+      for (const rid of wantRefs) {
+        const key = rid.toLowerCase();
+        const item = key === "latest" || key === "last" ? idx.items[idx.items.length - 1] : idx.items.find((x) => x.id.toLowerCase() === key);
+        if (item && !shown.some((x) => x.id === item.id)) shown.push(publicMeta(item));
+      }
+    }
+    const shownNote = showInChat && shown.length ? "\n" + "These image" + (shown.length === 1 ? " is" : "s are") + " shown inline in your chat reply (" + shown.map((g) => g.id).join(", ") + "), so you don't need to paste image links." : "";
     return {
       ok: true,
       grabbed,
+      ...(showInChat ? { shown, showInChat: true } : {}),
       errors,
       refs: allRefs,
-      content: `Grabbed ${grabbed.length} reference image${grabbed.length === 1 ? "" : "s"} and attached ${grabbed.length === 1 ? "it" : "them"} to this chat:\n${lines.join("\n")}${note}\nThe user can view or remove them from the References button in chat. You can reference them by id (e.g. ${grabbed[0].id}) in replies or pass reference_image="${grabbed[0].id}" to generate_image.`,
+      content: `Grabbed ${grabbed.length} reference image${grabbed.length === 1 ? "" : "s"} and attached ${grabbed.length === 1 ? "it" : "them"} to this chat:\n${lines.join("\n")}${note}\nThe user can view or remove them from the References button in chat. You can reference them by id (e.g. ${grabbed[0].id}) in replies or pass reference_image="${grabbed[0].id}" to generate_image.${shownNote}`,
     };
   }
 
@@ -648,7 +691,7 @@ export function createChatRefStore({ dir, vault = null, cfg = {}, fetchImpl = gl
     }
     if (name === "grab_image") {
       const r = await grab(convId, a, { signal });
-      return { ok: r.ok, content: r.content, refs: r.refs, grabbed: r.grabbed };
+      return { ok: r.ok, content: r.content, refs: r.refs, grabbed: r.grabbed, ...(Array.isArray(r.shown) ? { shown: r.shown } : {}) };
     }
     return { ok: false, content: `Error: unknown web tool "${name}".` };
   }

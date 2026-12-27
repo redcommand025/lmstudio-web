@@ -349,3 +349,142 @@ test("RunEngine rig-side chat run executes web_search -> grab_image, persists re
   assert.equal(C.hasImageUrls(lmCalls[beforeRun2 + 1].messages), false, "fallback retry should strip image_url");
   assert.match(lmCalls[beforeRun2 + 1].messages[0].content, /ref_1: Emerald Forest/);
 });
+
+// ---------- v2.3.0: inline grabbed images (show_in_chat) ----------
+test("v2.3.0 grab_image show_in_chat marks shown refs; without it stays reference-only; ref_ids promotes existing refs", async (t) => {
+  const png = makePng(48, 32, [200, 80, 120]);
+  const webSrv = http.createServer((req, res) => { res.writeHead(200, { "Content-Type": "image/png" }); res.end(png); });
+  await new Promise((r) => webSrv.listen(0, "127.0.0.1", r));
+  t.after(() => webSrv.close());
+  const base = "http://127.0.0.1:" + webSrv.address().port;
+  const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "lmw-inline-"));
+  t.after(() => fsp.rm(tmp, { recursive: true, force: true }));
+  const store = createChatRefStore({ dir: path.join(tmp, "refs"), allowPrivate: true });
+  const conv = "inline_conv_1";
+
+  const plain = await store.execChatWebTool(conv, "grab_image", { url: base + "/a.png", caption: "Reference only" });
+  assert.equal(plain.ok, true);
+  assert.equal(plain.shown, undefined, "without show_in_chat nothing is marked for inline display");
+
+  const shown = await store.execChatWebTool(conv, "grab_image", { urls: [base + "/b.png", base + "/c.png"], caption: "Vaporeon", show_in_chat: true });
+  assert.equal(shown.ok, true);
+  assert.deepEqual(shown.shown.map((x) => x.id), ["ref_2", "ref_3"]);
+  assert.ok(!JSON.stringify(shown.shown).includes("base64"), "shown metadata carries no image bytes");
+  assert.match(shown.content, /shown inline/i);
+
+  const promote = await store.execChatWebTool(conv, "grab_image", { ref_ids: ["ref_1"], show_in_chat: true });
+  assert.equal(promote.ok, true);
+  assert.deepEqual(promote.shown.map((x) => x.id), ["ref_1"]);
+  assert.equal(promote.grabbed.length, 0, "promoting does not download again");
+  assert.equal(store.list(conv).refs.length, 3, "promoting does not add refs");
+
+  const badPromote = await store.execChatWebTool(conv, "grab_image", { ref_ids: ["ref_99"], show_in_chat: true });
+  assert.equal(badPromote.ok, false);
+  const noShow = await store.execChatWebTool(conv, "grab_image", { ref_ids: ["ref_1"] });
+  assert.equal(noShow.ok, false);
+
+  const both = await store.execChatWebTool(conv, "grab_image", { url: base + "/d.png", ref_ids: ["ref_2"], show_in_chat: "true" });
+  assert.deepEqual(both.shown.map((x) => x.id), ["ref_4", "ref_2"]);
+
+  assert.deepEqual(C.refsFromMarkdown("Here! ![Vaporeon](ref:ref_2) and ![x](ref:ref_3) ![web](https://x/y.png)"), ["ref_2", "ref_3"]);
+  const merged = C.collectShownRefs([{ name: "grab_image", result: shown }], "Also ![a](ref:ref_1) ![b](ref:ref_77)", ["ref_1", "ref_2", "ref_3"]);
+  assert.deepEqual(merged.map((x) => x.id), ["ref_2", "ref_3", "ref_1"], "markdown refs resolve only to known refs");
+  assert.deepEqual(C.collectShownRefs([{ name: "grab_image", result: plain }], "no refs"), []);
+  assert.match(C.webToolsPrompt(false), /show_in_chat: true/);
+  assert.ok(C.TOOL_DEFS.grab_image.parameters.properties.show_in_chat && C.TOOL_DEFS.grab_image.parameters.properties.ref_ids);
+});
+
+test("v2.3.0 rig-side chat run records shownRefs on the saved reply only when show_in_chat is used", async (t) => {
+  const png = makePng(40, 40, [30, 120, 220]);
+  const webSrv = http.createServer((req, res) => { res.writeHead(200, { "Content-Type": "image/png" }); res.end(png); });
+  await new Promise((r) => webSrv.listen(0, "127.0.0.1", r));
+  t.after(() => webSrv.close());
+  const imgUrl = "http://127.0.0.1:" + webSrv.address().port + "/v.png";
+  let mode = "show";
+  let calls = 0;
+  const lmSrv = http.createServer((req, res) => {
+    if (req.url !== "/v1/chat/completions") { res.writeHead(200, { "Content-Type": "application/json" }); return res.end(JSON.stringify({ models: [{ key: "mock-model", loaded_instances: [{}] }] })); }
+    let raw = ""; req.on("data", (c) => (raw += c));
+    req.on("end", () => {
+      calls++;
+      const body = JSON.parse(raw || "{}");
+      const last = body.messages[body.messages.length - 1];
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      const sse = (o) => res.write("data: " + JSON.stringify(o) + "\n\n");
+      if (!body.messages.some((m) => m.role === "tool")) {
+        const args = mode === "show" ? { url: imgUrl, caption: "Vaporeon", show_in_chat: true } : mode === "promote" ? { ref_ids: ["ref_1"], show_in_chat: true } : mode === "md" ? { url: imgUrl, caption: "Ref" } : { url: imgUrl, caption: "Ref" };
+        sse({ choices: [{ delta: { tool_calls: [{ index: 0, id: "c" + calls, type: "function", function: { name: "grab_image", arguments: JSON.stringify(args) } }] } }] });
+      } else {
+        sse({ choices: [{ delta: { content: mode === "md" ? "Here is one: ![Ref](ref:ref_2)" : "Here are the images!" } }] });
+      }
+      res.write("data: [DONE]\n\n");
+      res.end();
+    });
+  });
+  await new Promise((r) => lmSrv.listen(0, "127.0.0.1", r));
+  t.after(() => lmSrv.close());
+  const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "lmw-inline-run-"));
+  t.after(() => fsp.rm(tmp, { recursive: true, force: true }));
+  const store = createChatRefStore({ dir: path.join(tmp, "refs"), allowPrivate: true });
+  const engine = new RunEngine({ cfg: { lmstudioUrl: "http://127.0.0.1:" + lmSrv.address().port, lmstudioToken: "" }, dir: path.join(tmp, "runs"), builtins: {}, mcp: { call: async () => ({}) }, toolList: () => [], log: { info() {}, warn() {} } });
+  engine.hooks = { chatRefs: store, chatWeb: (convId, name, args, opts) => store.execChatWebTool(convId, name, args, opts) };
+  const runOnce = async (convId, text) => {
+    const run = engine.start({ kind: "chat", convId, model: "mock-model", thread: [{ role: "user", content: text }], ctx: { len: 8192, memoryOn: false, chatMode: "native", webOn: true } });
+    const evs = [];
+    engine.subscribe(run.id, 0, (ev) => evs.push(ev));
+    await new Promise((resolve) => { const chk = setInterval(() => { const r = engine.get(run.id); if (r && !["running", "waiting"].includes(r.status)) { clearInterval(chk); resolve(); } }, 30); });
+    return evs;
+  };
+  const conv = "33333333-4444-5555-6666-777777777777";
+  mode = "show";
+  let evs = await runOnce(conv, "give me images of anthropomorphic vaporeons");
+  let cmsg = evs.find((e) => e.type === "cmsg");
+  assert.ok(cmsg, "cmsg emitted: " + JSON.stringify(evs.map((e) => e.type)));
+  assert.deepEqual((cmsg.data.msg.meta?.shownRefs || []).map((x) => x.id), ["ref_1"]);
+  assert.ok(!JSON.stringify(cmsg.data.msg.meta).includes("base64"), "saved meta has no image bytes");
+  const ctool = evs.find((e) => e.type === "ctool");
+  assert.deepEqual((ctool.data.shown || []).map((x) => x.id), ["ref_1"], "live tool event carries shown refs");
+
+  mode = "ref";
+  evs = await runOnce(conv, "gather a reference");
+  cmsg = evs.find((e) => e.type === "cmsg");
+  assert.equal(cmsg.data.msg.meta?.shownRefs, undefined, "reference-only grab does not show inline");
+
+  mode = "promote";
+  evs = await runOnce(conv, "show me ref_1 again");
+  cmsg = evs.find((e) => e.type === "cmsg");
+  assert.deepEqual((cmsg.data.msg.meta?.shownRefs || []).map((x) => x.id), ["ref_1"]);
+
+  mode = "md";
+  evs = await runOnce(conv, "markdown");
+  cmsg = evs.find((e) => e.type === "cmsg");
+  assert.deepEqual((cmsg.data.msg.meta?.shownRefs || []).map((x) => x.id), ["ref_2"], "markdown ref: shows the grabbed image");
+});
+
+test("v2.3.0 Privacy Lock: inline shown refs are sealed, locked reads fail, zero plaintext on disk", async (t) => {
+  const png = makePng(48, 32, [10, 200, 90]);
+  const webSrv = http.createServer((req, res) => { res.writeHead(200, { "Content-Type": "image/png" }); res.end(png); });
+  await new Promise((r) => webSrv.listen(0, "127.0.0.1", r));
+  t.after(() => webSrv.close());
+  const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "lmw-inline-vault-"));
+  t.after(() => fsp.rm(tmp, { recursive: true, force: true }));
+  const vault = makeVault({ cfg: {}, save: () => {}, dir: path.join(tmp, "vault"), log: { info() {}, warn() {} } });
+  await vault.setConfig({ mode: "password", password: "test-password-123", acknowledge: true });
+  const unlockRes = await vault.unlock({ password: "test-password-123" });
+  const store = createChatRefStore({ dir: path.join(tmp, "refs"), vault, allowPrivate: true });
+  const conv = "inline_vault_1";
+  const g = await store.execChatWebTool(conv, "grab_image", { url: "http://127.0.0.1:" + webSrv.address().port + "/p.png", show_in_chat: true });
+  assert.equal(g.shown[0].vaulted, true);
+  const files = (await fsp.readdir(path.join(tmp, "refs", conv))).sort();
+  assert.deepEqual(files, ["index.json", "ref_1.vault"]);
+  const idxRaw = fs.readFileSync(path.join(tmp, "refs", conv, "index.json"), "utf8");
+  assert.ok(!idxRaw.includes(png.toString("base64").slice(0, 40)), "index has no image data");
+  await vault.lock?.();
+  const st = vault.status?.("");
+  if (st?.needsSession && !st?.unlocked) {
+    assert.equal(store.list(conv, "").locked, true);
+    await assert.rejects(() => store.readImage(conv, "ref_1", { thumb: true, vaultSecret: "" }), (e) => e.status === 423);
+  }
+  const ok = await store.readImage(conv, "ref_1", { thumb: true, vaultSecret: unlockRes.session });
+  assert.equal(ok.mime, "image/jpeg");
+});

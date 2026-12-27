@@ -4,6 +4,15 @@ All notable changes to [LM Studio Web](README.md). Newest first.
 
 Entries from 1.6.1 to 1.7.42 are the detailed release notes that used to live in the README, kept word for word. Earlier versions had no separate release notes: the next part keeps the feature descriptions the old README carried for them (also word for word), and the last part lists every commit from the git history.
 
+## 2.3.0: Show grabbed images inline in Chat replies
+
+- **Inline grabbed images:** `grab_image` takes an optional `show_in_chat: true`. The grabbed images are then shown right inside the assistant's reply, and they still stay in the **References (N)** button so you can inspect, remove, or reuse them as prompt or ComfyUI references.
+- **Show images grabbed earlier:** `grab_image` also accepts `ref_ids` (for example `["ref_1"]`) together with `show_in_chat: true`. That puts already-grabbed references into the reply without downloading them again. A reply can also show a grabbed image by writing `![caption](ref:ref_1)`; only `ref_*` ids that exist in that chat are resolved.
+- **Model guidance:** the Chat system prompt and the `grab_image` description tell the model to use `show_in_chat: true` when you ask to see, find, or be given images (for example "give me images of…"). Images gathered only as behind-the-scenes references stay tucked in **References**.
+- **Display:** inline images appear as a responsive thumbnail grid under the reply, with the caption and source domain. Thumbnails are the lightweight compressed ones. Tap or click a tile to open the full preview, or use the **×** on a tile to remove it from that reply. Removing an image keeps your scroll position, and removing it from **References** also removes it from the reply.
+- **Persistence & Privacy Lock:** each reply stores only lightweight `shownRefs` metadata (id, caption, source domain), never image data. Inline images survive reloads. When Privacy Lock is locked, they are replaced by a locked notice, and vaulted images stay sealed with no plaintext on disk.
+- Needs a page refresh and a rig helper restart.
+
 ## 2.2.0: Multiple thought bubbles, clickable tool and image bubbles, Gallery picker for img2img, steady scroll on delete, recent messages first
 
 - **Multiple thought-process bubbles:** an assistant turn that thinks, uses tools, and thinks again now shows each thought as its own collapsible bubble, in order and interleaved with the tool and image bubbles (Thought process · 1 → tool → Thought process · 2 → image → Thought process · 3 → answer), instead of squashing every thought into one block. The ordered steps are saved with the reply (`meta.steps`) for both in-tab and rig-side chat runs, including streaming, and older chats without steps still render as before.
