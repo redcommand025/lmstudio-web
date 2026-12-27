@@ -328,6 +328,15 @@ window.__startLoras = () => {
     box.insertBefore(img, box.firstChild);
   }
   const ldPh = (btn) => `<span class="ld-ph">${btn ? `<button type="button" class="ld-btn" data-ld="load">Load</button>` : `<span class="ld-btn" data-ld="load" aria-hidden="true">Load</span>`}</span>`;
+  // 2.3.1: preview fetches to the rig helper run a few at a time (4), so "Load all" on a long list stays gentle on a slow link.
+  const PV_CONC = 4;
+  let pvActive = 0; const pvQueue = [];
+  async function pvLimit(fn) {
+    if (pvActive >= PV_CONC) await new Promise((res) => pvQueue.push(res));
+    else pvActive++;
+    try { return await fn(); }
+    finally { const next = pvQueue.shift(); if (next) next(); else pvActive--; }
+  }
   function fillPreviews(root) {
     root.querySelectorAll("[data-pv]").forEach(async (box) => {
       const it = box.dataset.pvk === "checkpoint" ? ckptById(box.dataset.pv) : byId(box.dataset.pv); if (!it) return;
@@ -336,8 +345,9 @@ window.__startLoras = () => {
       const k = libKey(it, 0);
       if (ldOn() && !ldAllowed(k)) { box.querySelectorAll("img").forEach((e) => e.remove()); if (!box.querySelector(".ld-ph")) box.insertAdjacentHTML("beforeend", ldPh(box.tagName !== "BUTTON" && !box.closest("button"))); box.classList.add("ld-held"); return; }
       box.classList.remove("ld-held");
-      const u = await previewUrl(it);
+      const u = await pvLimit(() => (box.isConnected && !libLocked() ? previewUrl(it) : null));
       if (!box.isConnected) return;
+      if (libLocked()) { box.innerHTML = `<span class="lp-ph" title="Unlock the gallery to see previews">🔒</span>`; return; }
       if (u === "locked") box.innerHTML = `<span class="lp-ph" title="Unlock the gallery to see previews">🔒</span>`;
       else if (typeof u === "string") setBoxImg(box, u);
     });
@@ -404,7 +414,7 @@ window.__startLoras = () => {
       const u = img.dataset.hfpv;
       img.onerror = () => hfFail(img);
       if (ldOn() && !ldAllowed(civKey(u))) return;
-      const v = await hfThumbUrl(u, cardW());
+      const v = await pvLimit(() => (img.isConnected ? hfThumbUrl(u, cardW()) : null));
       if (!img.isConnected) return;
       if (!v) { img.dataset.triedDirect = "1"; return hfFail(img); }
       if (img.getAttribute("src") !== v) img.src = v;
@@ -414,27 +424,54 @@ window.__startLoras = () => {
 
   function dropPreviews() { for (const m of [S.previews, S.xpv, S.hfpv]) { for (const u of m.values()) if (typeof u === "string" && u.startsWith("blob:")) URL.revokeObjectURL(u); m.clear(); } S.prevMiss.clear(); }
   // Load-all bar (Low data), like the gallery.
-  function ldBarHtml(root) {
-    if (!ldOn() || libLocked()) return "";
+  // Public Browse previews (Civitai / Hugging Face / ModelScope) are not in the vault, so their Load all stays available
+  // while Privacy Lock is locked; Library LoRA / Checkpoint bars stay hidden until it is unlocked.
+  function ldBarHtml(root, kind) {
+    if (!ldOn() || (libLocked() && kind !== "browse")) return "";
     const held = root ? root.querySelectorAll(".ld-ph").length : 0;
     return held ? `<div class="gal-ldbar lp-ldbar"><span>Low data: tap Load on a preview to see it</span><button type="button" class="btn sm" data-l="ldall">Load all (${held})</button></div>` : "";
   }
   function ldAllowEl(ph) {
-    const box = ph.closest("[data-pv], .lp-bcard .lp-thumb, [data-img]"); if (!box) return;
+    const box = ph.closest("[data-pv], .lp-bcard .lp-thumb, [data-img]"); if (!box) return false;
     const lib = box.closest("[data-pv]");
-    if (lib) { const it = lib.dataset.pvk === "checkpoint" ? ckptById(lib.dataset.pv) : byId(lib.dataset.pv); if (it) LD.ok.add(libKey(it, 0)); }
-    else if (box.matches("[data-img]")) { const d = infoData(); const pv = d.previews[S.info?.idx || 0]; if (pv) LD.ok.add(pvKey(pv)); }
-    else { const c = box.closest("[data-bi]"); const x = br().items[Number(c?.dataset.bi)]; const img = browseImgUrl(x); if (img) LD.ok.add(civKey(img)); }
+    if (lib) {
+      const ck = lib.dataset.pvk === "checkpoint";
+      const it = ck ? ckptById(lib.dataset.pv) : byId(lib.dataset.pv);
+      if (!it) return false;
+      // Library cards show preview 0; allow it under both key spellings so a checkpoint item is never keyed as a LoRA.
+      LD.ok.add(libKey(it, 0));
+      LD.ok.add((ck ? "ckpt:" : "lora:") + (it.hash || it.id || "") + ":0");
+      return true;
+    }
+    if (box.matches("[data-img]")) { const d = infoData(); const pv = d.previews[S.info?.idx || 0]; if (!pv) return false; LD.ok.add(pvKey(pv)); return true; }
+    // Browse cards (Civitai, Hugging Face and ModelScope all key on the card's picture URL).
+    const c = box.closest("[data-bi]");
+    const x = br().items[Number(c?.dataset.bi)];
+    const img = browseImgUrl(x) || box.querySelector("img[data-hfpv]")?.dataset.hfpv || "";
+    if (!img) return false;
+    LD.ok.add(civKey(img));
+    return true;
+  }
+  // A held placeholder that shows a vaulted (library) preview: Library LoRA / Checkpoint cards, and the info view when it
+  // shows a library picture. Browse cards and info-view pictures from the public sites are not vaulted.
+  function ldVaultedPh(ph) {
+    if (ph.closest("[data-pv]")) return true;
+    const box = ph.closest("[data-img]");
+    if (box) { try { return !!infoData()?.previews?.[S.info?.idx || 0]?.lib; } catch { return true; } }
+    return !ph.closest(".lp-bcard");
   }
   const pvKey = (pv) => (pv?.url ? civKey(pv.url) : libKey(pv.lib, pv.n || 0));
-  function ldLoadAll() {
-    const body = S.el?.querySelector(".lp-body"); if (!body || libLocked()) return;
-    const br = body.getBoundingClientRect();
-    for (const ph of [...body.querySelectorAll(".ld-ph")]) {
-      const r = ph.getBoundingClientRect();
-      if (r.bottom < br.top - 200 || r.top > br.bottom + 200) continue;
-      ldAllowEl(ph);
-    }
+  // 2.3.1: "Load all (N)" unlocks EVERY held preview in the list next to the clicked bar (on screen or scrolled far
+  // off), not only the ones within ±200 px of the visible area. The fetches themselves are limited (pvLimit) and the
+  // <img>s are loading="lazy", so a long list still loads gently. Scoped to that bar's list so Library and Browse never mix.
+  function ldLoadAll(btn) {
+    const body = S.el?.querySelector(".lp-body"); if (!body) return;
+    const slot = btn?.closest?.("[data-ldslot]");
+    const browse = slot?.dataset?.ldslot === "browse";
+    // Privacy Lock locked: Library / Checkpoint Load all does nothing; public Browse Load all still works.
+    if (libLocked() && !browse) return;
+    const scope = slot?.nextElementSibling && body.contains(slot) ? slot.nextElementSibling : body;
+    for (const ph of [...scope.querySelectorAll(".ld-ph")]) { if (libLocked() && ldVaultedPh(ph)) continue; ldAllowEl(ph); }
     paint();
   }
   function ldRefresh() { if (S.el || S.info) paint(); }
@@ -442,7 +479,7 @@ window.__startLoras = () => {
   function ldSyncBars() {
     for (const slot of S.el?.querySelectorAll("[data-ldslot]") || []) {
       const list = slot.nextElementSibling;
-      slot.innerHTML = list ? ldBarHtml(list) : "";
+      slot.innerHTML = list ? ldBarHtml(list, slot.dataset.ldslot) : "";
     }
   }
 
@@ -1380,9 +1417,9 @@ window.__startLoras = () => {
   async function onClick(e) {
     if (e.target.closest("[data-lc]") && window.LMWLoraCreate) { await window.LMWLoraCreate.onClick(e); return; }
     const ldl = e.target.closest('[data-ld="load"]');
-    if (ldl) { e.preventDefault(); e.stopPropagation(); if (libLocked()) return; ldAllowEl(ldl); paint(); if (S.info) showInfoImage(); return; }
+    if (ldl) { e.preventDefault(); e.stopPropagation(); if (libLocked() && ldVaultedPh(ldl)) return; ldAllowEl(ldl); paint(); if (S.info) showInfoImage(); return; }
     const lda = e.target.closest('[data-l="ldall"]');
-    if (lda) { e.preventDefault(); ldLoadAll(); return; }
+    if (lda) { e.preventDefault(); ldLoadAll(lda); return; }
     const b = e.target.closest("[data-l]"); if (!b || b.disabled) return;
     if (b.tagName === "A") e.preventDefault?.();
     const a = b.dataset.l, v = view();
@@ -1755,7 +1792,7 @@ window.__startLoras = () => {
   }
   async function onInfoClick(e) {
     const ldl = e.target.closest('[data-ld="load"]');
-    if (ldl && S.info) { if (libLocked()) return; const pv = infoData().previews[S.info.idx]; if (pv) LD.ok.add(pvKey(pv)); return showInfoImage(); }
+    if (ldl && S.info) { const pv = infoData().previews[S.info.idx]; if (libLocked() && (!pv || pv.lib)) return; if (pv) LD.ok.add(pvKey(pv)); return showInfoImage(); }
     const vb = e.target.closest('[data-l="vdl"], [data-l="hfvers"], [data-l="jdiscard"], [data-l="jresume"], [data-l="pendcancel"]');
     if (vb && S.info) { vb.dataset.l && onClick({ target: vb, preventDefault() {} }); return; }
     const b = e.target.closest("[data-i]"); if (!b || b.disabled) return;

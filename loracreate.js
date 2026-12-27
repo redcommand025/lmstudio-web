@@ -369,7 +369,7 @@ window.__startLoraCreate = (ctx) => {
   function imgBox(j, n, w, alt = "") {
     const k = imgKey(j, n);
     const have = S.imgs.get(k + ":" + w);
-    if (typeof have === "string") return `<span class="lc-img" data-lci="${esc(j)}|${esc(n)}|${w}"><img src="${have}" alt="${esc(alt)}" decoding="async"/></span>`;
+    if (typeof have === "string") return `<span class="lc-img" data-lci="${esc(j)}|${esc(n)}|${w}"><img src="${have}" alt="${esc(alt)}" loading="lazy" decoding="async"/></span>`;
     if (ldOn() && !LD.ok.has(k)) return `<span class="lc-img ld-held" data-lci="${esc(j)}|${esc(n)}|${w}"><span class="ld-ph"><button type="button" class="ld-btn" data-lc="ldone" data-k="${esc(k)}">Load</button></span></span>`;
     return `<span class="lc-img" data-lci="${esc(j)}|${esc(n)}|${w}" data-want="1"><span class="lp-ph">…</span></span>`;
   }
@@ -377,7 +377,7 @@ window.__startLoraCreate = (ctx) => {
     for (const box of root.querySelectorAll(".lc-img[data-want]")) {
       const [j, n, w] = box.dataset.lci.split("|"); box.removeAttribute("data-want");
       const key = imgKey(j, n) + ":" + w;
-      if (S.imgs.has(key)) { const u = await S.imgs.get(key); if (box.isConnected && typeof u === "string") box.innerHTML = `<img src="${u}" alt="" decoding="async"/>`; continue; }
+      if (S.imgs.has(key)) { const u = await S.imgs.get(key); if (box.isConnected && typeof u === "string") box.innerHTML = `<img src="${u}" alt="" loading="lazy" decoding="async"/>`; continue; }
       const p = (async () => {
         const r = await fetch(`${ctx.base()}/api/loras/create/jobs/${j}/img/${n}?w=${w}`, { headers: hdr() });
         if (r.status === 423) return "locked";
@@ -388,7 +388,7 @@ window.__startLoraCreate = (ctx) => {
       const u = await p; S.imgs.set(key, u);
       if (u === null || u === "locked") S.imgs.delete(key);
       if (!box.isConnected) continue;
-      box.innerHTML = u === "locked" ? `<span class="lp-ph" title="Unlock the gallery to see these">🔒</span>` : typeof u === "string" ? `<img src="${u}" alt="" decoding="async"/>` : `<span class="lp-ph">✕</span>`;
+      box.innerHTML = u === "locked" ? `<span class="lp-ph" title="Unlock the gallery to see these">🔒</span>` : typeof u === "string" ? `<img src="${u}" alt="" loading="lazy" decoding="async"/>` : `<span class="lp-ph">✕</span>`;
     }
   }
   function dropImgs() { for (const u of S.imgs.values()) if (typeof u === "string") URL.revokeObjectURL(u); S.imgs.clear(); }

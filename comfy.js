@@ -3294,17 +3294,40 @@ window.__startComfy = () => {
     if (!held || !ldOn() || vLocked()) { bar?.remove(); return; }
     const b = bar?.querySelector('[data-gl="ldall"]'); if (b) b.textContent = `Load all (${held})`;
   }
-  // "Load all": every held tile that is on screen (plus a little around it) in the gallery list.
+  // 2.3.1: "Load all (N)" unlocks EVERY held tile in the gallery list, on screen or scrolled far off (it used to skip
+  // tiles outside the visible area ±200 px, so the bar stayed and off-screen tiles kept their Load placeholder).
+  // Unlocked tiles get their <img loading="lazy"> and are filled through the gallery's IntersectionObserver, so a tile
+  // only asks the PC / vault for its picture when it comes near the visible area: gentle on a slow link.
   function ldLoadAll() {
     const list = $("#gallery-list"); if (!list || vLocked()) return;
-    const lr = list.getBoundingClientRect();
-    for (const t of list.querySelectorAll(".gal-tile.ld-held")) {
-      const r = t.getBoundingClientRect();
-      if (r.bottom < lr.top - 200 || r.top > lr.bottom + 200) continue;
+    const todo = [];
+    let rerender = false;
+    for (const t of [...list.querySelectorAll(".gal-tile.ld-held")]) {
       const g = C.gens.get(t.dataset.id) || G.rows.find((x) => x.id === t.dataset.id);
       const i = Number(t.dataset.i) || 0;
-      if (g?.images?.[i]) { ldAllow(g.images[i]); ldFillTile(t, g, i); }
+      const im = g?.images?.[i];
+      if (!im) continue;
+      ldAllow(im);
+      if (K().isAudioOutput(im) || K().isVideoOutput(im)) rerender = true;
+      else todo.push([t, g, i]);
     }
+    // Audio / video tiles show their own thumbnail markup, so rebuild the list once for them; image tiles unlock in place.
+    if (rerender) galRender();
+    else for (const [t, g, i] of todo) ldUnlockTile(t, g, i);
+    ldPaintBar();
+  }
+  // Unlock a held tile in place without fetching yet: audio / video tiles get their normal thumbnail back (a re-render),
+  // image tiles get a lazy <img> that loads when it nears the screen.
+  function ldUnlockTile(tile, g, i) {
+    const im = g?.images?.[i]; if (!tile || !im) return;
+    tile.classList.remove("ld-held");
+    tile.querySelector(".ld-ph")?.remove();
+    tile.setAttribute("aria-label", (tile.getAttribute("aria-label") || "").replace(/ \(not loaded, Load\)$/, ""));
+    let img = tile.querySelector("img");
+    if (!img) { img = document.createElement("img"); img.alt = ""; tile.prepend(img); }
+    img.loading = "lazy"; img.decoding = "async";
+    img.dataset.fill = "1";
+    galObserve(img);
   }
   function onGalClick(e) {
     const gl = e.target.closest("[data-gl]")?.dataset.gl;

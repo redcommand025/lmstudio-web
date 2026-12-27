@@ -4,6 +4,16 @@ All notable changes to [LM Studio Web](README.md). Newest first.
 
 Entries from 1.6.1 to 1.7.42 are the detailed release notes that used to live in the README, kept word for word. Earlier versions had no separate release notes: the next part keeps the feature descriptions the old README carried for them (also word for word), and the last part lists every commit from the git history.
 
+## 2.3.2: "Load all" loads every held preview
+
+- **"Load all" no longer skips off-screen previews:** in Low data / 600 kbps mode, **Load all (N)** on the LoRA / Checkpoint Library, Browse (Civitai, Hugging Face, ModelScope) and the Gallery only unlocked the held previews near the visible area (±200 px), so the bar stayed and previews further up or down kept their Load placeholder. It now unlocks every held preview in that list, on screen or not.
+- **Gentle on slow connections:** unlocked previews load lazily as they come near the screen, and Library / Hugging Face / ModelScope preview fetches run at most 4 at a time. Each Load all bar only affects the list next to it, so Library and Browse never mix.
+- **Right preview keys:** Library Checkpoint cards are unlocked under their checkpoint key, and Browse cards fall back to the Hugging Face / ModelScope picture URL on the card, so those previews actually unlock.
+- **Gallery audio / video tiles** get their normal thumbnail back after Load all.
+- **Privacy Lock:** while it is locked, Library and Gallery previews stay hidden with no Load all, but public Browse previews (and their Load / Load all) still work.
+- **Create LoRA review:** review pictures are now `loading="lazy"`, so Load all there doesn't fetch every picture at once.
+- Page refresh only; the rig helper doesn't need a restart.
+
 ## 2.3.1: Downloads named from the prompt
 
 - **Prompt-based download names:** downloaded images, videos, and songs are now named from a short summary of their prompt (the first meaningful words) instead of the generic ComfyUI / vault name. For example `masterpiece, best quality, highres, score_9, score_8_up, absurdres, 1girl, red fox in snow` downloads as `1girl-red-fox-in-snow.png`, and `a (red fox:1.3) in ((snow)), <lora:detail:0.8>` becomes `a-red-fox-in-snow.png`.
