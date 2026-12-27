@@ -4,6 +4,15 @@ All notable changes to [LM Studio Web](README.md). Newest first.
 
 Entries from 1.6.1 to 1.7.42 are the detailed release notes that used to live in the README, kept word for word. Earlier versions had no separate release notes: the next part keeps the feature descriptions the old README carried for them (also word for word), and the last part lists every commit from the git history.
 
+## 2.3.1: Downloads named from the prompt
+
+- **Prompt-based download names:** downloaded images, videos, and songs are now named from a short summary of their prompt (the first meaningful words) instead of the generic ComfyUI / vault name. For example `masterpiece, best quality, highres, score_9, score_8_up, absurdres, 1girl, red fox in snow` downloads as `1girl-red-fox-in-snow.png`, and `a (red fox:1.3) in ((snow)), <lora:detail:0.8>` becomes `a-red-fox-in-snow.png`.
+- **Clean names everywhere:** LoRA/embedding tags, weight syntax, and `BREAK` are removed, leading quality/score tags are skipped when descriptive words follow (a prompt made only of those tags keeps them), and the name is lowercase and hyphenated, cut at about 56 characters on a word boundary. Characters that Windows, Android, iOS, and Linux don't allow are removed, and reserved names like `con` become `con-file`. The original extension (`.png`, `.webp`, `.mp4`, `.mp3`, `.flac`, ...) is kept. An explicit title or caption is used when an item has one.
+- **Where:** the Download button on image, video, and music cards in Chat and the Gallery, the Lightbox Download button (including AI-made images opened from Chat), and every file inside a Gallery bulk ZIP download (or the one-by-one fallback downloads). The ZIP itself is still `comfy-gallery.zip`.
+- **No collisions:** the 2nd, 3rd, ... output of a multi-image generation gets `-2`, `-3`, and repeated names inside a bulk download get `-2`, `-3`, and so on.
+- **Fallback and privacy:** items with no prompt (for example a promptless upscale) keep their existing file name, and generations whose prompts are hidden keep their existing file name too, so a hidden prompt never ends up in a file name. Names are built locally and instantly, with no network or model call.
+- Page refresh only; the rig helper doesn't need a restart.
+
 ## 2.3.0: Show grabbed images inline in Chat replies
 
 - **Inline grabbed images:** `grab_image` takes an optional `show_in_chat: true`. The grabbed images are then shown right inside the assistant's reply, and they still stay in the **References (N)** button so you can inspect, remove, or reuse them as prompt or ComfyUI references.
