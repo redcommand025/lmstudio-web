@@ -1990,3 +1990,107 @@ export function orderByProduced(images, produced = [], restOrder = []) {
   return list.map((im, idx) => ({ im, s: score(im, idx) }))
     .sort((a, b) => a.s[0] - b.s[0] || a.s[1] - b.s[1] || a.s[2] - b.s[2]).map((x) => x.im);
 }
+
+// ---------- download file names from the prompt ----------
+// Instant, local string work only (no network, no model call), so a Download tap never waits on a slow link.
+const DL_BOILER = new Set([
+  "masterpiece", "best quality", "best_quality", "high quality", "highquality", "amazing quality", "great quality", "good quality",
+  "normal quality", "ultra quality", "very aesthetic", "aesthetic", "highres", "high res", "high resolution", "absurdres", "absurd res",
+  "ultra detailed", "ultra-detailed", "extremely detailed", "highly detailed", "incredibly detailed", "insanely detailed", "detailed",
+  "newest", "very awa", "veryawa", "8k", "4k", "uhd", "hdr", "ultra hd", "sharp focus", "high detail", "intricate details",
+  "rating safe", "rating_safe", "rating questionable", "rating_questionable", "rating explicit", "rating_explicit",
+]);
+const DL_BOILER_RE = /^(?:score[_ ]?\d+(?:[_ ]up)?|rating[_ :]\w+)$/i;
+const DL_RESERVED = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+const DL_EXT_BY_MIME = { "audio/flac": "flac", "audio/x-flac": "flac", "audio/mpeg": "mp3", "audio/mp3": "mp3", "audio/wav": "wav", "audio/x-wav": "wav", "audio/wave": "wav", "audio/opus": "opus", "audio/ogg": "ogg", "audio/mp4": "m4a", "audio/aac": "aac", "video/mp4": "mp4", "video/webm": "webm", "video/quicktime": "mov", "video/x-matroska": "mkv", "image/gif": "gif", "image/webp": "webp", "image/jpeg": "jpg", "image/png": "png", "image/apng": "png", "image/avif": "avif" };
+const DL_KNOWN_EXT = /^(?:png|jpe?g|webp|gif|avif|apng|bmp|mp4|m4v|webm|mov|mkv|mp3|wav|flac|ogg|opus|m4a|aac)$/i;
+
+export function downloadExt(originalName, mime) {
+  const m = String(originalName || "").match(/\.([a-z0-9]{1,5})$/i);
+  if (m && DL_KNOWN_EXT.test(m[1])) return m[1].toLowerCase();
+  const mt = String(mime || "").toLowerCase().split(";")[0].trim();
+  if (DL_EXT_BY_MIME[mt]) return DL_EXT_BY_MIME[mt];
+  if (m) return m[1].toLowerCase();
+  return mt.startsWith("audio/") ? "mp3" : mt.startsWith("video/") ? "mp4" : "png";
+}
+
+function dlCleanPrompt(text) {
+  let s = String(text || "");
+  s = s.replace(/<\/?(?:lora|lyco|locon|loha|ti|hypernet|embedding)\b[^>]*>/gi, " ");
+  s = s.replace(/\b(?:embedding|lora):[^\s,]+/gi, " ");
+  s = s.replace(/\bBREAK\b/g, ", ");
+  // Unwrap emphasis / weight syntax, innermost first: (red fox:1.3) -> red fox, ((glow)) -> glow, [soft:0.7] -> soft
+  for (let i = 0; i < 12; i++) {
+    const before = s;
+    s = s.replace(/\(([^()]*)\)/g, (_, inner) => " " + inner.replace(/:\s*-?\d+(?:\.\d+)?\s*$/, "") + " ");
+    s = s.replace(/\[([^\[\]]*)\]/g, (_, inner) => " " + inner.replace(/:\s*-?\d+(?:\.\d+)?\s*$/, "") + " ");
+    s = s.replace(/\{([^{}]*)\}/g, (_, inner) => " " + inner.replace(/:\s*-?\d+(?:\.\d+)?\s*$/, "") + " ");
+    if (s === before) break;
+  }
+  return s.replace(/[()\[\]{}]/g, " ");
+}
+
+function dlIsBoiler(seg) {
+  const t = seg.toLowerCase().replace(/\s+/g, " ").trim();
+  if (!t) return true;
+  if (DL_BOILER.has(t) || DL_BOILER.has(t.replace(/_/g, " "))) return true;
+  return DL_BOILER_RE.test(t);
+}
+
+function dlDropLeadingBoiler(s) {
+  const segs = s.split(/[,;\n\r|]+/).map((x) => x.trim()).filter(Boolean);
+  let k = 0;
+  while (k < segs.length && dlIsBoiler(segs[k])) k++;
+  if (k === 0) return s;
+  if (k >= segs.length) return segs.join(", ");   // only boilerplate: keep it rather than return nothing
+  return segs.slice(k).join(", ");
+}
+
+function dlSlug(s, cap) {
+  let t = String(s || "").normalize("NFKC").toLowerCase();
+  t = t.replace(/[\p{Extended_Pictographic}\uFE0F\u200D\p{Cc}\p{Cf}]/gu, " ");
+  t = t.replace(/[^\p{L}\p{N}\p{M}]+/gu, "-").replace(/-{2,}/g, "-").replace(/^-+|-+$/g, "");
+  if (t.length > cap) {
+    const cut = t.slice(0, cap + 1);
+    const at = cut.lastIndexOf("-");
+    t = at > 0 ? cut.slice(0, at) : t.slice(0, cap);   // a single word longer than the cap is cut
+    t = t.replace(/-+$/g, "");
+  }
+  return t;
+}
+
+// Turn a prompt (or an explicit title/caption) into a short lowercase-hyphenated file stem. "" when nothing usable.
+export function promptFileStem(text, { cap = 56 } = {}) {
+  const cleaned = dlCleanPrompt(text);
+  const body = dlDropLeadingBoiler(cleaned);
+  let stem = dlSlug(body, cap);
+  if (!stem) stem = dlSlug(cleaned, cap);
+  if (stem && DL_RESERVED.test(stem)) stem += "-file";
+  return stem;
+}
+
+// Name for one downloaded media file. Falls back to the existing file name when there is no prompt/title/caption.
+// index/count: position within a multi-output generation (0-based); the 2nd, 3rd... get -2, -3.
+export function promptDownloadName({ prompt = "", title = "", caption = "", originalName = "", mime = "", index = 0, count = 1 } = {}) {
+  const orig = String(originalName || "");
+  const ext = downloadExt(orig, mime);
+  let stem = "";
+  for (const src of [title, caption, prompt]) {
+    if (src && String(src).trim()) { stem = promptFileStem(src); if (stem) break; }
+  }
+  if (!stem) return orig;
+  if (count > 1 && index > 0) stem += "-" + (index + 1);
+  return stem + "." + ext;
+}
+
+// Make a name unique within one ZIP / bulk download: fox-in-snow.png, fox-in-snow-2.png, fox-in-snow-3.png ...
+export function uniqueDownloadName(name, used) {
+  const set = used instanceof Set ? used : new Set();
+  const n = String(name || "download");
+  const m = n.match(/^(.*)(\.[a-z0-9]{1,5})$/i);
+  const base = m ? m[1] : n, ext = m ? m[2] : "";
+  let out = n, k = 2;
+  while (set.has(out.toLowerCase())) out = base + "-" + (k++) + ext;
+  set.add(out.toLowerCase());
+  return out;
+}

@@ -806,6 +806,25 @@ window.__startComfy = () => {
     const ext = mime === "audio/flac" ? "flac" : mime === "audio/mpeg" ? "mp3" : mime === "audio/wav" ? "wav" : mime === "audio/opus" ? "opus" : mime === "audio/ogg" ? "ogg" : mime === "audio/mp4" ? "m4a" : mime === "audio/aac" ? "aac" : /mp4/.test(mime) ? "mp4" : /webm/.test(mime) ? "webm" : /quicktime/.test(mime) ? "mov" : /matroska/.test(mime) ? "mkv" : /gif/.test(mime) ? "gif" : /webp/.test(mime) ? "webp" : /jpeg/.test(mime) ? "jpg" : "png";
     return `${mime.startsWith("audio/") ? "audio" : mime.startsWith("video/") ? "video" : "image"}-${String(im?.vault || "x").slice(0, 8)}.${ext}`;
   };
+  // Download names come from the prompt (or a title/caption), cleaned and shortened locally; promptless or hidden-prompt
+  // items keep their existing file name. Multi-output generations number the 2nd, 3rd... file -2, -3.
+  function downloadNameOf(im, g) {
+    const orig = fileNameOf(im);
+    try {
+      const p = g ? prm(g) : {};
+      if (!g || p.hidden) return orig;
+      const imgs = Array.isArray(g.images) && g.images.length ? g.images : shownImages(g);
+      let idx = imgs.indexOf(im);
+      if (idx < 0) idx = imgs.findIndex((x) => x && im && imKey(x) === imKey(im));
+      const music = p.media === "music" || K().isAudioOutput(im);
+      const prompt = String(p.positive || "").trim() || (music ? String(p.lyrics || "") : "");
+      return K().promptDownloadName({
+        prompt, title: typeof p.title === "string" ? p.title : "", caption: typeof im?.caption === "string" ? im.caption : "",
+        originalName: orig, mime: K().mimeForOutput(im), index: Math.max(0, idx), count: imgs.length || 1,
+      }) || orig;
+    } catch { return orig; }
+  }
+  const uniqueDownloadName = (name, used) => (K().uniqueDownloadName ? K().uniqueDownloadName(name, used) : name);
   const audioFormatBadge = (im) => {
     const mime = K().mimeForOutput(im);
     if (mime === "audio/mpeg") return "MP3";
@@ -1602,7 +1621,7 @@ window.__startComfy = () => {
       else if (a === "reuse") reuse(g);
       else if (a === "again") { const P = scope(), gp = prm(g); if (gp.hidden) return toast("Unlock first to run it again", true); if (gp.mode === "simple") { const keep = { ...P.params }; reuse(g, true); P.params.seedMode = "random"; await submit(gp.positive); P.params = keep; savePrefs(); } else await submit(gp.positive); }
       else if (a === "delete") delGen(g);
-      else if (a === "download" && im) { try { const u = await imageUrl(im, "full"); const x = document.createElement("a"); x.href = u; x.download = fileNameOf(im); document.body.appendChild(x); x.click(); x.remove(); } catch (err) { toast(err.message, true); } }
+      else if (a === "download" && im) { try { const u = await imageUrl(im, "full"); const x = document.createElement("a"); x.href = u; x.download = downloadNameOf(im, g); document.body.appendChild(x); x.click(); x.remove(); } catch (err) { toast(err.message, true); } }
       else if (a === "toimg2img" && im) { try { const blob = await (await fetch(await imageUrl(im, "full"))).blob(); await setInit(blob, fileNameOf(im)); } catch (err) { toast(err.message, true); } }
       else if (a === "loadfull" && im) {
         if (vLocked()) return;
@@ -3614,7 +3633,7 @@ window.__startComfy = () => {
         if (a === "ldload" && im) { if (vLocked()) return; ldAllow(im); await paintImg(); ldSyncTiles(im); return; }
         if (a === "download" && im) {
           const u = await imageUrl(im, "full");
-          const x = document.createElement("a"); x.href = u; x.download = fileNameOf(im); document.body.appendChild(x); x.click(); x.remove();
+          const x = document.createElement("a"); x.href = u; x.download = downloadNameOf(im, gg); document.body.appendChild(x); x.click(); x.remove();
         } else if (a === "copyprompt") { if (p.hidden) { toast("Unlock to see the prompt", true); return; } await L.copyText(p.positive || ""); toast("Prompt copied"); }
         else if (a === "copyseed") { await L.copyText(String(p.seed ?? "")); toast("Seed copied"); }
         else if (a === "reuse") { reuse(gg); closeLightbox(); L.closeSidebar?.(); }
@@ -3639,13 +3658,12 @@ window.__startComfy = () => {
       return g?.images?.[i] ? { g, i, im: g.images[i] } : null;
     }).filter(Boolean);
     if (!items.length) return toast("Nothing selected");
-    const files = [];
+    const files = [], usedNames = new Set();
     for (const it of items) {
       try {
         const u = await imageUrl(it.im, "full");
         const blob = await (await fetch(u)).blob();
-        const base = fileNameOf(it.im).replace(/[^\w.-]+/g, "_");
-        files.push({ name: `${it.g.id.slice(0, 8)}-${it.i}-${base}`, blob });
+        files.push({ name: uniqueDownloadName(downloadNameOf(it.im, it.g), usedNames), blob });
       } catch (e) { toast(fileNameOf(it.im) + ": " + (e.message || e), true); if (e.locked) break; }
     }
     if (!files.length) return;
