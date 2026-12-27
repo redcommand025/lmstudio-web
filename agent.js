@@ -850,7 +850,7 @@ window.__startAgent = () => {
     el.querySelector(".tc-out-wrap").before(box);
   }
 
-  function renderHistory(ctx) {
+  function renderHistory(ctx, opts) {
     ctx.pane.replaceChildren();
     setEmpty();
     const b = ctx.pane;
@@ -878,7 +878,8 @@ window.__startAgent = () => {
       }
     }
     window.LMWActions?.refreshPane(b);
-    scrollDown(ctx, true);
+    if (opts?.keepScroll) L.restoreScroll?.(opts.keepScroll); else scrollDown(ctx, true);
+    L.paintOlderBar?.();
     if (ctx.busy || L.isActive(ctx)) L.paintStage(ctx);
   }
 
@@ -981,6 +982,7 @@ window.__startAgent = () => {
   // opts.ctx: the task to send to (a message that was waiting for the helper may belong to a task that isn't open now);
   // opts.fromQueue: sent by the message queue (returns "retry" if the helper still can't be reached).
   async function submit(text, opts = {}) {
+    if (!opts.ctx) await L.ensureAllMessages?.(A.cur?.id);
     const ctx = opts.ctx || A.cur, OB = window.LMWOutbox;
     ctx.model = state.model;
     // The helper can't be reached (or earlier messages are still waiting): keep the message and send it when it's back.
@@ -2243,7 +2245,8 @@ window.__startAgent = () => {
     },
     submit,
     // Message actions: redraw a task after its history changed, re-run it from the end of the (already truncated) history, or carry on.
-    rerender(ctx) { renderHistory(ctx); renderUsage(ctx); setEmpty(); },
+    prependHistory(pane, msgs, add) { if (!A.cur) return; if (Array.isArray(add)) { const have = new Set(A.cur.history.map((m) => m.id).filter(Boolean)); A.cur.history.splice(0, 0, ...add.filter((m) => !have.has(m.id)).map((m) => ({ ...m }))); } const snap = L.captureScroll?.(); renderHistory(A.cur, { keepScroll: snap }); },
+    rerender(ctx, opts) { renderHistory(ctx, opts); renderUsage(ctx); setEmpty(); },
     async rerunFrom(ctx, opts = {}) {
       if (opts.model) ctx.model = opts.model;
       ctx.levelOverride = opts.level || null;

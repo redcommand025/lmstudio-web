@@ -151,7 +151,7 @@ details.set-advanced label { margin-bottom: 0; }
 .banner button { margin-left: 8px; }
 
 /* Messages */
-.messages { flex: 1; overflow-y: auto; padding: 18px 14px 8px; scroll-behavior: smooth; }
+.messages { flex: 1; overflow-y: auto; padding: 18px 14px 8px; scroll-behavior: smooth; overflow-anchor: none; }
 .empty { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; }
 .empty h1 { font-size: 26px; font-weight: 600; margin: 0 0 6px; }
 .row { width: min(760px, 100%); margin: 0 auto 22px; display: flex; gap: 14px; }
@@ -3873,3 +3873,37 @@ body.gallery-on #new-chat { display: none !important; }
     max-height: 55dvh;
   }
 }
+
+/* 2.2.0: ordered thought / tool bubbles */
+.ctx-chips.steps-hidden > .ctx-chip:not(.step-keep) { display: none; }
+.ctx-chips.steps-hidden:not(:has(.step-keep)) { display: none; }
+.step-tool { margin: 6px 0; max-width: 100%; }
+.step-chip { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; border: 1px solid var(--border); background: var(--panel-2, #1d1f26); color: var(--text); border-radius: 999px; padding: 4px 10px; font: inherit; font-size: 13px; cursor: pointer; text-align: left; }
+.step-chip:hover, .step-chip[aria-expanded="true"] { border-color: var(--accent-2); }
+.step-chip .step-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.step-chip .step-chev { color: var(--muted); transition: transform .12s; display: inline-block; }
+.step-tool.open .step-chev { transform: rotate(90deg); }
+.step-tool.bad .step-chip { border-color: var(--red); }
+.step-detail { margin-top: 6px; border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: #ffffff05; max-width: 100%; }
+.step-detail .step-h { color: var(--muted); font-size: 12px; margin: 4px 0 2px; text-transform: uppercase; letter-spacing: .04em; }
+.step-pre { margin: 0 0 4px; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; max-height: 260px; overflow: auto; font-size: 12.5px; background: transparent; }
+.step-text { margin: 4px 0; }
+details.think { max-width: 100%; }
+/* 2.2.0: gallery picker for img2img */
+.cf-i2i-btns, .cf-adv-i2i .row-btns { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.cf-galpick-card { width: min(720px, 96vw); max-height: 86vh; display: flex; flex-direction: column; gap: 8px; }
+.cf-galpick-head { display: flex; align-items: center; justify-content: space-between; }
+.cf-galpick-head h2 { margin: 0; font-size: 17px; }
+.cf-galpick-q { width: 100%; box-sizing: border-box; }
+.cf-galpick-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 6px; overflow-y: auto; min-height: 120px; max-height: 60vh; }
+.cf-galpick-tile { aspect-ratio: 1; padding: 0; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: var(--panel-2); cursor: pointer; }
+.cf-galpick-tile img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.cf-galpick-foot { display: flex; justify-content: center; }
+@media (max-width: 640px) {
+  .cf-galpick { align-items: flex-end; }
+  .cf-galpick-card { width: 100%; max-width: 100%; border-radius: 14px 14px 0 0; max-height: 82vh; }
+  .cf-galpick-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+/* 2.2.0: older messages */
+.older-bar { display: flex; justify-content: center; padding: 4px 0 10px; }
+.older-btn { font-size: 12.5px; color: var(--muted); }

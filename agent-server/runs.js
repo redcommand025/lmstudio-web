@@ -711,6 +711,7 @@ export class RunEngine {
     await this._gpuReady(r);
     const o = r.opts;
     let content = "", reasoning = "", usage = null, err = null, log = [];
+    const SL = C.makeStepLog();   // 2.2.0: ordered thoughts + tool calls for the chat bubbles
     r.partial = { content: "", reasoning: "" };
     r.gen = { content: "", reasoning: "", contentAt: 0 };
     this._stage(r, "thinking");
@@ -750,12 +751,13 @@ export class RunEngine {
     // One model call (with the same silent peg-native retries as before; the last try drops effort and native tools).
     const callOnce = async (msgs, { native, round }) => {
       if (round > 0) {
+        SL.roundStart();
         content = ""; reasoning = ""; r.partial = { content: "", reasoning: "" }; r.gen = { content: "", reasoning: "", contentAt: 0 };
         this._flushDelta(r); this._emit(r, "cround", { round }); this._stage(r, "thinking");
       }
       let calls = [], lastErr = null;
       for (let i = 0; i < 3; i++) {
-        if (i > 0) { content = ""; reasoning = ""; usage = null; calls = []; this._retryNote(r, i, "LM Studio couldn't read the model's output. Retrying…"); }
+        if (i > 0) { SL.retry(); content = ""; reasoning = ""; usage = null; calls = []; this._retryNote(r, i, "LM Studio couldn't read the model's output. Retrying…"); }
         try {
           const body = applyEffort({ model: r.model, messages: msgs, stream: true, stream_options: { include_usage: true }, temperature: retryTemp(t0, i) }, i === 2 ? null : r.effort);
           if (native && i < 2) { body.tools = C.openAiDefs(names, cat); body.tool_choice = "auto"; }
@@ -770,6 +772,7 @@ export class RunEngine {
             const rc = d.reasoning_content || d.reasoning || "", c = d.content || "";
             if (!rc && !c) return;
             reasoning += rc; content += c;
+            if (rc) SL.addReasoning(rc); if (c) SL.addContent(c);
             r.partial.content = content; r.partial.reasoning = reasoning;
             this._delta(r, "delta", { content: c, reasoning: rc });
             this._trackDelta(r, c, rc);
@@ -792,7 +795,7 @@ export class RunEngine {
       const res = await C.chatToolRounds({
         messages, mode, names, callOnce,
         exec: (name, args) => this._ctxTool(r, name, args),
-        onTool: (t) => { this._emit(r, "ctool", { name: t.name, label: t.label, ok: t.result.ok, ...(t.result.image ? { image: t.result.image } : {}), ...(t.result.refs ? { refs: t.result.refs } : {}), ...(t.result.grabbed ? { grabbed: t.result.grabbed } : {}) }); },
+        onTool: (t) => { SL.addTool(t); this._emit(r, "ctool", { name: t.name, label: t.label, ok: t.result.ok, step: SL.steps[SL.steps.length - 1], ...(t.result.image ? { image: t.result.image } : {}), ...(t.result.refs ? { refs: t.result.refs } : {}), ...(t.result.grabbed ? { grabbed: t.result.grabbed } : {}) }); },
         onAfterRound: async (msgs, roundResults) => {
           const grabbedNow = roundResults.flatMap((x) => (x.name === "grab_image" && x.result?.ok && Array.isArray(x.result.grabbed) ? x.result.grabbed : []));
           if (!grabbedNow.length || !this.hooks?.chatRefs) return;
@@ -823,6 +826,7 @@ export class RunEngine {
       try { await this._rest(r.userId, "PATCH", `messages?id=eq.${encodeURIComponent(r.cont.id)}`, { content: all }); }
       catch (e) { unsaved = true; this.log.warn?.(`[runs] ${r.id} couldn't save the continued reply (${e.message}); the site will save it`); }
       const msg = { role: "assistant", content: all, id: r.cont.id };
+      { const st = SL.out(); if (C.stepsWorthSaving(st)) msg.meta = { steps: st }; }
       if (r.thread) { const t = r.thread.find((m) => m.id === r.cont.id); if (t) t.content = all; }
       this._emit(r, "cmsg", { msg, id: r.cont.id, continued: true, ...(unsaved ? { unsaved: true } : {}) });
       full = ""; r.contSaved = true;
@@ -832,6 +836,7 @@ export class RunEngine {
       this._phase(r, "reviewing", "Saving reply");
       const msg = { role: "assistant", content: full };
       if (log.length) msg.meta = { tools: log };
+      { const st = SL.out(); if (C.stepsWorthSaving(st)) msg.meta = { ...(msg.meta || {}), steps: st }; }
       const row = await this._save(r, msg);
       if (r.thread) r.thread.push(msg);
       this._emit(r, "cmsg", { msg, id: row.id });

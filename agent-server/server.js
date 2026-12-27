@@ -41,7 +41,7 @@ import { makePanic, panicArgs } from "./panic.js";
 import { makeLoraCreate } from "./loracreate.js";
 import { makeKeepAwake } from "./keepawake.js";
 
-const VERSION = "2.1.1";
+const VERSION = "2.2.0";
 // 1.6.3: which code is this? A stale npx cache can keep running an older helper. npx github:… unpacks the repo tarball,
 // whose package.json has no commit, so the commit is stamped here on each release (and read from git when run from a clone).
 const RELEASE_COMMIT = "";
@@ -646,7 +646,7 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://x");
   const p = url.pathname.replace(/\/+$/, "") || "/";
   try {
-    if (p === "/health" || p === "/") return send(res, 200, { ok: true, name: "lmstudio-web-agent", version: VERSION, commit: COMMIT, runs: true, stages: true, phases: true, modelJobs: true, effort: true, recover: true, longchat: true, comfyui: true, comfyVault: true, comfyGpu: true, previews: true, sillytavern: true, loras: true, checkpoints: true, modelscope: true, dedupe: true, serverLoops: true, aiImage: true, loraDownloads: true, createLora: true, keepAwake: true, chatWebRefs: true, aiImageReady: (imagegen.ready().catch(() => {}), imagegen.lastReady()), tailscale: tailscaleCheck.health() }, cors);
+    if (p === "/health" || p === "/") return send(res, 200, { ok: true, name: "lmstudio-web-agent", version: VERSION, commit: COMMIT, runs: true, stages: true, phases: true, modelJobs: true, effort: true, recover: true, longchat: true, comfyui: true, comfyVault: true, comfyGpu: true, previews: true, sillytavern: true, loras: true, checkpoints: true, modelscope: true, dedupe: true, serverLoops: true, aiImage: true, loraDownloads: true, createLora: true, keepAwake: true, chatWebRefs: true, galleryInput: true, aiImageReady: (imagegen.ready().catch(() => {}), imagegen.lastReady()), tailscale: tailscaleCheck.health() }, cors);
     if (p === "/oauth/callback" && req.method === "GET") {
       // Browser redirect from an OAuth provider. Validated by the one-time "state" value, not the helper token.
       const code = url.searchParams.get("code"), state = url.searchParams.get("state"), err = url.searchParams.get("error");
@@ -737,6 +737,52 @@ const server = http.createServer(async (req, res) => {
         const r = stm[1] === "config" ? sillyTavern.setConfig(b) : stm[1] === "link" ? sillyTavern.link() : await sillyTavern[stm[1]]();
         return send(res, 200, r, { ...cors, "Cache-Control": "no-store" });
       } catch (e) { return send(res, e.status || 500, { error: e.message || String(e) }, cors); }
+    }
+    // 2.2.0: img2img from the Gallery. POST { vault } or { filename, subfolder, type } → the helper copies that gallery
+    // image into ComfyUI's input folder itself and answers { name, subfolder, type }. The picture never travels to the
+    // browser and back, so nothing is downloaded and re-uploaded over a slow connection. Vault images need the vault
+    // session (X-LMW-Vault) when the vault has a password; a locked vault answers 423.
+    if (p === "/api/comfyui/gallery-input" && req.method === "POST") {
+      const nc = { ...cors, "Cache-Control": "no-store" };
+      try {
+        const b = await readJson(req);
+        const sid = String(req.headers["x-lmw-vault"] || "");
+        let buf, mime = "", ext = ".png";
+        if (b.vault) {
+          const it = await vault.readItem(String(b.vault), sid);
+          buf = it.image; mime = String(it.meta?.mime || "");
+        } else {
+          const filename = String(b.filename || ""), subfolder = String(b.subfolder || ""), type = ["output", "temp", "input"].includes(b.type) ? b.type : "output";
+          if (!filename || /[\\/]/.test(filename) || /(^|[\\/])\.\.([\\/]|$)/.test(subfolder) || subfolder.startsWith("/") || /^[a-z]:/i.test(subfolder)) return send(res, 400, { error: "Bad image name" }, nc);
+          if (vault.active()) {
+            const f = vault.fileOf?.({ filename, subfolder, type });
+            let gone = false; if (f) { try { await fs.promises.stat(f); } catch (e) { gone = e.code === "ENOENT"; } }
+            if (gone) return send(res, 404, { error: "That image was moved into the vault or is missing.", missing: true }, nc);
+          }
+          const vq = new URLSearchParams({ filename, subfolder, type });
+          const vr = await fetch(comfy.base() + "/view?" + vq.toString(), { signal: AbortSignal.timeout(60000) });
+          if (vr.status === 404) return send(res, 404, { error: "That image is missing on the PC.", missing: true }, nc);
+          if (!vr.ok) return send(res, 502, { error: "ComfyUI couldn't read the image (" + vr.status + ")", comfyDown: true }, nc);
+          buf = Buffer.from(await vr.arrayBuffer()); mime = String(vr.headers.get("content-type") || "");
+          ext = /\.(jpe?g|webp|png|gif)$/i.exec(filename)?.[0] || ".png";
+        }
+        if (!buf || !buf.length) return send(res, 404, { error: "That image is empty or missing.", missing: true }, nc);
+        if (mime && !/^image\//i.test(mime)) return send(res, 400, { error: "Only pictures can be used as a start image." }, nc);
+        if (mime) ext = /jpeg/.test(mime) ? ".jpg" : /webp/.test(mime) ? ".webp" : /gif/.test(mime) ? ".gif" : /png/.test(mime) ? ".png" : ext;
+        // Random name: no prompt or original file name ends up in ComfyUI's input folder.
+        const name = "lmw-gal-" + crypto.randomBytes(6).toString("hex") + ext.toLowerCase();
+        const fd = new FormData();
+        fd.append("image", new Blob([buf], { type: mime || "image/png" }), name);
+        fd.append("overwrite", "false");
+        const ur = await fetch(comfy.base() + "/upload/image", { method: "POST", body: fd, signal: AbortSignal.timeout(60000) });
+        const j = await ur.json().catch(() => null);
+        if (!ur.ok || !j?.name) return send(res, 502, { error: (j && j.error) || "ComfyUI didn't accept the image", comfyDown: !ur.ok }, nc);
+        if (vault.active()) vault.afterUpload(j);
+        buf = null;
+        return send(res, 200, { name: j.name, subfolder: j.subfolder || "", type: j.type || "input" }, nc);
+      } catch (e) {
+        return send(res, e.status || 500, { error: e.message || String(e), locked: !!e.locked, missing: !!e.missing }, nc);
+      }
     }
     if (p === "/api/comfyui/preview" && req.method === "GET") return await previewRoute(req, res, cors, url);
     if (p.startsWith("/comfyui/") || p === "/comfyui") return comfy.proxy(req, res, cors, req.url.replace(/^\/comfyui\/?/, ""));

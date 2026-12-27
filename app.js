@@ -196,6 +196,84 @@ function startApp() {
     html += DOMPurify.sanitize(marked.parse(text.slice(last)));
     return html;
   }
+  // ---------- 2.2.0: ordered step bubbles (thoughts + tool calls) ----------
+  const stepIcon = (n) => (n === "generate_image" ? "🖼 " : /^(remember|forget|save_memory|memory|list_memor)/.test(n) ? "🧠 " : /^(web_search|web_browse|search_images|grab_image)$/.test(n) ? "🌐 " : "🔧 ");
+  function thinkHtml(text, idx, total, open) {
+    const label = total > 1 ? `Thought process · ${idx}` : "Thought process";
+    return `<details class="think"${open ? " open" : ""}><summary>${label}</summary><div class="think-body">${esc(String(text || "").trim())}</div></details>`;
+  }
+  function toolStepHtml(s) {
+    const img = s.name === "generate_image" || s.image;
+    const label = img ? (s.ok === false ? s.label || "Image failed" : "Image prompt") : s.label || s.name;
+    return `<div class="step-tool${s.ok === false ? " bad" : ""}"><button type="button" class="step-chip${img ? " is-image" : ""}" aria-expanded="false" title="${img ? "Show the prompt used" : "Show the command and result"}"><span class="step-ico" aria-hidden="true">${stepIcon(s.name)}</span><span class="step-label">${esc(label)}</span><span class="step-chev" aria-hidden="true">▸</span></button><div class="step-detail hidden"></div></div>`;
+  }
+  function fillStepDetail(box, s) {
+    const img = s.name === "generate_image" || s.image;
+    if (img) {
+      const p = s.priv ? "" : String(s.prompt || "");
+      box.innerHTML = `<div class="step-h">Prompt</div><pre class="step-pre">${esc(p || (s.priv ? "Prompt hidden (Privacy Lock hides prompts)." : s.ok === false ? String(s.result || "The image failed.") : "No prompt was recorded for this image."))}</pre>${s.ok === false && p ? `<div class="step-h">Result</div><pre class="step-pre">${esc(s.result || "")}</pre>` : ""}`;
+    } else {
+      box.innerHTML = `<div class="step-h">Command</div><pre class="step-pre"><b>${esc(s.name || "tool")}</b>${s.args && s.args !== "{}" ? String.fromCharCode(10) + esc(s.args) : ""}</pre><div class="step-h">Result</div><pre class="step-pre">${esc(s.result || "(no output recorded)")}</pre>`;
+    }
+  }
+  // Legacy messages: content with <think> blocks and tool chips (meta.tools) but no ordered steps.
+  function legacySteps(m) {
+    const tools = Array.isArray(m.meta?.tools) ? m.meta.tools : [];
+    const text = String(m.content || "");
+    const thinks = [...text.matchAll(/<think>([\s\S]*?)(<\/think>|$)/g)];
+    if (!tools.length) return null;
+    const out = [];
+    if (thinks.length > 1 || tools.length) {
+      // Earlier rounds' thoughts weren't kept before 2.2.0; show what there is, tools first (as the old chips were).
+      for (const t of tools) out.push({ k: "tool", name: t.name || "", label: t.label, ok: t.ok !== false, legacy: true, ...(t.name === "generate_image" || t.image ? { image: true, prompt: t.image?.priv ? "" : String(t.image?.prompt || ""), priv: !!t.image?.priv } : {}) });
+    }
+    return out.length ? out : null;
+  }
+  function renderSteps(m, live) {
+    const steps = Array.isArray(m?.meta?.steps) && m.meta.steps.length ? m.meta.steps : null;
+    if (steps) {
+      const total = steps.filter((s) => s.k === "think").length;
+      let ti = 0, html = "", imgs = [];
+      const lastIdx = steps.length - 1;
+      steps.forEach((s, i) => {
+        if (s.k === "think") { ti++; html += thinkHtml(s.text, ti, total, !!(live && s.open && i === lastIdx)); }
+        else if (s.k === "text") html += `<div class="step-text md-part">${renderMarkdown(s.text || "")}</div>`;
+        else if (s.k === "tool") { html += toolStepHtml(s); }
+      });
+      return { html, steps };
+    }
+    const lg = legacySteps(m);
+    if (lg) return { html: lg.map((s) => toolStepHtml(s)).join(""), steps: lg, legacy: true };
+    return null;
+  }
+  function paintAssistant(row, m, live = false) {
+    const mdEl = row.querySelector(".md"); if (!mdEl) return;
+    const bubble = row.querySelector(".bubble");
+    const r = renderSteps(m, live);
+    { const chips = bubble?.querySelector(":scope > .ctx-chips"); if (chips) { chips.classList.toggle("steps-hidden", !!r); if (r) chips.querySelectorAll(".ctx-chip").forEach((c) => c.classList.toggle("step-keep", /reference/i.test(c.textContent || ""))); } }
+    if (!r) { mdEl.innerHTML = renderMarkdown(m.content || ""); mdEl._steps = null; return; }
+    mdEl._steps = r.steps;
+    // Keep open detail panels open across repaints while streaming.
+    const openIdx = [...mdEl.querySelectorAll(".step-tool")].map((el, i) => (el.querySelector(".step-chip")?.getAttribute("aria-expanded") === "true" ? i : -1)).filter((i) => i >= 0);
+    const openThink = [...mdEl.querySelectorAll("details.think")].map((d) => d.open);
+    mdEl.innerHTML = r.html + (r.legacy ? renderMarkdown(m.content || "") : "");
+    const tools = [...mdEl.querySelectorAll(".step-tool")];
+    tools.forEach((el, i) => {
+      const s = r.steps.filter((x) => x.k === "tool")[i];
+      el._step = s;
+      if (openIdx.includes(i)) { const b = el.querySelector(".step-chip"), d = el.querySelector(".step-detail"); b.setAttribute("aria-expanded", "true"); el.classList.add("open"); d.classList.remove("hidden"); fillStepDetail(d, s); }
+    });
+    if (!live) [...mdEl.querySelectorAll("details.think")].forEach((d, i) => { if (openThink[i] && !d.open && openThink.length) d.open = true; });
+  }
+  document.addEventListener("click", (e) => {
+    const b = e.target.closest?.(".step-chip"); if (!b) return;
+    const el = b.closest(".step-tool"), d = el.querySelector(".step-detail");
+    const open = b.getAttribute("aria-expanded") !== "true";
+    b.setAttribute("aria-expanded", open ? "true" : "false");
+    el.classList.toggle("open", open);
+    d.classList.toggle("hidden", !open);
+    if (open) fillStepDetail(d, el._step || {});
+  });
   const stripThink = (t) => String(t || "").replace(/<think>[\s\S]*?(<\/think>|$)/g, "").trim();
 
   // ---------- LM Studio client ----------
@@ -537,6 +615,151 @@ function startApp() {
     dbErr(error);
     state.conversations = data || [];
   }
+  // 2.2.0: open a chat with only its most recent messages; older ones load when scrolling up.
+  const MSG_PAGE = 24;
+  const olderLeft = new Map();   // conversation id -> older visible messages not loaded yet (count)
+  const olderCursor = new Map(); // conversation id -> created_at of the oldest loaded row
+  async function loadRecentMessages(id, before = null, want = MSG_PAGE) {
+    const got = [];
+    let cursor = before, exhausted = false, guard = 0;
+    while (got.filter((m) => !m.archived).length < want && !exhausted && guard++ < 20) {
+      let q = sb.from("messages").select("*").eq("conversation_id", id).order("created_at", { ascending: false }).limit(want + 8);
+      if (cursor) q = q.lt("created_at", cursor);
+      const { data, error } = await q;
+      dbErr(error);
+      const rows = data || [];
+      if (rows.length < want + 8) exhausted = true;
+      if (rows.length) cursor = rows[rows.length - 1].created_at;
+      got.push(...rows);
+    }
+    got.reverse();
+    const arch = state.archived.get(id) || [];
+    for (const r of got) if (r.archived && !arch.some((x) => x.id === r.id)) arch.push(r);
+    state.archived.set(id, arch);
+    const vis = got.filter((r) => !r.archived);
+    if (vis.length > want) { const cut = vis.length - want; got.splice(0, got.indexOf(vis[cut])); exhausted = false; }
+    const vis2 = got.filter((r) => !r.archived);
+    let left = 0;
+    if (!exhausted && vis2.length) {
+      const { data: older } = await sb.from("messages").select("archived").eq("conversation_id", id).lt("created_at", vis2[0].created_at);
+      left = (older || []).filter((r) => !r.archived).length;
+    } else if (!exhausted) left = 1;
+    return { rows: vis2, left, oldest: vis2.length ? vis2[0].created_at : cursor };
+  }
+  async function loadOlderArchived(id) {
+    try {
+      const { data } = await sb.from("messages").select("*").eq("conversation_id", id).eq("archived", true).order("created_at");
+      if (state.currentId !== id || !data) return;
+      const arch = state.archived.get(id) || [];
+      for (const r of data) if (!arch.some((x) => x.id === r.id)) arch.push(r);
+      state.archived.set(id, arch);
+      window.LMWActions?.refreshPane?.(state.pane);
+    } catch {}
+  }
+  // Before a reply is generated in this tab from the history, make sure the whole history is loaded.
+  async function ensureAllMessages(id) {
+    const had = olderLeft.get(id);
+    await ensureAllMessagesInner(id);
+    if (had && state.mode === 'agent' && state.currentId === id) window.Agent?.prependHistory?.(null, null, state.messages);
+  }
+  async function ensureAllMessagesInner(id) {
+    if (!id || !olderLeft.get(id)) return;
+    try {
+      const all = await loadMessages(id);
+      const have = new Set(state.messages.map((m) => m.id).filter(Boolean));
+      const missing = all.filter((m) => !have.has(m.id));
+      const byId = new Map(state.messages.filter((m) => m.id).map((m) => [m.id, m]));
+      const merged = all.map((m) => byId.get(m.id) || m);
+      for (const m of state.messages) if (!m.id && !merged.includes(m)) merged.push(m);
+      const target = runs.get(id)?.messages;
+      if (state.currentId === id) state.messages.splice(0, state.messages.length, ...merged);
+      else if (target) target.splice(0, target.length, ...merged);
+      olderLeft.set(id, 0);
+      const pane = state.currentId === id ? state.pane : null;
+      if (pane && state.mode !== "agent") {
+        const box = $("#messages"), h0 = box.scrollHeight, t0 = box.scrollTop;
+        const bar = pane.querySelector(":scope > .older-bar");
+        const first = bar ? bar.nextSibling : pane.firstChild;
+        for (const m of missing) if (m.role !== "system") pane.insertBefore(messageRow(m), first);
+        const prev = box.style.scrollBehavior; box.style.scrollBehavior = "auto";
+        box.scrollTop = t0 + (box.scrollHeight - h0);
+        box.style.scrollBehavior = prev;
+        window.LMWActions?.refreshPane(pane);
+      }
+      paintOlderBar();
+    } catch (e) { console.warn("Couldn't load older messages:", e.message); }
+  }
+  function paintOlderBar() {
+    const pane = state.pane; if (!pane) return;
+    const left = olderLeft.get(state.currentId) || 0;
+    let bar = pane.querySelector(":scope > .older-bar");
+    if (!left || (state.mode !== "chat" && state.mode !== "agent")) { bar?.remove(); return; }
+    if (!bar) { bar = document.createElement("div"); bar.className = "older-bar"; pane.prepend(bar); }
+    if (bar.dataset.left === String(left)) return;
+    bar.dataset.left = String(left);
+    bar.innerHTML = '<button type="button" class="btn sm older-btn">Load older messages (' + left + ' remaining)</button>';
+    bar.querySelector("button").addEventListener("click", () => loadOlderChunk());
+  }
+  let olderBusy = false;
+  async function loadOlderChunk() {
+    const id = state.currentId;
+    if (!id || olderBusy || !olderLeft.get(id)) return;
+    olderBusy = true;
+    const box = $("#messages");
+    const btn = state.pane?.querySelector(".older-btn"); if (btn) { btn.disabled = true; btn.textContent = "Loading older messages…"; }
+    try {
+      const page = await loadRecentMessages(id, olderCursor.get(id) || null);
+      if (state.currentId !== id) return;
+      olderLeft.set(id, page.left);
+      if (page.oldest) olderCursor.set(id, page.oldest);
+      const have = new Set(state.messages.map((m) => m.id).filter(Boolean));
+      const add = page.rows.filter((m) => !have.has(m.id));
+      state.messages.splice(0, 0, ...add);
+      const pane = state.pane;
+      const snap0 = captureScroll();
+      const barEl = pane.querySelector(":scope > .older-bar");
+      const anchor = barEl ? barEl.nextSibling : pane.firstChild;
+      if (state.mode === "agent") window.Agent?.prependHistory?.(pane, state.messages, add);
+      else for (const m of add) if (m.role !== "system") pane.insertBefore(messageRow(m), anchor);
+      window.LMWOutbox?.decorate(pane, id);
+      window.LMWActions?.refreshPane(pane);
+      paintOlderBar();
+      restoreScroll(snap0); setTimeout(() => { }, 500);
+    } catch (e) { toast(e.message || String(e), true); paintOlderBar(); }
+    finally { olderBusy = false; }
+  }
+  $("#messages")?.addEventListener("scroll", () => {
+    const box = $("#messages");
+    if (box.scrollTop < 260 && olderLeft.get(state.currentId) && (state.mode === "chat" || state.mode === "agent")) loadOlderChunk();
+  }, { passive: true });
+
+  // 2.2.0: keep the scroll position when messages / images are deleted (no jump to the bottom or middle).
+  function captureScroll() {
+    const box = $("#messages");
+    const top = box.getBoundingClientRect().top;
+    let anchor = null;
+    for (const el of box.querySelectorAll(".row, .cf-card, .agent-row")) {
+      const r = el.getBoundingClientRect();
+      if (r.bottom > top + 1) { anchor = { el, off: r.top - top, msg: el._msg || null }; break; }
+    }
+    return { top: box.scrollTop, anchor };
+  }
+  function restoreScroll(snap, again = true) {
+    if (!snap) return;
+    // content-visibility rows use a placeholder height until they are rendered; correct again after layout settles.
+    if (again) { requestAnimationFrame(() => restoreScroll(snap, 2)); setTimeout(() => restoreScroll(snap, false), 120); }
+    const box = $("#messages");
+    const prev = box.style.scrollBehavior; box.style.scrollBehavior = "auto";
+    const a = snap.anchor;
+    let el = a?.el;
+    if (el && !el.isConnected) el = a.msg ? [...box.querySelectorAll(".row, .agent-row")].find((x) => x._msg === a.msg) : null;
+    if (el && el.isConnected) {
+      const delta = el.getBoundingClientRect().top - box.getBoundingClientRect().top - a.off;
+      box.scrollTop += delta;
+    } else box.scrollTop = Math.min(snap.top, Math.max(0, box.scrollHeight - box.clientHeight));
+    box.style.scrollBehavior = prev;
+  }
+
   async function loadMessages(id) {
     const { data, error } = await sb.from("messages").select("*").eq("conversation_id", id).order("created_at");
     dbErr(error);
@@ -1511,6 +1734,14 @@ function startApp() {
     const box = $("#messages");
     let { row, mdEl, asst } = ui;
     let reasoning = "", content = "", thinkOpen = false, timer = 0, failed = false, usage = null, tFirst = 0, savedId = null;
+    const SL = window.LMWContext?.makeStepLog ? window.LMWContext.makeStepLog() : null;
+    const prevSteps = ui.base && Array.isArray(ui.asst?.meta?.steps) ? ui.asst.meta.steps.slice() : [];
+    const applySteps = (finalSteps) => {
+      if (!asst) return;
+      const st = finalSteps || (SL ? SL.out() : []);
+      const all = [...prevSteps, ...st];
+      if (finalSteps ? all.length : window.LMWContext?.stepsWorthSaving?.(all)) asst.meta = { ...(asst.meta || {}), steps: all };
+    };
     let pre = ui.base || ""; // Continue on the rig: the reply so far; new text is appended to it (same as the in-tab Continue)
     const ensureRow = () => {
       if (row) return;
@@ -1526,7 +1757,8 @@ function startApp() {
       if (!row) return;
       asst.content = compose();
       const stick = isShown(run.pane) && nearBottom(box);
-      mdEl.innerHTML = renderMarkdown(asst.content);
+      applySteps();
+      paintAssistant(row, asst, true);
       if (stick) box.scrollTop = box.scrollHeight;
     };
     const finishRow = () => {
@@ -1536,7 +1768,7 @@ function startApp() {
       if (content || reasoning) asst.content = compose();
       mdEl.classList.remove("cursor");
       if (row.dataset.err) return;
-      mdEl.innerHTML = renderMarkdown(asst.content);
+      paintAssistant(row, asst);
       decorateCode(row);
       if (!asst.content.trim()) { const i = run.messages.indexOf(asst); if (i >= 0) run.messages.splice(i, 1); row.remove(); row = null; }
     };
@@ -1568,11 +1800,13 @@ function startApp() {
       window.LMWLong?.onRunEvent(run, ev, run.messages);
       switch (ev.type) {
         case "cround":
-          ensureRow(); clearTimeout(timer); timer = 0;
+          ensureRow(); SL?.roundStart(); clearTimeout(timer); timer = 0;
           content = ""; reasoning = ""; thinkOpen = false; asst.content = pre; mdEl.innerHTML = pre ? renderMarkdown(pre) : "";
           break;
         case "ctool":
           ensureRow(); window.LMWLong?.addChip(row, d.label);
+          if (SL) { if (d.step && d.step.k === "tool") SL.steps.push(d.step); else SL.addTool({ name: d.name, label: d.label, ok: d.ok, result: { image: d.image } }); }
+          if (SL && asst) { applySteps(); paintAssistant(row, asst, true); }
           if (d.image) showAiImage(row, d.image, run.id);
           if (Array.isArray(d.refs)) updateChatRefs(run.id, d.refs, false);
           break;
@@ -1593,8 +1827,8 @@ function startApp() {
         case "delta":
           ensureRow();
           if ((d.reasoning || d.content) && !tFirst && !ui.replay) tFirst = Date.now();
-          if (d.reasoning) { reasoning += d.reasoning; thinkOpen = true; }
-          if (d.content) { if (thinkOpen) thinkOpen = false; content += d.content; }
+          if (d.reasoning) { reasoning += d.reasoning; thinkOpen = true; SL?.addReasoning(d.reasoning); }
+          if (d.content) { if (thinkOpen) thinkOpen = false; content += d.content; SL?.addContent(d.content); }
           if (!timer) timer = setTimeout(paint, 50);
           break;
         case "cmsg":
@@ -1604,6 +1838,8 @@ function startApp() {
           // The rig couldn't save a continued reply (no session): save it from here.
           if (d.continued && d.unsaved && d.id) sb.from("messages").update({ content: asst.content }).eq("id", d.id).then(({ error }) => error && toast("Couldn't save reply: " + error.message, true));
           if (d.msg?.meta?.tools) asst.meta = { ...(asst.meta || {}), tools: d.msg.meta.tools };
+          if (Array.isArray(d.msg?.meta?.steps)) asst.meta = { ...(asst.meta || {}), steps: d.continued ? [...prevSteps, ...d.msg.meta.steps] : d.msg.meta.steps };
+          else applySteps();
           if (d.id) { asst.id = d.id; savedId = d.id; }
           finishRow();
           bumpConversation(run.id);
@@ -1611,7 +1847,7 @@ function startApp() {
         case "usage": usage = d.usage || null; break;
         case "retry":
           // The helper is trying the reply again (LM Studio couldn't read the model's output): drop the failed text.
-          ensureRow(); clearTimeout(timer); timer = 0;
+          ensureRow(); SL?.retry(); clearTimeout(timer); timer = 0;
           content = ""; reasoning = ""; thinkOpen = false; asst.content = pre;
           mdEl.innerHTML = `${pre ? renderMarkdown(pre) : ""}<div class="muted small">${esc(d.text || "Retrying…")}</div>`;
           break;
@@ -1646,7 +1882,7 @@ function startApp() {
           const st = ev.type === "gone" ? "error" : d.status === "done" ? (failed ? "error" : "done") : d.status === "stopped" ? "stopped" : "error";
           if (ev.type === "gone" && row && !asst?.content) { mdEl.innerHTML = `<div class="err-text">The rig no longer has this run (the helper was reinstalled or it expired).</div>`; }
           if (asst?.content?.trim() && !ui.replay) {
-            asst.meta = { ...replyMeta(run, asst.content.replace(/<think>[\s\S]*?<\/think>/g, "") || asst.content, usage, tFirst, Date.now(), failed || st === "stopped"), ...(asst.meta?.tools ? { tools: asst.meta.tools } : {}) };
+            asst.meta = { ...replyMeta(run, asst.content.replace(/<think>[\s\S]*?<\/think>/g, "") || asst.content, usage, tFirst, Date.now(), failed || st === "stopped"), ...(asst.meta?.tools ? { tools: asst.meta.tools } : {}), ...(asst.meta?.steps ? { steps: asst.meta.steps } : {}) };
             if (!tFirst) delete asst.meta.tps;
           } else if (asst?.content?.trim() && (failed || st === "stopped")) asst.meta = { ...(asst.meta || {}), partial: true };
           if (asst?.meta) asst._dirtyMeta = true;
@@ -2003,9 +2239,13 @@ function startApp() {
     state.messages = [];
     show("#empty", false);
     try {
-      const msgs = await loadMessages(id);
+      const recent = await loadRecentMessages(id);
       if (state.currentId !== id || state.pane !== pane) return; // user moved on while loading
+      const msgs = recent.rows;
+      olderLeft.set(id, recent.left);
+      if (recent.oldest) olderCursor.set(id, recent.oldest);
       state.messages = msgs;
+      if (recent.left) setTimeout(() => loadOlderArchived(id), 800);
       if (c?.model && state.models.some((m) => m.key === c.model)) setModel(c.model, false);
       if ((c?.mode || "chat") === "agent") window.Agent.open(c, state.messages, pane);
       else { renderMessages(); setUsage(estimateTokens(state.messages, state.settings.system_prompt), true); }
@@ -2024,7 +2264,7 @@ function startApp() {
     } else {
       row.innerHTML = `<div class="avatar">AI</div><div class="bubble"><div class="md"></div></div>`;
       for (const t of m.meta?.tools || []) { window.LMWLong?.addChip(row, t.label); if (t.image) showAiImage(row, t.image, m.conversation_id || state.currentId); }
-      row.querySelector(".md").innerHTML = renderMarkdown(m.content || "");
+      paintAssistant(row, m);
       decorateCode(row);
     }
     return row;
@@ -2069,7 +2309,7 @@ function startApp() {
       pre.appendChild(tools);
     });
   }
-  function renderMessages() {
+  function renderMessages(opts) {
     const box = $("#messages");
     const pane = state.pane && state.pane.isConnected ? state.pane : mountPane(newPane());
     pane.replaceChildren();
@@ -2080,7 +2320,11 @@ function startApp() {
     for (const m of state.messages) if (m.role !== "system") pane.appendChild(messageRow(m));
     window.LMWOutbox?.decorate(pane, state.currentId);
     window.LMWActions?.refreshPane(pane);
-    box.scrollTop = box.scrollHeight;
+    paintOlderBar();
+    const prevB = box.style.scrollBehavior; box.style.scrollBehavior = "auto";
+    if (opts && opts.keepScroll) restoreScroll(opts.keepScroll);
+    else box.scrollTop = box.scrollHeight;
+    box.style.scrollBehavior = prevB;
   }
   const nearBottom = (el) => el.scrollHeight - el.scrollTop - el.clientHeight < 120;
 
@@ -2174,6 +2418,7 @@ function startApp() {
   // opts.clientId: the queue's id for this message (the helper dedupes runs on it); opts.fromQueue: skip the queue check.
   async function send(text, opts = {}) {
     opts = { ...opts, resend: opts.resend || opts.retry };
+    if (!opts.target) await ensureAllMessages(state.currentId);
     const model = opts.model || state.model;
     // The rig can't be reached (or earlier messages are still waiting): keep the message and send it when it's back.
     if (!opts.fromQueue && !opts.resend && !opts.cont && text && window.LMWOutbox && await window.LMWOutbox.holdChat(text, { model: opts.model, level: opts.level })) return;
@@ -2270,13 +2515,16 @@ function startApp() {
     const ctrl = run.ctrl;
     let reasoning = "", content = "", thinkOpen = false, timer = 0, usage = null, failed = false, tFirst = 0;
     const toolLog = [];
+    const SL = window.LMWContext?.makeStepLog ? window.LMWContext.makeStepLog() : null;
+    const stepsMeta = () => { const st = SL ? SL.out() : []; return window.LMWContext?.stepsWorthSaving?.(st) ? st : null; };
     const shown = () => (window.LMWContext ? window.LMWContext.stripToolCalls(content) : content);
     const compose = () => base + (base ? joinGap(base, reasoning ? "\n" : shown()) : "") + (reasoning ? `<think>${reasoning}${thinkOpen ? "" : "</think>"}\n\n` : "") + shown();
     const paint = () => {
       timer = 0;
       asst.content = compose();
       const stick = isShown(pane) && nearBottom(box);
-      mdEl.innerHTML = renderMarkdown(asst.content);
+      if (SL) { const st = SL.out(); asst.meta = { ...(asst.meta || {}), steps: st }; }
+      paintAssistant(row, asst, true);
       if (stick) box.scrollTop = box.scrollHeight;
     };
     try {
@@ -2288,7 +2536,7 @@ function startApp() {
       const lcat = prep?.loraCatalog || "";   // 1.6.6: LoRA list in the generate_image description
       // One model call; the same silent peg-native retries as before (the last try drops effort and native tools).
       const callOnce = async (msgs, { native, round }) => {
-        if (round > 0) { clearTimeout(timer); timer = 0; content = ""; reasoning = ""; thinkOpen = false; mdEl.innerHTML = ""; setProgress(run, "thinking"); }
+        if (round > 0) { SL?.roundStart(); clearTimeout(timer); timer = 0; content = ""; reasoning = ""; thinkOpen = false; mdEl.innerHTML = ""; setProgress(run, "thinking"); }
         let calls = [];
         for (let attempt = 0; ; attempt++) {
           try {
@@ -2296,8 +2544,8 @@ function startApp() {
             notePrompt(run, msgs, model);
             usage = await streamChat(msgs, model, ctrl.signal, ({ content: c, reasoning: r }) => {
               if ((r || c) && !tFirst) { tFirst = Date.now(); opts.onAccepted?.(); }
-              if (r) { reasoning += r; thinkOpen = true; }
-              if (c) { if (thinkOpen) thinkOpen = false; content += c; }
+              if (r) { reasoning += r; thinkOpen = true; SL?.addReasoning(r); }
+              if (c) { if (thinkOpen) thinkOpen = false; content += c; SL?.addContent(c); }
               noteRunEvent(run, { type: "delta", data: { content: c, reasoning: r } });
               // Timer-based throttle keeps painting even when this chat (or the browser tab) is in the background.
               if (!timer) timer = setTimeout(paint, net.ultra() ? 200 : 50);
@@ -2306,7 +2554,7 @@ function startApp() {
           } catch (e) {
             if (!e.peg || ctrl.signal.aborted) throw e;
             if (attempt >= 2) throw Object.assign(new Error(R.CHAT_MSG), { friendly: true });
-            clearTimeout(timer); timer = 0; content = ""; reasoning = ""; thinkOpen = false; tFirst = 0;
+            SL?.retry(); clearTimeout(timer); timer = 0; content = ""; reasoning = ""; thinkOpen = false; tFirst = 0;
             noteRunEvent(run, { type: "retry", data: { attempt: attempt + 1, text: R.NOTE, reset: true } });
             mdEl.innerHTML = `<div class="muted small">${esc(R.NOTE)}</div>`;
           }
@@ -2317,7 +2565,7 @@ function startApp() {
         const res = await C.chatToolRounds({
           messages: history, mode, names, callOnce,
           exec: (n, a) => { noteRunEvent(run, { type: "tool", data: { name: n, args: a } }); return window.LMWLong.execTool(convId, messages.filter((m) => m !== asst), n, a); },
-          onTool: (t) => { toolLog.push({ name: t.name, label: t.label, ok: t.result.ok, ...(t.result.image ? { image: t.result.image } : {}), ...(t.result.grabbed ? { grabbed: t.result.grabbed } : {}) }); window.LMWLong.addChip(row, t.label); if (t.result.image) showAiImage(row, t.result.image, convId); if (Array.isArray(t.result.refs)) updateChatRefs(convId, t.result.refs, false); },
+          onTool: (t) => { SL?.addTool(t); toolLog.push({ name: t.name, label: t.label, ok: t.result.ok, ...(t.result.image ? { image: t.result.image } : {}), ...(t.result.grabbed ? { grabbed: t.result.grabbed } : {}) }); window.LMWLong.addChip(row, t.label); if (t.result.image) showAiImage(row, t.result.image, convId); if (Array.isArray(t.result.refs)) updateChatRefs(convId, t.result.refs, false); },
           onAfterRound: async (msgs, roundResults) => {
             const grabbedNow = roundResults.flatMap((x) => (x.name === "grab_image" && x.result?.ok && Array.isArray(x.result.grabbed) ? x.result.grabbed : []));
             if (!grabbedNow.length || !rig.chatWebRefs) return;
@@ -2370,7 +2618,8 @@ function startApp() {
     thinkOpen = false;
     asst.content = compose();
     mdEl.classList.remove("cursor");
-    mdEl.innerHTML = renderMarkdown(asst.content);
+    { const st = stepsMeta(); const prevSteps = cont && Array.isArray(asst.meta?.steps) ? asst.meta.steps : []; if (st) asst.meta = { ...(asst.meta || {}), steps: [...prevSteps, ...st] }; else if (asst.meta?.steps && !cont) delete asst.meta.steps; }
+    paintAssistant(row, asst);
     decorateCode(row);
     const hitLimit = usage?.finish_reason === "length";
     const partial = failed || ctrl.signal.aborted || hitLimit;
@@ -2381,6 +2630,7 @@ function startApp() {
     if (asst.content.trim()) {
       const meta = replyMeta(run, content || reasoning, usage, tFirst, Date.now(), partial);
       if (toolLog.length) meta.tools = toolLog;
+      if (asst.meta?.steps) meta.steps = asst.meta.steps;
       if (cont && cont.meta?.tokens && !meta.est) meta.tokens += cont.meta.tokens;
       asst.meta = { ...meta, effort: meta.effort || asst.meta?.effort };
       setProgress(run, "reviewing", { reviewText: "Saving reply…" });
@@ -3028,7 +3278,7 @@ function startApp() {
     noteRunEvent, setProgress, paintStage, hideStage, initProg, toolProgressLabel, notePrompt, renderBar, pushPhase,
     get serverLoops() { return !!(rig.serverLoops && rigRunsUsable()); }, get watchLive() { return watch.live; }, get dlJobs() { return dl.jobs; }, dlPush: applyDl,
     renderModelList, setModel, loadModelPlain: loadModel, rigRunsUsable, detectRigRuns, rigApi, clearRigCache, rigRunSettled, addRetryButton, sessionPayload, attachRunStream, markSeen, pollSoon,
-    send, submitPrompt, renderMessages, get rigLongchat() { return !!rig.longchat; }, get rigImage() { return { cap: !!rig.aiImage, ready: !!rig.aiImageReady }; }, get rigChatWebRefs() { return !!rig.chatWebRefs; }, vaultHeaders, openChatRefsModal, loadChatRefs, get lazy() { return lazy; }, get currentRun() { return currentRun(); }, openConversation, loadMessages, copyText, downloadText, decorateCode, messageRow, replyMeta, estTok, CONTINUE_PROMPT,
+    send, submitPrompt, renderMessages, ensureAllMessages, captureScroll, restoreScroll, paintOlderBar, get rigLongchat() { return !!rig.longchat; }, get rigImage() { return { cap: !!rig.aiImage, ready: !!rig.aiImageReady }; }, get rigChatWebRefs() { return !!rig.chatWebRefs; }, vaultHeaders, openChatRefsModal, loadChatRefs, get lazy() { return lazy; }, get currentRun() { return currentRun(); }, openConversation, loadMessages, copyText, downloadText, decorateCode, messageRow, replyMeta, estTok, CONTINUE_PROMPT,
     get rigBase() { return helperBase(); }, get rigPhases() { return !!rig.phases; }, helperToken, MODES, setMode, setModeStatus, convMode, closeModeMenu, isPhoneUi, leaveCurrent, autosize, newChat,
     get currentModel() { return state.models.find((m) => m.key === state.model) || null; },
   };

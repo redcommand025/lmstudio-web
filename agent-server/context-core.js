@@ -745,3 +745,81 @@ export function isVisionRejectError(msg) {
 // an agent task (one user message, many steps), start the sent list with a short placeholder user turn.
 export const CONTINUE_NOTE = "(The earlier part of this conversation is summarized in the system prompt. Continue from where it left off.)";
 export function withLeadingUser(list) { return list.length && list[0].role !== "user" ? [{ role: "user", content: CONTINUE_NOTE }, ...list] : list; }
+
+
+// ---------- 2.2.0: ordered chat steps (thought bubbles + tool bubbles) ----------
+// A chat turn can think, call tools, think again, and so on. The saved reply keeps its old `content` (last round's
+// <think> + answer) for older pages; the ordered list goes in meta.steps so newer pages can show every thought and
+// tool call in the order it happened.
+export const STEP_RESULT_CAP = 6000;   // chars of tool output kept per tool step (keeps chat sync light)
+export const STEP_ARGS_CAP = 3000;
+export const STEP_THINK_CAP = 20000;
+const capStr = (s, n) => { s = String(s ?? ""); return s.length > n ? s.slice(0, n) + `\n… (${(s.length - n).toLocaleString("en-US")} more characters not kept)` : s; };
+export function imagePromptOf(args, image) {
+  if (image?.priv) return "";
+  const a = args && typeof args === "object" ? args : {};
+  const v = [a.prompt, a.positive_prompt, a.positive, a.description, a.text].find((x) => String(Array.isArray(x) ? x.join(" ") : x || "").trim());
+  const p = v != null ? String(Array.isArray(v) ? v.join(" ") : v).trim() : "";
+  return (p || String(image?.prompt || "")).slice(0, 4000);
+}
+export function makeStepLog() {
+  const steps = [];
+  let mark = 0;   // steps.length at the start of the current model call (a retry drops back to it)
+  const last = () => steps[steps.length - 1];
+  return {
+    steps,
+    roundStart() { mark = steps.length; },
+    retry() { steps.length = Math.min(mark, steps.length); },
+    addReasoning(t) {
+      t = String(t || ""); if (!t) return;
+      const l = last();
+      if (l && l.k === "think" && l.open) l.text += t; else steps.push({ k: "think", text: t, open: true });
+    },
+    addContent(t) {
+      t = String(t || ""); if (!t) return;
+      const l = last(); if (l && l.k === "think") l.open = false;
+      // Text-mode models may write <think>…</think> inside the content: split those into thought steps.
+      const re = /<think>([\s\S]*?)(<\/think>|$)/g; let pos = 0, m;
+      const pushText = (s) => { if (!s) return; const x = last(); if (x && x.k === "text") x.text += s; else steps.push({ k: "text", text: s }); };
+      while ((m = re.exec(t))) {
+        pushText(t.slice(pos, m.index));
+        const x = last();
+        if (x && x.k === "think" && x.open && x._inline) x.text += m[1]; else steps.push({ k: "think", text: m[1], open: m[2] !== "</think>", _inline: true });
+        if (m[2] === "</think>") { const y = last(); if (y) y.open = false; }
+        pos = m.index + m[0].length;
+        if (!m[0].length) break;
+      }
+      pushText(t.slice(pos));
+    },
+    addTool(t) {
+      const l = last(); if (l && l.k === "think") l.open = false;
+      const name = String(t.name || "tool");
+      const st = { k: "tool", name, label: String(t.label || name).slice(0, 200), ok: t.ok !== false };
+      if (name === "generate_image") {
+        st.image = true;
+        st.prompt = imagePromptOf(t.args, t.result?.image);
+        if (t.result?.image?.priv) st.priv = true;
+        if (!st.ok) st.result = capStr(t.result?.content, 600);
+      } else {
+        let a = t.args; try { a = typeof a === "string" ? a : JSON.stringify(a ?? {}, null, 2); } catch { a = String(a); }
+        st.args = capStr(a, STEP_ARGS_CAP);
+        st.result = capStr(t.result?.content ?? "", STEP_RESULT_CAP);
+      }
+      steps.push(st);
+    },
+    out() {
+      const o = [];
+      for (const s of steps) {
+        if (s.k === "think") { const text = s.text.trim(); if (text) o.push({ k: "think", text: capStr(text, STEP_THINK_CAP), ...(s.open ? { open: true } : {}) }); }
+        else if (s.k === "text") { const text = s.text.replace(/<tool_call>[\s\S]*?(<\/tool_call>|$)/g, "").trim(); if (text) o.push({ k: "text", text }); }
+        else if (s.k === "tool") o.push({ ...s });
+      }
+      return o;
+    },
+  };
+}
+// Steps worth storing: only when there was more than one thought or any tool call (otherwise the plain content renders the same).
+export function stepsWorthSaving(steps) {
+  if (!Array.isArray(steps) || !steps.length) return false;
+  return steps.some((s) => s.k === "tool") || steps.filter((s) => s.k === "think").length > 1;
+}

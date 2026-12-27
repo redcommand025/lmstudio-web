@@ -111,7 +111,7 @@ window.__startComfy = () => {
       delete g.initPreview; delete g.advInitPreview;
       if (g.params?.sealed) g.workflow = null;
     }
-    C.i2iPv?.clear?.(); C.fupBlobs?.clear?.(); C.i2iPending = null; C.initBlob = null;
+    C.i2iPv?.clear?.(); C.fupBlobs?.clear?.(); C.fupGal?.clear?.(); C.i2iPending = null; C.initBlob = null;
     C.open.clear();
     cEtagCache.clear();
     L.clearRigCache?.();
@@ -888,7 +888,7 @@ window.__startComfy = () => {
       adv.values = { ...(adv.values || {}) }; adv.i2i = { ...(adv.i2i || {}) };
       for (const k of keys) {
         adv.values[k] = path;
-        if (protOn()) { C.fupBlobs.set(k, blob); C.i2iPv.set(k, pv?.data || ""); }
+        if (protOn()) { C.fupBlobs.set(k, blob); C.i2iPv.set(k, pv?.data || ""); } C.fupGal?.delete(k);
         adv.i2i[k] = { name: up.name, subfolder: up.subfolder || "", preview: protOn() ? "" : pv?.data || "", w: pv?.w, h: pv?.h };
       }
       C.i2iPending = null;
@@ -902,7 +902,7 @@ window.__startComfy = () => {
     const inp = K().imageInputs(adv.workflow, C.objInfo).find((x) => x.key === key);
     if (adv.i2i) delete adv.i2i[key];
     if (adv.values) { if (inp) adv.values[key] = inp.value; else delete adv.values[key]; }
-    C.fupBlobs.delete(key); C.i2iPv.delete(key);
+    C.fupBlobs.delete(key); C.fupGal?.delete(key); C.i2iPv.delete(key);
     savePrefs(); if (C.panel) paintPanel();
   }
   function advI2iHtml(adv, fields) {
@@ -914,7 +914,7 @@ window.__startComfy = () => {
     const rows = ins.map((x) => {
       const m = i2iOf(adv, x.key);
       const cur = adv.values?.[x.key] ?? x.value;
-      const pick = `<label class="btn sm cf-upload">${m ? "Change…" : "Upload a start image…"}<input type="file" accept="image/*" data-i2i="${esc(x.key)}" hidden/></label>`;
+      const pick = `<label class="btn sm cf-upload">Choose image<input type="file" accept="image/*" data-i2i="${esc(x.key)}" hidden/></label>${galBtn(x.key)}`;
       const body = m ? `<div class="cf-init-row">${m.preview && !hide ? `<img src="${esc(m.preview)}" alt="Start image"/>` : ""}<div><div class="small">${esc(protOn() ? "Start image (kept in this tab)" : m.name)}${m.w ? ` · ${m.w}×${m.h}` : ""}</div><div class="row-btns">${pick}<button type="button" class="btn sm" data-p="i2iclear" data-k="${esc(x.key)}">Remove</button></div></div></div>`
         : `<div class="row-btns">${pick}<span class="muted small"> or press ↺ on any result · workflow's own: ${esc(cur || "none")}</span></div>`;
       return `<div class="cf-i2i-node" data-node="${esc(x.node)}">${ins.length > 1 ? `<div class="cf-l"><b>${esc(x.label)}</b> <span class="muted small">(node ${esc(x.node)})</span></div>` : ""}${body}</div>`;
@@ -940,13 +940,141 @@ window.__startComfy = () => {
     return `<div class="cf-sec cf-adv-i2i"><div class="cf-sec-h">🖼 Image to image</div>${needMsg}${pendHtml}${rows}${chooser}${dnHtml}${stHtml}</div>`;
   }
 
+
+  // ---------- 2.2.0: pick a start image from the Gallery ----------
+  // Every img2img box gets "Choose image" (local file) and "Gallery" (in-page picker). A gallery pick asks the helper
+  // (2.2.0+) to copy the picture into ComfyUI's input folder on the PC, so it isn't downloaded and re-uploaded.
+  C.initGal = null; C.fupGal = C.fupGal || new Map();
+  const galBtn = (key) => '<button type="button" class="btn sm cf-gal-pick" data-p="galpick"' + (key ? ' data-k="' + esc(key) + '"' : '') + ' title="Use a picture from your Gallery">🖼 Gallery</button>';
+  async function galleryToInput(im) {
+    const body = im.vault ? { vault: im.vault } : { filename: im.filename, subfolder: im.subfolder || "", type: im.type || "output" };
+    const r = await fetch(base() + "/api/comfyui/gallery-input", { method: "POST", headers: { Authorization: "Bearer " + tok(), "Content-Type": "application/json", ...(C.vsess ? { "X-LMW-Vault": C.vsess } : {}) }, body: JSON.stringify(body) });
+    if (r.status === 404 && !((await r.clone().json().catch(() => ({}))) || {}).missing) return null; // older helper: fall back
+    const j = await r.json().catch(() => null);
+    if (r.status === 423 || j?.locked) { onLocked?.(); throw Object.assign(new Error("Locked. Unlock the gallery with your password."), { locked: true }); }
+    if (!r.ok || !j?.name) throw new Error((j && j.error) || "The helper couldn't use that gallery image (" + r.status + ")");
+    return j;
+  }
+  async function galleryBlob(im) {
+    const u = await imageUrl(im, "full");
+    return (await fetch(u)).blob();
+  }
+  async function thumbData(im) {
+    try { const u = await imageUrl(im, true); const b = await (await fetch(u)).blob(); return await new Promise((res) => { const fr = new FileReader(); fr.onload = () => res(String(fr.result)); fr.onerror = () => res(""); fr.readAsDataURL(b); }); } catch { return ""; }
+  }
+  async function applyGalleryPick(im, label, target) {
+    if (vLocked()) { toast("Unlock the gallery first.", true); return; }
+    toast("Using the gallery image…");
+    let up = null, blob = null;
+    try { up = await galleryToInput(im); } catch (e) { if (e.locked) { toast(e.message, true); return; } if (!/helper can't|404/.test(e.message)) { /* try fallback below */ } }
+    if (!up) { try { blob = await galleryBlob(im); } catch (e) { toast(e.message || String(e), true); return; } }
+    const pv = vLocked() ? "" : await thumbData(im);
+    const name = label || "Gallery image";
+    if (advOn() && (!target || target === "init")) { const ins0 = K().imageInputs(scope().advanced.workflow, C.objInfo); if (ins0.length === 1) target = ins0[0].key; else { if (!blob) blob = await galleryBlob(im).catch(() => null); if (blob) return setAdvInit(blob, name); toast("Couldn't load that gallery image.", true); return; } }
+    if (target && target !== "init") {
+      // Advanced LoadImage node
+      if (!up && blob) return setAdvInit(blob, name, target);
+      const P = scope(), adv = P.advanced;
+      const path = up.subfolder ? up.subfolder + "/" + up.name : up.name;
+      adv.values = { ...(adv.values || {}) }; adv.i2i = { ...(adv.i2i || {}) };
+      adv.values[target] = path;
+      adv.i2i[target] = { name: name, subfolder: "", preview: protOn() ? "" : pv, gal: true };
+      if (protOn()) { C.fupGal.set(target, im); C.fupBlobs.delete(target); C.i2iPv.set(target, pv || ""); if (pv) adv.i2i[target].preview = ""; }
+      delete adv.i2iMsg;
+      savePrefs(); if (C.panel) paintPanel();
+      toast("Image to image: on (from Gallery)");
+      return;
+    }
+    if (advOn() && !(target === "init")) {
+      if (!up && blob) return setAdvInit(blob, name);
+      const ins = K().imageInputs(scope().advanced.workflow, C.objInfo);
+      if (ins.length !== 1) { if (!blob) blob = await galleryBlob(im).catch(() => null); if (blob) return setAdvInit(blob, name); }
+    }
+    if (!up && blob) return setInit(blob, name);
+    const p = scope().params;
+    C.initBlob = null;
+    C.initGal = protOn() ? im : null;
+    p.init = { name: protOn() ? name : up.name, subfolder: protOn() ? "" : up.subfolder || "", preview: pv || "", gal: true, ...(protOn() ? {} : { uploaded: up.name }) };
+    if (!protOn()) { p.init.name = up.name; }
+    if (prefs().useAdvanced) prefs().useAdvanced = false;
+    savePrefs(); if (C.panel) paintPanel();
+    toast("Image to image: on (from Gallery)");
+  }
+  function closeGalPicker() { document.querySelector(".cf-galpick")?.remove(); }
+  async function openGalPicker(target) {
+    closeGalPicker();
+    const ov = document.createElement("div");
+    ov.className = "modal cf-galpick"; ov.setAttribute("role", "dialog"); ov.setAttribute("aria-modal", "true"); ov.setAttribute("aria-label", "Pick a Gallery image");
+    ov.innerHTML = '<div class="modal-card cf-galpick-card"><div class="cf-galpick-head"><h2>Gallery</h2><button type="button" class="icon-btn" data-gp="close" aria-label="Close">✕</button></div><input type="search" class="cf-galpick-q" placeholder="Search prompts…" aria-label="Search gallery" /><div class="cf-galpick-note muted small"></div><div class="cf-galpick-grid" tabindex="0"></div><div class="cf-galpick-foot"><button type="button" class="btn sm" data-gp="more" hidden>Load more</button></div></div>';
+    document.body.appendChild(ov);
+    const grid = ov.querySelector(".cf-galpick-grid"), note = ov.querySelector(".cf-galpick-note"), more = ov.querySelector('[data-gp="more"]'), q = ov.querySelector(".cf-galpick-q");
+    let offset = 0, done = false, loading = false, items = [];
+    const lockedView = () => {
+      note.innerHTML = '🔒 Privacy Lock is on and the gallery is locked. <button type="button" class="btn sm" data-gp="unlock">Unlock</button> to pick a gallery image.';
+      grid.innerHTML = "";
+    };
+    async function load(reset) {
+      if (loading || (done && !reset)) return;
+      if (vLocked()) { lockedView(); return; }
+      note.textContent = "";
+      if (reset) { offset = 0; done = false; items = []; grid.innerHTML = '<div class="muted small">Loading…</div>'; }
+      loading = true;
+      let query = sb.from("comfy_generations").select(genCols()).order("created_at", { ascending: false }).range(offset, offset + 23);
+      const term = q.value.trim();
+      if (term && !hidePrompts()) query = query.filter("params->>positive", "ilike", "%" + term.replace(/%/g, "\\%") + "%");
+      const { data, error } = await query;
+      loading = false;
+      if (!ov.isConnected) return;
+      if (error) { note.textContent = error.message; return; }
+      const rows = data || [];
+      offset += rows.length;
+      if (rows.length < 24) done = true;
+      if (reset) grid.innerHTML = "";
+      for (const row of rows) {
+        const g = addGen(row);
+        (g.images || []).forEach((im, i) => {
+          if (!im || K().isAudioOutput(im) || K().isVideoOutput(im)) return;
+          const idx = items.length; items.push({ g, im, i });
+          const b = document.createElement("button");
+          b.type = "button"; b.className = "cf-galpick-tile"; b.dataset.gp = "pick"; b.dataset.idx = String(idx);
+          const p = prm(g);
+          b.title = String(p.hidden ? "Protected image" : p.positive || "Gallery image").slice(0, 80);
+          b.setAttribute("aria-label", b.title);
+          b.innerHTML = '<span class="cf-galpick-ph"></span>';
+          grid.appendChild(b);
+          if (ldOn() && !ldCached(im)) { b.classList.add("ld-held"); return; }
+          imageUrl(im, true).then((u) => { if (b.isConnected) b.innerHTML = '<img alt="" loading="lazy" src="' + esc(u) + '"/>'; }).catch(() => { b.classList.add("missing"); });
+        });
+      }
+      if (!items.length && done) grid.innerHTML = '<div class="muted small cf-galpick-empty">No pictures in the Gallery yet.</div>';
+      more.hidden = done;
+    }
+    ov.addEventListener("click", async (e) => {
+      if (e.target === ov) return closeGalPicker();
+      const b = e.target.closest("[data-gp]"); if (!b) return;
+      const a = b.dataset.gp;
+      if (a === "close") return closeGalPicker();
+      if (a === "more") return load(false);
+      if (a === "unlock") { const ok = await openUnlock(); if (ok !== false && !vLocked()) load(true); return; }
+      if (a === "pick") {
+        const it = items[Number(b.dataset.idx)]; if (!it) return;
+        closeGalPicker();
+        const p = prm(it.g);
+        await applyGalleryPick(it.im, "Gallery · " + String(p.hidden ? "protected image" : p.positive || it.im.filename || "image").slice(0, 40), target);
+      }
+    });
+    ov.addEventListener("keydown", (e) => { if (e.key === "Escape") { e.stopPropagation(); closeGalPicker(); } });
+    let qt = 0; q.addEventListener("input", () => { clearTimeout(qt); qt = setTimeout(() => load(true), 250); });
+    grid.addEventListener("scroll", () => { if (grid.scrollTop + grid.clientHeight > grid.scrollHeight - 200) load(false); });
+    load(true);
+  }
   async function setInit(blob, name) {
     if (advOn()) return setAdvInit(blob, name);
     try {
       // Protected: keep the image in this tab only; it's uploaded fresh for each run and wiped after it.
       const up = protOn() ? { name: "(start image)", subfolder: "" } : (toast("Uploading image to ComfyUI…"), await uploadImage(blob, name));
       const pv = await smallPreview(blob).catch(() => null);
-      C.initBlob = protOn() ? blob : null;
+      C.initBlob = protOn() ? blob : null; C.initGal = null;
       const p = scope().params;
       p.init = { name: up.name, subfolder: up.subfolder || "", preview: pv?.data || "", w: pv?.w, h: pv?.h };
       if (prefs().useAdvanced) prefs().useAdvanced = false;
@@ -1062,7 +1190,7 @@ window.__startComfy = () => {
       // 1.7.33: an image input with no file (LoadImage exported with nothing selected, and no start image picked) would make ComfyUI reject the prompt.
       let eff = null;
       try { eff = K().applyFields(adv.workflow, K().sanitizeWorkflowValues(adv.workflow, adv.values || {}, C.objInfo).values, { randomizeSeeds: false, info: C.objInfo }).workflow; } catch {}
-      const empty = eff ? K().emptyImageInputs(eff, C.objInfo).filter((x) => !(protOn() && C.fupBlobs.get(x.key))) : [];
+      const empty = eff ? K().emptyImageInputs(eff, C.objInfo).filter((x) => !(protOn() && (C.fupBlobs.get(x.key) || C.fupGal?.get(x.key)))) : [];
       if (empty.length) {
         const msg = `Pick a start image for ${empty.map((x) => x.label + " (node " + x.node + ")").join(", ")} first. This workflow's Load Image has no image, so ComfyUI would refuse the prompt.`;
         adv.i2iMsg = msg; savePrefs(); openPanel("advanced"); paintPanel(); toast(msg, true); return true;
@@ -1074,7 +1202,7 @@ window.__startComfy = () => {
     for (const x of ins) {
       const m = i2i[x.key]; if (!m) continue;
       if (protOn()) {
-        if (!C.fupBlobs.get(x.key)) { clearAdvInit(x.key); toast(`Pick the start image for ${x.label} again (protected start images are removed from the PC after each run).`, true); return true; }
+        if (!C.fupBlobs.get(x.key) && !C.fupGal?.get(x.key)) { clearAdvInit(x.key); toast(`Pick the start image for ${x.label} again (protected start images are removed from the PC after each run).`, true); return true; }
         continue;
       }
       const path = String(adv.values?.[x.key] ?? "");
@@ -1155,12 +1283,20 @@ window.__startComfy = () => {
       // Protected inputs are wiped after each prompt, so upload the start image(s) fresh for every run.
       try {
         if (!P.useAdvanced && P.params.init) {
+          if (!C.initBlob && C.initGal) { const up0 = (await galleryToInput(C.initGal)) || (await uploadImage(await galleryBlob(C.initGal), "init.png")); P.params.init = { ...P.params.init, name: up0.name, subfolder: up0.subfolder || "" }; }
+          else {
           if (!C.initBlob) { P.params.init = null; savePrefs(); toast("Pick the start image again (protected start images are removed from the PC after each run).", true); return false; }
           const up = await uploadImage(C.initBlob, "init.png"); P.params.init = { ...P.params.init, name: up.name, subfolder: up.subfolder || "" };
+          }
         }
         if (P.useAdvanced && P.advanced) {
           const imgKeys = new Set(K().imageInputs(P.advanced.workflow, C.objInfo).map((x) => x.key));
           const audKeys = new Set(K().audioInputs(P.advanced.workflow, C.objInfo).map((x) => x.key));
+          for (const [k, im] of C.fupGal || []) {
+            if (!imgKeys.has(k) || C.fupBlobs.get(k)) continue;
+            const up = (await galleryToInput(im)) || (await uploadImage(await galleryBlob(im), "init.png"));
+            P.advanced.values = { ...(P.advanced.values || {}), [k]: up.subfolder ? up.subfolder + "/" + up.name : up.name };
+          }
           for (const [k, b] of C.fupBlobs) {
             if (imgKeys.has(k)) { const up = await uploadImage(b, b.name || "init.png"); P.advanced.values = { ...(P.advanced.values || {}), [k]: up.subfolder ? `${up.subfolder}/${up.name}` : up.name }; }
             else if (audKeys.has(k)) { const up = await uploadAudio(b, b.name || "audio.wav"); P.advanced.values = { ...(P.advanced.values || {}), [k]: up.subfolder ? `${up.subfolder}/${up.name}` : up.name }; }
@@ -1514,7 +1650,7 @@ window.__startComfy = () => {
       for (const x of ins) {
         const m = ai[x.key];
         if (m && !protOn() && typeof m.name === "string" && m.name) { vals[x.key] = m.subfolder && !m.name.startsWith(m.subfolder + "/") ? `${m.subfolder}/${m.name}` : m.name; restored[x.key] = { name: m.name, subfolder: m.subfolder || "", preview: m.preview || "", w: m.w, h: m.h }; }
-        else if (P.advanced.i2i?.[x.key] && !(protOn() && C.fupBlobs.get(x.key))) { vals[x.key] = x.value; }
+        else if (P.advanced.i2i?.[x.key] && !(protOn() && (C.fupBlobs.get(x.key) || C.fupGal?.get(x.key)))) { vals[x.key] = x.value; }
       }
       if (protOn() && Object.keys(ai).length) {
         // Protected start images are wiped after each run and never saved: keep the current one only if it's still in this tab.
@@ -1578,7 +1714,10 @@ window.__startComfy = () => {
     if (PENDING.includes(g.status)) await cancelGen(g);
     const { error } = await sb.from("comfy_generations").delete().eq("id", g.id);
     if (error) { toast(error.message, true); return false; }
-    g.el?.remove(); C.gens.delete(g.id); if (g.prompt_id) C.byPrompt.delete(g.prompt_id);
+    { const snap = L.captureScroll?.(); const el = g.el; const next = el?.nextElementSibling;
+      if (snap?.anchor?.el === el && next) snap.anchor = { el: next, off: next.getBoundingClientRect().top - $("#messages").getBoundingClientRect().top, msg: null };
+      el?.remove(); if (snap) L.restoreScroll?.(snap); }
+    C.gens.delete(g.id); if (g.prompt_id) C.byPrompt.delete(g.prompt_id);
     if (g.prompt_id) cfetch("/history", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ delete: [g.prompt_id] }) }).catch(() => {});
     galOnDelete(g);
     if (opts.quiet !== true) toast("Deleted");
@@ -2122,8 +2261,8 @@ window.__startComfy = () => {
         <label class="cf-l">Seed<span class="cf-inline"><select class="cf-f-seedmode" data-k="seedMode"><option value="random" ${p.seedMode !== "fixed" ? "selected" : ""}>Random</option><option value="fixed" ${p.seedMode === "fixed" ? "selected" : ""}>Fixed</option></select><input type="number" min="0" data-k="seed" value="${p.seed >= 0 ? esc(p.seed) : ""}" placeholder="random" ${p.seedMode === "fixed" ? "" : "disabled"}/><button type="button" class="btn sm" data-p="dice" title="New random seed">🎲</button></span></label>
       </div>
       <div class="cf-sec"><div class="cf-sec-h">Start image (Image-to-Video)</div>
-        ${p.init ? `<div class="cf-init-row">${p.init.preview && !vLocked() ? `<img src="${esc(p.init.preview)}" alt="Start image"/>` : ""}<div><div class="small">${esc(p.init.name)}${p.init.w ? ` · ${p.init.w}×${p.init.h}` : ""}</div><span class="muted small">Used when the video engine supports Image-to-Video (Wan I2V, LTX I2V, SVD).</span></div><button type="button" class="icon-btn" data-p="clearinit" aria-label="Remove start image">✕</button></div>`
-          : `<label class="btn sm cf-upload">Upload a start image…<input type="file" accept="image/*" data-p="initfile" hidden/></label><span class="muted small"> optional (required for SVD)</span>`}
+        ${p.init ? `<div class="cf-init-row">${p.init.preview && !vLocked() ? `<img src="${esc(p.init.preview)}" alt="Start image"/>` : ""}<div><div class="small">${esc(p.init.name)}${p.init.w ? ` · ${p.init.w}×${p.init.h}` : ""}</div><span class="muted small">Used when the video engine supports Image-to-Video (Wan I2V, LTX I2V, SVD).</span></div><span class="cf-i2i-btns"><label class="btn sm cf-upload">Choose image<input type="file" accept="image/*" data-p="initfile" hidden/></label>${galBtn("")}</span><button type="button" class="icon-btn" data-p="clearinit" aria-label="Remove start image">✕</button></div>`
+          : `<label class="btn sm cf-upload">Choose image<input type="file" accept="image/*" data-p="initfile" hidden/></label>${galBtn("")}<span class="muted small"> optional (required for SVD)</span>`}
       </div>
       ${loraSecHtml(p, { ...o, loras: vo.loras?.length ? vo.loras : o.loras, hasLora: vo.hasLora || o.hasLora })}`;
     } else if (tab === "simple") body = `
@@ -2142,8 +2281,8 @@ window.__startComfy = () => {
       </div>
       ${o.hasLora || p.loras.length ? loraSecHtml(p, o) : ""}
       <div class="cf-sec"><div class="cf-sec-h">Image to image</div>
-        ${p.init ? `<div class="cf-init-row">${p.init.preview && !vLocked() ? `<img src="${esc(p.init.preview)}" alt="Start image"/>` : ""}<div><div class="small">${esc(p.init.name)}${p.init.w ? ` · ${p.init.w}×${p.init.h}` : ""}</div><label class="cf-l">Denoise <b class="cf-dn">${Number(p.denoise).toFixed(2)}</b><input class="cf-f-denoise" type="range" min="0.05" max="1" step="0.01" data-k="denoise" value="${esc(p.denoise)}"/></label><span class="muted small">Low keeps the picture, high changes more.</span></div><button type="button" class="icon-btn" data-p="clearinit" aria-label="Stop using the start image">✕</button></div>`
-          : `<label class="btn sm cf-upload">Upload a start image…<input type="file" accept="image/*" data-p="initfile" hidden/></label><span class="muted small"> or press ↺ on any result</span>`}
+        ${p.init ? `<div class="cf-init-row">${p.init.preview && !vLocked() ? `<img src="${esc(p.init.preview)}" alt="Start image"/>` : ""}<div><div class="small">${esc(p.init.name)}${p.init.w ? ` · ${p.init.w}×${p.init.h}` : ""}</div><label class="cf-l">Denoise <b class="cf-dn">${Number(p.denoise).toFixed(2)}</b><input class="cf-f-denoise" type="range" min="0.05" max="1" step="0.01" data-k="denoise" value="${esc(p.denoise)}"/></label><span class="muted small">Low keeps the picture, high changes more.</span></div><span class="cf-i2i-btns"><label class="btn sm cf-upload">Choose image<input type="file" accept="image/*" data-p="initfile" hidden/></label>${galBtn("")}</span><button type="button" class="icon-btn" data-p="clearinit" aria-label="Stop using the start image">✕</button></div>`
+          : `<label class="btn sm cf-upload">Choose image<input type="file" accept="image/*" data-p="initfile" hidden/></label>${galBtn("")}<span class="muted small"> or press ↺ on any result</span>`}
       </div>`;
     else if (tab === "advanced") {
       const adv = P.advanced;
@@ -2375,7 +2514,8 @@ window.__startComfy = () => {
     else if (a === "ckptlib") { closePanel(); window.LMWLoras?.open?.("library", "checkpoint"); }
     else if (a === "stacksave") { const n = await lmwAskText("Name this LoRA stack", { ok: "Save stack", maxLength: 60 }); if (n && n.trim()) window.LMWLoras?.saveStack(n.trim(), p.loras.filter((l) => l.name)).catch((er) => toast(er.message, true)); }
     else if (a === "dellora") { p.loras.splice(Number(b.closest(".cf-lora").dataset.i), 1); savePrefs(); window.LMWLoras?.isOpen && window.LMWLoras.repaint(); paintPanel(); }
-    else if (a === "clearinit") { p.init = null; C.initBlob = null; savePrefs(); paintPanel(); }
+    else if (a === "clearinit") { p.init = null; C.initBlob = null; C.initGal = null; savePrefs(); paintPanel(); }
+    else if (a === "galpick") { openGalPicker(b.dataset.k || "init"); }
     else if (a === "i2iclear") { clearAdvInit(b.dataset.k); }
     else if (a === "i2icancel") { C.i2iPending = null; paintPanel(); }
     else if (a === "i2ipick") {

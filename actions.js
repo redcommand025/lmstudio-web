@@ -46,9 +46,10 @@ window.__startActions = () => {
   const convOf = (th) => state.conversations.find((c) => c.id === th.id) || null;
   const stripThink = (t) => L.stripThink(t);
   const when = (r) => (r && r.created_at ? Date.parse(r.created_at) || 0 : 0);
-  const rerender = (th) => {
-    if (th.kind === "agent") window.Agent.rerender(th.ctx);
-    else { L.renderMessages(); L.setUsage(L.estimateTokens(th.arr, state.settings.system_prompt), true); window.LMWLong?.estimateChat(th.id, th.arr); }
+  const rerender = (th, opts = {}) => {
+    const snap = opts.keepScroll === false ? null : L.captureScroll?.();
+    if (th.kind === "agent") window.Agent.rerender(th.ctx, snap ? { keepScroll: snap } : undefined);
+    else { L.renderMessages(snap ? { keepScroll: snap } : undefined); L.setUsage(L.estimateTokens(th.arr, state.settings.system_prompt), true); window.LMWLong?.estimateChat(th.id, th.arr); }
     L.updateSend();
   };
   const chunks = (a, n = 60) => { const o = []; for (let i = 0; i < a.length; i += n) o.push(a.slice(i, i + n)); return o; };
