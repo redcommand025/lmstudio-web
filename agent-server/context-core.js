@@ -408,7 +408,8 @@ TOOL_DEFS.web_browse = {
   description: "Open and read a webpage URL, returning its title, readable text, links, and notable image URLs found on the page (which you can pass to grab_image).",
   parameters: { type: "object", properties: {
     url: { type: "string", description: "Full http(s) URL to open and read" },
-    max_chars: { type: "integer", description: "Max characters of page text (default 10000)" },
+    max_chars: { type: "integer", description: "Max characters of page text per page (default 6000)" },
+    page: { type: "integer", description: "Which page of a long document to read (default 1). The result says how many pages there are." },
   }, required: ["url"] },
   readOnly: true,
 };

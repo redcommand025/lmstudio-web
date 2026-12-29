@@ -374,20 +374,20 @@ export function builtinTools(cfg, sandbox) {
       },
     },
     web_fetch: {
-      description: "Fetch a web page or URL (http/https) and return its readable text (HTML is converted to text). Good for docs, APIs and search results.",
+      description: "Fetch a web page or URL (http/https) and return its main readable content as light Markdown, including text from PDFs. Good for docs, APIs and search results.",
       readOnly: true,
       parameters: S({
         url: { type: "string", description: "The URL to fetch." },
-        max_chars: { type: "integer", description: "Maximum characters of text to return. Default 20000." },
+        max_chars: { type: "integer", description: "Maximum characters of text to return per page. Default 12000, maximum 40000." },
+        page: { type: "integer", description: "Which page of a long document to read (default 1). The result says how many pages there are." },
       }, ["url"]),
-      async run({ url, max_chars = 20000 }, ctx) {
+      async run({ url, max_chars = 12000, page = 1 }, ctx) {
         const u = new URL(url);
         if (!/^https?:$/.test(u.protocol)) throw new Error("Only http and https URLs are supported.");
-        const res = await fetch(u, { signal: ctx.signal, redirect: "follow", headers: { "User-Agent": "Mozilla/5.0 (LM Studio Web agent)", Accept: "text/html,application/json,text/plain,*/*" } });
-        const type = res.headers.get("content-type") || "";
-        let text = await res.text();
-        if (/html/i.test(type)) { const title = (text.match(/<title[^>]*>([\s\S]*?)<\/title>/i) || [])[1]; text = (title ? `# ${htmlToText(title)}\n\n` : "") + htmlToText(text); }
-        return { content: `URL: ${res.url}\nStatus: ${res.status}\nContent-Type: ${type}\n\n${truncateMiddle(text, max_chars)}`, isError: !res.ok };
+        // Agent mode has always allowed fetching local development servers.
+        const { browseWeb } = await import("./chatrefs.js");
+        const r = await browseWeb(u.href, { maxChars: max_chars, page, allowPrivate: true, signal: ctx?.signal || null, tool: "web_fetch" });
+        return { content: "Status: " + r.status + "\n" + r.content, isError: r.status >= 400 };
       },
     },
   };

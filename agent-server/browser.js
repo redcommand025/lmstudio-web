@@ -7,6 +7,7 @@ import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import { configDir } from "./config.js";
 import { htmlToText } from "./tools.js";
+import { extractReadable, splitPages } from "./webclean.js";
 
 let pw = null, pwError = null;
 async function loadPlaywright() {
@@ -113,8 +114,13 @@ export function browserTools(cfg) {
 
   async function snapshot(p, extra = "") {
     const html = await p.content();
-    const text = htmlToText(html).slice(0, 6000);
-    return `${extra}URL: ${p.url()}\nTitle: ${await p.title()}\n\nPage text (truncated):\n${text}`;
+    let text;
+    try { text = extractReadable(html, p.url()).markdown || htmlToText(html); }
+    catch { text = htmlToText(html); }
+    const pages = splitPages(text, 6000);
+    text = pages[0];
+    if (pages.length > 1) text += "\n\n[Page text truncated; use web_fetch with page to read the rest.]";
+    return `${extra}URL: ${p.url()}\nTitle: ${await p.title()}\n\nPage text:\n${text}`;
   }
   async function shot(p, fullPage = false) {
     const buf = await p.screenshot({ type: "jpeg", quality: 72, fullPage });

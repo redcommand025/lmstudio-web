@@ -3,6 +3,8 @@
 // Wikipedia search (no API key or MCP server required) when DuckDuckGo is bot-challenged,
 // or with a custom SearXNG JSON endpoint configured via cfg.searchEndpoint.
 
+import { filterRelevantSearchResults, formatSearchResults, decodeBytes } from "./webclean.js";
+
 function decodeEntities(s) {
   return String(s || "")
     .replace(/&amp;/g, "&")
@@ -98,8 +100,15 @@ export function parseSearxngJson(json, maxResults = 6) {
   return out;
 }
 
-const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-const WIKI_UA = "LMStudioWeb/2.1.1 (rig helper web_search fallback)";
+const UA = "LMStudioWeb/2.4 (rig helper web_search; https://github.com/redcommand025/lmstudio-web)";
+
+// Build every provider URL the same way so the entire query, including &, +, # and digits, is preserved.
+function buildSearchUrl(base, params) {
+  const u = new URL(base);
+  for (const [key, value] of Object.entries(params)) u.searchParams.set(key, String(value));
+  return u.href;
+}
+const WIKI_UA = UA;
 
 // Per-provider timeout and overall budget keep slow connections from waiting forever.
 export const PROVIDER_TIMEOUT_MS = 9000;
@@ -240,7 +249,9 @@ export function webSearchTool(cfg = {}, { fetchImpl = globalThis.fetch, minInter
       const res = await fetchImpl(u.href, { headers: { Accept: "application/json", "User-Agent": UA }, signal: makeSig() });
       if (!res.ok) throw new Error(`Search endpoint returned HTTP ${res.status}`);
       const json = await res.json();
-      return { items: parseSearxngJson(json, n), challenged: false };
+      const parsed = parseSearxngJson(json, Math.min(30, n * 3));
+      const { items } = filterRelevantSearchResults(parsed, q, { maxResults: n });
+      return { items, challenged: false, irrelevant: parsed.length > 0 && items.length === 0 };
     }
 
     const deadline = Date.now() + totalBudgetMs;
@@ -251,12 +262,7 @@ export function webSearchTool(cfg = {}, { fetchImpl = globalThis.fetch, minInter
     };
     const htmlHeaders = { "User-Agent": UA, Accept: "text/html,application/xhtml+xml", "Accept-Language": "en-US,en;q=0.9" };
 
-    const ddgUrl = (base) => {
-      const u = new URL(base);
-      u.searchParams.set("q", q);
-      if (region) u.searchParams.set("kl", region);
-      return u.href;
-    };
+    const ddgUrl = (base) => buildSearchUrl(base, region ? { q, kl: region } : { q });
 
     // Order: DuckDuckGo HTML, DuckDuckGo Lite, Bing RSS, Bing HTML, Wikipedia (last resort).
     const providers = [
@@ -264,36 +270,36 @@ export function webSearchTool(cfg = {}, { fetchImpl = globalThis.fetch, minInter
         name: "ddg-html",
         url: () => ddgUrl("https://html.duckduckgo.com/html/"),
         headers: htmlHeaders,
-        parse: (body) => parseDdgHtml(body, n),
+        parse: (body) => parseDdgHtml(body, Math.min(30, n * 3)),
         challenged: (status, body) => isDdgChallenge(status, body),
       },
       {
         name: "ddg-lite",
         url: () => ddgUrl("https://lite.duckduckgo.com/lite/"),
         headers: htmlHeaders,
-        parse: (body) => parseDdgHtml(body, n),
+        parse: (body) => parseDdgHtml(body, Math.min(30, n * 3)),
         challenged: (status, body) => isDdgChallenge(status, body),
       },
       {
         name: "bing-rss",
-        url: () => `https://www.bing.com/search?q=${encodeURIComponent(q)}&format=rss`,
+        url: () => buildSearchUrl("https://www.bing.com/search", { q, format: "rss" }),
         headers: { "User-Agent": UA, Accept: "application/rss+xml,application/xml,text/xml;q=0.9,*/*;q=0.8", "Accept-Language": "en-US,en;q=0.9" },
-        parse: (body) => parseBingRss(body, n),
+        parse: (body) => parseBingRss(body, Math.min(30, n * 3)),
         challenged: (status, body) => isBlockedStatus(status) || (!/<rss\b/i.test(body) && /captcha|challenge/i.test(body)),
       },
       {
         name: "bing-html",
-        url: () => `https://www.bing.com/search?q=${encodeURIComponent(q)}&setlang=en`,
+        url: () => buildSearchUrl("https://www.bing.com/search", { q, setlang: "en" }),
         headers: htmlHeaders,
-        parse: (body) => parseBingHtml(body, n),
+        parse: (body) => parseBingHtml(body, Math.min(30, n * 3)),
         challenged: (status, body) => isBlockedStatus(status) || (!/\bb_algo\b/.test(body) && /captcha|verify you are (a )?human/i.test(body)),
       },
       {
         name: "wikipedia",
-        url: () => `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(q)}&format=json&srlimit=${n}&utf8=1`,
+        url: () => buildSearchUrl("https://en.wikipedia.org/w/api.php", { action: "query", list: "search", srsearch: q, format: "json", srlimit: n, utf8: 1 }),
         headers: { "User-Agent": WIKI_UA, Accept: "application/json" },
         json: true,
-        parse: (_body, json) => parseWikipediaJson(json, n),
+        parse: (_body, json) => parseWikipediaJson(json, Math.min(30, n * 3)),
         challenged: (status) => isBlockedStatus(status),
       },
     ];
@@ -301,27 +307,38 @@ export function webSearchTool(cfg = {}, { fetchImpl = globalThis.fetch, minInter
     let lastErr = null;
     let challenged = false;
     let answered = false; // at least one provider responded normally (even with zero results)
+    let irrelevant = false; // a provider returned results, but none were related to the query
+    let partial = null;
     for (const p of providers) {
       if (signal?.aborted) throw signal.reason || new Error("Aborted");
       if (Date.now() >= deadline) { lastErr = lastErr || new Error("search timed out"); break; }
       try {
         const res = await fetchImpl(p.url(), { headers: p.headers, signal: makeSig() });
         const status = Number(res.status) || 0;
-        const body = await res.text();
+        const body = typeof res.arrayBuffer === "function"
+          ? decodeBytes(Buffer.from(await res.arrayBuffer()), res.headers.get?.("content-type") || "")
+          : await res.text();
         if (p.challenged(status, body)) { challenged = true; continue; }
         if (!res.ok) { lastErr = new Error(`HTTP ${status}`); continue; }
         let json = null;
         if (p.json) {
           try { json = JSON.parse(body); } catch { lastErr = new Error("invalid JSON"); continue; }
         }
-        const items = p.parse(body, json);
+        const parsed = p.parse(body, json);
         answered = true;
-        if (items.length) return { items, challenged };
+        // If a provider ignores most of the query, discard its answer and try the next one.
+        const { items, weak } = filterRelevantSearchResults(parsed, q, { maxResults: n });
+        if (items.length && !weak) return { items, challenged, provider: p.name };
+        if (items.length && (!partial || items.length > partial.items.length)) partial = { items, challenged, provider: p.name };
+        if (parsed.length) irrelevant = true;
       } catch (e) {
         if (signal?.aborted) throw e;
         lastErr = e;
       }
     }
+    if (partial) return partial;
+    if (irrelevant && challenged) return { items: [], challenged: true };
+    if (irrelevant) return { items: [], challenged: false, irrelevant: true };
     if (challenged) return { items: [], challenged: true };
     if (lastErr && !answered) throw new Error(`Web search failed: ${lastErr.message || lastErr}`);
     return { items: [], challenged: false };
@@ -342,13 +359,13 @@ export function webSearchTool(cfg = {}, { fetchImpl = globalThis.fetch, minInter
         additionalProperties: false,
       },
       async run(args, ctx = {}) {
-        const { items, challenged } = await search(args.query, { maxResults: args.max_results, region: args.region }, ctx.signal);
+        const { items, challenged, irrelevant } = await search(args.query, { maxResults: args.max_results, region: args.region }, ctx.signal);
         if (!items.length) {
           if (challenged) return { content: SEARCH_CHALLENGED_MESSAGE, display: { searchChallenged: true } };
-          return { content: `No web search results found for "${args.query}".` };
+          if (irrelevant) return { content: 'No relevant web search results found for "' + args.query + '". The search engines only returned pages unrelated to the query. Try different or more specific keywords.' };
+          return { content: 'No web search results found for "' + args.query + '".' };
         }
-        const text = items.map((r, i) => `${i + 1}. **${r.title}**\n   ${r.url}${r.snippet ? `\n   ${r.snippet}` : ""}`).join("\n\n");
-        return { content: text, display: { searchResults: items } };
+        return { content: formatSearchResults(items), display: { searchResults: items } };
       },
     },
   };

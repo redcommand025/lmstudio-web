@@ -4,6 +4,15 @@ All notable changes to [LM Studio Web](README.md). Newest first.
 
 Entries from 1.6.1 to 1.7.42 are the detailed release notes that used to live in the README, kept word for word. Earlier versions had no separate release notes: the next part keeps the feature descriptions the old README carried for them (also word for word), and the last part lists every commit from the git history.
 
+## 2.4.2: cleaner web search and readable web pages for bots
+
+- **Fixed: multi-word searches returned unrelated results.** Every search provider receives the full, URL-encoded query. Searches identify themselves as LM Studio Web, because the previous browser-like User-Agent caused DuckDuckGo to show bot checks and Bing to return results for only the first word. If a provider's results barely match the query's key terms, the next provider is tried.
+- **Cleaner web search:** Search results now give a numbered title, the real URL, and a decoded snippet, with duplicates and unrelated results removed. Bot-check pages move on to the next search provider.
+- **Readable main content:** `web_browse` and the agent's `web_fetch` return the main page content as light Markdown with headings, lists, tables, and code, leaving out navigation and cookie banners. Long pages end at a paragraph or sentence and say which page to request next.
+- **More content types:** PDFs, JSON, and legacy character encodings are decoded, and JavaScript-only, login, and challenge pages are explained clearly.
+- **Wikipedia rate limits:** Wikipedia requests retry with backoff, then fall back to the Wikipedia article API.
+- **Cleaner image results:** `search_images` removes duplicate and messy titles, and `grab_image` explains when a URL returns something other than an image. Privacy Lock sealing is unchanged.
+
 ## 2.4.1: fixed-size, scrollable Gallery picker with lightweight lazy thumbnails
 
 - **Fixed: Gallery picker squeezed images together.** The shared picker (composer +, Image/Video start images, img2img and Advanced LoadImage) now shows fixed square thumbnails in a grid that scrolls inside the dialog: three columns on mobile and more on desktop.
