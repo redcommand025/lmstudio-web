@@ -41,7 +41,7 @@ import { makePanic, panicArgs } from "./panic.js";
 import { makeLoraCreate } from "./loracreate.js";
 import { makeKeepAwake } from "./keepawake.js";
 
-const VERSION = "2.3.4";
+const VERSION = "2.4.0";
 // 1.6.3: which code is this? A stale npx cache can keep running an older helper. npx github:… unpacks the repo tarball,
 // whose package.json has no commit, so the commit is stamped here on each release (and read from git when run from a clone).
 const RELEASE_COMMIT = "";
@@ -926,7 +926,7 @@ const server = http.createServer(async (req, res) => {
         return send(res, 200, r, nc);
       } catch (e) { return send(res, e.status || 400, { ok: false, error: e.message || String(e), content: "Error: " + (e.message || e) }, nc); }
     }
-    const crm = p.match(/^\/api\/chat-refs\/([a-zA-Z0-9_-]{4,80})(?:\/(prompt-data|(ref_\d{1,6})(?:\/(image))?))?$/);
+    const crm = p.match(/^\/api\/chat-refs\/([a-zA-Z0-9_-]{4,80})(?:\/(prompt-data|upload|from-gallery|(ref_\d{1,6})(?:\/(image))?))?$/);
     if (crm) {
       const nc = { ...cors, "Cache-Control": "private, no-store", "Pragma": "no-cache" };
       const sid = String(req.headers["x-lmw-vault"] || "");
@@ -935,6 +935,36 @@ const server = http.createServer(async (req, res) => {
         if (!sub && req.method === "GET") return send(res, 200, chatRefs.list(convId, sid), nc);
         if (!sub && req.method === "DELETE") return send(res, 200, await chatRefs.clear(convId), nc);
         if (sub === "prompt-data" && req.method === "GET") return send(res, 200, await chatRefs.promptData(convId, { vaultSecret: sid }), nc);
+        if (sub === "upload" && req.method === "POST") {
+          const b = await readJson(req, 18 * 1024 * 1024);
+          let raw = String(b.base64 || b.dataUrl || "");
+          const dm = raw.match(/^data:image\/[a-z0-9.+-]+;base64,([\s\S]+)$/i);
+          if (dm) raw = dm[1];
+          if (!raw) return send(res, 400, { error: "Missing image data" }, nc);
+          const buf = Buffer.from(raw.replace(/\s+/g, ""), "base64");
+          const out = await chatRefs.addBuffer(convId, buf, { label: String(b.label || ""), sourceDomain: "upload", vaultSecret: sid });
+          return send(res, 200, out, nc);
+        }
+        if (sub === "from-gallery" && req.method === "POST") {
+          const b = await readJson(req);
+          let buf = null, mime = "";
+          if (b.vault) {
+            const it = await vault.readItem(String(b.vault), sid);
+            buf = it.image; mime = String(it.meta?.mime || "");
+          } else {
+            const filename = String(b.filename || ""), subfolder = String(b.subfolder || ""), type = ["output", "temp", "input"].includes(b.type) ? b.type : "output";
+            if (!filename || /[\\/]/.test(filename) || /(^|[\\/])\.\.([\\/]|$)/.test(subfolder) || subfolder.startsWith("/") || /^[a-z]:/i.test(subfolder)) return send(res, 400, { error: "Bad image name" }, nc);
+            const vq = new URLSearchParams({ filename, subfolder, type });
+            const vr = await fetch(comfy.base() + "/view?" + vq.toString(), { signal: AbortSignal.timeout(60000) });
+            if (vr.status === 404) return send(res, 404, { error: "That image is missing on the PC.", missing: true }, nc);
+            if (!vr.ok) return send(res, 502, { error: "ComfyUI couldn't read the image (" + vr.status + ")", comfyDown: true }, nc);
+            buf = Buffer.from(await vr.arrayBuffer()); mime = String(vr.headers.get("content-type") || "");
+          }
+          if (!buf || !buf.length) return send(res, 404, { error: "That image is empty or missing.", missing: true }, nc);
+          if (mime && !/^image\//i.test(mime)) return send(res, 400, { error: "Only pictures can be attached as reference images." }, nc);
+          const out = await chatRefs.addBuffer(convId, buf, { label: String(b.label || ""), sourceDomain: "gallery", vaultSecret: sid });
+          return send(res, 200, out, nc);
+        }
         if (refId && isImg && (req.method === "GET" || req.method === "HEAD")) {
           const thumb = url.searchParams.get("thumb") === "1";
           const img = await chatRefs.readImage(convId, refId, { thumb, vaultSecret: sid });

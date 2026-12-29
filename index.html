@@ -8,7 +8,7 @@
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' rx='14' fill='%236d5efc'/><text x='50%25' y='56%25' font-size='30' text-anchor='middle' fill='white' font-family='Arial' font-weight='700' dominant-baseline='middle'>LM</text></svg>" />
   <!-- build:head -->
   <link rel="preconnect" href="https://dqdktavmuhvntftrjqgi.supabase.co" crossorigin />
-  <link rel="stylesheet" href="min/styles.css?v=c4a9d6713e" />
+  <link rel="stylesheet" href="min/styles.css?v=9ee4da821b" />
   <script defer src="vendor/supabase.slim.min.js?v=ff454de7ff"></script>
   <script defer src="vendor/marked.umd.min.js?v=4d31a4e7ba"></script>
   <script defer src="vendor/purify.min.js?v=f69a46022a"></script>
@@ -193,12 +193,28 @@
         </div>
       </div>
 
+
+      <div class="scroll-bottom-anchor">
+        <button id="scroll-bottom-btn" class="scroll-bottom-btn" type="button" aria-label="Scroll to bottom" title="Scroll to bottom" hidden>
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14"/><path d="m19 12-7 7-7-7"/></svg>
+        </button>
+      </div>
+
       <div id="run-bar" class="run-bar" role="region" aria-label="Run progress" data-state="idle"></div>
 
       <footer class="composer-wrap">
         <div id="comfy-strip" class="comfy-strip comfy-only"></div>
         <div id="chat-refs-bar" class="chat-refs-bar hidden" role="region" aria-label="Chat reference images"></div>
+        <div id="chat-attach-bar" class="chat-attach-bar hidden" role="region" aria-label="Pending attachments"></div>
         <form id="composer" class="composer">
+          <div class="attach-wrap" id="attach-wrap">
+            <button id="attach-btn" class="attach-btn" type="button" aria-label="Attach image or file" aria-haspopup="menu" aria-expanded="false" title="Attach image or file">+</button>
+            <div id="attach-menu" class="attach-menu hidden" role="menu" aria-label="Insert attachment">
+              <button type="button" class="attach-item" role="menuitem" data-attach="gallery"><span class="attach-ico" aria-hidden="true">🖼</span><span class="attach-txt">Image from Gallery</span></button>
+              <button type="button" class="attach-item" role="menuitem" data-attach="file"><span class="attach-ico" aria-hidden="true">📎</span><span class="attach-txt">Insert file</span></button>
+            </div>
+            <input id="attach-file-input" type="file" hidden />
+          </div>
           <div class="plan-act agent-only" role="tablist" title="Plan: read-only exploration and a plan. Act: the agent can change things.">
             <button type="button" class="pa-btn" data-pa="plan">Plan</button>
             <button type="button" class="pa-btn active" data-pa="act">Act</button>
@@ -564,15 +580,16 @@
   <div id="mode-scrim" class="ma-scrim hidden"></div>
   <div id="mode-menu" class="mode-menu hidden" role="listbox" aria-label="Mode"></div>
   <!-- build:body -->
-  <script>window.__LMW_V={"config.js":"97d99e6a62","ui-guard.js":"a6aebaecda","recover.js":"5752d7701c","app.js":"41c49d730b","models.js":"2b3f3bd6b3","actions.js":"f64eec71f9","longchat.js":"d348ee5257","outbox.js":"a9b0ea8628","mcp-catalog.js":"d1f729256d","skills-catalog.js":"d05fa2c8bf","agent.js":"fffc5502b1","comfy.js":"0077d98e0c","comfygpu.js":"cdaddca7f1","lorapage.js":"054c4417bc","loracreate.js":"3d35ee74ce","sillytavern.js":"0f15e50ed2","aiimage.js":"67f6038b8c","agent-server/context-core.js":"b0c53b4377","agent-server/phases.js":"f7f0caf023","agent-server/effort.js":"0fae41008f","comfy-core.js":"976f21ee51","agent-server/lora-core.js":"5a35a75ffa","agent-server/dataset-core.js":"d99edd68d4"};window.__LMW_ASSET=function(f){var v=window.__LMW_V[f];return v?"min/"+f+"?v="+v:f};</script>
+  <script>window.__LMW_V={"config.js":"97d99e6a62","ui-guard.js":"a6aebaecda","recover.js":"5752d7701c","chat-view.js":"99117e2411","app.js":"c7e3638020","models.js":"2b3f3bd6b3","actions.js":"f64eec71f9","longchat.js":"d348ee5257","outbox.js":"18076b648e","mcp-catalog.js":"d1f729256d","skills-catalog.js":"d05fa2c8bf","agent.js":"182816030e","comfy.js":"cc207ccbc6","comfygpu.js":"cdaddca7f1","lorapage.js":"054c4417bc","loracreate.js":"3d35ee74ce","sillytavern.js":"0f15e50ed2","aiimage.js":"67f6038b8c","agent-server/context-core.js":"b0c53b4377","agent-server/phases.js":"f7f0caf023","agent-server/effort.js":"0fae41008f","comfy-core.js":"976f21ee51","agent-server/lora-core.js":"5a35a75ffa","agent-server/dataset-core.js":"d99edd68d4"};window.__LMW_ASSET=function(f){var v=window.__LMW_V[f];return v?"min/"+f+"?v="+v:f};</script>
   <script type="module">import * as C from "./min/agent-server/context-core.js?v=b0c53b4377"; window.LMWContext = C; import * as P from "./min/agent-server/phases.js?v=f7f0caf023"; window.LMWPhases = P; import * as E from "./min/agent-server/effort.js?v=0fae41008f"; window.LMWEffort = E;</script>
   <script defer src="min/ui-guard.js?v=a6aebaecda"></script>
   <script defer src="min/recover.js?v=5752d7701c"></script>
+  <script defer src="min/chat-view.js?v=99117e2411"></script>
   <script defer src="min/models.js?v=2b3f3bd6b3"></script>
   <script defer src="min/actions.js?v=f64eec71f9"></script>
   <script defer src="min/longchat.js?v=d348ee5257"></script>
-  <script defer src="min/outbox.js?v=a9b0ea8628"></script>
-  <script defer src="min/app.js?v=41c49d730b"></script>
+  <script defer src="min/outbox.js?v=18076b648e"></script>
+  <script defer src="min/app.js?v=c7e3638020"></script>
   <!-- /build:body -->
 </body>
 </html>

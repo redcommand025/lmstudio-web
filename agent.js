@@ -551,15 +551,38 @@ window.__startAgent = () => {
     else hint.textContent = `${activeTools().length} tools ready · workspace ${A.info?.workspaceRoots?.[0] || ""} · ${A.planAct === "plan" ? "Plan mode (read-only)" : "Act mode"}`;
     $("#empty-connect")?.addEventListener("click", () => openAgentSettings("connection"));
   }
-  // Only scroll when this task is the one on screen.
-  function scrollDown(ctx, force) { if (!L.isShown(ctx.pane)) return; const b = $("#messages"); if (force || L.nearBottom(b)) b.scrollTop = b.scrollHeight; }
+  // Only scroll when this task is the one on screen; never interrupt a user reading older messages.
+  function scrollDown(ctx, force) {
+    if (!L.isShown(ctx.pane)) return;
+    if (force === "pin") L.pinBottom?.(ctx.pane);
+    else if (force === "jump") L.jumpToBottom?.({ instant: true });
+    else L.followIfAtBottom?.(ctx.pane);
+  }
 
   function userRow(text, msg) {
     const row = document.createElement("div");
     row.className = "row user";
     if (msg) row._msg = msg;
     row.innerHTML = `<div class="bubble"></div>`;
-    row.querySelector(".bubble").textContent = text;
+    const b = row.querySelector(".bubble");
+    const atts = Array.isArray(msg?.meta?.attachments) ? msg.meta.attachments : [];
+    if (atts.length) {
+      const wrap = document.createElement("div");
+      wrap.className = "user-attachments";
+      for (const a of atts) {
+        const chip = document.createElement("span");
+        chip.className = "user-att-chip";
+        chip.innerHTML = a.kind === "ref"
+          ? '<span aria-hidden="true">🖼</span><span>' + esc(a.label || a.refId || "Image") + '</span>'
+          : '<span aria-hidden="true">📄</span><span>' + esc(a.name || "file") + '</span>';
+        wrap.appendChild(chip);
+      }
+      b.appendChild(wrap);
+    }
+    const txt = document.createElement("div");
+    txt.className = "user-text";
+    txt.textContent = msg?.meta?.displayText != null ? msg.meta.displayText : text;
+    b.appendChild(txt);
     return row;
   }
   function assistantRow() {
@@ -572,7 +595,8 @@ window.__startAgent = () => {
     const md = row.querySelector(".md");
     // Hide raw tool-call tags from the visible text.
     const visible = text.replace(/<tool_call>[\s\S]*?(<\/tool_call>|$)/g, "").trim();
-    md.innerHTML = visible ? L.renderMarkdown(visible) : "";
+    if (L.chatView) L.chatView.paintAssistant(row, { content: visible }, !!streaming);
+    else md.innerHTML = visible ? L.renderMarkdown(visible) : "";
     md.classList.toggle("cursor", !!streaming);
     if (!streaming) L.decorateCode(row);
   }
@@ -878,7 +902,7 @@ window.__startAgent = () => {
       }
     }
     window.LMWActions?.refreshPane(b);
-    if (opts?.keepScroll) L.restoreScroll?.(opts.keepScroll); else scrollDown(ctx, true);
+    if (opts?.keepScroll) L.restoreScroll?.(opts.keepScroll); else scrollDown(ctx, "pin");
     L.paintOlderBar?.();
     if (ctx.busy || L.isActive(ctx)) L.paintStage(ctx);
   }
@@ -1003,11 +1027,11 @@ window.__startAgent = () => {
     ctx.sendId = opts.clientId || null;
     await ensureSkillBodies();
     if (A.helperOk) await scanWorkspaceHints();
-    const msg = { role: "user", content: text };
+    const msg = { role: "user", content: text, ...(opts.meta ? { meta: opts.meta } : {}) };
     ctx.history.push(msg);
     if (L.isShown(ctx.pane)) show("#empty", false);
     ctx.pane.appendChild(userRow(text, msg));
-    scrollDown(ctx, true);
+    scrollDown(ctx, "jump");
     await persist(ctx, msg);
     opts.onAccepted?.();
     await runLoop(ctx);

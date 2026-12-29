@@ -95,7 +95,7 @@ window.__startOutbox = () => {
     it._row?.remove(); it._pane = pane;
     it._row = rowOf(it); paintRow(it);
     pane.appendChild(it._row);
-    if (L.isShown(pane)) { if (it.kind !== "comfy") L.show("#empty", false); const box = L.$("#messages"); box.scrollTop = box.scrollHeight; }
+    if (L.isShown(pane)) { if (it.kind !== "comfy") L.show("#empty", false); L.followIfAtBottom?.(pane); }
   }
   // Waiting rows stay below everything that is already in (or being added to) the thread.
   function reflow(conv) { for (const i of items) if (i.conv === (conv || null) && i._row?.isConnected) i._row.parentNode.appendChild(i._row); }

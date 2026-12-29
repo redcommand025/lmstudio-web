@@ -165,6 +165,9 @@ function startApp() {
     convFilter: null, // sidebar filter: null = follow the current mode, "all", or a mode id
   };
 
+  const CV = window.LMWChat;
+  CV?.scroller?.init($("#messages"), $("#scroll-bottom-btn"));
+
   // ---------- Utilities ----------
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   let toastTimer;
@@ -182,103 +185,11 @@ function startApp() {
 
   marked.setOptions({ gfm: true, breaks: true });
   // v2.3.0: ![caption](ref:ref_1) in a reply shows that grabbed image as an inline tile, not a broken <img>.
-  const stripRefMd = (t) => String(t || "").replace(/!\[[^\]\n]*\]\(\s*<?ref:ref_\d{1,6}>?(?:\s+"[^"]*")?\s*\)/gi, "");
-  function renderMarkdown(text) {
-    text = stripRefMd(text);
-    let html = "";
-    // Split out <think>…</think> reasoning blocks into collapsibles.
-    const re = /<think>([\s\S]*?)(<\/think>|$)/g;
-    let last = 0, m;
-    while ((m = re.exec(text))) {
-      html += DOMPurify.sanitize(marked.parse(text.slice(last, m.index)));
-      const done = m[2] === "</think>";
-      html += `<details class="think"${done ? "" : " open"}><summary>${done ? "Thought process" : "Thinking…"}</summary><div class="think-body">${esc(m[1].trim())}</div></details>`;
-      last = m.index + m[0].length;
-      if (!m[0].length) break;
-    }
-    html += DOMPurify.sanitize(marked.parse(text.slice(last)));
-    return html;
-  }
-  // ---------- 2.2.0: ordered step bubbles (thoughts + tool calls) ----------
-  const stepIcon = (n) => (n === "generate_image" ? "🖼 " : /^(remember|forget|save_memory|memory|list_memor)/.test(n) ? "🧠 " : /^(web_search|web_browse|search_images|grab_image)$/.test(n) ? "🌐 " : "🔧 ");
-  function thinkHtml(text, idx, total, open) {
-    const label = total > 1 ? `Thought process · ${idx}` : "Thought process";
-    return `<details class="think"${open ? " open" : ""}><summary>${label}</summary><div class="think-body">${esc(String(text || "").trim())}</div></details>`;
-  }
-  function toolStepHtml(s) {
-    const img = s.name === "generate_image" || s.image;
-    const label = img ? (s.ok === false ? s.label || "Image failed" : "Image prompt") : s.label || s.name;
-    return `<div class="step-tool${s.ok === false ? " bad" : ""}"><button type="button" class="step-chip${img ? " is-image" : ""}" aria-expanded="false" title="${img ? "Show the prompt used" : "Show the command and result"}"><span class="step-ico" aria-hidden="true">${stepIcon(s.name)}</span><span class="step-label">${esc(label)}</span><span class="step-chev" aria-hidden="true">▸</span></button><div class="step-detail hidden"></div></div>`;
-  }
-  function fillStepDetail(box, s) {
-    const img = s.name === "generate_image" || s.image;
-    if (img) {
-      const p = s.priv ? "" : String(s.prompt || "");
-      box.innerHTML = `<div class="step-h">Prompt</div><pre class="step-pre">${esc(p || (s.priv ? "Prompt hidden (Privacy Lock hides prompts)." : s.ok === false ? String(s.result || "The image failed.") : "No prompt was recorded for this image."))}</pre>${s.ok === false && p ? `<div class="step-h">Result</div><pre class="step-pre">${esc(s.result || "")}</pre>` : ""}`;
-    } else {
-      box.innerHTML = `<div class="step-h">Command</div><pre class="step-pre"><b>${esc(s.name || "tool")}</b>${s.args && s.args !== "{}" ? String.fromCharCode(10) + esc(s.args) : ""}</pre><div class="step-h">Result</div><pre class="step-pre">${esc(s.result || "(no output recorded)")}</pre>`;
-    }
-  }
-  // Legacy messages: content with <think> blocks and tool chips (meta.tools) but no ordered steps.
-  function legacySteps(m) {
-    const tools = Array.isArray(m.meta?.tools) ? m.meta.tools : [];
-    const text = String(m.content || "");
-    const thinks = [...text.matchAll(/<think>([\s\S]*?)(<\/think>|$)/g)];
-    if (!tools.length) return null;
-    const out = [];
-    if (thinks.length > 1 || tools.length) {
-      // Earlier rounds' thoughts weren't kept before 2.2.0; show what there is, tools first (as the old chips were).
-      for (const t of tools) out.push({ k: "tool", name: t.name || "", label: t.label, ok: t.ok !== false, legacy: true, ...(t.name === "generate_image" || t.image ? { image: true, prompt: t.image?.priv ? "" : String(t.image?.prompt || ""), priv: !!t.image?.priv } : {}) });
-    }
-    return out.length ? out : null;
-  }
-  function renderSteps(m, live) {
-    const steps = Array.isArray(m?.meta?.steps) && m.meta.steps.length ? m.meta.steps : null;
-    if (steps) {
-      const total = steps.filter((s) => s.k === "think").length;
-      let ti = 0, html = "", imgs = [];
-      const lastIdx = steps.length - 1;
-      steps.forEach((s, i) => {
-        if (s.k === "think") { ti++; html += thinkHtml(s.text, ti, total, !!(live && s.open && i === lastIdx)); }
-        else if (s.k === "text") html += `<div class="step-text md-part">${renderMarkdown(s.text || "")}</div>`;
-        else if (s.k === "tool") { html += toolStepHtml(s); }
-      });
-      return { html, steps };
-    }
-    const lg = legacySteps(m);
-    if (lg) return { html: lg.map((s) => toolStepHtml(s)).join(""), steps: lg, legacy: true };
-    return null;
-  }
-  function paintAssistant(row, m, live = false) {
-    const mdEl = row.querySelector(".md"); if (!mdEl) return;
-    const bubble = row.querySelector(".bubble");
-    const r = renderSteps(m, live);
-    { const chips = bubble?.querySelector(":scope > .ctx-chips"); if (chips) { chips.classList.toggle("steps-hidden", !!r); if (r) chips.querySelectorAll(".ctx-chip").forEach((c) => c.classList.toggle("step-keep", /reference/i.test(c.textContent || ""))); } }
-    if (!r) { mdEl.innerHTML = renderMarkdown(m.content || ""); mdEl._steps = null; paintInlineGrabs(row, m); return; }
-    mdEl._steps = r.steps;
-    // Keep open detail panels open across repaints while streaming.
-    const openIdx = [...mdEl.querySelectorAll(".step-tool")].map((el, i) => (el.querySelector(".step-chip")?.getAttribute("aria-expanded") === "true" ? i : -1)).filter((i) => i >= 0);
-    const openThink = [...mdEl.querySelectorAll("details.think")].map((d) => d.open);
-    mdEl.innerHTML = r.html + (r.legacy ? renderMarkdown(m.content || "") : "");
-    const tools = [...mdEl.querySelectorAll(".step-tool")];
-    tools.forEach((el, i) => {
-      const s = r.steps.filter((x) => x.k === "tool")[i];
-      el._step = s;
-      if (openIdx.includes(i)) { const b = el.querySelector(".step-chip"), d = el.querySelector(".step-detail"); b.setAttribute("aria-expanded", "true"); el.classList.add("open"); d.classList.remove("hidden"); fillStepDetail(d, s); }
-    });
-    if (!live) [...mdEl.querySelectorAll("details.think")].forEach((d, i) => { if (openThink[i] && !d.open && openThink.length) d.open = true; });
-    paintInlineGrabs(row, m);
-  }
-  document.addEventListener("click", (e) => {
-    const b = e.target.closest?.(".step-chip"); if (!b) return;
-    const el = b.closest(".step-tool"), d = el.querySelector(".step-detail");
-    const open = b.getAttribute("aria-expanded") !== "true";
-    b.setAttribute("aria-expanded", open ? "true" : "false");
-    el.classList.toggle("open", open);
-    d.classList.toggle("hidden", !open);
-    if (open) fillStepDetail(d, el._step || {});
-  });
-  const stripThink = (t) => String(t || "").replace(/<think>[\s\S]*?(<\/think>|$)/g, "").trim();
+  // ---------- 2.4.0: unified markdown, ordered step bubbles (Thought process · N, step-chip, aria-expanded) via LMWChat ----------
+  const stripRefMd = (t) => CV.stripRefMd(t);
+  function renderMarkdown(text) { return CV.renderMarkdown(text); }
+  function paintAssistant(row, m, live = false) { CV.paintAssistant(row, m, live, paintInlineGrabs); }
+  const stripThink = (t) => CV.stripThink(t);
 
   // ---------- LM Studio client ----------
   class RigError extends Error { constructor(msg, kind) { super(msg); this.kind = kind; } }
@@ -619,36 +530,25 @@ function startApp() {
     dbErr(error);
     state.conversations = data || [];
   }
-  // 2.2.0: open a chat with only its most recent messages; older ones load when scrolling up.
+  // 2.4.0: recent-first pagination (24 messages/page, same-timestamp-safe cursor via LMWChat.fetchRecentPage).
   const MSG_PAGE = 24;
   const olderLeft = new Map();   // conversation id -> older visible messages not loaded yet (count)
   const olderCursor = new Map(); // conversation id -> created_at of the oldest loaded row
   async function loadRecentMessages(id, before = null, want = MSG_PAGE) {
-    const got = [];
-    let cursor = before, exhausted = false, guard = 0;
-    while (got.filter((m) => !m.archived).length < want && !exhausted && guard++ < 20) {
-      let q = sb.from("messages").select("*").eq("conversation_id", id).order("created_at", { ascending: false }).limit(want + 8);
-      if (cursor) q = q.lt("created_at", cursor);
-      const { data, error } = await q;
-      dbErr(error);
-      const rows = data || [];
-      if (rows.length < want + 8) exhausted = true;
-      if (rows.length) cursor = rows[rows.length - 1].created_at;
-      got.push(...rows);
-    }
-    got.reverse();
+    const seenIds = before ? state.messages.map((m) => m.id).filter(Boolean) : [];
+    const page = await CV.fetchRecentPage(sb, {
+      table: "messages",
+      convId: id,
+      columns: "*",
+      want,
+      before,
+      seenIds,
+      filterVisible: (r) => !r.archived,
+    });
     const arch = state.archived.get(id) || [];
-    for (const r of got) if (r.archived && !arch.some((x) => x.id === r.id)) arch.push(r);
+    for (const r of page.all) if (r.archived && !arch.some((x) => x.id === r.id)) arch.push(r);
     state.archived.set(id, arch);
-    const vis = got.filter((r) => !r.archived);
-    if (vis.length > want) { const cut = vis.length - want; got.splice(0, got.indexOf(vis[cut])); exhausted = false; }
-    const vis2 = got.filter((r) => !r.archived);
-    let left = 0;
-    if (!exhausted && vis2.length) {
-      const { data: older } = await sb.from("messages").select("archived").eq("conversation_id", id).lt("created_at", vis2[0].created_at);
-      left = (older || []).filter((r) => !r.archived).length;
-    } else if (!exhausted) left = 1;
-    return { rows: vis2, left, oldest: vis2.length ? vis2[0].created_at : cursor };
+    return { rows: page.rows, left: page.left, oldest: page.oldest };
   }
   async function loadOlderArchived(id) {
     try {
@@ -695,22 +595,16 @@ function startApp() {
   }
   function paintOlderBar() {
     const pane = state.pane; if (!pane) return;
-    const left = olderLeft.get(state.currentId) || 0;
-    let bar = pane.querySelector(":scope > .older-bar");
-    if (!left || (state.mode !== "chat" && state.mode !== "agent")) { bar?.remove(); return; }
-    if (!bar) { bar = document.createElement("div"); bar.className = "older-bar"; pane.prepend(bar); }
-    if (bar.dataset.left === String(left)) return;
-    bar.dataset.left = String(left);
-    bar.innerHTML = '<button type="button" class="btn sm older-btn">Load older messages (' + left + ' remaining)</button>';
-    bar.querySelector("button").addEventListener("click", () => loadOlderChunk());
+    const left = (state.mode === "chat" || state.mode === "agent") ? (olderLeft.get(state.currentId) || 0) : 0;
+    CV.renderOlderBar(pane, left, "Load older messages", () => loadOlderChunk());
   }
   let olderBusy = false;
   async function loadOlderChunk() {
     const id = state.currentId;
     if (!id || olderBusy || !olderLeft.get(id)) return;
     olderBusy = true;
-    const box = $("#messages");
-    const btn = state.pane?.querySelector(".older-btn"); if (btn) { btn.disabled = true; btn.textContent = "Loading older messages…"; }
+    const btn = state.pane?.querySelector(".older-btn");
+    if (btn) { btn.disabled = true; btn.textContent = "Loading older messages…"; }
     try {
       const page = await loadRecentMessages(id, olderCursor.get(id) || null);
       if (state.currentId !== id) return;
@@ -728,44 +622,17 @@ function startApp() {
       window.LMWOutbox?.decorate(pane, id);
       window.LMWActions?.refreshPane(pane);
       paintOlderBar();
-      restoreScroll(snap0); setTimeout(() => { }, 500);
-    } catch (e) { toast(e.message || String(e), true); paintOlderBar(); }
-    finally { olderBusy = false; }
+      restoreScroll(snap0);
+    } catch (e) { toast(e.message || String(e), true); }
+    finally { olderBusy = false; paintOlderBar(); }
   }
-  $("#messages")?.addEventListener("scroll", () => {
-    const box = $("#messages");
-    if (box.scrollTop < 260 && olderLeft.get(state.currentId) && (state.mode === "chat" || state.mode === "agent")) loadOlderChunk();
-  }, { passive: true });
+  CV.scroller.onNearTop(() => {
+    if (olderLeft.get(state.currentId) && (state.mode === "chat" || state.mode === "agent")) loadOlderChunk();
+  });
 
-  // 2.2.0: keep the scroll position when messages / images are deleted (no jump to the bottom or middle).
-  function captureScroll() {
-    const box = $("#messages");
-    const top = box.getBoundingClientRect().top;
-    let anchor = null;
-    for (const el of box.querySelectorAll(".row, .cf-card, .agent-row")) {
-      const r = el.getBoundingClientRect();
-      if (r.bottom > top + 1) { anchor = { el, off: r.top - top, msg: el._msg || null }; break; }
-    }
-    return { top: box.scrollTop, anchor };
-  }
-  function restoreScroll(snap, again = true) {
-    if (!snap) return;
-    // content-visibility rows use a placeholder height until they are rendered; correct again after layout settles.
-    // 2.3.4: only the first call schedules the follow-ups. The follow-up passes 2, and "if (again)" treated 2 as true,
-    // so it re-scheduled itself on every animation frame forever and kept pinning the view: after scrolling up loaded
-    // older messages, or after deleting a prompt / reply / image, the user could no longer scroll.
-    if (again === true) { requestAnimationFrame(() => restoreScroll(snap, 2)); setTimeout(() => restoreScroll(snap, false), 120); }
-    const box = $("#messages");
-    const prev = box.style.scrollBehavior; box.style.scrollBehavior = "auto";
-    const a = snap.anchor;
-    let el = a?.el;
-    if (el && !el.isConnected) el = a.msg ? [...box.querySelectorAll(".row, .agent-row")].find((x) => x._msg === a.msg) : null;
-    if (el && el.isConnected) {
-      const delta = el.getBoundingClientRect().top - box.getBoundingClientRect().top - a.off;
-      box.scrollTop += delta;
-    } else box.scrollTop = Math.min(snap.top, Math.max(0, box.scrollHeight - box.clientHeight));
-    box.style.scrollBehavior = prev;
-  }
+  // 2.4.0: deterministic scroll anchor via LMWChat.scroller (no looping timers, no random jumps).
+  function captureScroll(excludeEl) { return CV.scroller.captureScroll(excludeEl); }
+  function restoreScroll(snap, again = true) { return CV.scroller.restoreScroll(snap, again); }
 
   async function loadMessages(id) {
     const { data, error } = await sb.from("messages").select("*").eq("conversation_id", id).order("created_at");
@@ -1463,12 +1330,13 @@ function startApp() {
 
   // Panes: each view (and each run) renders into its own container inside #messages.
   function newPane() { const d = document.createElement("div"); d.className = "conv-pane"; return d; }
-  function mountPane(pane) {
+  function mountPane(pane, opts) {
     const box = $("#messages");
     box.querySelectorAll(":scope > .conv-pane, :scope > .row, :scope > .agent-row").forEach((p) => p !== pane && p.remove());
     if (pane.parentNode !== box) box.appendChild(pane);
     state.pane = pane;
-    box.scrollTop = box.scrollHeight;
+    if (opts && opts.keepScroll) CV.scroller.observePane(pane);
+    else CV.scroller.pinBottom(pane);
     return pane;
   }
   const isShown = (pane) => state.pane === pane && pane.isConnected;
@@ -1756,17 +1624,16 @@ function startApp() {
       run.messages.push(asst);
       row = messageRow(asst); mdEl = row.querySelector(".md"); mdEl.classList.add("cursor");
       run.pane.appendChild(row);
-      if (isShown(run.pane)) box.scrollTop = box.scrollHeight;
+      CV.scroller.followIfAtBottom(run.pane);
     };
     const compose = () => pre + (pre ? joinGap(pre, reasoning ? "\n" : content) : "") + (reasoning ? `<think>${reasoning}${thinkOpen ? "" : "</think>"}\n\n` : "") + content;
     const paint = () => {
       timer = 0;
       if (!row) return;
       asst.content = compose();
-      const stick = isShown(run.pane) && nearBottom(box);
       applySteps();
       paintAssistant(row, asst, true);
-      if (stick) box.scrollTop = box.scrollHeight;
+      CV.scroller.followIfAtBottom(run.pane);
     };
     const finishRow = () => {
       clearTimeout(timer); timer = 0;
@@ -1795,7 +1662,7 @@ function startApp() {
         pre = String(contRow.content || "").replace(/<think>(?![\s\S]*<\/think>)[\s\S]*$/, "").replace(/\s+$/, "");
         run.pane.insertBefore(row, first);
       }
-      if (isShown(run.pane)) box.scrollTop = box.scrollHeight;
+      if (isShown(run.pane)) CV.scroller.pinBottom(run.pane);
     };
     run.sub = attachRunStream(runId, 0, (ev) => {
       if (gate) { gate.push(ev); return; }
@@ -1826,7 +1693,7 @@ function startApp() {
           } else if (ui.replay) {
             run.messages.length = 0;
             for (const m of d.history || []) { run.messages.push(m); if (m.role !== "system") run.pane.appendChild(messageRow(m)); }
-            if (isShown(run.pane)) box.scrollTop = box.scrollHeight;
+            if (isShown(run.pane)) CV.scroller.pinBottom(run.pane);
           }
           break;
         case "status":
@@ -2188,6 +2055,7 @@ function startApp() {
 
   // ---------- Conversation view ----------
   function newChat() {
+    if (pendingAttachments.length) { pendingAttachments.length = 0; renderAttachBar(); }
     leaveCurrent();
     state.currentId = null;
     window.LMWModels?.onConversationChange();
@@ -2270,12 +2138,46 @@ function startApp() {
     row._msg = m;
     if (m.role === "user") {
       row.innerHTML = `<div class="bubble"></div>`;
-      row.querySelector(".bubble").textContent = m.content;
+      const b = row.querySelector(".bubble");
+      const atts = Array.isArray(m.meta?.attachments) ? m.meta.attachments : [];
+      if (atts.length) {
+        const wrap = document.createElement("div");
+        wrap.className = "user-attachments";
+        const convId = m.conversation_id || state.currentId;
+        const locked = !!chatRefsMap.get(convId)?.locked || !!window.LMWComfy?.state?.vaultLocked;
+        for (const a of atts) {
+          const chip = document.createElement("span");
+          chip.className = "user-att-chip";
+          if (a.kind === "ref") {
+            if (locked) {
+              chip.innerHTML = '<span aria-hidden="true">🔒</span><span>Image hidden</span>';
+            } else {
+              chip.innerHTML = '<span aria-hidden="true">🖼</span><span>' + esc(a.label || a.refId || "Image") + '</span>';
+              if (convId && a.refId) {
+                fetchRefBlobUrl(convId, a.refId, true).then((u) => {
+                  if (!u || !chip.isConnected) return;
+                  const img = document.createElement("img");
+                  img.src = u; img.alt = a.label || a.refId; img.loading = "lazy";
+                  img.addEventListener("click", () => openRefsLightbox(convId, { id: a.refId, label: a.label || a.refId }));
+                  chip.replaceChildren(img, chip.querySelector("span:last-child"));
+                });
+              }
+            }
+          } else {
+            chip.innerHTML = '<span aria-hidden="true">📄</span><span>' + esc(a.name || "file") + '</span>';
+          }
+          wrap.appendChild(chip);
+        }
+        b.appendChild(wrap);
+      }
+      const txt = document.createElement("div");
+      txt.className = "user-text";
+      txt.textContent = m.meta?.displayText != null ? m.meta.displayText : m.content;
+      b.appendChild(txt);
     } else {
       row.innerHTML = `<div class="avatar">AI</div><div class="bubble"><div class="md"></div></div>`;
       for (const t of m.meta?.tools || []) { window.LMWLong?.addChip(row, t.label); if (t.image) showAiImage(row, t.image, m.conversation_id || state.currentId); }
       paintAssistant(row, m);
-      paintInlineGrabs(row, m);
       decorateCode(row);
     }
     return row;
@@ -2332,12 +2234,10 @@ function startApp() {
     window.LMWOutbox?.decorate(pane, state.currentId);
     window.LMWActions?.refreshPane(pane);
     paintOlderBar();
-    const prevB = box.style.scrollBehavior; box.style.scrollBehavior = "auto";
     if (opts && opts.keepScroll) restoreScroll(opts.keepScroll);
-    else box.scrollTop = box.scrollHeight;
-    box.style.scrollBehavior = prevB;
+    else CV.scroller.pinBottom(pane);
   }
-  const nearBottom = (el) => el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+  const nearBottom = (el) => CV.scroller.nearBottom(el);
 
   // ---------- Sending ----------
   const input = $("#input");
@@ -2374,7 +2274,8 @@ function startApp() {
     document.body.classList.toggle("run-active", isActive(currentRun()));
     if (isActive(currentRun()) && !(isComfyMode() && (input.value.trim() || comfyPromptless()))) { btn.textContent = "■"; btn.classList.add("stop"); btn.disabled = false; btn.title = "Stop"; }
     else if (isComfyMode()) { const ic = state.mode === "music" ? "🎵" : state.mode === "video" ? "🎬" : "🎨"; btn.textContent = ic; btn.classList.remove("stop"); btn.disabled = !input.value.trim() && !comfyPromptless(); btn.title = state.mode === "music" ? "Generate song" : state.mode === "video" ? "Generate video" : "Generate"; input.placeholder = comfyPromptless() ? `No prompt needed for this workflow: press ${ic} to run it` : state.mode === "music" ? "Describe the song or music style you want…" : state.mode === "video" ? "Describe the video you want…" : "Describe the image you want…"; }
-    else { btn.textContent = "↑"; btn.classList.remove("stop"); btn.disabled = !input.value.trim(); btn.title = "Send"; }
+    else { btn.textContent = "↑"; btn.classList.remove("stop"); btn.disabled = !input.value.trim() && !pendingAttachments.length; btn.title = "Send"; }
+    syncAttachButton();
   }
   async function submitPrompt(text) {
     if (isComfyMode()) return window.LMWComfy?.submit(text);
@@ -2395,18 +2296,25 @@ function startApp() {
     // ComfyUI queues more jobs while one runs: the button stops only when the box is empty.
     if (isActive(cur) && !(isComfyMode() && (input.value.trim() || comfyPromptless()))) { cur.stop(); return; }
     const text = input.value.trim();
-    if (!text && !(isComfyMode() && comfyPromptless())) return;
+    const hasAtt = !isComfyMode() && pendingAttachments.length > 0;
+    if (!text && !hasAtt && !(isComfyMode() && comfyPromptless())) return;
     if (state.mode === "st") return;
     if (isComfyMode()) { if (await window.LMWComfy?.submit(text)) { input.value = ""; autosize(); } return; }
     if (state.mode === "agent") {
       if (!state.model) { toast("Pick a model first", true); openModelMenu(); return; }
+      const atts = pendingAttachments.splice(0);
+      renderAttachBar();
       input.value = ""; autosize();
-      return window.Agent.submit(text);
+      const prepared = atts.length ? await prepareAttachmentsForSend(atts, text, "agent") : { fullText: text, meta: null };
+      return window.Agent.submit(prepared.fullText, prepared.meta ? { meta: prepared.meta } : {});
     }
     if (!baseUrl()) { openSettings(); toast("Add your rig address first", true); return; }
     if (!state.model) { toast("Pick a model first", true); openModelMenu(); return; }
+    const atts = pendingAttachments.splice(0);
+    renderAttachBar();
     input.value = ""; autosize();
-    await send(text);
+    const prepared = atts.length ? await prepareAttachmentsForSend(atts, text, "chat") : { fullText: text, meta: null };
+    await send(prepared.fullText, prepared.meta ? { userMeta: prepared.meta } : {});
   });
 
   // Gap between a reply's existing text and its continuation (a model that continues a sentence starts with its own space).
@@ -2466,14 +2374,15 @@ function startApp() {
       const um = [...messages].reverse().find((m) => m.role === "user");
       if (um?.created_at) savedUser = { created_at: um.created_at };
     } else {
-      userMsg = { role: "user", content: text };
+      userMsg = { role: "user", content: text, ...(opts.userMeta ? { meta: opts.userMeta } : {}) };
       messages.push(userMsg);
       if (isShown(pane)) show("#empty", false);
       pane.appendChild(userRow = messageRow(userMsg));
       // Rig runs save the reply from the rig, so the user's message must be in the DB first (and gives the order).
       const adopt = (r) => { if (r) { userMsg.id = r.id; userMsg.created_at = r.created_at; } return r; };
-      if (useRig) savedUser = adopt(await (saving = insertMessage(convId, "user", text, model)).catch((err) => { toast("Couldn't save message: " + err.message, true); return null; }));
-      else (saving = insertMessage(convId, "user", text, model)).then(adopt).catch((err) => toast("Couldn't save message: " + err.message, true));
+      const uExtra = opts.userMeta ? { meta: opts.userMeta } : {};
+      if (useRig) savedUser = adopt(await (saving = insertMessage(convId, "user", text, model, uExtra)).catch((err) => { toast("Couldn't save message: " + err.message, true); return null; }));
+      else (saving = insertMessage(convId, "user", text, model, uExtra)).then(adopt).catch((err) => toast("Couldn't save message: " + err.message, true));
       bumpConversation(convId);
     }
 
@@ -2513,7 +2422,7 @@ function startApp() {
       mdEl.classList.add("cursor");
       pane.appendChild(row);
     }
-    if (isShown(pane)) box.scrollTop = box.scrollHeight;
+    if (isShown(pane)) CV.scroller.jumpToBottom({ instant: true });
 
     if (useRig && await startChatOnRig(run, { history, asst, row, mdEl, convId, model, afterTs: savedUser?.created_at, rigBuilds, clientId: opts.clientId, cont: cont ? { id: cont.id, base, prompt: CONTINUE_PROMPT } : null })) { opts.onAccepted?.(); return; }
     if (rigBuilds && !prep && LC) { // the rig refused (older helper): build the long-chat prompt here after all
@@ -2534,10 +2443,9 @@ function startApp() {
     const paint = () => {
       timer = 0;
       asst.content = compose();
-      const stick = isShown(pane) && nearBottom(box);
       if (SL) { const st = SL.out(); asst.meta = { ...(asst.meta || {}), steps: st }; }
       paintAssistant(row, asst, true);
-      if (stick) box.scrollTop = box.scrollHeight;
+      CV.scroller.followIfAtBottom(pane);
     };
     try {
       // LM Studio can fail to parse a model's own output ("peg-native format"). Retry the same reply silently at a lower
@@ -3072,6 +2980,7 @@ function startApp() {
     return Promise.resolve();
   }
   function setModeNow(mode, opts = {}) {
+    CV.scroller.setEnabled(mode !== "st");
     queueMicrotask(renderBar);
     const prev = state.mode;
     leaveCurrent();
@@ -3294,6 +3203,272 @@ function startApp() {
       });
     }
   }
+
+  // ---------- v2.4.0: Composer + Attach Menu (Image from Gallery + Insert file) ----------
+  const pendingAttachments = [];
+  const MAX_TEXT_FILE_BYTES = 512 * 1024;
+  const MAX_TEXT_FILE_CHARS = 32000;
+  const TEXT_EXT_RE = /\.(txt|md|markdown|json|csv|tsv|js|mjs|cjs|ts|tsx|jsx|py|html|htm|css|scss|less|xml|ya?ml|sh|bash|zsh|bat|ps1|sql|log|c|cc|cpp|h|hpp|rs|go|java|kt|swift|rb|php|lua|toml|ini|cfg|conf|env|twee|tw|diff|patch)$/i;
+  const IMG_EXT_RE = /\.(png|jpe?g|webp|gif)$/i;
+
+  function closeAttachMenu(refocus = false) {
+    const menu = $("#attach-menu"), btn = $("#attach-btn");
+    if (!menu || !btn) return;
+    menu.classList.add("hidden");
+    btn.setAttribute("aria-expanded", "false");
+    if (refocus) btn.focus();
+  }
+  function openAttachMenu() {
+    const menu = $("#attach-menu"), btn = $("#attach-btn");
+    if (!menu || !btn) return;
+    menu.classList.remove("hidden");
+    btn.setAttribute("aria-expanded", "true");
+  }
+  function syncAttachButton() {
+    const wrap = $("#attach-wrap");
+    if (!wrap) return;
+    let visible = false;
+    if (state.mode === "chat" || state.mode === "agent") visible = true;
+    else if (isComfyMode()) visible = !!window.LMWComfy?.supportsStartImage?.();
+    wrap.classList.toggle("hidden", !visible);
+    if (!visible) closeAttachMenu();
+  }
+  function renderAttachBar() {
+    const bar = $("#chat-attach-bar");
+    if (!bar) return;
+    if (!pendingAttachments.length || isComfyMode() || state.mode === "st") {
+      bar.classList.add("hidden");
+      bar.innerHTML = "";
+      return;
+    }
+    bar.classList.remove("hidden");
+    bar.replaceChildren();
+    const locked = !!chatRefsMap.get(state.currentId)?.locked || !!window.LMWComfy?.state?.vaultLocked;
+    for (const att of pendingAttachments) {
+      const chip = document.createElement("div");
+      chip.className = "attach-chip";
+      chip.dataset.attId = att.id;
+      if (att.kind === "image" || att.kind === "gallery") {
+        if (!locked && att.thumbUrl) {
+          const img = document.createElement("img");
+          img.className = "attach-chip-thumb";
+          img.src = att.thumbUrl;
+          img.alt = att.label || att.name || "Image";
+          chip.appendChild(img);
+        } else {
+          const ic = document.createElement("span");
+          ic.setAttribute("aria-hidden", "true");
+          ic.textContent = locked ? "🔒" : "🖼";
+          chip.appendChild(ic);
+        }
+      } else {
+        const ic = document.createElement("span");
+        ic.setAttribute("aria-hidden", "true");
+        ic.textContent = "📄";
+        chip.appendChild(ic);
+      }
+      const nm = document.createElement("span");
+      nm.className = "attach-chip-name";
+      nm.textContent = att.label || att.name || "Attachment";
+      chip.appendChild(nm);
+      if (att.size) {
+        const mt = document.createElement("span");
+        mt.className = "attach-chip-meta";
+        mt.textContent = fmtBytes(att.size);
+        chip.appendChild(mt);
+      }
+      const x = document.createElement("button");
+      x.type = "button";
+      x.className = "attach-chip-x";
+      x.setAttribute("aria-label", "Remove " + (att.label || att.name || "attachment"));
+      x.textContent = "×";
+      x.addEventListener("click", () => {
+        const idx = pendingAttachments.findIndex((a) => a.id === att.id);
+        if (idx >= 0) pendingAttachments.splice(idx, 1);
+        renderAttachBar();
+        updateSend();
+      });
+      chip.appendChild(x);
+      bar.appendChild(chip);
+    }
+  }
+  async function compressImageFile(file) {
+    const toDataUrl = (blob) => new Promise((res, rej) => { const fr = new FileReader(); fr.onload = () => res(String(fr.result)); fr.onerror = () => rej(new Error("Couldn't read image")); fr.readAsDataURL(blob); });
+    if (file.type === "image/gif" || file.size <= 220 * 1024) {
+      const dataUrl = await toDataUrl(file);
+      return { dataUrl, size: file.size };
+    }
+    try {
+      const bmp = await createImageBitmap(file);
+      const maxDim = 1600;
+      const scale = Math.min(1, maxDim / Math.max(bmp.width || 1, bmp.height || 1));
+      const w = Math.max(1, Math.round(bmp.width * scale));
+      const h = Math.max(1, Math.round(bmp.height * scale));
+      const c = document.createElement("canvas");
+      c.width = w; c.height = h;
+      c.getContext("2d").drawImage(bmp, 0, 0, w, h);
+      bmp.close?.();
+      const dataUrl = c.toDataURL("image/jpeg", 0.82);
+      const approxBytes = Math.round((dataUrl.length * 3) / 4);
+      return { dataUrl, size: approxBytes };
+    } catch {
+      const dataUrl = await toDataUrl(file);
+      return { dataUrl, size: file.size };
+    }
+  }
+  async function handleAttachFile(file) {
+    if (!file) return;
+    if (isComfyMode()) {
+      if (!file.type.startsWith("image/") && !IMG_EXT_RE.test(file.name || "")) {
+        toast("Only images can be used as a start image.", true);
+        return;
+      }
+      await window.LMWComfy?.attachStartFile?.(file);
+      return;
+    }
+    const isImg = (file.type && file.type.startsWith("image/")) || IMG_EXT_RE.test(file.name || "");
+    if (isImg) {
+      if (file.size > 16 * 1024 * 1024) { toast("Image is too large (max 16 MB).", true); return; }
+      const { dataUrl, size } = await compressImageFile(file);
+      pendingAttachments.push({
+        id: "att-" + Date.now() + "-" + Math.random().toString(36).slice(2, 6),
+        kind: "image",
+        name: file.name || "image.jpg",
+        label: file.name || "image.jpg",
+        dataUrl,
+        thumbUrl: dataUrl,
+        size,
+      });
+      renderAttachBar();
+      updateSend();
+      return;
+    }
+    const isText = (file.type && (file.type.startsWith("text/") || /json|xml|javascript|csv/.test(file.type))) || TEXT_EXT_RE.test(file.name || "");
+    if (!isText) {
+      toast("Unsupported file type. Attach an image or a text/code file (.txt, .md, .json, .csv, code, logs).", true);
+      return;
+    }
+    if (file.size > MAX_TEXT_FILE_BYTES) {
+      toast(`File "${file.name}" is too large (${fmtBytes(file.size)}). Max 512 KB for text files.`, true);
+      return;
+    }
+    let text = await file.text();
+    let truncated = false;
+    if (text.length > MAX_TEXT_FILE_CHARS) {
+      text = text.slice(0, MAX_TEXT_FILE_CHARS);
+      truncated = true;
+      toast(`"${file.name}" was trimmed to ${MAX_TEXT_FILE_CHARS.toLocaleString()} characters.`);
+    }
+    pendingAttachments.push({
+      id: "att-" + Date.now() + "-" + Math.random().toString(36).slice(2, 6),
+      kind: "file",
+      name: file.name || "file.txt",
+      label: file.name || "file.txt",
+      text,
+      size: file.size,
+      truncated,
+    });
+    renderAttachBar();
+    updateSend();
+  }
+  async function prepareAttachmentsForSend(atts, userText, mode) {
+    const hasImages = atts.some((a) => a.kind === "image" || a.kind === "gallery");
+    if (hasImages && !state.currentId && mode === "chat") {
+      try {
+        const title = (userText || atts[0]?.label || atts[0]?.name || "Image chat").slice(0, 60);
+        const c = await createConversation(title, state.model, "chat");
+        state.currentId = c.id;
+        renderSidebar();
+      } catch (e) { toast("Couldn't create conversation: " + e.message, true); }
+    }
+    const convId = state.currentId;
+    const savedAtts = [];
+    const extraBlocks = [];
+    for (const a of atts) {
+      if (a.kind === "gallery" || a.kind === "image") {
+        let refId = null;
+        if (convId && helperBase() && isHelperPassthrough()) {
+          try {
+            const endpoint = a.kind === "gallery"
+              ? `/api/chat-refs/${encodeURIComponent(convId)}/from-gallery`
+              : `/api/chat-refs/${encodeURIComponent(convId)}/upload`;
+            const body = a.kind === "gallery"
+              ? { vault: a.im?.vault || undefined, filename: a.im?.filename || undefined, subfolder: a.im?.subfolder || "", type: a.im?.type || "output", label: a.label || "" }
+              : { dataUrl: a.dataUrl, label: a.name || "Uploaded image" };
+            const r = await rigApi(endpoint, { method: "POST", timeout: 30000, headers: vaultHeaders(), body: JSON.stringify(body) });
+            if (r?.ref?.id) {
+              refId = r.ref.id;
+              if (Array.isArray(r.refs)) updateChatRefs(convId, r.refs, !!r.locked);
+            }
+          } catch (e) {
+            toast("Couldn't attach image: " + (e.message || e), true);
+          }
+        }
+        savedAtts.push({ kind: "ref", refId, label: a.label || a.name || "Image" });
+        if (refId) extraBlocks.push(`[Attached reference image: ${refId} (${a.label || a.name || "image"})]`);
+      } else if (a.kind === "file") {
+        savedAtts.push({ kind: "file", name: a.name, size: a.size, truncated: !!a.truncated });
+        extraBlocks.push(`[Attached file: ${a.name}${a.truncated ? " (truncated)" : ""}]\n\`\`\`\n${a.text}\n\`\`\``);
+      }
+    }
+    const displayText = userText || "";
+    const fullText = [displayText, ...extraBlocks].filter(Boolean).join("\n\n") || (savedAtts.length ? "[Attachment]" : "");
+    return { fullText, meta: savedAtts.length ? { attachments: savedAtts, displayText } : null };
+  }
+  $("#attach-btn")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const menu = $("#attach-menu");
+    if (!menu) return;
+    if (menu.classList.contains("hidden")) openAttachMenu();
+    else closeAttachMenu();
+  });
+  $("#attach-menu")?.addEventListener("click", async (e) => {
+    const item = e.target.closest?.("[data-attach]");
+    if (!item) return;
+    const kind = item.dataset.attach;
+    closeAttachMenu();
+    if (kind === "gallery") {
+      try {
+        if (!window.LMWComfy) await lazy.need("comfy");
+        if (isComfyMode()) {
+          window.LMWComfy.openGalleryPicker();
+        } else {
+          window.LMWComfy.openGalleryPicker((im, label) => {
+            pendingAttachments.push({
+              id: "att-" + Date.now() + "-" + Math.random().toString(36).slice(2, 6),
+              kind: "gallery",
+              im,
+              label: label || im.filename || "Gallery image",
+              thumbUrl: "",
+            });
+            renderAttachBar();
+            updateSend();
+          });
+        }
+      } catch (err) { toast(err.message || "Couldn't open Gallery picker", true); }
+    } else if (kind === "file") {
+      const inp = $("#attach-file-input");
+      if (!inp) return;
+      inp.value = "";
+      inp.accept = isComfyMode() ? "image/*" : "";
+      inp.click();
+    }
+  });
+  $("#attach-file-input")?.addEventListener("change", async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (file) await handleAttachFile(file);
+  });
+  document.addEventListener("click", (e) => {
+    if (!e.target.closest?.("#attach-wrap")) closeAttachMenu();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !$("#attach-menu")?.classList.contains("hidden")) {
+      e.stopPropagation();
+      closeAttachMenu(true);
+    }
+  });
+
   async function removeChatRef(convId, refId) {
     const snap = captureScroll();
     try {
@@ -3408,7 +3583,7 @@ function startApp() {
     noteRunEvent, setProgress, paintStage, hideStage, initProg, toolProgressLabel, notePrompt, renderBar, pushPhase,
     get serverLoops() { return !!(rig.serverLoops && rigRunsUsable()); }, get watchLive() { return watch.live; }, get dlJobs() { return dl.jobs; }, dlPush: applyDl,
     renderModelList, setModel, loadModelPlain: loadModel, rigRunsUsable, detectRigRuns, rigApi, clearRigCache, rigRunSettled, addRetryButton, sessionPayload, attachRunStream, markSeen, pollSoon,
-    send, submitPrompt, renderMessages, ensureAllMessages, captureScroll, restoreScroll, paintOlderBar, get rigLongchat() { return !!rig.longchat; }, get rigImage() { return { cap: !!rig.aiImage, ready: !!rig.aiImageReady }; }, get rigChatWebRefs() { return !!rig.chatWebRefs; }, vaultHeaders, openChatRefsModal, loadChatRefs, get lazy() { return lazy; }, get currentRun() { return currentRun(); }, openConversation, loadMessages, copyText, downloadText, decorateCode, messageRow, replyMeta, estTok, CONTINUE_PROMPT,
+    send, submitPrompt, renderMessages, ensureAllMessages, captureScroll, restoreScroll, paintOlderBar, pinBottom: (p) => CV.scroller.pinBottom(p), followIfAtBottom: (p, o) => CV.scroller.followIfAtBottom(p, o), jumpToBottom: (o) => CV.scroller.jumpToBottom(o), withSteadyScroll: (fn, ex) => CV.scroller.withSteadyScroll(fn, ex), chatView: CV, get rigLongchat() { return !!rig.longchat; }, get rigImage() { return { cap: !!rig.aiImage, ready: !!rig.aiImageReady }; }, get rigChatWebRefs() { return !!rig.chatWebRefs; }, vaultHeaders, openChatRefsModal, loadChatRefs, syncAttachButton, get lazy() { return lazy; }, get currentRun() { return currentRun(); }, openConversation, loadMessages, copyText, downloadText, decorateCode, messageRow, replyMeta, estTok, CONTINUE_PROMPT,
     get rigBase() { return helperBase(); }, get rigPhases() { return !!rig.phases; }, helperToken, MODES, setMode, setModeStatus, convMode, closeModeMenu, isPhoneUi, leaveCurrent, autosize, newChat,
     get currentModel() { return state.models.find((m) => m.key === state.model) || null; },
   };

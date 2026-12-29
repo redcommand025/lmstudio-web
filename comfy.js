@@ -1079,7 +1079,9 @@ window.__startComfy = () => {
         const it = items[Number(b.dataset.idx)]; if (!it) return;
         closeGalPicker();
         const p = prm(it.g);
-        await applyGalleryPick(it.im, "Gallery · " + String(p.hidden ? "protected image" : p.positive || it.im.filename || "image").slice(0, 40), target);
+        const lbl = "Gallery · " + String(p.hidden ? "protected image" : p.positive || it.im.filename || "image").slice(0, 40);
+        if (typeof target === "function") await target(it.im, lbl, it.g);
+        else await applyGalleryPick(it.im, lbl, target);
       }
     });
     ov.addEventListener("keydown", (e) => { if (e.key === "Escape") { e.stopPropagation(); closeGalPicker(); } });
@@ -1405,7 +1407,7 @@ window.__startComfy = () => {
   }
 
   // ---------- conversation view ----------
-  const scrollEnd = () => { const b = $("#messages"); b.scrollTop = b.scrollHeight; };
+  const scrollEnd = (pin = false) => { if (pin && C.pane) L.pinBottom?.(C.pane); else if (L.jumpToBottom) L.jumpToBottom({ instant: true }); else { const b = $("#messages"); b.scrollTop = b.scrollHeight; } };
   function hideEmptyCard() { C.pane?.querySelector(".cf-empty")?.remove(); }
   function emptyHtml() {
     const P = prefs();
@@ -1442,6 +1444,55 @@ window.__startComfy = () => {
     window.LMWOutbox?.decorate(pane, null, "comfy");
     probe();
   }
+  const cfOlderLeft = new Map();
+  const cfOlderCursor = new Map();
+  const cfSeenIds = new Map();
+  let cfOlderBusy = false;
+  function cfPaintOlderBar() {
+    if (!C.pane || !C.conv || !isComfyAny()) return;
+    const left = cfOlderLeft.get(C.conv.id) || 0;
+    const label = isMusic() ? "Load older tracks" : isVideo() ? "Load older videos" : "Load older images";
+    L.chatView?.renderOlderBar(C.pane, left, label, () => cfLoadOlderChunk());
+  }
+  async function cfLoadOlderChunk() {
+    const c = C.conv;
+    if (!c || cfOlderBusy || !cfOlderLeft.get(c.id)) return;
+    cfOlderBusy = true;
+    const btn = C.pane?.querySelector(".older-btn");
+    if (btn) { btn.disabled = true; btn.textContent = "Loading older items…"; }
+    try {
+      const seen = cfSeenIds.get(c.id) || new Set();
+      const page = await L.chatView.fetchRecentPage(sb, {
+        table: "comfy_generations",
+        convId: c.id,
+        columns: ldOn() ? genCols(",workflow") : "*",
+        want: L.chatView.MSG_PAGE,
+        before: cfOlderCursor.get(c.id) || null,
+        seenIds: [...seen],
+      });
+      if (C.conv !== c) return;
+      cfOlderLeft.set(c.id, page.left);
+      if (page.oldest) cfOlderCursor.set(c.id, page.oldest);
+      const add = page.rows.filter((r) => !seen.has(r.id));
+      for (const r of add) seen.add(r.id);
+      cfSeenIds.set(c.id, seen);
+      ensureOpen(add.map((r) => addGen(r)));
+      const snap = L.captureScroll?.();
+      const barEl = C.pane.querySelector(":scope > .older-bar");
+      const anchor = barEl ? barEl.nextSibling : C.pane.firstChild;
+      for (const row of add) {
+        const g = addGen(row);
+        C.pane.insertBefore(cardEl(g), anchor);
+      }
+      cfPaintOlderBar();
+      L.restoreScroll?.(snap);
+    } catch (e) { toast(e.message || String(e), true); }
+    finally { cfOlderBusy = false; cfPaintOlderBar(); }
+  }
+  L.chatView?.scroller?.onNearTop(() => {
+    if (isComfyAny() && C.conv && cfOlderLeft.get(C.conv.id)) cfLoadOlderChunk();
+  });
+
   async function open(c, pane, opts = {}) {
     C.conv = c; C.pane = pane;
     pane.classList.add("comfy-pane"); wirePane(pane);
@@ -1450,20 +1501,42 @@ window.__startComfy = () => {
     const r = C.runs.get(c.id); if (r) { r.pane = pane; r.unseen = false; }
     pane.innerHTML = `<div class="cf-loading"><div class="spinner"></div></div>`;
     probe();
-    const { data, error } = await sb.from("comfy_generations").select(ldOn() ? genCols(",workflow") : "*").eq("conversation_id", c.id).order("created_at");
+    let rows = [], left = 0, oldest = null;
+    try {
+      if (L.chatView && !opts.highlight) {
+        const page = await L.chatView.fetchRecentPage(sb, {
+          table: "comfy_generations",
+          convId: c.id,
+          columns: ldOn() ? genCols(",workflow") : "*",
+          want: L.chatView.MSG_PAGE,
+        });
+        rows = page.rows; left = page.left; oldest = page.oldest;
+      } else {
+        const { data, error } = await sb.from("comfy_generations").select(ldOn() ? genCols(",workflow") : "*").eq("conversation_id", c.id).order("created_at");
+        if (error) throw new Error(error.message);
+        rows = data || [];
+      }
+    } catch (err) {
+      if (C.conv !== c || C.pane !== pane) return;
+      pane.innerHTML = `<div class="msg error">${esc(err.message || String(err))}</div>`;
+      return;
+    }
     if (C.conv !== c || C.pane !== pane) return;
-    if (error) { pane.innerHTML = `<div class="msg error">${esc(error.message)}</div>`; return; }
+    cfOlderLeft.set(c.id, left);
+    if (oldest) cfOlderCursor.set(c.id, oldest);
+    cfSeenIds.set(c.id, new Set(rows.map((x) => x.id).filter(Boolean)));
     pane.replaceChildren();
-    ensureOpen((data || []).map((r) => addGen(r)));
-    for (const row of data || []) { const g = addGen(row); pane.appendChild(cardEl(g)); if (PENDING.includes(g.status) && g.prompt_id && !L.isActive(C.runs.get(c.id))) { startRun(g); checkHistory(g); } }
-    if (!data?.length) paintEmpty(true);
+    ensureOpen(rows.map((r) => addGen(r)));
+    for (const row of rows) { const g = addGen(row); pane.appendChild(cardEl(g)); if (PENDING.includes(g.status) && g.prompt_id && !L.isActive(C.runs.get(c.id))) { startRun(g); checkHistory(g); } }
+    if (!rows.length) paintEmpty(true);
     else if (C.info && !C.info.ok) paintEmpty(true);
     window.LMWOutbox?.decorate(pane, c.id, "comfy");
+    cfPaintOlderBar();
     if (opts.highlight) {
       const el = pane.querySelector(`.cf-card[data-id="${opts.highlight}"]`);
       if (el) { el.scrollIntoView({ block: "center" }); el.classList.add("cf-flash"); }
-      else scrollEnd();
-    } else scrollEnd();
+      else scrollEnd(true);
+    } else scrollEnd(true);
     L.markSeen(c.id);
     L.updateRunIndicators();
   }
@@ -1512,6 +1585,11 @@ window.__startComfy = () => {
     const locked = vLocked() && (pending ? (g.live.produced || []).length > 0 : imgs.length > 0) && !pending ? true : (vLocked() && imgs.length > 0);
     const lockedPending = pending && vLocked() && (g.live.produced || []).length > 0;
     const initPv = vLocked() || ldOn() ? "" : p.init?.preview || g.initPreview || (p.advImages && typeof p.advImages === "object" ? Object.values(p.advImages).find((m) => m?.preview)?.preview || "" : "") || g.advInitPreview || "";
+    const wasConnected = el.isConnected;
+    const prevStrip = el.querySelector(".cf-images.cf-strip");
+    const prevStripX = prevStrip ? prevStrip.scrollLeft : 0;
+    const prevLyricsOpen = !!el.querySelector(".cf-audio-lyrics")?.open;
+    const paintBody = () => {
     el.dataset.status = g.status;
     el.innerHTML = `
       <div class="cf-head"><div class="cf-prompt${p.hidden ? " cf-hidden-prompt" : ""}">${p.hidden ? "🔒 Prompt hidden" + (vLocked() ? " · unlock to see it" : "") : esc(p.positive || "")}</div>${initPv ? `<img class="cf-init" alt="Start image" title="Image to image" src="${esc(initPv)}"/>` : ""}</div>
@@ -1524,7 +1602,7 @@ window.__startComfy = () => {
       ${imgs.length && !locked ? `<div class="cf-images n${Math.min(imgs.length, 4)}${imgs.length > 1 ? " cf-strip" : ""}${pending ? " cf-mid" : ""}" data-n="${imgs.length}">${imgs.map((im, i) => {
         const audOut = K().isAudioOutput(im);
         const vidOut = !audOut && K().isVideoOutput(im);
-        const held = ldHeld(im) && !ldCached(im), ar = held ? ldDims(im, g) : "";
+        const held = ldHeld(im) && !ldCached(im), ar = ldDims(im, g) || "1 / 1";
         if (audOut) {
           const size = ldSize(im, g), badge = audioFormatBadge(im), fname = im.filename || (badge + " audio");
           const dur = p.seconds ? `${p.seconds}s` : "";
@@ -1586,12 +1664,17 @@ window.__startComfy = () => {
         },
       }));
     });
+    if (prevStripX) { const ns = el.querySelector(".cf-images.cf-strip"); if (ns) ns.scrollLeft = prevStripX; }
+    if (prevLyricsOpen) { const nl = el.querySelector(".cf-audio-lyrics"); if (nl) nl.open = true; }
+    };
+    if (wasConnected && L.withSteadyScroll) L.withSteadyScroll(paintBody);
+    else paintBody();
     galPaintTile(g);
   }
   let nearObs = null; const nearFns = new WeakMap();
   function whenNear(el, fn) {
     if (!("IntersectionObserver" in window)) return fn();
-    if (!nearObs) nearObs = new IntersectionObserver((ents) => { for (const e of ents) if (e.isIntersecting) { nearObs.unobserve(e.target); const fs = nearFns.get(e.target) || []; nearFns.delete(e.target); for (const f of fs) f?.(); } }, { rootMargin: "900px 0px" });
+    if (!nearObs) nearObs = new IntersectionObserver((ents) => { for (const e of ents) if (e.isIntersecting) { nearObs.unobserve(e.target); const fs = nearFns.get(e.target) || []; nearFns.delete(e.target); for (const f of fs) f?.(); } else if (!e.target.isConnected) { nearObs.unobserve(e.target); nearFns.delete(e.target); } }, { root: $("#messages") || null, rootMargin: "600px 0px" });
     // 2.0.3: several callbacks can wait on the same element (every image of a sideways strip waits on the strip).
     const fs = nearFns.get(el);
     if (fs) fs.push(fn); else { nearFns.set(el, [fn]); nearObs.observe(el); }
@@ -1733,8 +1816,7 @@ window.__startComfy = () => {
     if (PENDING.includes(g.status)) await cancelGen(g);
     const { error } = await sb.from("comfy_generations").delete().eq("id", g.id);
     if (error) { toast(error.message, true); return false; }
-    { const snap = L.captureScroll?.(); const el = g.el; const next = el?.nextElementSibling;
-      if (snap?.anchor?.el === el && next) snap.anchor = { el: next, off: next.getBoundingClientRect().top - $("#messages").getBoundingClientRect().top, msg: null };
+    { const el = g.el; const snap = L.captureScroll?.(el);
       el?.remove(); if (snap) L.restoreScroll?.(snap); }
     C.gens.delete(g.id); if (g.prompt_id) C.byPrompt.delete(g.prompt_id);
     if (g.prompt_id) cfetch("/history", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ delete: [g.prompt_id] }) }).catch(() => {});
@@ -1756,7 +1838,7 @@ window.__startComfy = () => {
   // 2.0.5: Simple Image uses split files (diffusion_models) when chosen, or automatically when ComfyUI has no checkpoints.
   const imgSplitOn = (p = prefs().params) => !!C.obj && K().imageLoaderFor(p, C.obj) === "split";
   function paintStrip() { if (window.LMWUI) window.LMWUI.defer("comfy-strip", paintStripNow); else paintStripNow(); }
-  function paintStripNow() {
+  function paintStripNow() { L.syncAttachButton?.();
     const el = $("#comfy-strip");
     if (!el) return;
     if (!isComfyAny()) { el.innerHTML = ""; return; }
@@ -3848,6 +3930,15 @@ window.__startComfy = () => {
       if (C.panel?.tab === "gpu") { const b = C.panel.pop.querySelector(".cf-panel-body"), y = b ? b.scrollTop : 0, ae = document.activeElement; const key = ae?.dataset?.gxk; paintPanel(); const nb = C.panel?.pop.querySelector(".cf-panel-body"); if (nb) nb.scrollTop = y; if (key) C.panel?.pop.querySelector(`[data-gxk="${key}"]`)?.focus?.(); }
     },
     onSidebar: galOnSidebar, goToGen: galGoTo,
+    // Composer + menu helpers (v2.4.0)
+    supportsStartImage() {
+      if (isMusic()) return false;
+      const P = scope();
+      if (P.useAdvanced && P.advanced?.workflow) return (K().imageInputs(P.advanced.workflow, C.objInfo) || []).length > 0;
+      return true; // Simple Image and Simple Video both support a start/img2img image
+    },
+    openGalleryPicker(cb) { return openGalPicker(typeof cb === "function" ? cb : "init"); },
+    async attachStartFile(file) { if (!file) return; return setInit(file, file.name || "image.png"); },
     // LoRA library page (lorapage.js)
     prefs: () => prefs(), scope: () => scope(), savePrefs: () => savePrefs(), openGallery,
     paint() { paintStrip(); if (C.panel && C.panel.tab !== "gpu") paintPanel(); },

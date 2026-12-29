@@ -696,5 +696,60 @@ export function createChatRefStore({ dir, vault = null, cfg = {}, fetchImpl = gl
     return { ok: false, content: `Error: unknown web tool "${name}".` };
   }
 
-  return { list, grab, readImage, remove, clear, promptData, resolveRef, execChatWebTool };
+
+  async function addBuffer(convId, buf, { label = "", sourceDomain = "upload", vaultSecret = "" } = {}) {
+    safeConvId(convId);
+    if (!Buffer.isBuffer(buf) || !buf.length) throw Object.assign(new Error("Empty image"), { status: 400 });
+    if (buf.length > MAX_IMAGE_BYTES) throw Object.assign(new Error("Image is too large (max 12 MB)"), { status: 413 });
+    const mime = sniffImageMime(buf);
+    if (!mime) throw Object.assign(new Error("Unsupported image format (use JPEG, PNG, WebP, or GIF)"), { status: 400 });
+    const idx = loadIndex(convId);
+    if (idx.items.length >= MAX_REFS_PER_CHAT) {
+      throw Object.assign(new Error(`Limit of ${MAX_REFS_PER_CHAT} reference images per chat reached; remove some first.`), { status: 400 });
+    }
+    const d = convDir(convId);
+    await fsp.mkdir(d, { recursive: true });
+    const id = `ref_${idx.next++}`;
+    const ext = extForMime(mime);
+    let w = null, h = null, thumbBuf = null;
+    const prev = makePreview(buf, THUMB_MAX, THUMB_QUALITY);
+    if (prev) { w = prev.ow; h = prev.oh; thumbBuf = prev.buf; }
+
+    const useVault = !!vault?.active?.();
+    let file = "", thumbFile = "";
+    if (useVault) {
+      const sealed = vault.sealBuffer(buf);
+      file = `${id}.vault`;
+      await fsp.writeFile(path.join(d, file), sealed, { mode: 0o600 });
+    } else {
+      file = `${id}.${ext}`;
+      await fsp.writeFile(path.join(d, file), buf, { mode: 0o600 });
+      if (thumbBuf) {
+        thumbFile = `${id}.thumb.jpg`;
+        await fsp.writeFile(path.join(d, thumbFile), thumbBuf, { mode: 0o600 });
+      }
+    }
+    const cleanLabel = String(label || "").replace(/\s+/g, " ").trim().slice(0, 140);
+    const item = {
+      id,
+      label: cleanLabel || `Reference ${id}`,
+      sourceUrl: "",
+      sourceDomain: String(sourceDomain || "upload").slice(0, 80),
+      pageUrl: "",
+      mime,
+      w,
+      h,
+      size: buf.length,
+      createdAt: Date.now(),
+      vaulted: useVault,
+      file,
+      ...(thumbFile ? { thumbFile } : {}),
+    };
+    idx.items.push(item);
+    await saveIndex(convId, idx);
+    const cur = list(convId, vaultSecret);
+    return { ok: true, ref: publicMeta(item), refs: cur.refs, locked: cur.locked };
+  }
+
+  return { list, grab, addBuffer, readImage, remove, clear, promptData, resolveRef, execChatWebTool };
 }
