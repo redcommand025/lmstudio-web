@@ -3891,18 +3891,38 @@ body.gallery-on #new-chat { display: none !important; }
 details.think { max-width: 100%; }
 /* 2.2.0: gallery picker for img2img */
 .cf-i2i-btns, .cf-adv-i2i .row-btns { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-.cf-galpick-card { width: min(720px, 96vw); max-height: 86vh; display: flex; flex-direction: column; gap: 8px; }
-.cf-galpick-head { display: flex; align-items: center; justify-content: space-between; }
-.cf-galpick-head h2 { margin: 0; font-size: 17px; }
-.cf-galpick-q { width: 100%; box-sizing: border-box; }
-.cf-galpick-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 6px; overflow-y: auto; min-height: 120px; max-height: 60vh; }
-.cf-galpick-tile { aspect-ratio: 1; padding: 0; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: var(--panel-2); cursor: pointer; }
+.cf-galpick { display: flex; align-items: center; justify-content: center; z-index: 110; }
+.cf-galpick .cf-galpick-card { --gp-size: 112px; box-sizing: border-box; width: min(760px, calc(100vw - 32px)); max-width: none; height: min(680px, 86vh); height: min(680px, 86dvh); max-height: 86vh; max-height: 86dvh; padding: 16px; display: flex; flex-direction: column; gap: 8px; overflow: hidden; scrollbar-gutter: auto; outline: none; }
+.cf-galpick-card > :not(.cf-galpick-grid) { flex: none; }
+.cf-galpick-head { display: flex; align-items: center; gap: 8px; }
+.cf-galpick-head h2 { margin: 0 auto 0 0; font-size: 17px; }
+.cf-galpick .cf-galpick-head button, .cf-galpick .cf-galpick-foot button, .cf-galpick .cf-galpick-note button { min-width: 40px; min-height: 40px; }
+.cf-galpick .cf-galpick-q { width: 100%; min-height: 40px; box-sizing: border-box; }
+.cf-galpick-note:empty { display: none; }
+.cf-galpick .cf-galpick-grid { flex: 1 1 auto; min-height: 0; max-height: none; display: grid; grid-template-columns: repeat(auto-fill, var(--gp-size)); grid-auto-rows: var(--gp-size); align-content: start; align-items: start; justify-content: center; gap: 8px; overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; scroll-behavior: auto; padding: 2px; }
+.cf-galpick-cell { position: relative; width: var(--gp-size); height: var(--gp-size); min-width: 0; min-height: 0; }
+.cf-galpick .cf-galpick-tile { box-sizing: border-box; display: block; width: 100%; height: 100%; min-width: 40px; min-height: 40px; margin: 0; padding: 0; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: var(--panel-2); cursor: pointer; }
+.cf-galpick-tile:hover, .cf-galpick-tile:focus-visible { border-color: var(--accent, #8b7cff); }
 .cf-galpick-tile img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.cf-galpick-ph { display: block; width: 100%; height: 100%; background: var(--panel-2); }
+.cf-galpick-miss { display: flex; align-items: center; justify-content: center; width: 100%; height: 100%; color: var(--muted); font-size: 12px; }
+.cf-galpick .cf-galpick-load { position: absolute; z-index: 1; left: 50%; bottom: 6px; transform: translateX(-50%); min-width: 64px; min-height: 40px; }
+.cf-galpick-empty { grid-column: 1 / -1; }
 .cf-galpick-foot { display: flex; justify-content: center; }
+.cf-galpick-foot:has([hidden]) { display: none; }
+.cf-galpick [hidden] { display: none !important; }
+@media (max-width: 820px) {
+  .cf-galpick { align-items: flex-end; padding: 0; }
+  .cf-galpick .cf-galpick-card { width: 100%; max-width: 100%; border-radius: 14px 14px 0 0; height: 82vh; height: 82dvh; max-height: 82vh; max-height: 82dvh; padding: 10px 12px calc(12px + env(safe-area-inset-bottom)); }
+  .cf-galpick .cf-galpick-q { font-size: 16px; }
+}
 @media (max-width: 640px) {
-  .cf-galpick { align-items: flex-end; }
-  .cf-galpick-card { width: 100%; max-width: 100%; border-radius: 14px 14px 0 0; max-height: 82vh; }
-  .cf-galpick-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .cf-galpick .cf-galpick-card { padding-left: 10px; padding-right: 10px; }
+  .cf-galpick .cf-galpick-grid { --gp-size: min(112px, calc((100vw - 40px) / 3)); grid-template-columns: repeat(3, var(--gp-size)); gap: 8px; }
+}
+@media (max-width: 360px) {
+  .cf-galpick .cf-galpick-card { padding-left: 6px; padding-right: 6px; }
+  .cf-galpick .cf-galpick-grid { --gp-size: min(112px, calc((100vw - 27px) / 3)); gap: 6px; padding: 0; }
 }
 /* 2.2.0: older messages */
 .older-bar { display: flex; justify-content: center; padding: 4px 0 10px; }

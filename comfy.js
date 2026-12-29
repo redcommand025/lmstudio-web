@@ -103,6 +103,7 @@ window.__startComfy = () => {
     return C.vault;
   }
   function dropVaultBlobs() {
+    queueMicrotask(() => { try { gpCurrent?.privacy(); } catch {} });
     openEpoch++;
     privTitles.clear(); titlesAt = 0;
     for (const [k, u] of [...C.blobs]) if (k.startsWith("vault:")) { URL.revokeObjectURL(u); C.blobs.delete(k); }
@@ -154,6 +155,7 @@ window.__startComfy = () => {
   setInterval(() => { if (!document.hidden && pwMode()) checkVault(); }, 20000);
   document.addEventListener("visibilitychange", () => { if (!document.hidden && C.vault) checkVault(); });
   function repaintAll() {
+    try { gpCurrent?.privacy(); } catch {}
     try { L.renderSidebar(); } catch {}   // sidebar titles: the prompt while open, "Private image" while locked
     if (C.queuePop) refreshQueue().catch(() => {});
     for (const g of C.gens.values()) if (g.el?.isConnected) paintCard(g);
@@ -703,6 +705,7 @@ window.__startComfy = () => {
   function pvSpecFor(thumb) {
     const pp = K().progressivePreviewParams(netMode());
     if (thumb === "p1") return { tag: "#p96", ...pp.stage1 };
+    if (thumb === "picker") return { tag: "#picker", w: isUltra() ? 160 : 240, q: saver() ? 55 : 65, fmt: "pjpg" };
     if (thumb === "pfull") return { tag: "#pfull", ...pp.full };
     if (thumb === "pv" || thumb === "display" || thumb === false || thumb === true) {
       const s2 = pp.stage2;
@@ -721,6 +724,7 @@ window.__startComfy = () => {
       if (C.blobs.has(mk)) return C.blobs.get(mk);
       if (thumb !== "pfull" && C.blobs.has(mk + "#pfull")) return C.blobs.get(mk + "#pfull");
       if (spec?.tag === "#p360" && C.blobs.has(mk + "#p768")) return C.blobs.get(mk + "#p768");
+      if (thumb === "picker") { for (const suffix of ["#p360", "#p768", "#thumb", "#disp", "#pv"]) if (C.blobs.has(mk + suffix)) return C.blobs.get(mk + suffix); }
     }
     if (C.blobs.has(key)) return C.blobs.get(key);
     if (G.missing.has(mk)) { const e = new Error("missing on PC"); e.missing = true; throw e; }
@@ -1019,62 +1023,185 @@ window.__startComfy = () => {
     savePrefs(); if (C.panel) paintPanel();
     toast("Image to image: on (from Gallery)");
   }
-  function closeGalPicker() { document.querySelector(".cf-galpick")?.remove(); }
+  let gpActive = 0;
+  let gpCurrent = null;
+  function closeGalPicker() {
+    if (gpCurrent) { const c = gpCurrent; gpCurrent = null; c.dispose(); }
+    document.querySelectorAll(".cf-galpick").forEach((ov) => ov.remove());
+  }
   async function openGalPicker(target) {
     closeGalPicker();
+    const prevFocus = document.activeElement;
     const ov = document.createElement("div");
     ov.className = "modal cf-galpick"; ov.setAttribute("role", "dialog"); ov.setAttribute("aria-modal", "true"); ov.setAttribute("aria-label", "Pick a Gallery image");
-    ov.innerHTML = '<div class="modal-card cf-galpick-card"><div class="cf-galpick-head"><h2>Gallery</h2><button type="button" class="icon-btn" data-gp="close" aria-label="Close">✕</button></div><input type="search" class="cf-galpick-q" placeholder="Search prompts…" aria-label="Search gallery" /><div class="cf-galpick-note muted small"></div><div class="cf-galpick-grid" tabindex="0"></div><div class="cf-galpick-foot"><button type="button" class="btn sm" data-gp="more" hidden>Load more</button></div></div>';
+    ov.innerHTML = '<div class="modal-card cf-galpick-card"><div class="cf-galpick-head"><h2>Gallery</h2><button type="button" class="btn sm cf-galpick-all" data-gp="loadall" hidden>Load all</button><button type="button" class="icon-btn" data-gp="close" aria-label="Close">✕</button></div><input type="search" class="cf-galpick-q" placeholder="Search prompts…" aria-label="Search gallery" /><div class="cf-galpick-note muted small"></div><div class="cf-galpick-grid" tabindex="0"></div><div class="cf-galpick-foot"><button type="button" class="btn sm" data-gp="more" hidden>Load more</button></div></div>';
     document.body.appendChild(ov);
-    const grid = ov.querySelector(".cf-galpick-grid"), note = ov.querySelector(".cf-galpick-note"), more = ov.querySelector('[data-gp="more"]'), q = ov.querySelector(".cf-galpick-q");
-    let offset = 0, done = false, loading = false, items = [];
-    const lockedView = () => {
-      note.innerHTML = '🔒 Privacy Lock is on and the gallery is locked. <button type="button" class="btn sm" data-gp="unlock">Unlock</button> to pick a gallery image.';
-      grid.innerHTML = "";
+    const grid = ov.querySelector(".cf-galpick-grid"), note = ov.querySelector(".cf-galpick-note"), more = ov.querySelector('[data-gp="more"]'), q = ov.querySelector(".cf-galpick-q"), all = ov.querySelector('[data-gp="loadall"]');
+    const PAGE = 18;
+    let offset = 0, done = false, loading = false, items = [], buffer = [], seq = 0, failed = false, closed = false, wasLocked = vLocked(), qt = 0;
+    const queue = new Set();
+    const alive = () => !closed && ov.isConnected;
+    const near = (tile) => {
+      if (!alive() || !tile.isConnected) return false;
+      const a = grid.getBoundingClientRect(), b = tile.getBoundingClientRect();
+      return b.bottom >= a.top - 100 && b.top <= a.bottom + 100 && b.height > 0;
     };
-    async function load(reset) {
-      if (loading || (done && !reset)) return;
-      if (vLocked()) { lockedView(); return; }
-      note.textContent = "";
-      if (reset) { offset = 0; done = false; items = []; grid.innerHTML = '<div class="muted small">Loading…</div>'; }
-      loading = true;
-      let query = sb.from("comfy_generations").select(genCols()).order("created_at", { ascending: false }).range(offset, offset + 23);
-      const term = q.value.trim();
-      if (term && !hidePrompts()) query = query.filter("params->>positive", "ilike", "%" + term.replace(/%/g, "\\%") + "%");
-      const { data, error } = await query;
-      loading = false;
-      if (!ov.isConnected) return;
-      if (error) { note.textContent = error.message; return; }
-      const rows = data || [];
-      offset += rows.length;
-      if (rows.length < 24) done = true;
-      if (reset) grid.innerHTML = "";
-      for (const row of rows) {
-        const g = addGen(row);
-        (g.images || []).forEach((im, i) => {
-          if (!im || K().isAudioOutput(im) || K().isVideoOutput(im)) return;
-          const idx = items.length; items.push({ g, im, i });
-          const b = document.createElement("button");
-          b.type = "button"; b.className = "cf-galpick-tile"; b.dataset.gp = "pick"; b.dataset.idx = String(idx);
-          const p = prm(g);
-          b.title = String(p.hidden ? "Protected image" : p.positive || "Gallery image").slice(0, 80);
-          b.setAttribute("aria-label", b.title);
-          b.innerHTML = '<span class="cf-galpick-ph"></span>';
-          grid.appendChild(b);
-          if (ldOn() && !ldCached(im)) { b.classList.add("ld-held"); return; }
-          imageUrl(im, true).then((u) => { if (b.isConnected) b.innerHTML = '<img alt="" loading="lazy" src="' + esc(u) + '"/>'; }).catch(() => { b.classList.add("missing"); });
-        });
+    const held = (im) => ldHeld(im) && !ldCached(im) && !C.blobs.has(imKey(im) + "#picker");
+    const io = "IntersectionObserver" in window ? new IntersectionObserver((ents) => {
+      for (const e of ents) {
+        const t = e.target;
+        if (e.isIntersecting) queue.add(t);
+        else queue.delete(t);
       }
-      if (!items.length && done) grid.innerHTML = '<div class="muted small cf-galpick-empty">No pictures in the Gallery yet.</div>';
-      more.hidden = done;
+      pump();
+    }, { root: grid, rootMargin: "100px 0px" }) : null;
+
+    const syncAll = () => { all.hidden = vLocked() || !grid.querySelector(".cf-galpick-cell.ld-held"); };
+    function clearGrid() {
+      io?.disconnect(); queue.clear();
+      items = []; buffer = []; grid.replaceChildren(); grid.scrollTop = 0;
+      syncAll();
+    }
+    function lockedView() {
+      seq++; loading = false;
+      clearGrid();
+      wasLocked = true;
+      more.hidden = true;
+      q.value = "";
+      note.innerHTML = '🔒 Privacy Lock is on and the gallery is locked. <button type="button" class="btn sm" data-gp="unlock">Unlock</button> to pick a gallery image.';
+    }
+    function pump() {
+      for (const t of queue) {
+        if (!alive() || vLocked()) { queue.clear(); return; }
+        if (!t.isConnected) { queue.delete(t); continue; }
+        if (!near(t)) { queue.delete(t); if (io) { io.unobserve(t); io.observe(t); } continue; }
+        const it = t._gp;
+        if (held(it.im)) { queue.delete(t); hold(t); continue; }
+        if (gpActive >= 3) return;
+        queue.delete(t);
+        gpActive++;
+        io?.unobserve(t);
+        const my = seq, ep = openEpoch;
+        (async () => {
+          try {
+            const u = await imageUrl(it.im, "picker");
+            if (!alive() || my !== seq || !t.isConnected || vLocked() || ep !== openEpoch) return;
+            const img = document.createElement("img");
+            img.alt = ""; img.decoding = "async"; img.src = u;
+            t.replaceChildren(img);
+            t.classList.remove("missing");
+          } catch (e) {
+            if (alive() && my === seq && t.isConnected && !vLocked()) {
+              t.classList.add("missing");
+              const s = document.createElement("span"); s.className = "cf-galpick-miss";
+              s.textContent = e?.locked ? "Locked" : "Unavailable";
+              t.replaceChildren(s);
+            }
+          } finally {
+            gpActive--;
+            gpCurrent?.pump();
+          }
+        })();
+      }
+    }
+    function observe(t) { if (io) io.observe(t); else if (near(t)) { queue.add(t); pump(); } }
+    function hold(t) {
+      const cell = t.parentElement;
+      cell.classList.add("ld-held"); t.classList.add("ld-held");
+      t.innerHTML = '<span class="cf-galpick-ph"></span>';
+      if (!cell.querySelector(".cf-galpick-load")) {
+        const b = document.createElement("button");
+        b.type = "button"; b.className = "ld-btn cf-galpick-load"; b.dataset.gp = "load";
+        b.textContent = "Load"; b.setAttribute("aria-label", "Load preview");
+        b._gpTile = t;
+        cell.appendChild(b);
+      }
+      syncAll();
+    }
+    function release(t) {
+      t.parentElement?.classList.remove("ld-held"); t.classList.remove("ld-held");
+      t.parentElement?.querySelector(".cf-galpick-load")?.remove();
+      observe(t);
+    }
+    function render(it) {
+      const idx = items.length; items.push(it);
+      const cell = document.createElement("div"); cell.className = "cf-galpick-cell";
+      const b = document.createElement("button");
+      b.type = "button"; b.className = "cf-galpick-tile"; b.dataset.gp = "pick"; b.dataset.idx = String(idx);
+      b._gp = it;
+      const p = prm(it.g);
+      b.title = String(p.hidden ? "Protected image" : p.positive || "Gallery image").slice(0, 80);
+      b.setAttribute("aria-label", b.title);
+      b.innerHTML = '<span class="cf-galpick-ph"></span>';
+      cell.appendChild(b); grid.appendChild(cell);
+      if (held(it.im)) hold(b); else observe(b);
+    }
+    async function load(reset) {
+      if (!alive()) return;
+      if (vLocked()) { lockedView(); return; }
+      if (!reset && (loading || (done && !buffer.length))) return;
+      if (reset) { seq++; offset = 0; done = false; clearGrid(); }
+      const my = seq, ep = openEpoch;
+      failed = false; note.textContent = "";
+      let rendered = 0;
+      loading = true;
+      more.disabled = true;
+      if (reset) grid.innerHTML = '<div class="muted small cf-galpick-empty" data-loading="1">Loading…</div>';
+      try {
+        // Skip runs of audio/video-only generations in small steps, yielding if there are many.
+        let tries = 0;
+        while (!buffer.length && !done && tries++ < 5) {
+          let query = sb.from("comfy_generations").select(GEN_COLS.replace(",thumb", "")).order("created_at", { ascending: false }).order("id", { ascending: false }).range(offset, offset + PAGE - 1);
+          const term = q.value.trim();
+          if (term && !hidePrompts()) query = query.filter("params->>positive", "ilike", "%" + term.replace(/%/g, "\\%") + "%");
+          const { data, error } = await query;
+          if (!alive() || my !== seq) return;
+          if (vLocked() || ep !== openEpoch) { if (vLocked()) lockedView(); else { loading = false; load(true); } return; }
+          if (error) throw new Error(error.message);
+          const rows = data || [];
+          offset += rows.length;
+          if (rows.length < PAGE) done = true;
+          for (const row of rows) {
+            const g = addGen(row);
+            (g.images || []).forEach((im, i) => {
+              if (!im || K().isAudioOutput(im) || K().isVideoOutput(im)) return;
+              buffer.push({ g, im, i });
+            });
+          }
+        }
+        grid.querySelector("[data-loading]")?.remove();
+        for (const it of buffer.splice(0, PAGE)) { rendered++; render(it); }
+        if (!items.length && done) grid.innerHTML = '<div class="muted small cf-galpick-empty">No pictures in the Gallery yet.</div>';
+      } catch (e) {
+        if (!alive() || my !== seq) return;
+        grid.querySelector("[data-loading]")?.remove();
+        failed = true; note.textContent = e.message || String(e);
+      } finally {
+        if (alive() && my === seq) {
+          loading = false; more.disabled = false;
+          more.hidden = vLocked() || (done && !buffer.length);
+          syncAll();
+          // If the rendered items don't fill the grid (e.g. a tall screen), fill it gradually.
+          if (!failed && rendered > 0 && !more.hidden && grid.scrollHeight <= grid.clientHeight + 2) setTimeout(() => { if (alive() && my === seq && !vLocked()) load(false); }, 0);
+        }
+      }
     }
     ov.addEventListener("click", async (e) => {
       if (e.target === ov) return closeGalPicker();
       const b = e.target.closest("[data-gp]"); if (!b) return;
       const a = b.dataset.gp;
       if (a === "close") return closeGalPicker();
+      if (a === "unlock") { const ok = await openUnlock(); if (alive() && ok !== false && !vLocked() && wasLocked) { wasLocked = false; load(true); } return; }
+      if (vLocked()) { lockedView(); return; }
       if (a === "more") return load(false);
-      if (a === "unlock") { const ok = await openUnlock(); if (ok !== false && !vLocked()) load(true); return; }
+      if (a === "load") {
+        const t = b._gpTile; if (t) { ldAllow(t._gp.im); release(t); syncAll(); }
+        return;
+      }
+      if (a === "loadall") {
+        grid.querySelectorAll(".cf-galpick-tile.ld-held").forEach((t) => { ldAllow(t._gp.im); release(t); });
+        syncAll(); return;
+      }
       if (a === "pick") {
         const it = items[Number(b.dataset.idx)]; if (!it) return;
         closeGalPicker();
@@ -1084,9 +1211,45 @@ window.__startComfy = () => {
         else await applyGalleryPick(it.im, lbl, target);
       }
     });
-    ov.addEventListener("keydown", (e) => { if (e.key === "Escape") { e.stopPropagation(); closeGalPicker(); } });
-    let qt = 0; q.addEventListener("input", () => { clearTimeout(qt); qt = setTimeout(() => load(true), 250); });
-    grid.addEventListener("scroll", () => { if (grid.scrollTop + grid.clientHeight > grid.scrollHeight - 200) load(false); });
+    const onKey = (e) => {
+      if (e.key !== "Escape" || C.unlockP || document.querySelector(".cf-modal-ov")) return;
+      e.stopPropagation(); e.preventDefault(); closeGalPicker();
+    };
+    document.addEventListener("keydown", onKey, true);
+    const checkScroll = () => {
+      if (!io) grid.querySelectorAll(".cf-galpick-tile:not(.ld-held):not(.missing)").forEach((t) => { if (!t.querySelector("img") && near(t)) queue.add(t); });
+      pump();
+      if (!failed && grid.scrollTop + grid.clientHeight > grid.scrollHeight - 200) load(false);
+    };
+    gpCurrent = {
+      dispose() {
+        closed = true; seq++; clearTimeout(qt);
+        io?.disconnect(); queue.clear(); items = []; buffer = [];
+        document.removeEventListener("keydown", onKey, true);
+        ov.remove();
+        if (prevFocus?.isConnected && typeof prevFocus.focus === "function" && !(matchMedia("(max-width: 820px)").matches && prevFocus.matches?.("input, textarea, [contenteditable=true]"))) { try { prevFocus.focus({ preventScroll: true }); } catch {} }
+      },
+      pump,
+      network() {
+        if (vLocked()) return;
+        for (const t of grid.querySelectorAll(".cf-galpick-tile")) {
+          if (t.querySelector("img")) continue;
+          if (held(t._gp.im)) {
+            io?.unobserve(t); queue.delete(t);
+            if (!t.classList.contains("ld-held")) hold(t);
+          } else if (t.classList.contains("ld-held")) release(t);
+        }
+        syncAll();
+      },
+      privacy() {
+        if (vLocked()) { if (!wasLocked || items.length) lockedView(); return; }
+        if (wasLocked) { wasLocked = false; load(true); }
+      },
+    };
+    q.addEventListener("input", () => { clearTimeout(qt); qt = setTimeout(() => load(true), 250); });
+    grid.addEventListener("scroll", checkScroll, { passive: true });
+    ov.querySelector(".cf-galpick-card").tabIndex = -1;
+    ov.querySelector(".cf-galpick-card").focus({ preventScroll: true });
     load(true);
   }
   async function setInit(blob, name) {
@@ -3365,6 +3528,7 @@ window.__startComfy = () => {
       setTimeout(() => connectWs(), 100);
     }
     repaintAll();
+    try { gpCurrent?.network(); } catch {}
     try { window.LMWAiImage?.ldRefresh?.(); } catch {}
   }
   window.addEventListener("lmw:netmode", () => setTimeout(ldRefresh, 0));

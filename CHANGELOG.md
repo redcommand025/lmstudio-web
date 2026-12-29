@@ -4,6 +4,12 @@ All notable changes to [LM Studio Web](README.md). Newest first.
 
 Entries from 1.6.1 to 1.7.42 are the detailed release notes that used to live in the README, kept word for word. Earlier versions had no separate release notes: the next part keeps the feature descriptions the old README carried for them (also word for word), and the last part lists every commit from the git history.
 
+## 2.4.1: fixed-size, scrollable Gallery picker with lightweight lazy thumbnails
+
+- **Fixed: Gallery picker squeezed images together.** The shared picker (composer +, Image/Video start images, img2img and Advanced LoadImage) now shows fixed square thumbnails in a grid that scrolls inside the dialog: three columns on mobile and more on desktop.
+- **Lighter on slow connections:** The picker requests small 240 px thumbnails (160 px in Ultra), only near the visible area and at most three at a time, and renders more tiles as you scroll. Data saver holds previews until you tap Load. Locking immediately clears an open picker.
+- Page refresh only if your helper is already on 2.4.0.
+
 ## 2.4.0: rebuilt chat & image feeds, start at bottom, jump-to-bottom button, and composer + attach menu
 
 - **Unified chat & feed engine (`chat-view.js`):** Rebuilt Chat, Agent, and Image/Video/Music feed rendering, scrolling, and recent-first pagination on one shared module.
