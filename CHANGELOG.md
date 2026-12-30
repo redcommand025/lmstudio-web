@@ -4,6 +4,11 @@ All notable changes to [LM Studio Web](README.md). Newest first.
 
 Entries from 1.6.1 to 1.7.42 are the detailed release notes that used to live in the README, kept word for word. Earlier versions had no separate release notes: the next part keeps the feature descriptions the old README carried for them (also word for word), and the last part lists every commit from the git history.
 
+## 2.4.4: sidebar settings are no longer covered by the message box
+
+- **Sidebar on top:** on phones and tablets, the open sidebar and its backdrop sit above the message box, the + attachment menu, the jump-to-bottom button, image chips, and the status bar in Chat, Agent, Image, Video, and Music. Settings and other dialogs still open above the sidebar.
+- **Reachable settings:** the sidebar scrolls on its own and keeps room at the bottom for the device's safe area and the on-screen keyboard. On desktop, the sidebar and chat remain side by side.
+
 ## 2.4.3: rig replies that couldn't be saved to history
 
 - **Clearer log when a rig reply can't be saved:** `[runs] … couldn't save to history` now includes the table, the HTTP status, and the Supabase error code and message (never tokens or prompt text). A 403 on `messages` is a row-level security denial, most often because the conversation was deleted while the reply was running, or belongs to another account. An expired login is a 401.

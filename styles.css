@@ -4190,3 +4190,39 @@ details.think { max-width: 100%; }
   .attach-btn { width: 42px; height: 42px; min-width: 42px; min-height: 42px; }
   .attach-item { min-height: 44px; padding: 10px 12px; }
 }
+
+/* ========== v2.4.4: Sidebar above the composer, with reachable settings ========== */
+#sidebar {
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  -webkit-overflow-scrolling: touch;
+  padding-top: max(12px, env(safe-area-inset-top));
+  padding-bottom: calc(12px + env(safe-area-inset-bottom));
+  scroll-padding-bottom: calc(12px + env(safe-area-inset-bottom));
+}
+#sidebar > .side-bottom { flex-shrink: 0; }
+#sidebar > #conv-list, #sidebar > #gallery-list { min-height: 0; }
+
+@media (max-width: 820px) {
+  /* The whole chat pane, including composer menus, chips and the jump button,
+     stays beneath the open drawer and its backdrop. Global dialogs stay above it. */
+  #app-view > #sidebar.open ~ .main { isolation: isolate; z-index: 0; }
+  #scrim { z-index: 47; }
+  #sidebar {
+    z-index: 48;
+    bottom: var(--vv-offset, 0px);
+    max-height: calc(100dvh - var(--vv-offset, 0px));
+  }
+}
+
+@media (max-width: 820px) and (max-height: 480px) {
+  #sidebar > #conv-list:not(.hidden), #sidebar > #gallery-list:not(.hidden) { min-height: 64px; }
+}
+
+@media (min-width: 821px) {
+  #app-view { min-width: 0; }
+  #app-view > #sidebar { flex-shrink: 0; }
+  #app-view > .main { min-width: 0; min-height: 0; }
+}
