@@ -90,6 +90,18 @@ function slimDisplay(d) {
   return Object.keys(o).length ? o : null;
 }
 
+
+// Supabase error code + message only (never tokens or row contents).
+async function supaDetail(res) {
+  try {
+    const t = await res.text();
+    let j = null; try { j = JSON.parse(t); } catch {}
+    const code = j?.code ? String(j.code) : "";
+    const msg = j?.message || j?.msg || j?.error_description || j?.error || "";
+    return [code, String(msg || "").replace(/\s+/g, " ").slice(0, 160)].filter(Boolean).join(": ");
+  } catch { return ""; }
+}
+
 export class RunEngine {
   constructor({ cfg, dir, builtins, mcp, toolList, classifyCommand, log = console, keepAwake = null }) {
     Object.assign(this, { cfg, dir, builtins, mcp, toolList, classifyCommand, log, keepAwake });
@@ -144,6 +156,17 @@ export class RunEngine {
     }
     return this.sessions.get(userId) || null;
   }
+  // One refresh at a time per session (a refresh token can only be used once).
+  async _refreshLocked(userId) {
+    const s = this.sessions.get(userId);
+    if (!s) throw new Error('no session');
+    if (!s.refresh) throw new Error('no refresh token');
+    if (!s.refreshing) s.refreshing = this._refresh(s).finally(() => { s.refreshing = null; });
+    await s.refreshing;
+  }
+  _flushUser(userId) {
+    for (const r of this.runs.values()) if (r.userId === userId && (r.pendingSave.length || r.pendingCkpts?.length || r.convPatch)) this._flush(r).catch(() => {});
+  }
   async _refresh(s) {
     const res = await longFetch(s.url + "/auth/v1/token?grant_type=refresh_token", {
       method: "POST",
@@ -160,8 +183,9 @@ export class RunEngine {
     s.rotated = true;
     for (const [uid, x] of this.sessions) if (x === s) setTimeout(() => this._watchSession(uid), 0);
     this.log.info?.("[runs] refreshed the Supabase session (the site will pick up the new tokens when it reconnects)");
+    // Queued rows are retried by the caller, the next save, a new session from the site, or the retry timer.
   }
-  async _rest(userId, method, pathq, body, prefer) {
+  async _rest(userId, method, pathq, body, prefer, retried = false) {
     const s = await this._ensureSession(userId);
     if (!s) throw new Error("no-session");
     const res = await longFetch(s.url + "/rest/v1/" + pathq, {
@@ -170,8 +194,36 @@ export class RunEngine {
       body: body ? JSON.stringify(body) : undefined,
       signal: AbortSignal.timeout(20000),
     });
-    if (!res.ok) throw new Error(`supabase ${res.status}`);
+    if (!res.ok) {
+      const detail = await supaDetail(res);
+      const err = Object.assign(new Error(`supabase ${res.status} on ${String(pathq).split("?")[0]}${detail ? " (" + detail + ")" : ""}`), { status: res.status, detail });
+      // 401, or a 403 that isn't an RLS denial, can be a token Supabase no longer accepts even though its exp
+      // hasn't passed. Refresh once with the user's refresh token and retry.
+      if (!retried && s.refresh && (res.status === 401 || (res.status === 403 && !/42501|row-level security/i.test(detail)))) {
+        let ok = false;
+        try { await this._refreshLocked(userId); ok = true; } catch (e) { this.log.warn?.(`[runs] Supabase session refresh failed: ${e.message}`); }
+        if (ok) return this._rest(userId, method, pathq, body, prefer, true);
+      }
+      throw err;
+    }
     return res;
+  }
+
+  // Pending rows are retried on the rig itself, so a reply isn't stuck until the browser comes back.
+  _scheduleRetry() {
+    if (this.retryTimer) return;
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null;
+      let again = false;
+      for (const r of this.runs.values()) {
+        if (!r.pendingSave.length && !r.pendingCkpts?.length) continue;
+        again = true;
+        if (!r.userId || !this.sessions.get(r.userId)) continue;
+        this._flush(r).catch(() => {});
+      }
+      if (again) this._scheduleRetry();
+    }, this.retryMs || Number(process.env.LMW_RUNS_RETRY_MS) || 60_000);
+    this.retryTimer.unref?.();
   }
 
   // ---------- persistence ----------
@@ -207,11 +259,16 @@ export class RunEngine {
         const batch = r.pendingSave.slice(0, 20);
         try { await this._rest(r.userId, "POST", "messages?on_conflict=id", batch, "resolution=ignore-duplicates,return=minimal"); }
         catch (e) {
-          const why = e.message === "no-session" ? "login session expired while the client was away; will retry when it reconnects or after a token refresh" : e.message;
-          this.log.warn?.(`[runs] ${r.id} couldn't save to history: ${why}`);
+          let why = e.message === "no-session" ? "messages: login session expired while the client was away; will retry when it reconnects or after a token refresh" : e.message;
+          if (e.status === 403 && /42501|row-level security/i.test(e.detail || "")) why += "; the conversation may have been deleted, or it belongs to another account. The reply stays queued on the rig";
+          else why += "; the reply stays queued on the rig and is retried";
+          if (r.lastSaveWhy !== why) this.log.warn?.(`[runs] ${r.id} couldn't save to history: ${why}`);
+          r.lastSaveWhy = why;
+          this._scheduleRetry();
           break;
         }
         r.pendingSave.splice(0, batch.length);
+        r.lastSaveWhy = null;
       }
       while (r.pendingCkpts?.length) {
         const cp = r.pendingCkpts[0];
@@ -286,10 +343,55 @@ export class RunEngine {
       events: r.events.filter((e) => e.type !== "delta" && e.type !== "adelta" && e.type !== "tout"),
     };
     try {
-      const f = this._file(r.id), tmp = f + ".tmp";
+      const f = this._file(r.id);
+      const vault = this.hooks?.vault;
+      if (vault?.active?.()) {
+        // Privacy Lock is on: the journal (prompts, replies, queued rows) is sealed with the vault's public key.
+        const sealed = vault.sealBuffer(Buffer.from(JSON.stringify(data), "utf8"));
+        const sf = f + ".sealed", tmp = sf + ".tmp";
+        fs.writeFileSync(tmp, sealed, { mode: 0o600 });
+        fs.renameSync(tmp, sf);
+        try { fs.unlinkSync(f); } catch {}
+        return;
+      }
+      const tmp = f + ".tmp";
       fs.writeFileSync(tmp, JSON.stringify(data), { mode: 0o600 });
       fs.renameSync(tmp, f);
+      try { fs.unlinkSync(f + ".sealed"); } catch {}
     } catch (e) { this.log.warn?.(`[runs] journal write failed: ${e.message}`); }
+  }
+  // Called once the vault exists. Loads sealed journals (encrypted mode can open them with the rig's local key;
+  // password mode waits until the user unlocks Privacy Lock, see loadSealedJournals).
+  async attachVault(vault) {
+    this.hooks = { ...(this.hooks || {}), vault };
+    await this.loadSealedJournals("");
+    // Re-seal plaintext journals left from before Privacy Lock was turned on.
+    if (vault?.active?.()) for (const r of this.runs.values()) this._journal(r, true);
+  }
+  async loadSealedJournals(secret = "") {
+    const vault = this.hooks?.vault;
+    if (!vault) return 0;
+    let files = [];
+    try { files = fs.readdirSync(this.dir).filter((f) => f.endsWith(".json.sealed")); } catch { return 0; }
+    let n = 0;
+    for (const f of files) {
+      const full = path.join(this.dir, f);
+      let j;
+      try {
+        const plain = await vault.openBuffer(fs.readFileSync(full), secret);
+        j = JSON.parse(Buffer.from(plain).toString("utf8"));
+      } catch { continue; } // locked: keep the sealed file and try again after unlock
+      const age = Date.now() - (j.updatedAt || 0);
+      if ((!j.pendingSave?.length && age > KEEP_FINISHED_MS) || age > KEEP_UNSYNCED_MS) { try { fs.unlinkSync(full); } catch {} continue; }
+      if (this.runs.has(j.id)) continue;
+      this._restoreJournal(j);
+      n++;
+    }
+    if (n) {
+      for (const r of this.runs.values()) if (r.pendingSave.length || r.pendingCkpts?.length) this._flush(r).catch(() => {});
+      this._scheduleRetry();
+    }
+    return n;
   }
   _loadJournal() {
     let files = [];
@@ -306,7 +408,10 @@ export class RunEngine {
     }
     loaded.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
     for (const j of loaded.slice(MAX_FILES)) try { fs.unlinkSync(this._file(j.id)); } catch {}
-    for (const j of loaded.slice(0, MAX_FILES)) {
+    for (const j of loaded.slice(0, MAX_FILES)) this._restoreJournal(j);
+  }
+  _restoreJournal(j) {
+    {
       const r = this._newRun({ id: j.id, convId: j.convId, kind: j.kind, userId: j.userId, model: j.model, init: j.init });
       Object.assign(r, { status: j.status, createdAt: j.createdAt, updatedAt: j.updatedAt, endedAt: j.endedAt, seq: j.seq || 0, lastTs: j.lastTs || 0, pendingSave: j.pendingSave || [], pendingCkpts: j.pendingCkpts || [], convPatch: j.convPatch || null, events: j.events || [], stage: j.stage || null, stageExtra: j.stageExtra || {}, progress: j.progress || null });
       this.runs.set(r.id, r);
@@ -597,7 +702,7 @@ export class RunEngine {
 
   _prune() {
     const fin = [...this.runs.values()].filter((r) => !ACTIVE.has(r.status) && !r.pendingSave.length).sort((a, b) => b.updatedAt - a.updatedAt);
-    for (const r of fin.slice(MAX_FILES)) { this.runs.delete(r.id); try { fs.unlinkSync(this._file(r.id)); } catch {} }
+    for (const r of fin.slice(MAX_FILES)) { this.runs.delete(r.id); try { fs.unlinkSync(this._file(r.id)); } catch {} try { fs.unlinkSync(this._file(r.id) + ".sealed"); } catch {} }
   }
   async _finish(r, status) {
     if (!ACTIVE.has(r.status)) return;

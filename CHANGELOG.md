@@ -4,6 +4,13 @@ All notable changes to [LM Studio Web](README.md). Newest first.
 
 Entries from 1.6.1 to 1.7.42 are the detailed release notes that used to live in the README, kept word for word. Earlier versions had no separate release notes: the next part keeps the feature descriptions the old README carried for them (also word for word), and the last part lists every commit from the git history.
 
+## 2.4.3: rig replies that couldn't be saved to history
+
+- **Clearer log when a rig reply can't be saved:** `[runs] … couldn't save to history` now includes the table, the HTTP status, and the Supabase error code and message (never tokens or prompt text). A 403 on `messages` is a row-level security denial, most often because the conversation was deleted while the reply was running, or belongs to another account. An expired login is a 401.
+- **Refresh and retry:** if Supabase rejects the save with 401 (or a 403 that isn't a row-level security denial), the helper refreshes the user's session with the refresh token it already holds and retries once.
+- **Queued replies are retried on the rig:** replies that couldn't be saved stay queued and are retried every minute while a session is available, not only when the browser reconnects.
+- **Privacy Lock:** while Privacy Lock is on, run journals (including queued replies) are sealed with the vault key instead of being written as plaintext, and sealed journals are loaded again after a restart (after unlock in password mode).
+
 ## 2.4.2: cleaner web search and readable web pages for bots
 
 - **Fixed: multi-word searches returned unrelated results.** Every search provider receives the full, URL-encoded query. Searches identify themselves as LM Studio Web, because the previous browser-like User-Agent caused DuckDuckGo to show bot checks and Bing to return results for only the first word. If a provider's results barely match the query's key terms, the next provider is tried.

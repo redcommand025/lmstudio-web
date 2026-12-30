@@ -41,7 +41,7 @@ import { makePanic, panicArgs } from "./panic.js";
 import { makeLoraCreate } from "./loracreate.js";
 import { makeKeepAwake } from "./keepawake.js";
 
-const VERSION = "2.4.2";
+const VERSION = "2.4.3";
 // 1.6.3: which code is this? A stale npx cache can keep running an older helper. npx github:… unpacks the repo tarball,
 // whose package.json has no commit, so the commit is stamped here on each release (and read from git when run from a clone).
 const RELEASE_COMMIT = "";
@@ -348,7 +348,9 @@ runEngine.hooks = {
   image: imageIO,
   chatRefs,
   chatWeb: (convId, name, args, opts) => chatRefs.execChatWebTool(convId, name, args, { ...opts, webSearch }),
+  vault,
 };
+runEngine.attachVault(vault).catch((e) => console.warn("[runs] couldn't load sealed run journals: " + e.message));
 modelJobs.hooks = { beforeLoad: (job) => gpu.beforeLm({ model: job.model, kind: "load", src: "load" }) };
 
 // ---------- ComfyUI image vault ----------
@@ -457,7 +459,7 @@ async function vaultRoute(req, res, cors, p, url) {
     if (sub === "/config") return send(res, 200, await vault.setConfig(b, sid), nc);
     if (sub === "/detect") return send(res, 200, await vault.detect(), nc);
     if (sub === "/test") return send(res, 200, await vault.testDir(b.dir), nc);
-    if (sub === "/unlock") return send(res, 200, await vault.unlock(b), nc);
+    if (sub === "/unlock") { const out = await vault.unlock(b); runEngine.loadSealedJournals(String(out?.session || b.session || "")).catch(() => {}); return send(res, 200, out, nc); }
     if (sub === "/lock") return send(res, 200, vault.lock(sid, !!b.all), nc);
     if (sub === "/password") return send(res, 200, await vault.changePassword(b), nc);
     if (sub === "/seal") return send(res, 200, vault.seal(b.texts), nc);
