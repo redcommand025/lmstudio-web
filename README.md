@@ -31,6 +31,8 @@ A pure static site (HTML/CSS/JS) hosted on GitHub Pages. The multi-step work run
 
 ### Roleplay mode (v2.5.0 / v2.7.0)
 
+**New in v2.8.2 (Roleplay compatibility):** Roleplay prompts use one leading system message and alternating user and assistant turns, so models with strict chat templates no longer reject them.
+
 **New in v2.8.1 (Roleplay identity):** group characters keep their own voice: other characters' lines are no longer sent as the speaker's own turns, empty reasoning-only replies are retried or reported instead of saved, and a reply written as another character is regenerated once.
 
 **New in v2.8.0 (Roleplay conversations):** slash commands autocomplete with their syntax, characters can keep talking to each other after a reply (momentum-driven, with a Conversation flow slider), messages typed while characters reply are queued, and story updates run in their own slot between replies so they never abort or get aborted by a reply.

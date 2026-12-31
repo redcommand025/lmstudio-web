@@ -759,6 +759,26 @@ export class RunEngine {
 
   // ---------- LM Studio ----------
   async _stream(r, body, onDelta) {
+    const rpTemplate = ((r.kind === "roleplay" || !!body?._rpTemplate) && Array.isArray(body?.messages));
+    const rpOriginal = rpTemplate ? (body._rpTemplate?.original ?? body.messages) : null;
+    const rpModel = body?.model || r.model;
+    const rpRetry = (baseBody) => {
+      RP.rememberStrictChatModel(rpModel);
+      this.log.warn?.("[runs] " + r.id + " LM Studio chat template rejected message roles; retrying with strict roles");
+      return this._stream(r, {
+        ...baseBody,
+        messages: RP.normalizeChatMessages(rpOriginal, { strict: true }),
+        _rpTemplate: { original: rpOriginal, retried: true },
+      }, onDelta);
+    };
+    if (rpTemplate) {
+      const retried = !!body._rpTemplate?.retried;
+      body = {
+        ...body,
+        messages: RP.normalizeChatMessages(rpOriginal, { strict: retried || RP.isStrictChatModel(rpModel) }),
+        _rpTemplate: { original: rpOriginal, retried },
+      };
+    }
     const ctrl = new AbortController();
     r.ctrl = ctrl;
     if (r.stopRequested) ctrl.abort();
@@ -767,7 +787,7 @@ export class RunEngine {
     if (this.cfg.lmstudioToken) headers.Authorization = "Bearer " + this.cfg.lmstudioToken;
     let res;
     try {
-      res = await longFetch(this.cfg.lmstudioUrl.replace(/\/+$/, "") + "/v1/chat/completions", { method: "POST", headers, body: JSON.stringify(Object.fromEntries(Object.entries(body).filter(([k]) => k !== "_effortRetried" && k !== "_replayRetried" && k !== "_visionRetried"))), signal: ctrl.signal });
+      res = await longFetch(this.cfg.lmstudioUrl.replace(/\/+$/, "") + "/v1/chat/completions", { method: "POST", headers, body: JSON.stringify(Object.fromEntries(Object.entries(body).filter(([k]) => k !== "_effortRetried" && k !== "_replayRetried" && k !== "_visionRetried" && k !== "_rpTemplate"))), signal: ctrl.signal });
     } catch (e) {
       if (e.name === "AbortError") throw e;
       const why = describeUpstreamError(e) || e.message;
@@ -778,6 +798,9 @@ export class RunEngine {
       const t = await res.text().catch(() => "");
       let msg = t;
       try { const j = JSON.parse(t); msg = j.error?.message || j.error || j.message || t; } catch {}
+      if (rpTemplate && !body._rpTemplate.retried && !r.stopRequested && !ctrl.signal.aborted && (RP.isChatTemplateRoleError(msg) || RP.isChatTemplateRoleError(t))) {
+        return rpRetry(body);
+      }
       // The loaded model refused the effort setting: carry on at the model's default instead of failing the run.
       const lighter = !body._effortRetried && res.status >= 400 && res.status < 500 ? stripRejectedEffort(body, msg) : null;
       if (lighter) {
@@ -793,16 +816,17 @@ export class RunEngine {
       if (!body._visionRetried && res.status >= 400 && res.status < 500 && C.hasImageUrls(body.messages) && C.isVisionRejectError(msg)) {
         this.log.warn?.(`[runs] ${r.id} loaded model does not support vision inputs (${String(msg).slice(0, 120)}); retrying with text-only reference context`);
         this._emit(r, "notice", { text: "This model doesn't support vision inputs — reference images were sent as text context instead." });
-        return this._stream(r, { ...body, messages: C.stripImageUrls(body.messages), _visionRetried: true }, onDelta);
+        return this._stream(r, { ...body, messages: C.stripImageUrls(body.messages), _visionRetried: true,
+          ...(rpTemplate ? { _rpTemplate: { ...body._rpTemplate, original: C.stripImageUrls(rpOriginal) } } : {}) }, onDelta);
       }
       if (isPegError(msg)) { this.log.warn?.(`[runs] ${r.id} LM Studio output-format error (HTTP ${res.status}, ${errShape(msg)})`); throw Object.assign(new Error(`The model returned an error: ${String(msg).slice(0, 500)}`), { peg: true, raw: String(msg) }); }
       throw new Error(`The model returned an error: ${String(msg).slice(0, 500) || res.status}`);
     }
     const reader = res.body.getReader();
     const dec = new TextDecoder();
-    let buf = "", usage = null;
+    let buf = "", usage = null, retryTemplate = false, emittedDelta = false;
     try {
-      for (;;) {
+      streamLoop: for (;;) {
         const { value, done } = await reader.read();
         if (done) break;
         buf += dec.decode(value, { stream: true });
@@ -819,6 +843,11 @@ export class RunEngine {
             continue;
           }
           const inBand = j.error || (Number(j.code) >= 400 && j.message ? j : null);
+          if (inBand && rpTemplate && !body._rpTemplate.retried && !emittedDelta && !r.stopRequested && !ctrl.signal.aborted && RP.isChatTemplateRoleError(inBand)) {
+            retryTemplate = true;
+            try { await reader.cancel(); } catch {}
+            break streamLoop;
+          }
           if (inBand) {
             const raw = JSON.stringify(inBand);
             const em = inBand.message || String(inBand);
@@ -831,10 +860,13 @@ export class RunEngine {
           const pp = j.prompt_progress, lp = j.load_progress ?? j.model_load_progress;
           if (pp && Number(pp.total) > 0 && (r.phase?.kind === "prompt" || r.phase?.kind === "loading")) this._phase(r, "prompt", "Processing prompt", { detail: `~${(r.promptTokens || pp.total).toLocaleString("en-US")} tokens`, tokens: r.promptTokens || pp.total, pct: Math.min(100, Math.round(100 * Number(pp.processed ?? pp.cache ?? 0) / Number(pp.total))) });
           else if (lp != null && r.phase?.kind === "loading") this._phase(r, "loading", "Loading model", { detail: r.model, pct: Math.min(100, Math.round(Number(lp) <= 1 ? Number(lp) * 100 : Number(lp))) });
-          onDelta(j.choices?.[0]?.delta || {});
+          const delta = j.choices?.[0]?.delta || {};
+          if (delta.content || delta.reasoning_content || delta.reasoning || delta.tool_calls) emittedDelta = true;
+          onDelta(delta);
         }
       }
     } finally { r.ctrl = null; }
+    if (retryTemplate && !r.stopRequested) return rpRetry(body);
     return usage;
   }
 
@@ -983,9 +1015,10 @@ export class RunEngine {
     if (this.cfg.lmstudioToken) headers.Authorization = "Bearer " + this.cfg.lmstudioToken;
     try {
       const body = { model: r.model, messages, stream: false, temperature, max_tokens: maxTokens };
-      const res = await longFetch(this.cfg.lmstudioUrl.replace(/\/+$/, "") + "/v1/chat/completions", {
-        method: "POST", headers, body: JSON.stringify(body), signal: ctrl.signal,
+      const send = (b) => longFetch(this.cfg.lmstudioUrl.replace(/\/+$/, "") + "/v1/chat/completions", {
+        method: "POST", headers, body: JSON.stringify(b), signal: ctrl.signal,
       });
+      const res = await RP.fetchNormalizedChat(send, body, ctrl.signal);
       if (!res.ok) throw new Error("LM HTTP " + res.status);
       const j = await res.json();
       return String(j?.choices?.[0]?.message?.content || "");
@@ -1010,7 +1043,8 @@ export class RunEngine {
         if (Number.isFinite(Number(s.min_p)) && Number(s.min_p) > 0) b.min_p = Number(s.min_p);
         if (Number.isFinite(Number(s.repeat_penalty)) && Number(s.repeat_penalty) > 0) b.repeat_penalty = Number(s.repeat_penalty);
       }
-      return applyEffort(b, r.effort);
+      const applied = applyEffort(b, r.effort);
+      return { ...applied, _rpTemplate: { original: applied.messages, retried: false } };
     };
     let content = "", reasoning = "", usage = null, err = null;
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -1055,7 +1089,7 @@ export class RunEngine {
         if (cutByStop && !r.stopRequested) { err = null; break; }
         if (e.name === "AbortError" || r.stopRequested) { err = null; break; }
         err = e;
-        if (attempt === 0 && /400|422|unknown|unsupported|invalid/i.test(String(e.message || ""))) continue;
+        if (attempt === 0 && !RP.isChatTemplateRoleError(e.message) && !/chat template rejected/i.test(String(e.message || "")) && /400|422|unknown|unsupported|invalid/i.test(String(e.message || ""))) continue;
         break;
       }
     }

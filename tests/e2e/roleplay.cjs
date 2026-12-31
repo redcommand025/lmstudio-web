@@ -66,7 +66,7 @@ async function startServers() {
     }
     if (req.url === "/__lmstats") {
       res.writeHead(200, { "Content-Type": "application/json" });
-      return res.end(JSON.stringify({ maxConcurrent: lmStats.max, calls: lmStats.calls, extractionCalls: lmStats.extract, overlaps: lmStats.overlaps, order: lmStats.order, scene: lmStats.scene || {} }));
+      return res.end(JSON.stringify({ maxConcurrent: lmStats.max, calls: lmStats.calls, extractionCalls: lmStats.extract, overlaps: lmStats.overlaps, order: lmStats.order, scene: lmStats.scene || {}, templateRejected: lmStats.templateRejected || 0, templateErrors: lmStats.templateErrors || [] }));
     }
     if (req.url === "/v1/chat/completions" && req.method === "POST") {
       lmStats.active++; lmStats.calls++; if (lmStats.active > lmStats.max) lmStats.max = lmStats.active;
@@ -75,6 +75,18 @@ async function startServers() {
       let raw = ""; req.on("data", (c) => (raw += c));
       req.on("end", async () => {
         const j = JSON.parse(raw || "{}");
+
+        // v2.8.2: emulate strict chat templates.
+        const templateMsgs = j.messages || [];
+        const badSystem = templateMsgs.some((m, i) => (m.role === "system" || m.role === "developer") && i !== 0);
+        const convo = templateMsgs[0]?.role === "system" ? templateMsgs.slice(1) : templateMsgs;
+        const badOrder = convo.some((m, i) => m.role !== (i % 2 === 0 ? "user" : "assistant"));
+        if (badSystem || badOrder) {
+          lmStats.templateRejected = (lmStats.templateRejected || 0) + 1;
+          (lmStats.templateErrors = lmStats.templateErrors || []).push(templateMsgs.map((m) => m.role).join(","));
+          res.writeHead(500, { "Content-Type": "application/json" });
+          return res.end(JSON.stringify(badSystem ? {"error":{"code":500,"message":"\n------------\nWhile executing CallExpression at line 3498, column 32 in source:\n...first %}↵ {{- raise_exception('System message must be at the beginnin...\n ^\nError: Jinja Exception: System message must be at the beginning.","type":"server_error"}} : { error: { code: 500, message: "Error: Jinja Exception: Conversation roles must alternate user/assistant/user/assistant/...", type: "server_error" } }));
+        }
         const sys = (j.messages || []).find((m) => m.role === "system")?.content || "";
         const lastUser = [...(j.messages || [])].reverse().find((m) => m.role === "user")?.content || "";
         {
@@ -165,17 +177,28 @@ async function startServers() {
         const lastUserRaw = lastUser;
         let scenarioText = lastUserRaw;
         {
-          const lines = (j.messages || []).filter((m) => m.role !== "system");
+          // v2.8.2: consecutive turns are merged; recover individual turns for scenario detection.
+          const lines = [];
+          for (const m of (j.messages || []).filter((m) => m.role !== "system")) {
+            for (const content of String(m.content || "").split(String.fromCharCode(10, 10))) {
+              const prev = lines[lines.length - 1];
+              if (prev && prev.source === m && /^(Bram Ironhand|Cora Vance|Lyra Dawn):/.test(prev.content) &&
+                  !/^(Captain Rowan|Bram Ironhand|Cora Vance|Lyra Dawn):/.test(content) &&
+                  !content.startsWith("[OOC note:") && !content.startsWith("[Scene note:")) {
+                prev.content += String.fromCharCode(10, 10) + content;
+              } else lines.push({ role: m.role, content, source: m });
+            }
+          }
           for (let k = lines.length - 1; k >= 0; k--) {
             const c = String(lines[k].content || "");
-            if (lines[k].role === "user" && !/^(Bram Ironhand|Cora Vance|Lyra Dawn):/.test(c)) { scenarioText = c; break; }
+            if (lines[k].role === "user" && !/^(Bram Ironhand|Cora Vance|Lyra Dawn):/.test(c) && !c.startsWith("[OOC note:") && !c.startsWith("[Scene note:")) { scenarioText = c; break; }
           }
         }
         if (/emptyjenny/i.test(allText)) {
           const sysAll = (j.messages || []).filter((m) => m.role === "system").map((m) => m.content).join("\n");
           const reqM = /You are (.+?) only\./.exec(sysAll);
           const requested = reqM ? reqM[1].trim() : "";
-          const reminded = /Identity reminder:/i.test(sysAll);
+          const reminded = /Identity reminder:/i.test(allText);
           lmStats.scene = lmStats.scene || { calls: [] };
           const jennyLines = (j.messages || []).filter((m) => /^Bram Ironhand:/.test(m.content));
           const emptyJenny = jennyLines.some((m) => !m.content.replace(/^Bram Ironhand:\s*/, "").replace(/<think>[\s\S]*?<\/think>/g, "").trim());
@@ -750,6 +773,11 @@ async function signIn(p, email, pw) {
 
     // Character View hides another character's thoughts & needs
     await p.evaluate(() => { const el = document.getElementById("rp-btn-viewmode"); el?.scrollIntoView(); el?.click(); });
+    // Switching views saves the setting asynchronously before re-rendering.
+    await p.waitForFunction(() => {
+      const b = document.getElementById("rp-btn-viewmode");
+      return b && /Character/.test(b.textContent || "");
+    }, { timeout: 10000 }).catch(() => {});
     await sleep(300);
     const cvThoughtHidden = await p.evaluate(() => !document.querySelector(".rp-thought"));
     await p.evaluate(() => { const el = document.getElementById("rp-btn-minds"); el?.scrollIntoView(); el?.click(); });
@@ -1434,6 +1462,9 @@ await p.tap("#rp-cmd-ac .rp-cmd-ac-row");
     });
     await p.waitForSelector(".rp-lock-banner", { visible: true, timeout: 5000 });
     check("Privacy Lock immediately hides Roleplay content & scene header", await p.evaluate(() => !document.querySelector(".rp-msg") && !document.querySelector(".rp-thought") && !document.getElementById("rp-typing") && !document.getElementById("rp-scene-header") && !!document.querySelector(".rp-lock-banner")));
+
+    const templateStats = await (await fetch("http://127.0.0.1:" + LM_PORT + "/__lmstats")).json();
+    check("v2.8.2 strict mock template accepted every roleplay request", templateStats.calls > 0 && templateStats.templateRejected === 0, JSON.stringify(templateStats.templateErrors));
 
     check("Zero page errors", errs.length === 0, errs.join("; "));
     check("Zero native dialogs", dialogs.length === 0, dialogs.join(", "));

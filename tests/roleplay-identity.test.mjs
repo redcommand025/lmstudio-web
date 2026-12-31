@@ -37,7 +37,7 @@ for (const tpl of Object.keys(RP.TEMPLATE_PRESETS)) {
       const sys = built.messages[0].content;
       assert.match(sys, /You are Mira only\. Write only Mira's next reply\. Never write as Bram, Sela, Alex\./);
       const last = built.messages[built.messages.length - 1];
-      assert.equal(last.role, "system");
+      assert.equal(last.role, "user");
       assert.match(last.content, /Now write Mira's next reply, as Mira only/);
       if (built.template.mode === "instruct") assert.match(built.formattedText, /Mira: $/);
       if (join === "swap") {

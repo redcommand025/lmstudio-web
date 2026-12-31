@@ -860,7 +860,130 @@ export function identityRetryMessages(messages, speakerName, otherName = "") {
   const extra = "[Identity reminder: You are " + who + " and nobody else. Write " + who + "'s own next reply, from " + who + "'s point of view."
     + (otherName ? " Do not write " + otherName + "'s actions or dialogue as if you were " + otherName + "." : "")
     + " If you mention " + (otherName || "another character") + ", do it as " + who + " observing them.]";
-  return [...(messages || []), { role: "system", content: extra }];
+  return [...(messages || []), { role: "user", content: "[OOC note: " + extra.slice(1) }];
+}
+
+// =============================================================================
+// Chat Completion compatibility (v2.8.2): one leading system message, then
+// alternating user/assistant turns. Does not mutate the caller's messages.
+// =============================================================================
+const strictChatModels = new Set();
+export function isStrictChatModel(model) { return strictChatModels.has(String(model ?? "")); }
+export function rememberStrictChatModel(model) { strictChatModels.add(String(model ?? "")); }
+
+export function isChatTemplateRoleError(err) {
+  if (err == null) return false;
+  let text = "";
+  try {
+    text = typeof err === "string" ? err
+      : [err.message, typeof err === "object" ? JSON.stringify(err) : String(err)].filter(Boolean).join("\n");
+  } catch { text = String(err); }
+  // The streaming proxy truncates long errors, so also accept the source excerpt.
+  return /System message must be at the begin/i.test(text) || /Conversation roles must alternate/i.test(text);
+}
+
+function chatText(content) {
+  if (Array.isArray(content)) return content.map((p) => typeof p === "string" ? p : String(p?.text ?? "")).join("");
+  return content == null ? "" : String(content);
+}
+
+function joinChatContent(a, b) {
+  const empty = (v) => v == null || v === "" || (Array.isArray(v) && v.length === 0);
+  if (empty(a)) return Array.isArray(b) ? b.slice() : (b ?? "");
+  if (empty(b)) return Array.isArray(a) ? a.slice() : a;
+  if (!Array.isArray(a) && !Array.isArray(b)) return String(a) + "\n\n" + String(b);
+  const parts = (v) => Array.isArray(v) ? v.slice() : [{ type: "text", text: String(v) }];
+  const left = parts(a), right = parts(b);
+  const l = left[left.length - 1], r = right[0];
+  if (l?.type === "text" && r?.type === "text") {
+    left[left.length - 1] = { ...l, text: String(l.text ?? "") + "\n\n" + String(r.text ?? "") };
+    return [...left, ...right.slice(1)];
+  }
+  return [...left, { type: "text", text: "\n\n" }, ...right];
+}
+
+const isIdentityReminder = (text) =>
+  /^\[Now write [\s\S]*'s next reply, as [\s\S]* only\. Do not write as anyone else\.\]$/.test(text) ||
+  /^\[Identity reminder: You are /.test(text);
+
+export function normalizeChatMessages(messages, { strict = false } = {}) {
+  const list = (Array.isArray(messages) ? messages : []).filter((m) => m && typeof m === "object");
+  let systemContent = "";
+  const out = [];
+  let leading = true;
+
+  const push = (m) => {
+    const prev = out[out.length - 1];
+    if (prev && prev.role === m.role) out[out.length - 1] = { ...prev, content: joinChatContent(prev.content, m.content) };
+    else out.push({ ...m });
+  };
+
+  for (const m of list) {
+    if (m.role === "system" || m.role === "developer") {
+      const text = chatText(m.content);
+      if (isIdentityReminder(text) && text.endsWith("]")) {
+        leading = false;
+        push({ role: "user", content: "[OOC note: " + text.slice(1) });
+        continue;
+      }
+      if (leading || strict) {
+        systemContent = joinChatContent(systemContent, m.content);
+        continue;
+      }
+      if (!text.trim()) continue;
+      const scene = /^\[?(\*|Scene\b|New Scene\b|Note:|Narrator\b|Time Skip\b|World Event\b)/i.test(text) || m.is_system;
+      const label = scene ? "Scene note: " : "OOC note: ";
+      const content = Array.isArray(m.content)
+        ? [{ type: "text", text: "[" + label }, ...m.content, { type: "text", text: "]" }]
+        : "[" + label + text + "]";
+      push({ role: "user", content });
+      continue;
+    }
+    leading = false;
+    if (m.role === "user" || m.role === "assistant") push(m);
+    else push({ role: "user", content: "[Scene note: " + chatText(m.content) + "]" });
+  }
+
+  if (!out.length || out[0].role !== "user") {
+    out.unshift({ role: "user", content: "[Scene note: Begin the roleplay.]" });
+  }
+  if (strict && out[out.length - 1].role !== "user") {
+    out.push({ role: "user", content: "[OOC note: Continue the roleplay.]" });
+  }
+  if (systemContent == null || systemContent === "" || (Array.isArray(systemContent) && !systemContent.length)) {
+    systemContent = "You are taking part in a roleplay. Stay in character and follow the conversation.";
+  }
+  return [{ role: "system", content: systemContent }, ...out];
+}
+
+export function chatMessagesForModel(messages, model) {
+  return normalizeChatMessages(messages, { strict: isStrictChatModel(model) });
+}
+
+// HTTP-level and non-streaming errors, shared by the browser and the helper.
+export async function fetchNormalizedChat(send, body, signal = null) {
+  const res = await send({ ...body, messages: chatMessagesForModel(body.messages, body.model) });
+  if (!res || signal?.aborted) return res;
+  const ct = res.headers?.get?.("content-type") || "";
+  if (res.ok && (body.stream || !/json/i.test(ct))) return res;
+  let text = "";
+  try { text = await res.clone().text(); } catch (e) {
+    if (e?.name === "AbortError" || signal?.aborted) throw e;
+    return res;
+  }
+  if (signal?.aborted) return res;
+  let errorText = text;
+  if (res.ok) {
+    try {
+      const j = JSON.parse(text);
+      if (!j?.error) return res;
+      errorText = typeof j.error === "string" ? j.error : JSON.stringify(j.error);
+    } catch { return res; }
+  }
+  if (!isChatTemplateRoleError(errorText)) return res;
+  rememberStrictChatModel(body.model);
+  if (signal?.aborted) throw Object.assign(new Error("This operation was aborted"), { name: "AbortError" });
+  return send({ ...body, messages: normalizeChatMessages(body.messages, { strict: true }) });
 }
 
 export function buildRoleplayPrompt({
@@ -1154,7 +1277,7 @@ export function buildRoleplayPrompt({
   finalMessages.push(...chatSeq);
   if (postHistory) finalMessages.push({ role: "system", content: postHistory });
   if (isGroup && mode !== "impersonate") {
-    finalMessages.push({ role: "system", content: "[Now write " + activeChar.name + "'s next reply, as " + activeChar.name + " only. Do not write as anyone else.]" });
+    finalMessages.push({ role: "user", content: "[OOC note: Now write " + activeChar.name + "'s next reply, as " + activeChar.name + " only. Do not write as anyone else.]" });
   }
   if (mode === "continue") {
     finalMessages.push({ role: "user", content: "Continue " + activeChar.name + "'s last response seamlessly from where it stopped without repeating previous text." });

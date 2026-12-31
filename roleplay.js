@@ -518,7 +518,7 @@
     S.abortCtrl = S.abortCtrl || null;
     const body = { model, messages, stream: false, temperature, max_tokens: maxTokens };
     let res;
-    try { res = await rigFetch("/v1/chat/completions", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal: ctrl.signal }); }
+    try { res = await RP().fetchNormalizedChat((b) => rigFetch("/v1/chat/completions", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(b), signal: ctrl.signal }), body, ctrl.signal); }
     finally { S.sideCtrls.delete(ctrl); }
     if (!res.ok) throw new Error("LM HTTP " + res.status);
     const j = await res.json();
@@ -1148,16 +1148,34 @@
     const body = { model, messages, stream: true, temperature: sampler.temperature, top_p: sampler.top_p, max_tokens: sampler.max_tokens };
     if (Array.isArray(sampler.stop) && sampler.stop.length) body.stop = sampler.stop;
     if (Number.isFinite(Number(sampler.seed)) && Number(sampler.seed) >= 0) body.seed = Number(sampler.seed);
-    const res = await rigFetch("/v1/chat/completions", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal: ctrl.signal });
+    let templateRetried = false;
+    const send = (b) => rigFetch("/v1/chat/completions", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(b), signal: ctrl.signal });
+    const res = await RP().fetchNormalizedChat((b) => {
+      if (send.started) templateRetried = true;
+      send.started = true;
+      return send(b);
+    }, body, ctrl.signal);
     if (!res.ok) throw new Error("LM Studio HTTP " + res.status);
-    const reader = res.body.getReader();
+    let reader = res.body.getReader();
     const dec = new TextDecoder();
     const cleaner = cleanerOpts?.enabled ? RP().createStreamCleaner(cleanerOpts) : null;
-    let buf = "", content = "", reasoning = "", cutByStop = false;
+    let buf = "", content = "", reasoning = "", cutByStop = false, retryTemplate = false;
     try {
       while (true) {
         const { value, done } = await reader.read();
-        if (done) break;
+        if (done) {
+          if (retryTemplate) {
+            if (templateRetried || ctrl.signal.aborted) throw new Error("LM Studio chat template rejected the message roles.");
+            templateRetried = true;
+            retryTemplate = false;
+            buf = "";
+            const retry = await send({ ...body, messages: RP().normalizeChatMessages(messages, { strict: true }) });
+            if (!retry.ok) throw new Error("LM Studio HTTP " + retry.status);
+            reader = retry.body.getReader();
+            continue;
+          }
+          break;
+        }
         buf += dec.decode(value, { stream: true });
         let nl;
         while ((nl = buf.indexOf("\n")) !== -1) {
@@ -1166,6 +1184,12 @@
           const d = line.slice(5).trim(); if (d === "[DONE]") break;
           try {
             const j = JSON.parse(d); const delta = j.choices?.[0]?.delta || {};
+            if (j.error && !retryTemplate && RP().isChatTemplateRoleError(j.error)) {
+              RP().rememberStrictChatModel(model);
+              retryTemplate = true;
+              continue;
+            }
+            if (retryTemplate) continue;
             const c = delta.content || "";
             const rc = delta.reasoning_content || delta.reasoning || "";
             if (rc) reasoning += rc;
@@ -1228,10 +1252,10 @@
     const ch = currentChar();
     const sumMsgs = RP().buildSummaryMessages(chat.summary || "", slice, { userName: persona?.name || "User", charName: ch?.name || "Character" });
     try {
-      const res = await rigFetch("/v1/chat/completions", {
+      const res = await RP().fetchNormalizedChat((b) => rigFetch("/v1/chat/completions", {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ model, messages: sumMsgs, stream: false, temperature: 0.3, max_tokens: 350 }),
-      });
+        body: JSON.stringify(b),
+      }), { model, messages: sumMsgs, stream: false, temperature: 0.3, max_tokens: 350 });
       if (!res.ok) return;
       const j = await res.json();
       const text = stripThink(j.choices?.[0]?.message?.content || "").trim();

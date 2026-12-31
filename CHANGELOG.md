@@ -4,6 +4,11 @@ All notable changes to [LM Studio Web](README.md). Newest first.
 
 Entries from 1.6.1 to 1.7.42 are the detailed release notes that used to live in the README, kept word for word. Earlier versions had no separate release notes: the next part keeps the feature descriptions the old README carried for them (also word for word), and the last part lists every commit from the git history.
 
+## 2.8.2: Roleplay works with strict model chat templates
+
+- **System message order:** every Roleplay request, in the browser and in the helper, now sends exactly one system message at the beginning. Author's notes, lorebook entries, depth prompts, summaries, scene events, and other later notes are sent as bracketed user messages, and user and assistant turns alternate. The identity reminder is sent at the end as user content.
+- **Automatic retry:** if a model reports that a system message must be at the beginning or that conversation roles must alternate, the request is retried once with strict formatting, and that model keeps using strict formatting until the page or helper restarts.
+
 ## 2.8.1: Group characters keep their own identity; empty replies are retried
 
 - **Characters no longer answer as each other:** in group chats, only the current speaker's own earlier lines are sent to the model as assistant turns. Other characters' lines are sent as user turns and still start with that character's name, so the model no longer treats them as its own previous writing. Every group prompt also says "You are <name> only. Write only <name>'s next reply. Never write as <others>." and ends with a reminder to write that character's next reply. This applies to Chat Completion and the instruct templates, in both Swap and Join-all card modes, in the browser and in the helper.
