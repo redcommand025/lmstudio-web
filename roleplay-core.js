@@ -1,4 +1,4 @@
-// LMStudio-Web Roleplay Core (v2.5.0) — pure JS, zero dependencies, shared by browser & tests.
+// LMStudio-Web Roleplay Core (v2.6.0) — pure JS, zero dependencies, shared by browser, rig helper & tests.
 // Covers: Character Card V2/V3 PNG+JSON+TavernAI/Pygmalion, Macros, World Info/Lorebooks,
 // Group Turn Order, Prompt/Template Builder, Sampler Presets, Swipes/Branching, Summaries, JSONL, Slash Commands.
 
@@ -676,8 +676,11 @@ export function evaluateLorebooks(books = [], messages = [], opts = {}) {
 // 5. Group Turn Order Engine
 // =============================================================================
 export function pickNextSpeaker(group, charactersById, messages = [], opts = {}) {
+  const presentSet = opts.presentIds instanceof Set
+    ? opts.presentIds
+    : (Array.isArray(opts.presentIds) ? new Set(opts.presentIds) : null);
   const members = (Array.isArray(group?.members) ? group.members : [])
-    .filter((m) => !m.muted && charactersById.get(m.character_id))
+    .filter((m) => !m.muted && charactersById.get(m.character_id) && (!presentSet || presentSet.has(m.character_id)))
     .map((m) => ({ ...m, char: charactersById.get(m.character_id) }));
   if (!members.length) return null;
   if (opts.forceCharId) {
@@ -791,13 +794,23 @@ export function buildRoleplayPrompt({
   timedState = null, authorNote = null, summary = "", summarySettings = null, memoryNotes = [],
   templatePreset = "chat_completion", customTemplate = null, systemPromptOverride = "",
   maxContext = 8192, maxResponseTokens = 512, mode = "normal", impersonateHint = "",
+  naturalSettings = null, presentIds = null, relationships = [], antiRepeatPhrases = [],
   rng = Math.random, now = new Date(),
 } = {}) {
+  const nat = naturalSettings ? normalizeNaturalSettings(naturalSettings) : null;
   const tpl = customTemplate || TEMPLATE_PRESETS[templatePreset] || TEMPLATE_PRESETS.chat_completion;
   const userName = persona?.name || "User";
   const isGroup = !!(group && groupMembers.length > 0);
   const activeChar = normalizeCharacter(character || groupMembers[0] || {});
-  const groupNames = isGroup ? groupMembers.map((c) => c.name) : [activeChar.name];
+  const presentSet = (isGroup && nat?.scenePresence && presentIds)
+    ? (presentIds instanceof Set ? presentIds : new Set(presentIds))
+    : null;
+  const effectiveMembers = (isGroup && presentSet && nat?.excludeAbsentInJoin)
+    ? groupMembers.filter((m) => presentSet.has(m.id) || m.id === activeChar.id)
+    : groupMembers;
+  const presentNames = isGroup && presentSet ? groupMembers.filter((m) => presentSet.has(m.id)).map((m) => m.name) : (isGroup ? groupMembers.map((m) => m.name) : [activeChar.name]);
+  const absentNames = isGroup && presentSet ? groupMembers.filter((m) => !presentSet.has(m.id)).map((m) => m.name) : [];
+  const groupNames = isGroup ? effectiveMembers.map((c) => c.name) : [activeChar.name];
 
   const macroCtx = {
     char: activeChar.name, user: userName, group: groupNames, persona: persona?.description || "",
@@ -820,7 +833,7 @@ export function buildRoleplayPrompt({
 
   let charDefBlock = "", personalityBlock = "", scenarioBlock = "";
   if (isGroup && group.join_mode === "join") {
-    charDefBlock = groupMembers.map((m) => {
+    charDefBlock = effectiveMembers.map((m) => {
       const mc = normalizeCharacter(m);
       const parts = ["### " + mc.name];
       if (mc.description) parts.push(expandMacros(mc.description, { ...macroCtx, char: mc.name }));
@@ -855,6 +868,41 @@ export function buildRoleplayPrompt({
   };
   let storyString = (tpl.storyString || TEMPLATE_PRESETS.chat_completion.storyString)
     .replace(/\{\{(system|wiBefore|description|personality|scenario|persona|wiAfter|summary|memory|mesExamples)\}\}/g, (_, k) => storySlots[k] || "");
+  const naturalGuidance = [];
+  let relationshipsCount = 0;
+  let lengthHint = "";
+  if (nat) {
+    if (isGroup && nat.scenePresence && absentNames.length) {
+      naturalGuidance.push("[Scene presence: Currently present: " + presentNames.join(", ") + ". Not currently present: " + absentNames.join(", ") + ".]");
+    }
+    if (nat.perCharKnowledge && nat.relationships && Array.isArray(relationships) && relationships.length) {
+      const charsById = new Map(groupMembers.map((c) => [c.id, c]));
+      if (activeChar.id) charsById.set(activeChar.id, activeChar);
+      const relBlock = formatRelationshipsForChar(relationships, activeChar.id, charsById, userName);
+      if (relBlock.text) {
+        naturalGuidance.push(relBlock.text);
+        relationshipsCount = relBlock.count;
+      }
+    }
+    if (nat.perCharKnowledge && nat.privateThoughts && mode !== "impersonate") {
+      naturalGuidance.push("[Private thoughts: You may optionally begin your reply with a brief private thought inside <thought>...</thought>. Other characters cannot hear or see your thoughts.]");
+    }
+    if (nat.cleanerReplies && nat.varyLengthByPersonality && mode !== "impersonate") {
+      lengthHint = buildLengthHint(activeChar, nat);
+      if (lengthHint) naturalGuidance.push("[Response style: " + lengthHint + "]");
+    }
+    if (nat.cleanerReplies && nat.stopAtOtherSpeakers && mode !== "impersonate") {
+      const others = isGroup ? groupMembers.filter((m) => m.id !== activeChar.id).map((m) => m.name) : [];
+      const noSpeakFor = [userName, ...others].filter(Boolean).join(", ");
+      naturalGuidance.push("[Speaker discipline: Write ONLY as " + activeChar.name + ". Never write dialogue, actions, or lines for " + noSpeakFor + ".]");
+    }
+    if (Array.isArray(antiRepeatPhrases) && antiRepeatPhrases.length) {
+      naturalGuidance.push("[Avoid repeating these recently used phrases: " + antiRepeatPhrases.map((p) => '"' + p + '"').join(", ") + ".]");
+    }
+  }
+  if (naturalGuidance.length) {
+    storyString = (storyString ? storyString + "\n\n" : "") + naturalGuidance.join("\n");
+  }
   storyString = storyString.replace(/\n{3,}/g, "\n\n").trim();
 
   const depthInjections = [];
@@ -887,10 +935,39 @@ export function buildRoleplayPrompt({
     + (sumPos === "before_chat" ? estTokens(summaryBlock) : 0);
   const availForChat = Math.max(256, (Number(maxContext) || 8192) - (Number(maxResponseTokens) || 512) - staticTokens);
 
-  const formattedHistory = visibleMsgs.map((m, idx) => {
-    const rawText = activeSwipeText(m);
+  let witnessFilteredCount = 0;
+  let thoughtsHiddenCount = 0;
+  let historySource = visibleMsgs;
+  if (nat?.perCharKnowledge && isGroup && activeChar.id && mode !== "impersonate") {
+    const filtered = filterMessagesForWitness(visibleMsgs, activeChar.id, {
+      enabled: true,
+      gapMarker: nat.witnessGapMarker !== false,
+    });
+    historySource = filtered.messages;
+    witnessFilteredCount = filtered.filteredCount;
+  }
+  const formattedHistory = historySource.map((m, idx) => {
+    if (m._gapMarker) {
+      return { idx, id: null, role: "system", content: m.content, pinned: false, tokens: estTokens(m.content) + 4 };
+    }
+    const rawSwipe = activeSwipeText(m);
+    const parsed = extractThought(rawSwipe);
+    const storedThought = activeSwipeThought(m);
+    const thought = storedThought || parsed.thought;
+    const isOwnMsg = m.role === "assistant" && activeChar.id && m.speaker_id === activeChar.id;
+    let bodyText = parsed.publicText;
+    if (nat?.perCharKnowledge && nat?.privateThoughts && thought) {
+      if (isOwnMsg && mode !== "impersonate") {
+        bodyText = "<thought>" + thought + "</thought>\n" + bodyText;
+      } else {
+        thoughtsHiddenCount++;
+      }
+    } else if (thought && !nat?.perCharKnowledge) {
+      // Even when perCharKnowledge is off, keep raw text clean of other chars' thoughts if stored separately
+      bodyText = parsed.publicText;
+    }
     const speaker = m.role === "user" ? userName : (m.speaker_name || activeChar.name);
-    const prefixed = (isGroup && m.role !== "system" && speaker && !rawText.startsWith(speaker + ":")) ? speaker + ": " + rawText : rawText;
+    const prefixed = (isGroup && m.role !== "system" && speaker && !bodyText.startsWith(speaker + ":")) ? speaker + ": " + bodyText : bodyText;
     return {
       idx, id: m.id,
       role: m.is_system || m.role === "system" ? "system" : (m.role === "user" ? "user" : "assistant"),
@@ -944,12 +1021,33 @@ export function buildRoleplayPrompt({
   }
   const promptTokens = finalMessages.reduce((s, m) => s + estTokens(m.content) + 4, 0);
 
+  const stopStrings = nat?.cleanerReplies
+    ? buildStopStrings({
+        userName,
+        otherNames: isGroup ? groupMembers.filter((m) => m.id !== activeChar.id).map((m) => m.name) : [],
+        templateStop: tpl.stop || [],
+        stopAtOtherSpeakers: nat.stopAtOtherSpeakers !== false,
+      })
+    : (tpl.stop || []);
+
   return {
     messages: finalMessages, formattedText, template: tpl, promptTokens, maxContext, trimmedCount, pinnedKept, lorebookResult,
     breakdown: {
       storyTokens: estTokens(storyString), lorebookTokens: lorebookResult.totalTokens, historyTokens: usedTokens,
       depthInjections: depthInjections.map((d) => ({ label: d.label, depth: d.depth, role: d.role, tokens: estTokens(d.content) })),
       postHistoryTokens: estTokens(postHistory),
+    },
+    naturalMeta: {
+      enabled: !!nat,
+      speakerId: activeChar.id || null,
+      speakerName: activeChar.name,
+      witnessFilteredCount,
+      thoughtsHiddenCount,
+      relationshipsCount,
+      lengthHint,
+      stopStrings,
+      presentNames,
+      absentNames,
     },
   };
 }
@@ -1072,6 +1170,710 @@ export function parseSlashCommand(input) {
     const sp = /^(\S+)(?:\s+([\s\S]*))?$/.exec(arg);
     return { cmd: "as", target: sp ? sp[1] : "", text: sp ? (sp[2] || "").trim() : "" };
   }
+  if (cmd === "enter" || cmd === "leave") {
+    const q = /^"([^"]+)"/.exec(arg);
+    const target = q ? q[1].trim() : arg.trim();
+    return { cmd, target, arg };
+  }
   if (["sys", "narrate", "continue", "impersonate", "roll", "gen", "memory"].includes(cmd)) return { cmd, arg };
   return { cmd, arg, unknown: true };
+}
+
+// =============================================================================
+// 9. Natural Group Conversations Engine (v2.6.0)
+//    1. Smart speaker selection  2. Multi/zero replies  3. Scene presence
+//    4. Per-character knowledge  5. Cleaner replies     6. Typing & pacing
+// =============================================================================
+
+export const DEFAULT_NATURAL_SETTINGS = {
+  smartSpeaker: true,
+  multiReply: true,
+  maxChainReplies: 3,
+  allowNoReply: true,
+  forceReplyOnQuestion: true,
+  scenePresence: true,
+  autoDetectPresence: true,
+  excludeAbsentInJoin: true,
+  perCharKnowledge: true,
+  witnessGapMarker: true,
+  privateThoughts: true,
+  relationships: true,
+  autoSuggestRelationships: false,
+  relSuggestEvery: 10,
+  cleanerReplies: true,
+  stopAtOtherSpeakers: true,
+  trimIncomplete: true,
+  stripLeadingName: true,
+  dedupPhrases: true,
+  varyLengthByPersonality: true,
+  typingAndPacing: true,
+  pacingMinMs: 800,
+  pacingMaxMs: 2500,
+  pacingInOneOnOne: false,
+};
+
+export function normalizeNaturalSettings(chatSettings = null, groupSettings = null) {
+  const merged = {
+    ...DEFAULT_NATURAL_SETTINGS,
+    ...(groupSettings && typeof groupSettings === "object" ? groupSettings : {}),
+    ...(chatSettings && typeof chatSettings === "object" ? chatSettings : {}),
+  };
+  const clampInt = (v, lo, hi, fb) => {
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.max(lo, Math.min(hi, Math.round(n))) : fb;
+  };
+  const minMs = clampInt(merged.pacingMinMs, 0, 15000, DEFAULT_NATURAL_SETTINGS.pacingMinMs);
+  const maxMs = Math.max(minMs, clampInt(merged.pacingMaxMs, 0, 20000, DEFAULT_NATURAL_SETTINGS.pacingMaxMs));
+  return {
+    smartSpeaker: merged.smartSpeaker !== false,
+    multiReply: merged.multiReply !== false,
+    maxChainReplies: clampInt(merged.maxChainReplies, 1, 5, DEFAULT_NATURAL_SETTINGS.maxChainReplies),
+    allowNoReply: merged.allowNoReply !== false,
+    forceReplyOnQuestion: merged.forceReplyOnQuestion !== false,
+    scenePresence: merged.scenePresence !== false,
+    autoDetectPresence: merged.autoDetectPresence !== false,
+    excludeAbsentInJoin: merged.excludeAbsentInJoin !== false,
+    perCharKnowledge: merged.perCharKnowledge !== false,
+    witnessGapMarker: merged.witnessGapMarker !== false,
+    privateThoughts: merged.privateThoughts !== false,
+    relationships: merged.relationships !== false,
+    autoSuggestRelationships: !!merged.autoSuggestRelationships,
+    relSuggestEvery: clampInt(merged.relSuggestEvery, 3, 50, DEFAULT_NATURAL_SETTINGS.relSuggestEvery),
+    cleanerReplies: merged.cleanerReplies !== false,
+    stopAtOtherSpeakers: merged.stopAtOtherSpeakers !== false,
+    trimIncomplete: merged.trimIncomplete !== false,
+    stripLeadingName: merged.stripLeadingName !== false,
+    dedupPhrases: merged.dedupPhrases !== false,
+    varyLengthByPersonality: merged.varyLengthByPersonality !== false,
+    typingAndPacing: merged.typingAndPacing !== false,
+    pacingMinMs: minMs,
+    pacingMaxMs: maxMs,
+    pacingInOneOnOne: !!merged.pacingInOneOnOne,
+  };
+}
+
+// --- Fuzzy Name Matching ---
+function levenshtein(a, b) {
+  if (a === b) return 0;
+  if (!a.length) return b.length;
+  if (!b.length) return a.length;
+  const dp = new Array(b.length + 1);
+  for (let j = 0; j <= b.length; j++) dp[j] = j;
+  for (let i = 1; i <= a.length; i++) {
+    let prev = dp[0];
+    dp[0] = i;
+    for (let j = 1; j <= b.length; j++) {
+      const tmp = dp[j];
+      dp[j] = a[i - 1] === b[j - 1] ? prev : 1 + Math.min(prev, dp[j], dp[j - 1]);
+      prev = tmp;
+    }
+  }
+  return dp[b.length];
+}
+
+export function matchCharacterByName(query, chars = []) {
+  const q = String(query || "").trim().toLowerCase().replace(/^["'`*@]+|["'`*:,.;!?]+$/g, "");
+  if (!q || !chars.length) return null;
+  // 1. Exact full name
+  for (const c of chars) if ((c.name || "").trim().toLowerCase() === q) return c;
+  // 2. Exact first name
+  for (const c of chars) {
+    const first = (c.name || "").trim().toLowerCase().split(/\s+/)[0];
+    if (first && first === q) return c;
+  }
+  // 3. Prefix match
+  for (const c of chars) {
+    const n = (c.name || "").trim().toLowerCase();
+    if (q.length >= 2 && (n.startsWith(q) || q.startsWith(n))) return c;
+  }
+  // 4. Word/substring match
+  for (const c of chars) {
+    const n = (c.name || "").trim().toLowerCase();
+    if (q.length >= 3 && n.includes(q)) return c;
+  }
+  // 5. Fuzzy Levenshtein <= 2 for names >= 4 chars
+  if (q.length >= 4) {
+    let best = null, bestDist = 3;
+    for (const c of chars) {
+      const full = (c.name || "").trim().toLowerCase();
+      const first = full.split(/\s+/)[0] || full;
+      const d = Math.min(levenshtein(q, full), levenshtein(q, first));
+      if (d < bestDist) { bestDist = d; best = c; }
+    }
+    if (best) return best;
+  }
+  return null;
+}
+
+// --- Feature 3: Scene Presence ---
+export function resolvePresenceIds(group, naturalState = null) {
+  const allIds = (Array.isArray(group?.members) ? group.members : [])
+    .filter((m) => !m.muted && m.character_id)
+    .map((m) => m.character_id);
+  const raw = naturalState?.present_ids;
+  if (!Array.isArray(raw)) return new Set(allIds);
+  const valid = new Set(allIds);
+  return new Set(raw.filter((id) => valid.has(id)));
+}
+
+export function applyPresenceEvent(presentIds, allMemberIds, charId, action) {
+  const set = new Set(presentIds instanceof Set ? presentIds : (Array.isArray(presentIds) ? presentIds : allMemberIds));
+  const valid = new Set(allMemberIds);
+  if (charId === "__all__") {
+    return action === "leave" ? [] : allMemberIds.slice();
+  }
+  if (!valid.has(charId)) return [...set];
+  if (action === "enter") set.add(charId);
+  else if (action === "leave") set.delete(charId);
+  return [...set];
+}
+
+// --- Feature 1 & 2: Smart Speaker Selection & Multi/Zero Replies ---
+export function isDirectQuestion(text, presentChars = []) {
+  const raw = String(text || "").trim();
+  if (!raw) return false;
+  if (/\?\s*["'”’)]*$/.test(raw) || raw.includes("?")) return true;
+  if (/^(who|what|where|when|why|how|can you|could you|will you|would you|do you|did you|are you|have you|tell me|explain)\b/i.test(raw)) return true;
+  // Direct address by name with imperative/dialogue ("Bram, hand me the map" or '"Hey Bram, ..."')
+  for (const c of presentChars) {
+    const first = (c.name || "").trim().split(/\s+/)[0];
+    if (first && first.length >= 2) {
+      const re = new RegExp("(?:^|[\"'(,\s])" + escapeRegex(first) + "(?:,|\s+(?:tell|answer|look|listen|help|come|say|do|can|will|what|why|how))", "i");
+      if (re.test(raw)) return true;
+    }
+  }
+  return false;
+}
+
+export function buildSpeakerDecisionPrompt({
+  group, charactersById, presentIds = null, messages = [], persona = null,
+  settings = null, maxSpeakers = null, recentCount = 8,
+} = {}) {
+  const nat = normalizeNaturalSettings(settings, group?.natural_settings);
+  const allMembers = (Array.isArray(group?.members) ? group.members : [])
+    .filter((m) => !m.muted && charactersById.get(m.character_id))
+    .map((m) => ({ ...m, char: charactersById.get(m.character_id) }));
+  const presentSet = nat.scenePresence && presentIds
+    ? (presentIds instanceof Set ? presentIds : new Set(presentIds))
+    : new Set(allMembers.map((m) => m.character_id));
+  const presentMembers = allMembers.filter((m) => presentSet.has(m.character_id));
+  const absentMembers = allMembers.filter((m) => !presentSet.has(m.character_id));
+  const userName = persona?.name || "User";
+  const cap = nat.multiReply ? Math.max(1, Math.min(5, Number(maxSpeakers ?? nat.maxChainReplies) || 3)) : 1;
+
+  const visible = messages.filter((m) => !m.hidden).slice(-recentCount);
+  const lastMsg = visible[visible.length - 1] || null;
+  const lastText = lastMsg ? extractThought(activeSwipeText(lastMsg)).publicText : "";
+  const mustReply = !nat.allowNoReply || (nat.forceReplyOnQuestion && lastMsg?.role === "user" && isDirectQuestion(lastText, presentMembers.map((m) => m.char)));
+
+  const charLines = presentMembers.map((m) => {
+    const c = m.char;
+    const talk = Number(m.talkativeness ?? c.talkativeness ?? 0.5).toFixed(2);
+    const brief = (c.personality || c.description || "").replace(/\s+/g, " ").trim().slice(0, 140);
+    return "- " + c.name + " (talkativeness " + talk + "): " + (brief || "group member");
+  });
+  const absentLines = absentMembers.map((m) => "- " + m.char.name + " [ABSENT]");
+
+  const transcript = visible.map((m) => {
+    const sp = m.role === "user" ? userName : (m.speaker_name || (m.is_system ? "Narrator" : "Character"));
+    const pub = extractThought(activeSwipeText(m)).publicText.replace(/\s+/g, " ").trim().slice(0, 260);
+    return sp + ": " + pub;
+  }).join("\n");
+
+  const sys = [
+    "You are a roleplay scene director deciding who should speak next in a group story.",
+    "Respond ONLY with a single compact JSON object and no other text:",
+    '{"speakers":["Name"],"reason":"brief reason","events":[{"char":"Name","action":"enter"|"leave"}]}',
+    "Rules:",
+    "- Pick 0 to " + cap + " character names from the PRESENT list in the order they would naturally react.",
+    mustReply
+      ? "- You MUST pick at least 1 PRESENT speaker (the user asked a question or no-reply is disabled)."
+      : '- Return "speakers": [] ONLY if the latest message is pure narration/action that does not call for any character to speak.',
+    nat.multiReply
+      ? "- Pick 2-" + cap + " speakers only when multiple characters would naturally react in a short chain (e.g. an insult, big reveal, or group question)."
+      : "- Pick at most 1 speaker.",
+    nat.scenePresence && nat.autoDetectPresence
+      ? '- Include "events" ONLY when the latest message clearly states a character enters or leaves the scene. Omit or use [] otherwise.'
+      : '- Set "events": [].',
+    '- Never pick an ABSENT character unless an "enter" event in the latest message brings them into the scene.',
+  ].join("\n");
+
+  const usr = [
+    "PRESENT characters:",
+    charLines.length ? charLines.join("\n") : "(none)",
+    absentLines.length ? ("\nABSENT characters:\n" + absentLines.join("\n")) : "",
+    "\nRecent conversation:",
+    transcript || "(start of scene)",
+    "\nWho speaks next? Reply with JSON only.",
+  ].filter(Boolean).join("\n");
+
+  return {
+    messages: [{ role: "system", content: sys }, { role: "user", content: usr }],
+    mustReply,
+    cap,
+    presentChars: presentMembers.map((m) => m.char),
+    allChars: allMembers.map((m) => m.char),
+    promptPreview: "[SYSTEM]\n" + sys + "\n\n[USER]\n" + usr,
+  };
+}
+
+export function parseSpeakerDecision(rawText, {
+  presentChars = [], allChars = [], maxSpeakers = 3, allowNoReply = true,
+  forceAtLeastOne = false, multiReply = true, autoDetectPresence = true,
+} = {}) {
+  const cleaned = String(rawText || "")
+    .replace(/<think>[\s\S]*?<\/think>/gi, "")
+    .replace(/```(?:json)?/gi, "")
+    .replace(/```/g, "")
+    .trim();
+
+  const cap = multiReply ? Math.max(1, Math.min(5, Number(maxSpeakers) || 3)) : 1;
+  const mustReply = !allowNoReply || !!forceAtLeastOne;
+  const allPool = allChars.length ? allChars : presentChars;
+  let parsedObj = null;
+
+  // Try extracting first JSON object
+  const braceStart = cleaned.indexOf("{");
+  const braceEnd = cleaned.lastIndexOf("}");
+  if (braceStart >= 0 && braceEnd > braceStart) {
+    try {
+      parsedObj = JSON.parse(cleaned.slice(braceStart, braceEnd + 1));
+    } catch {
+      // Try lenient single-quote/trailing-comma repair
+      try {
+        const repaired = cleaned.slice(braceStart, braceEnd + 1)
+          .replace(/,\s*([}\]])/g, "$1")
+          .replace(/'([^']*)'/g, '"$1"');
+        parsedObj = JSON.parse(repaired);
+      } catch {}
+    }
+  }
+
+  let rawNames = [];
+  let reason = "";
+  let rawEvents = [];
+  let parsedOk = false;
+
+  if (parsedObj && typeof parsedObj === "object") {
+    parsedOk = true;
+    reason = String(parsedObj.reason || "").trim();
+    if (Array.isArray(parsedObj.speakers)) rawNames = parsedObj.speakers.map(String);
+    else if (typeof parsedObj.speaker === "string" && parsedObj.speaker.trim()) rawNames = [parsedObj.speaker];
+    else if (typeof parsedObj.speakers === "string" && parsedObj.speakers.trim()) rawNames = parsedObj.speakers.split(/[,;]+/);
+    if (Array.isArray(parsedObj.events)) rawEvents = parsedObj.events;
+  } else if (cleaned) {
+    // Plain-text fallback: "none"/"nobody" or "Bram" or "Bram, Cora"
+    if (/^(none|nobody|no one|silence|empty|\[\])$/i.test(cleaned)) {
+      parsedOk = true;
+      rawNames = [];
+      reason = "no speaker";
+    } else {
+      const tokens = cleaned.split(/[,\n]+/).map((s) => s.trim()).filter(Boolean);
+      const matchedAny = tokens.some((t) => matchCharacterByName(t, allPool));
+      if (matchedAny) {
+        parsedOk = true;
+        rawNames = tokens;
+      }
+    }
+  }
+
+  // Resolve presence events first so entering chars can speak and leaving chars cannot
+  const effectivePresent = new Map(presentChars.map((c) => [c.id, c]));
+  const events = [];
+  if (autoDetectPresence && rawEvents.length) {
+    for (const ev of rawEvents) {
+      if (!ev || typeof ev !== "object") continue;
+      const act = String(ev.action || ev.type || "").toLowerCase();
+      if (act !== "enter" && act !== "leave") continue;
+      const ch = matchCharacterByName(ev.char || ev.name || ev.character, allPool);
+      if (!ch) continue;
+      events.push({ charId: ch.id, charName: ch.name, action: act });
+      if (act === "enter") effectivePresent.set(ch.id, ch);
+      else if (act === "leave") effectivePresent.delete(ch.id);
+    }
+  }
+
+  const presentList = [...effectivePresent.values()];
+  const speakers = [];
+  const seen = new Set();
+  for (const name of rawNames) {
+    const trimmed = String(name || "").trim();
+    if (!trimmed || /^(none|nobody|no one)$/i.test(trimmed)) continue;
+    const ch = matchCharacterByName(trimmed, presentList);
+    if (ch && !seen.has(ch.id)) {
+      seen.add(ch.id);
+      speakers.push(ch);
+      if (speakers.length >= cap) break;
+    }
+  }
+
+  const needsFallback = !parsedOk || (speakers.length === 0 && mustReply);
+  return {
+    ok: parsedOk,
+    needsFallback,
+    speakers,
+    speakerIds: speakers.map((c) => c.id),
+    speakerNames: speakers.map((c) => c.name),
+    reason,
+    events,
+    raw: String(rawText || "").slice(0, 500),
+    fallback: false,
+  };
+}
+
+// --- Feature 4: Per-Character Knowledge (Witnesses, Private Thoughts, Relationships) ---
+export function extractThought(text) {
+  const raw = String(text || "");
+  if (!raw) return { thought: "", publicText: "" };
+  const thoughts = [];
+  let pub = raw.replace(/<(thought|private)>([\s\S]*?)<\/\1>/gi, (_, _tag, inner) => {
+    const t = String(inner || "").trim();
+    if (t) thoughts.push(t);
+    return "";
+  });
+  // Handle unclosed <thought> while streaming
+  const openIdx = pub.search(/<(thought|private)>/i);
+  if (openIdx >= 0) {
+    const partial = pub.slice(openIdx).replace(/^<(thought|private)>/i, "").trim();
+    if (partial) thoughts.push(partial);
+    pub = pub.slice(0, openIdx);
+  }
+  return { thought: thoughts.join("\n").trim(), publicText: pub.replace(/^\s*\n+/, "").trim() };
+}
+
+export function activeSwipeThought(msg) {
+  if (!msg || !msg.extra || typeof msg.extra !== "object") return "";
+  const idx = Math.max(0, Number(msg.swipe_id) || 0);
+  if (Array.isArray(msg.extra.thoughts) && msg.extra.thoughts[idx]) {
+    return String(msg.extra.thoughts[idx]).trim();
+  }
+  if (typeof msg.extra.thought === "string" && msg.extra.thought.trim()) {
+    return msg.extra.thought.trim();
+  }
+  return "";
+}
+
+export function filterMessagesForWitness(messages = [], charId, { enabled = true, gapMarker = true } = {}) {
+  if (!enabled || !charId) return { messages: messages.slice(), filteredCount: 0 };
+  const out = [];
+  let filteredCount = 0;
+  let gapRun = 0;
+  const flushGap = () => {
+    if (gapRun > 0 && gapMarker) {
+      out.push({
+        _gapMarker: true,
+        role: "system",
+        content: "[Note: " + gapRun + " message" + (gapRun === 1 ? "" : "s") + " occurred while you were not present in the scene.]",
+      });
+    }
+    gapRun = 0;
+  };
+  for (const m of messages) {
+    const wits = m?.extra?.witnesses;
+    const isWitness = !Array.isArray(wits) || wits.includes(charId) || m.speaker_id === charId || m.is_system || m.role === "system";
+    if (isWitness) {
+      flushGap();
+      out.push(m);
+    } else {
+      filteredCount++;
+      gapRun++;
+    }
+  }
+  flushGap();
+  return { messages: out, filteredCount };
+}
+
+export function formatRelationshipsForChar(relationships = [], charId, charsById, userName = "User") {
+  if (!charId || !Array.isArray(relationships) || !relationships.length) return { text: "", count: 0 };
+  const mine = relationships.filter((r) => r && r.from_id === charId && (r.note || r.label || Number.isFinite(Number(r.affinity))));
+  if (!mine.length) return { text: "", count: 0 };
+  const fromName = charsById?.get?.(charId)?.name || "Character";
+  const lines = mine.map((r) => {
+    const targetName = r.to_id === "user" ? userName : (charsById?.get?.(r.to_id)?.name || r.to_name || "Unknown");
+    const meta = [];
+    if (r.label && String(r.label).trim()) meta.push(String(r.label).trim());
+    if (r.affinity !== undefined && r.affinity !== null && r.affinity !== "" && Number.isFinite(Number(r.affinity))) {
+      const a = Math.max(-100, Math.min(100, Math.round(Number(r.affinity))));
+      meta.push("affinity " + (a >= 0 ? "+" : "") + a);
+    }
+    const tag = meta.length ? " (" + meta.join(", ") + ")" : "";
+    const note = r.note ? ": " + String(r.note).trim() : "";
+    return "- " + targetName + tag + note;
+  });
+  return { text: "[" + fromName + "'s relationships:\n" + lines.join("\n") + "]", count: mine.length };
+}
+
+export function buildRelationshipSuggestPrompt({ groupMembers = [], messages = [], relationships = [], persona = null } = {}) {
+  const userName = persona?.name || "User";
+  const names = [userName, ...groupMembers.map((c) => c.name)].join(", ");
+  const recent = messages.filter((m) => !m.hidden).slice(-12).map((m) => {
+    const sp = m.role === "user" ? userName : (m.speaker_name || "Character");
+    return sp + ": " + extractThought(activeSwipeText(m)).publicText.slice(0, 220);
+  }).join("\n");
+  const sys = [
+    "Analyze the recent roleplay messages and suggest any meaningful relationship changes between characters (or with " + userName + ").",
+    'Respond ONLY with compact JSON: {"updates":[{"from":"CharA","to":"CharB","label":"trusts|dislikes|wary|ally|rival","affinity":25,"note":"short reason"}]}',
+    'Return up to 3 updates. Return {"updates":[]} if nothing meaningfully changed. Affinity is -100 to 100.',
+  ].join("\n");
+  const usr = "Participants: " + names + "\n\nRecent messages:\n" + (recent || "(none)");
+  return { messages: [{ role: "system", content: sys }, { role: "user", content: usr }] };
+}
+
+export function parseRelationshipSuggestions(rawText, groupMembers = [], userName = "User") {
+  const cleaned = String(rawText || "").replace(/<think>[\s\S]*?<\/think>/gi, "").replace(/```(?:json)?|```/gi, "").trim();
+  const a = cleaned.indexOf("{"), b = cleaned.lastIndexOf("}");
+  if (a < 0 || b <= a) return [];
+  try {
+    const obj = JSON.parse(cleaned.slice(a, b + 1));
+    const arr = Array.isArray(obj.updates) ? obj.updates : [];
+    const out = [];
+    for (const u of arr.slice(0, 5)) {
+      const fromChar = matchCharacterByName(u.from, groupMembers);
+      if (!fromChar) continue;
+      const toRaw = String(u.to || "").trim();
+      const isUser = toRaw.toLowerCase() === "user" || toRaw.toLowerCase() === userName.toLowerCase();
+      const toChar = isUser ? null : matchCharacterByName(toRaw, groupMembers);
+      if (!isUser && !toChar) continue;
+      const toId = isUser ? "user" : toChar.id;
+      if (toId === fromChar.id) continue;
+      out.push({
+        from_id: fromChar.id,
+        to_id: toId,
+        label: String(u.label || "").trim().slice(0, 40),
+        note: String(u.note || "").trim().slice(0, 240),
+        affinity: Number.isFinite(Number(u.affinity)) ? Math.max(-100, Math.min(100, Math.round(Number(u.affinity)))) : 0,
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+// --- Feature 5: Cleaner Replies (Stop, Stream Cut, Trim, Strip Prefix, Dedup, Length Hint) ---
+export function buildStopStrings({ userName = "User", otherNames = [], templateStop = [], stopAtOtherSpeakers = true } = {}) {
+  const out = [];
+  const add = (s) => { if (s && !out.includes(s)) out.push(s); };
+  for (const s of (templateStop || [])) add(String(s));
+  if (stopAtOtherSpeakers) {
+    const names = [userName, ...(otherNames || [])].map((n) => String(n || "").trim()).filter(Boolean);
+    for (const name of names) {
+      add("\n" + name + ":");
+      const first = name.split(/\s+/)[0];
+      if (first && first !== name && first.length >= 2) add("\n" + first + ":");
+    }
+  }
+  return out;
+}
+
+function buildImpersonationRegex(names = []) {
+  const escaped = [];
+  for (const raw of names) {
+    const n = String(raw || "").trim();
+    if (!n) continue;
+    escaped.push(escapeRegex(n));
+    const first = n.split(/\s+/)[0];
+    if (first && first !== n && first.length >= 2) escaped.push(escapeRegex(first));
+  }
+  if (!escaped.length) return null;
+  // Matches newline followed by optional markdown bold/bracket + Name + optional bold/bracket + colon
+  return new RegExp("\\r?\\n[\\t ]*(?:\\*{1,2}|\\[)?(?:" + escaped.join("|") + ")(?:\\*{1,2}|\\])?[\\t ]*:", "i");
+}
+
+export function createStreamCleaner({
+  speakerName = "", userName = "User", otherNames = [],
+  stopAtOtherSpeakers = true, stripLeadingName = true,
+} = {}) {
+  const allStopNames = stopAtOtherSpeakers ? [userName, ...(otherNames || [])].filter(Boolean) : [];
+  const stopRe = buildImpersonationRegex(allStopNames);
+  const maxNameLen = allStopNames.reduce((m, n) => Math.max(m, String(n || "").length), 0);
+  const holdLen = stopRe ? Math.min(48, Math.max(16, maxNameLen + 10)) : 0;
+  const spName = String(speakerName || "").trim();
+  const leadRe = (stripLeadingName && spName)
+    ? new RegExp("^(?:\\*{1,2}|\\[)?" + escapeRegex(spName) + "(?:\\*{1,2}|\\])?\\s*:\\s*", "i")
+    : null;
+
+  let buf = "";
+  let emitted = "";
+  let stopped = false;
+  let checkedLead = !leadRe;
+
+  function applyLeadingStrip() {
+    if (checkedLead) return true;
+    const minWait = spName.length + 6;
+    if (buf.length < minWait && !buf.includes(":") && !buf.includes("\n")) return false;
+    buf = buf.replace(leadRe, "");
+    checkedLead = true;
+    return true;
+  }
+
+  return {
+    push(chunk) {
+      if (stopped || !chunk) return { emit: "", stopped };
+      buf += String(chunk);
+      if (!applyLeadingStrip()) return { emit: "", stopped: false };
+      if (stopRe) {
+        // Test against tail of emitted + buf so patterns starting on a newline right at boundary are caught
+        const ctxPrefix = emitted.slice(-2);
+        const combined = ctxPrefix + buf;
+        const m = stopRe.exec(combined);
+        if (m) {
+          const cutInBuf = Math.max(0, m.index - ctxPrefix.length);
+          const emit = buf.slice(0, cutInBuf);
+          emitted += emit;
+          buf = "";
+          stopped = true;
+          return { emit, stopped: true };
+        }
+      }
+      if (buf.length > holdLen) {
+        const emit = buf.slice(0, buf.length - holdLen);
+        buf = buf.slice(buf.length - holdLen);
+        emitted += emit;
+        return { emit, stopped: false };
+      }
+      return { emit: "", stopped: false };
+    },
+    flush() {
+      if (stopped) return { emit: "", stopped: true };
+      if (!checkedLead && leadRe) {
+        buf = buf.replace(leadRe, "");
+        checkedLead = true;
+      }
+      if (stopRe) {
+        const ctxPrefix = emitted.slice(-2);
+        const m = stopRe.exec(ctxPrefix + buf);
+        if (m) {
+          const cutInBuf = Math.max(0, m.index - ctxPrefix.length);
+          const emit = buf.slice(0, cutInBuf);
+          emitted += emit;
+          buf = "";
+          stopped = true;
+          return { emit, stopped: true };
+        }
+      }
+      const emit = buf;
+      emitted += emit;
+      buf = "";
+      return { emit, stopped: false };
+    },
+    get text() { return emitted + buf; },
+    get stopped() { return stopped; },
+  };
+}
+
+export function cleanReplyText(rawText, {
+  speakerName = "", userName = "User", otherNames = [],
+  stopAtOtherSpeakers = true, trimIncomplete = true, stripLeadingName = true,
+} = {}) {
+  const { thought, publicText } = extractThought(rawText);
+  let text = publicText;
+  let strippedPrefix = false;
+  let cut = false;
+  let trimmed = false;
+
+  // 1. Strip leading "SpeakerName:"
+  const spName = String(speakerName || "").trim();
+  if (stripLeadingName && spName) {
+    const leadRe = new RegExp("^(?:\\*{1,2}|\\[)?" + escapeRegex(spName) + "(?:\\*{1,2}|\\])?\\s*:\\s*", "i");
+    const next = text.replace(leadRe, "");
+    if (next !== text) { text = next; strippedPrefix = true; }
+  }
+
+  // 2. Cut at impersonated user / other character lines
+  if (stopAtOtherSpeakers) {
+    const stopRe = buildImpersonationRegex([userName, ...(otherNames || [])]);
+    if (stopRe) {
+      const m = stopRe.exec(text);
+      if (m) {
+        text = text.slice(0, m.index).trimEnd();
+        cut = true;
+      }
+    }
+  }
+
+  // 3. Trim incomplete trailing sentence (only if there is a prior complete sentence)
+  if (trimIncomplete && text.length > 24) {
+    const t = text.trimEnd();
+    if (!/[.!?…"”’*)\]]$/.test(t)) {
+      // Find last terminal punctuation followed by whitespace or end
+      let lastEnd = -1;
+      const re = /[.!?…](?:["'”’*\])]*)(?=\s|$)/g;
+      let m;
+      while ((m = re.exec(t)) !== null) {
+        lastEnd = m.index + m[0].length;
+      }
+      if (lastEnd >= 12 && lastEnd < t.length) {
+        text = t.slice(0, lastEnd).trimEnd();
+        trimmed = true;
+      }
+    }
+  }
+
+  return { text: text.trim(), thought, cut, trimmed, strippedPrefix };
+}
+
+const DEDUP_STOPWORDS = new Set([
+  "the","and","for","that","with","from","this","they","have","been","were","will","would","could","should",
+  "into","onto","over","under","about","there","their","where","when","what","your","youre","just","like","then",
+]);
+
+function extractNgrams(text, n = 4) {
+  const words = String(text || "").toLowerCase().replace(/[^a-z0-9'\s]+/g, " ").split(/\s+/).filter(Boolean);
+  const grams = [];
+  for (let i = 0; i <= words.length - n; i++) {
+    const slice = words.slice(i, i + n);
+    // Ignore n-grams made purely of short stopwords
+    const contentWords = slice.filter((w) => w.length >= 4 && !DEDUP_STOPWORDS.has(w));
+    if (contentWords.length < 2) continue;
+    grams.push(slice.join(" "));
+  }
+  return grams;
+}
+
+export function detectRepeatedPhrases(candidateText, recentTexts = [], { ngramSize = 4, minHits = 2 } = {}) {
+  const cand = extractThought(candidateText).publicText;
+  if (!cand || !recentTexts.length) return { hasRepetition: false, phrases: [], score: 0 };
+  const recentSet = new Set();
+  for (const rt of recentTexts) {
+    const pub = extractThought(rt).publicText;
+    for (const g of extractNgrams(pub, ngramSize)) recentSet.add(g);
+  }
+  if (!recentSet.size) return { hasRepetition: false, phrases: [], score: 0 };
+  const candGrams = extractNgrams(cand, ngramSize);
+  const hits = [];
+  const seen = new Set();
+  for (const g of candGrams) {
+    if (recentSet.has(g) && !seen.has(g)) {
+      seen.add(g);
+      hits.push(g);
+    }
+  }
+  const hasRepetition = hits.length >= minHits;
+  return { hasRepetition, phrases: hits.slice(0, 5), score: hits.length };
+}
+
+export function buildLengthHint(character, settings = null) {
+  if (settings && settings.varyLengthByPersonality === false) return "";
+  const talk = Number(character?.talkativeness ?? 0.5);
+  const pers = String(character?.personality || "").toLowerCase();
+  const isTerse = /\b(terse|stoic|laconic|quiet|shy|blunt|reserved|few words|taciturn)\b/.test(pers);
+  const isVerbose = /\b(chatty|verbose|loquacious|dramatic|talkative|boisterous|theatrical|rambling)\b/.test(pers);
+  if (isTerse || talk < 0.33) return "Keep your reply brief and concise (1-2 sentences).";
+  if (isVerbose || talk > 0.68) return "Write an expressive, detailed reply (1-2 rich paragraphs).";
+  return "Write a natural, medium-length reply (2-4 sentences).";
+}
+
+// --- Feature 6: Typing & Human-Like Pacing ---
+export function computePacingDelay(prevReplyText = "", settings = null, { isGroup = true, rng = Math.random } = {}) {
+  const nat = normalizeNaturalSettings(settings);
+  if (!nat.typingAndPacing) return 0;
+  if (!isGroup && !nat.pacingInOneOnOne) return 0;
+  if (nat.pacingMaxMs <= 0) return 0;
+  const len = String(prevReplyText || "").trim().length;
+  // Scale between min and max based on previous reply length (0..400 chars)
+  const ratio = Math.max(0, Math.min(1, len / 400));
+  const base = nat.pacingMinMs + ratio * (nat.pacingMaxMs - nat.pacingMinMs);
+  const jitter = 0.85 + (typeof rng === "function" ? rng() : Math.random()) * 0.3;
+  return Math.max(0, Math.round(Math.min(nat.pacingMaxMs, Math.max(nat.pacingMinMs * 0.8, base * jitter))));
 }

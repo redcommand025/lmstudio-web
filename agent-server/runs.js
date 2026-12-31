@@ -9,6 +9,7 @@ import crypto from "node:crypto";
 import { cleanEffort, applyEffort, stripRejectedEffort } from "./effort.js";
 import { longFetch, describeUpstreamError } from "./http-agent.js";
 import * as C from "./context-core.js";
+import * as RP from "../roleplay-core.js";
 import { toolPhase } from "./phases.js";
 import { isPegError, retryTemp, isGptOss, withReplayReasoning, stripReplayReasoning, PEG_CHAT_MSG, PEG_AGENT_MSG } from "./recovery.js";
 
@@ -827,19 +828,37 @@ export class RunEngine {
   activeCount() { let n = 0; for (const r of this.runs.values()) if (ACTIVE.has(r.status)) n++; return n; }
   // Runs that are waiting on LM Studio (a run that is making an image isn't, so the GPU can be handed to ComfyUI).
   lmActiveCount() { let n = 0; for (const r of this.runs.values()) if (ACTIVE.has(r.status) && !r.imaging) n++; return n; }
-  // ---------- roleplay (v2.5.0) ----------
-  async _runRoleplay(r) {
-    await this._gpuReady(r);
-    const o = r.opts || {};
-    const rp = o.rp && typeof o.rp === "object" ? o.rp : {};
-    const s = o.sampler && typeof o.sampler === "object" ? o.sampler : {};
-    const msgs = Array.isArray(o.messages) ? o.messages : [];
-    let content = "", reasoning = "", usage = null, err = null;
-    r.partial = { content: "", reasoning: "" };
-    r.gen = { content: "", reasoning: "", contentAt: 0 };
-    r.pendingRpSave = r.pendingRpSave || [];
-    this._stage(r, "thinking");
-    if (r.stopRequested) return this._finish(r, "stopped");
+  // ---------- roleplay (v2.6.0 — natural group conversations) ----------
+  async _sleepInterruptible(r, ms) {
+    const end = Date.now() + Math.max(0, Number(ms) || 0);
+    while (!r.stopRequested && Date.now() < end) {
+      await new Promise((res) => setTimeout(res, Math.min(100, Math.max(10, end - Date.now()))));
+    }
+  }
+
+  async _lmSimpleCall(r, messages, { maxTokens = 140, temperature = 0.2, timeoutMs = 15000 } = {}) {
+    const ctrl = new AbortController();
+    r.ctrl = ctrl;
+    if (r.stopRequested) ctrl.abort();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    const headers = { "Content-Type": "application/json" };
+    if (this.cfg.lmstudioToken) headers.Authorization = "Bearer " + this.cfg.lmstudioToken;
+    try {
+      const body = { model: r.model, messages, stream: false, temperature, max_tokens: maxTokens };
+      const res = await longFetch(this.cfg.lmstudioUrl.replace(/\/+$/, "") + "/v1/chat/completions", {
+        method: "POST", headers, body: JSON.stringify(body), signal: ctrl.signal,
+      });
+      if (!res.ok) throw new Error("LM HTTP " + res.status);
+      const j = await res.json();
+      return String(j?.choices?.[0]?.message?.content || "");
+    } finally {
+      clearTimeout(timer);
+      if (r.ctrl === ctrl) r.ctrl = null;
+    }
+  }
+
+  async _streamRoleplayOnce(r, msgs, sampler, cleanerOpts, emitExtra = {}) {
+    const s = sampler && typeof sampler === "object" ? sampler : {};
     const buildBody = (strict) => {
       const b = { model: r.model, messages: msgs, stream: true, stream_options: { include_usage: true } };
       if (Number.isFinite(Number(s.temperature))) b.temperature = Number(s.temperature);
@@ -854,42 +873,123 @@ export class RunEngine {
       }
       return applyEffort(b, r.effort);
     };
-    try {
-      for (let attempt = 0; attempt < 2; attempt++) {
-        content = ""; reasoning = ""; usage = null;
-        try {
-          usage = await this._stream(r, buildBody(attempt === 1), (d) => {
-            const rc = d.reasoning_content || d.reasoning || "", c = d.content || "";
-            if (!rc && !c) return;
-            reasoning += rc; content += c;
-            r.partial.content = content; r.partial.reasoning = reasoning;
-            this._delta(r, "delta", { content: c, reasoning: rc });
-            this._trackDelta(r, c, rc);
+    let content = "", reasoning = "", usage = null, err = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      content = ""; reasoning = ""; usage = null;
+      const useCleaner = !!cleanerOpts?.enabled;
+      const cleaner = useCleaner ? RP.createStreamCleaner(cleanerOpts) : null;
+      let cutByStop = false;
+      try {
+        usage = await this._stream(r, buildBody(attempt === 1), (d) => {
+          const rc = d.reasoning_content || d.reasoning || "", c = d.content || "";
+          if (!rc && !c) return;
+          if (rc) reasoning += rc;
+          let emitC = c;
+          if (cleaner && c) {
+            const res = cleaner.push(c);
+            emitC = res.emit;
+            if (res.stopped) cutByStop = true;
+          }
+          if (emitC) content += emitC;
+          r.partial.content = content; r.partial.reasoning = reasoning;
+          if (emitC || rc) {
+            this._delta(r, "delta", { content: emitC, reasoning: rc, ...emitExtra });
+            this._trackDelta(r, emitC, rc);
             this._journal(r);
-          });
-          err = null; break;
-        } catch (e) {
-          if (e.name === "AbortError" || r.stopRequested) { err = null; break; }
-          err = e;
-          if (attempt === 0 && /400|422|unknown|unsupported|invalid/i.test(String(e.message || ""))) continue;
-          break;
+          }
+          if (cutByStop && r.ctrl) {
+            try { r.ctrl.abort(); } catch {}
+          }
+        });
+        if (cleaner && !cutByStop) {
+          const tail = cleaner.flush();
+          if (tail.emit) {
+            content += tail.emit;
+            r.partial.content = content;
+            this._delta(r, "delta", { content: tail.emit, reasoning: "", ...emitExtra });
+            this._trackDelta(r, tail.emit, "");
+          }
         }
+        err = null;
+        break;
+      } catch (e) {
+        if (cutByStop && !r.stopRequested) { err = null; break; }
+        if (e.name === "AbortError" || r.stopRequested) { err = null; break; }
+        err = e;
+        if (attempt === 0 && /400|422|unknown|unsupported|invalid/i.test(String(e.message || ""))) continue;
+        break;
       }
-    } catch (e) { if (e.name !== "AbortError") err = e; }
+    }
     this._flushDelta(r);
     if (usage) this._emit(r, "usage", { usage });
-    const full = (reasoning ? "<think>" + reasoning + "</think>\n\n" : "") + content.trim();
+    return { content, reasoning, usage, err };
+  }
+
+  async _runRoleplay(r) {
+    await this._gpuReady(r);
+    const o = r.opts || {};
+    const rp = o.rp && typeof o.rp === "object" ? o.rp : {};
+    const s = o.sampler && typeof o.sampler === "object" ? o.sampler : {};
+    r.partial = { content: "", reasoning: "" };
+    r.gen = { content: "", reasoning: "", contentAt: 0 };
+    r.pendingRpSave = r.pendingRpSave || [];
+    this._stage(r, "thinking");
+    if (r.stopRequested) return this._finish(r, "stopped");
+
+    // --- Group Turn Orchestration Mode (v2.6.0): smart speaker + multi/no reply + presence + per-char knowledge + cleaner + pacing ---
+    if (rp.turnPlan && typeof rp.turnPlan === "object") {
+      return this._runRoleplayTurnPlan(r, rp.turnPlan, s);
+    }
+
+    // --- Single-speaker mode (1:1, swipe, continue, impersonate, manual tap, ephemeral) ---
+    const msgs = Array.isArray(o.messages) ? o.messages : [];
+    const nat = rp.naturalSettings ? RP.normalizeNaturalSettings(rp.naturalSettings) : null;
+    const cleanerOpts = (nat?.cleanerReplies && rp.role !== "user" && !rp.ephemeral)
+      ? {
+          enabled: true,
+          speakerName: rp.speakerName || "",
+          userName: rp.userName || "User",
+          otherNames: Array.isArray(rp.otherNames) ? rp.otherNames : [],
+          stopAtOtherSpeakers: nat.stopAtOtherSpeakers !== false,
+          stripLeadingName: nat.stripLeadingName !== false,
+        }
+      : { enabled: false };
+
+    const res = await this._streamRoleplayOnce(r, msgs, s, cleanerOpts);
+    let rawContent = res.content;
+    let thought = "";
+    if (cleanerOpts.enabled && rawContent) {
+      const cleaned = RP.cleanReplyText(rawContent, {
+        ...cleanerOpts,
+        trimIncomplete: nat.trimIncomplete !== false,
+      });
+      rawContent = cleaned.text;
+      thought = cleaned.thought;
+    } else if (rawContent && nat?.perCharKnowledge && nat?.privateThoughts && rp.role !== "user" && !rp.ephemeral) {
+      const ex = RP.extractThought(rawContent);
+      rawContent = ex.publicText;
+      thought = ex.thought;
+    }
+
+    const full = (res.reasoning ? "<think>" + res.reasoning + "</think>\n\n" : "") + rawContent.trim();
+    const witnesses = Array.isArray(rp.witnesses) ? rp.witnesses : null;
     if (full.trim() && !rp.ephemeral) {
       this._stage(r, "reviewing", { reviewText: "Saving reply…" });
       const nowIso = new Date().toISOString();
       if (rp.swipeMsgId && Array.isArray(rp.prevSwipes)) {
         const swipes = [...rp.prevSwipes, full];
         const swipe_id = swipes.length - 1;
-        r.pendingRpSave.push({ method: "PATCH", id: rp.swipeMsgId, body: { swipes, swipe_id, updated_at: nowIso } });
+        const prevExtra = rp.prevExtra && typeof rp.prevExtra === "object" ? { ...rp.prevExtra } : {};
+        if (thought) {
+          const th = Array.isArray(prevExtra.thoughts) ? prevExtra.thoughts.slice() : new Array(rp.prevSwipes.length).fill("");
+          th[swipe_id] = thought;
+          prevExtra.thoughts = th;
+        }
+        r.pendingRpSave.push({ method: "PATCH", id: rp.swipeMsgId, body: { swipes, swipe_id, extra: prevExtra, updated_at: nowIso } });
         await this._flush(r);
-        this._emit(r, "rpmsg", { id: rp.swipeMsgId, mode: "swipe", swipes, swipe_id, content: full, speaker_id: rp.speakerId || null, speaker_name: rp.speakerName || "" });
+        this._emit(r, "rpmsg", { id: rp.swipeMsgId, mode: "swipe", swipes, swipe_id, content: full, extra: prevExtra, speaker_id: rp.speakerId || null, speaker_name: rp.speakerName || "" });
       } else if (rp.continueMsgId && Array.isArray(rp.prevSwipes)) {
-        const idx = Math.max(0, Math.min(rp.prevSwipes.length - 1, Number(rp.swipeIdx) || 0));
+        const idx = Math.max(0, Math.min(rp.prevSwipes.length - 1, Number(rp.continueSwipeId) || 0));
         const swipes = rp.prevSwipes.slice();
         const base = String(swipes[idx] || "");
         swipes[idx] = base + (base ? joinGap(base, full) : "") + full;
@@ -898,23 +998,237 @@ export class RunEngine {
         this._emit(r, "rpmsg", { id: rp.continueMsgId, mode: "continue", swipes, swipe_id: idx, content: swipes[idx], speaker_id: rp.speakerId || null, speaker_name: rp.speakerName || "" });
       } else {
         const msgId = rp.msgId && /^[0-9a-f-]{36}$/i.test(rp.msgId) ? rp.msgId : crypto.randomUUID();
+        const extra = { model: r.model };
+        if (witnesses) extra.witnesses = witnesses;
+        if (thought) extra.thoughts = [thought];
         const row = {
           id: msgId, user_id: r.userId, chat_id: r.convId,
           role: rp.role === "user" ? "user" : "assistant",
           speaker_id: rp.speakerId || null, speaker_name: String(rp.speakerName || ""),
           swipes: [full], swipe_id: 0, hidden: false, pinned: false, is_system: false,
-          extra: { model: r.model }, seq: Number.isFinite(Number(rp.seq)) ? Number(rp.seq) : 0,
+          extra, seq: Number.isFinite(Number(rp.seq)) ? Number(rp.seq) : 0,
           created_at: nowIso, updated_at: nowIso,
         };
         r.pendingRpSave.push({ method: "POST", id: msgId, body: row });
         await this._flush(r);
-        this._emit(r, "rpmsg", { id: msgId, mode: "new", row, content: full, speaker_id: row.speaker_id, speaker_name: row.speaker_name });
+        this._emit(r, "rpmsg", { id: msgId, mode: "new", row, content: full, extra, speaker_id: row.speaker_id, speaker_name: row.speaker_name });
       }
     } else if (full.trim() && rp.ephemeral) {
       this._emit(r, "rpmsg", { mode: "ephemeral", content: full });
     }
-    if (err) {
-      const why = err.friendly ? err.message : (describeUpstreamError(err) || err.message || String(err));
+    if (res.err) {
+      const why = res.err.friendly ? res.err.message : (describeUpstreamError(res.err) || res.err.message || String(res.err));
+      this._emit(r, "error", { message: why });
+      this._stage(r, "error", { message: why });
+      return this._finish(r, "error");
+    }
+    return this._finish(r, r.stopRequested ? "stopped" : "done");
+  }
+
+  async _runRoleplayTurnPlan(r, plan, sampler) {
+    const group = plan.group || null;
+    const allChars = Array.isArray(plan.characters) ? plan.characters.map((c) => RP.normalizeCharacter(c)) : [];
+    const charsById = new Map(allChars.map((c) => [c.id, c]));
+    const nat = RP.normalizeNaturalSettings(plan.naturalSettings, group?.natural_settings);
+    const allMemberIds = (Array.isArray(group?.members) ? group.members : []).filter((m) => !m.muted && charsById.has(m.character_id)).map((m) => m.character_id);
+    let presentIds = nat.scenePresence && Array.isArray(plan.presentIds)
+      ? plan.presentIds.filter((id) => allMemberIds.includes(id))
+      : allMemberIds.slice();
+    const turnMessages = Array.isArray(plan.messages) ? plan.messages.slice() : [];
+    const persona = plan.persona || { name: "User", description: "" };
+    const userName = persona?.name || "User";
+    const lorebooks = Array.isArray(plan.lorebooks) ? plan.lorebooks : [];
+    const relationships = Array.isArray(plan.relationships) ? plan.relationships : [];
+    let nextSeq = Number.isFinite(Number(plan.nextSeq)) ? Number(plan.nextSeq) : turnMessages.length;
+
+    // Step 1: Decide speaker(s) (smart LM call or forced/fallback)
+    let speakers = [];
+    let decision = null;
+    const strategy = group?.activation_strategy || "natural_smart";
+    const useSmart = !plan.forceSpeakerId && (strategy === "natural_smart" || (strategy === "natural" && nat.smartSpeaker));
+
+    if (plan.forceSpeakerId) {
+      const fc = charsById.get(plan.forceSpeakerId);
+      if (fc) speakers = [fc];
+      decision = {
+        mode: "manual", speakers: speakers.map((c) => c.id), speakerIds: speakers.map((c) => c.id),
+        speakerNames: speakers.map((c) => c.name), reason: "Manually selected", events: [], fallback: false,
+      };
+    } else if (useSmart) {
+      this._emit(r, "rptyping", { speakerId: null, speakerName: "", label: "Deciding who speaks…", delayMs: 0 });
+      const decPrompt = RP.buildSpeakerDecisionPrompt({
+        group, charactersById: charsById, presentIds, messages: turnMessages, persona, settings: nat,
+      });
+      let parsed = null;
+      try {
+        const raw = await this._lmSimpleCall(r, decPrompt.messages, { maxTokens: 140, temperature: 0.2, timeoutMs: 15000 });
+        parsed = RP.parseSpeakerDecision(raw, {
+          presentChars: decPrompt.presentChars, allChars: decPrompt.allChars,
+          maxSpeakers: decPrompt.cap, allowNoReply: nat.allowNoReply,
+          forceAtLeastOne: decPrompt.mustReply, multiReply: nat.multiReply,
+          autoDetectPresence: nat.scenePresence && nat.autoDetectPresence,
+        });
+      } catch (e) {
+        if (r.stopRequested) return this._finish(r, "stopped");
+        parsed = { ok: false, needsFallback: true, speakers: [], speakerIds: [], speakerNames: [], reason: "Decision call failed: " + (e.message || e), events: [], raw: "", fallback: true };
+      }
+
+      // Apply any detected enter/leave presence events
+      if (nat.scenePresence && nat.autoDetectPresence && parsed.events?.length) {
+        for (const ev of parsed.events) {
+          presentIds = RP.applyPresenceEvent(presentIds, allMemberIds, ev.charId, ev.action);
+        }
+      }
+
+      if (parsed.needsFallback) {
+        const fb = RP.pickNextSpeaker(group, charsById, turnMessages, { presentIds: nat.scenePresence ? presentIds : null });
+        speakers = fb ? [fb] : [];
+        decision = {
+          mode: "smart", speakerIds: speakers.map((c) => c.id), speakerNames: speakers.map((c) => c.name),
+          reason: parsed.reason || "Fallback to rule-based Natural", events: parsed.events || [],
+          raw: parsed.raw || "", promptPreview: decPrompt.promptPreview, fallback: true, presentIds,
+          at: new Date().toISOString(),
+        };
+      } else {
+        speakers = parsed.speakers;
+        decision = {
+          mode: "smart", speakerIds: parsed.speakerIds, speakerNames: parsed.speakerNames,
+          reason: parsed.reason || "", events: parsed.events || [],
+          raw: parsed.raw || "", promptPreview: decPrompt.promptPreview, fallback: false, presentIds,
+          at: new Date().toISOString(),
+        };
+      }
+    } else {
+      const sp = RP.pickNextSpeaker(group, charsById, turnMessages, { presentIds: nat.scenePresence ? presentIds : null });
+      speakers = sp ? [sp] : [];
+      decision = {
+        mode: strategy, speakerIds: speakers.map((c) => c.id), speakerNames: speakers.map((c) => c.name),
+        reason: "Rule-based (" + strategy + ")", events: [], fallback: false, presentIds, at: new Date().toISOString(),
+      };
+    }
+
+    this._emit(r, "rpdecision", decision);
+
+    // Persist updated natural_state (present_ids + last_decision) to rp_chats
+    const baseNaturalState = plan.naturalState && typeof plan.naturalState === "object" ? { ...plan.naturalState } : {};
+    const nextNaturalState = { ...baseNaturalState, present_ids: presentIds, last_decision: decision };
+    await this._patchConv(r, { natural_state: nextNaturalState, updated_at: new Date().toISOString() });
+
+    if (r.stopRequested) return this._finish(r, "stopped");
+
+    // Step 2: Zero-speaker (no reply) case
+    if (!speakers.length) {
+      this._emit(r, "rpnoreply", { reason: decision.reason || "No character chose to speak." });
+      return this._finish(r, "done");
+    }
+
+    // Step 3: Chained speaker loop with per-character prompts, cleaner, dedup & human-like pacing
+    const activeGroupMembers = allMemberIds.map((id) => charsById.get(id)).filter(Boolean);
+    let prevReplyText = "";
+    let lastErr = null;
+    let timedState = plan.timedState || null;
+
+    for (let i = 0; i < speakers.length; i++) {
+      if (r.stopRequested) return this._finish(r, "stopped");
+      const sp = speakers[i];
+
+      // Feature 6: Human-like pacing delay between chained replies
+      if (i > 0 && nat.typingAndPacing) {
+        const delayMs = RP.computePacingDelay(prevReplyText, nat, { isGroup: true });
+        if (delayMs > 0) {
+          this._emit(r, "rptyping", { speakerId: sp.id, speakerName: sp.name, avatar: sp.avatar || "", delayMs, index: i, total: speakers.length });
+          await this._sleepInterruptible(r, delayMs);
+          if (r.stopRequested) return this._finish(r, "stopped");
+        }
+      }
+
+      const otherNames = activeGroupMembers.filter((m) => m.id !== sp.id).map((m) => m.name);
+      const buildForSpeaker = (antiRepeatPhrases = []) => RP.buildRoleplayPrompt({
+        character: sp, group, groupMembers: activeGroupMembers, persona, messages: turnMessages,
+        lorebooks, timedState, authorNote: plan.authorNote || null,
+        summary: plan.summary || "", summarySettings: plan.summarySettings || null,
+        memoryNotes: Array.isArray(plan.memoryNotes) ? plan.memoryNotes : [],
+        templatePreset: plan.templatePreset || "chat_completion",
+        maxContext: Number(plan.maxContext) || 8192, maxResponseTokens: Number(sampler?.max_tokens) || 512,
+        mode: "normal", naturalSettings: nat, presentIds: nat.scenePresence ? presentIds : null,
+        relationships, antiRepeatPhrases,
+      });
+
+      let built = buildForSpeaker([]);
+      timedState = built.lorebookResult?.nextTimedState || timedState;
+      const mergedSampler = {
+        ...sampler,
+        stop: [...(Array.isArray(sampler?.stop) ? sampler.stop : []), ...(built.naturalMeta?.stopStrings || [])].slice(0, 8),
+      };
+      const cleanerOpts = nat.cleanerReplies
+        ? {
+            enabled: true, speakerName: sp.name, userName, otherNames,
+            stopAtOtherSpeakers: nat.stopAtOtherSpeakers !== false,
+            stripLeadingName: nat.stripLeadingName !== false,
+          }
+        : { enabled: false };
+
+      this._emit(r, "rpturn", { index: i, total: speakers.length, speakerId: sp.id, speakerName: sp.name, avatar: sp.avatar || "", naturalMeta: built.naturalMeta, promptTokens: built.promptTokens });
+      this._emit(r, "rptyping", { speakerId: sp.id, speakerName: sp.name, avatar: sp.avatar || "", delayMs: 0, index: i, total: speakers.length });
+
+      r.partial = { content: "", reasoning: "" };
+      let res = await this._streamRoleplayOnce(r, built.messages, mergedSampler, cleanerOpts, { speakerId: sp.id, turnIndex: i });
+      if (r.stopRequested) return this._finish(r, "stopped");
+      if (res.err) { lastErr = res.err; break; }
+
+      // Feature 5: N-gram repetition check -> single light regeneration if repeated phrases detected
+      if (nat.cleanerReplies && nat.dedupPhrases && res.content) {
+        const recentAsst = turnMessages.filter((m) => m.role === "assistant" && !m.hidden).slice(-6).map((m) => RP.activeSwipeText(m));
+        const rep = RP.detectRepeatedPhrases(res.content, recentAsst);
+        if (rep.hasRepetition && rep.phrases.length) {
+          built = buildForSpeaker(rep.phrases);
+          this._emit(r, "rpretry", { index: i, speakerId: sp.id, reason: "Avoiding repeated phrases", phrases: rep.phrases });
+          r.partial = { content: "", reasoning: "" };
+          const retryRes = await this._streamRoleplayOnce(r, built.messages, mergedSampler, cleanerOpts, { speakerId: sp.id, turnIndex: i });
+          if (r.stopRequested) return this._finish(r, "stopped");
+          if (!retryRes.err && retryRes.content.trim()) res = retryRes;
+        }
+      }
+
+      let rawContent = res.content;
+      let thought = "";
+      if (cleanerOpts.enabled && rawContent) {
+        const cleaned = RP.cleanReplyText(rawContent, { ...cleanerOpts, trimIncomplete: nat.trimIncomplete !== false });
+        rawContent = cleaned.text;
+        thought = cleaned.thought;
+      } else if (rawContent && nat.perCharKnowledge && nat.privateThoughts) {
+        const ex = RP.extractThought(rawContent);
+        rawContent = ex.publicText;
+        thought = ex.thought;
+      }
+
+      const full = (res.reasoning ? "<think>" + res.reasoning + "</think>\n\n" : "") + rawContent.trim();
+      if (!full.trim()) continue;
+
+      const nowIso = new Date().toISOString();
+      const msgId = crypto.randomUUID();
+      const extra = { model: r.model };
+      if (nat.scenePresence) extra.witnesses = presentIds.slice();
+      if (thought) extra.thoughts = [thought];
+      if (i === 0 && decision) extra.speaker_decision = { speakers: decision.speakerNames, reason: decision.reason, events: decision.events, mode: decision.mode, fallback: decision.fallback };
+      const row = {
+        id: msgId, user_id: r.userId, chat_id: r.convId,
+        role: "assistant", speaker_id: sp.id, speaker_name: sp.name,
+        swipes: [full], swipe_id: 0, hidden: false, pinned: false, is_system: false,
+        extra, seq: nextSeq++, created_at: nowIso, updated_at: nowIso,
+      };
+      r.pendingRpSave.push({ method: "POST", id: msgId, body: row });
+      await this._flush(r);
+      this._emit(r, "rpmsg", { id: msgId, mode: "new", row, content: full, extra, speaker_id: sp.id, speaker_name: sp.name, turnIndex: i });
+      turnMessages.push(row);
+      prevReplyText = rawContent;
+    }
+
+    if (timedState) {
+      await this._patchConv(r, { timed_state: timedState, updated_at: new Date().toISOString() });
+    }
+    if (lastErr) {
+      const why = lastErr.friendly ? lastErr.message : (describeUpstreamError(lastErr) || lastErr.message || String(lastErr));
       this._emit(r, "error", { message: why });
       this._stage(r, "error", { message: why });
       return this._finish(r, "error");

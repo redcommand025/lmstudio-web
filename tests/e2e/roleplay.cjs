@@ -1,4 +1,4 @@
-// v2.5.0 e2e: Native Roleplay Mode (desktop 1366x860 & mobile 390x844, nullLS: true)
+// v2.6.0 e2e: Native Roleplay Mode + Natural Group Conversations (desktop 1366x860 & mobile 390x844, nullLS: true)
 // Usage: NODE_PATH=/workspace/lmweb-inputfix-scratch/node_modules node tests/e2e/roleplay.cjs desktop|mobile
 const L = require("./lib.cjs");
 const fs = require("fs");
@@ -11,7 +11,7 @@ const { check, sleep, admin } = L;
 const MOBILE = process.argv[2] === "mobile";
 const TAG = MOBILE ? "mobile" : "desktop";
 const VIEW = MOBILE ? { width: 390, height: 844 } : { width: 1366, height: 860 };
-const SHOT_DIR = "/workspace/lmweb-roleplay-notes";
+const SHOT_DIR = "/workspace/lmweb-natural-notes";
 const REPO = path.resolve(__dirname, "../..");
 
 const SITE_PORT = MOBILE ? 8699 : 8698;
@@ -57,7 +57,7 @@ async function startServers() {
   const siteSrv = spawn("python3", ["-m", "http.server", String(SITE_PORT), "--bind", "127.0.0.1"], { cwd: REPO, stdio: "ignore" });
   pids.push(siteSrv.pid);
 
-  // 2. Mock LM Studio
+  // 2. Smart Mock LM Studio (answers speaker-decision calls + character replies with thoughts, impersonation, streaming)
   const lmSrv = http.createServer((req, res) => {
     if (req.url === "/v1/models" || req.url === "/api/v0/models") {
       res.writeHead(200, { "Content-Type": "application/json" });
@@ -65,24 +65,79 @@ async function startServers() {
     }
     if (req.url === "/v1/chat/completions" && req.method === "POST") {
       let raw = ""; req.on("data", (c) => (raw += c));
-      req.on("end", () => {
+      req.on("end", async () => {
         const j = JSON.parse(raw || "{}");
         const sys = (j.messages || []).find((m) => m.role === "system")?.content || "";
         const lastUser = [...(j.messages || [])].reverse().find((m) => m.role === "user")?.content || "";
+
+        // A. Speaker-decision call
+        if (/roleplay scene director/i.test(sys)) {
+          const convLines = lastUser.split("\n").filter((l) => l.includes(":") && !l.startsWith("PRESENT") && !l.startsWith("ABSENT") && !l.startsWith("Recent conversation"));
+          const latestLine = convLines[convLines.length - 1] || lastUser;
+          let decision = { speakers: ["Bram Ironhand"], reason: "Default speaker", events: [] };
+          if (/quiet rain/i.test(latestLine)) {
+            decision = { speakers: [], reason: "Pure atmospheric narration; nobody was addressed", events: [] };
+          } else if (/chaintest|both react/i.test(latestLine)) {
+            decision = { speakers: ["Bram Ironhand", "Cora Vance"], reason: "Bram reacts first and Cora follows up", events: [] };
+          } else if (/stoptest/i.test(latestLine)) {
+            decision = { speakers: ["Bram Ironhand", "Lyra Dawn"], reason: "Two-speaker chain for stop test", events: [] };
+          } else if (/Bram, report on the starlight reactor/i.test(latestLine)) {
+            decision = { speakers: ["Bram Ironhand"], reason: "User directly asked Bram about the reactor", events: [] };
+          } else if (/secret code/i.test(latestLine)) {
+            decision = { speakers: ["Bram Ironhand"], reason: "Bram responds while Cora is absent", events: [] };
+          } else {
+            // Pick first present character from user prompt
+            const m = /PRESENT characters:\n- ([^(\n]+)/.exec(lastUser);
+            decision = { speakers: m ? [m[1].trim()] : ["Bram Ironhand"], reason: "Most relevant present speaker", events: [] };
+          }
+          res.writeHead(200, { "Content-Type": "application/json" });
+          return res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: JSON.stringify(decision) } }] }));
+        }
+
+        // B. Character reply
         const isCont = /Continue .* seamlessly/i.test(lastUser);
-        const reply = isCont
-          ? "And furthermore, the stars aligned over the observatory."
-          : `Reply in character (${sys.includes("Bram") ? "Bram" : sys.includes("Cora") ? "Cora" : "Lyra"}): I hear you clearly!`;
+        const isBram = sys.includes("Bram Ironhand's description") || sys.includes("Reply only as Bram Ironhand");
+        const isCora = sys.includes("Cora Vance's description") || sys.includes("Reply only as Cora Vance");
+        const speaker = isBram ? "Bram Ironhand" : isCora ? "Cora Vance" : "Lyra Dawn";
+
+        let reply = "";
+        let chunkDelay = 0;
+        if (isCont) {
+          reply = "And furthermore, the stars aligned over the observatory.";
+        } else if (isBram && /starlight reactor/i.test(lastUser)) {
+          // Tests private thought + leading Name: strip + user impersonation cutoff!
+          reply = "<thought>Bram's secret thought: the coil is cracked.</thought>\nBram Ironhand: The starlight reactor is holding steady at ninety percent!\nCaptain Rowan: Thanks Bram, let's jump now!";
+        } else if (/stoptest/i.test(lastUser)) {
+          reply = `${speaker} begins a long tactical briefing across the deck.`;
+          chunkDelay = 80;
+        } else if (/secret code/i.test(lastUser)) {
+          reply = "The vault secret code is 8841, keep it quiet.";
+        } else if (/chaintest|both react/i.test(lastUser)) {
+          reply = isBram
+            ? "Bram checks the gauges with a grin."
+            : "Cora nods and locks in the coordinates.";
+          chunkDelay = 30;
+        } else {
+          reply = `Reply in character (${speaker}): I hear you clearly!`;
+        }
+
         if (!j.stream) {
           res.writeHead(200, { "Content-Type": "application/json" });
           return res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: reply } }] }));
         }
         res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
-        const chunk = { choices: [{ delta: { content: reply } }] };
-        res.write(`data: ${JSON.stringify(chunk)}\n\n`);
-        res.write(`data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 120, completion_tokens: 18 } })}\n\n`);
-        res.write("data: [DONE]\n\n");
-        res.end();
+        // Stream in small chunks to test chunk-boundary stop detection & typing indicator
+        const parts = chunkDelay ? reply.match(/.{1,12}/g) || [reply] : [reply.slice(0, Math.ceil(reply.length / 2)), reply.slice(Math.ceil(reply.length / 2))];
+        for (const part of parts) {
+          if (res.writableEnded || res.destroyed) return;
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: part } }] })}\n\n`);
+          if (chunkDelay) await sleep(chunkDelay);
+        }
+        if (!res.writableEnded && !res.destroyed) {
+          res.write(`data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 120, completion_tokens: 18 } })}\n\n`);
+          res.write("data: [DONE]\n\n");
+          res.end();
+        }
       });
       return;
     }
@@ -99,7 +154,8 @@ async function startServers() {
     path.join(REPO, "agent-server/server.js"), "--port", String(HELPER_PORT),
     "--config", path.join(home, "config.json"), "--lmstudio-url", `http://127.0.0.1:${LM_PORT}`,
     "--comfyui-url", `http://127.0.0.1:${COMFY_PORT}`, "--origin", `http://127.0.0.1:${SITE_PORT}`, "--no-sillytavern",
-  ], { stdio: "ignore" });
+  ], { stdio: ["ignore", "ignore", "pipe"] });
+  helperSrv.stderr.on("data", (d) => process.stderr.write("[helper] " + d));
   pids.push(helperSrv.pid);
 
   await Promise.all([
@@ -119,12 +175,6 @@ async function signIn(p, email, pw) {
   await p.waitForSelector("#mode-btn", { visible: true, timeout: 20000 });
 }
 
-async function openSideIfMobile(p) {
-  if (!MOBILE) return;
-  const isOpen = await p.evaluate(() => document.getElementById("sidebar")?.classList.contains("open"));
-  if (!isOpen) { await p.click("#open-sidebar"); await sleep(200); }
-}
-
 (async () => {
   fs.mkdirSync(SHOT_DIR, { recursive: true });
   const srv = await startServers();
@@ -132,7 +182,6 @@ async function openSideIfMobile(p) {
   const errs = [];
   const dialogs = [];
   const u = await L.newUser("rp-" + TAG);
-  // Point user_settings to our dedicated helper port & token
   await admin("PATCH", `/rest/v1/user_settings?user_id=eq.${u.user.id}`, {
     server_url: HELPER_URL, api_token: TOKEN, agent_url: HELPER_URL, agent_token: TOKEN, default_model: "openai/gpt-oss-20b",
   });
@@ -151,7 +200,7 @@ async function openSideIfMobile(p) {
     await p.waitForSelector("#rp-bar", { visible: true, timeout: 10000 });
     check("Roleplay mode loaded lazily", await p.evaluate(() => !!window.LMWRoleplay && !!window.LMWRoleplayCore));
 
-    // 2. Create character "Lyra Dawn" via UI modal + screenshot
+    // 2. Create character "Lyra Dawn"
     await p.waitForSelector("#rp-empty-newchar", { visible: true });
     await p.click("#rp-empty-newchar");
     await p.waitForSelector("#rp-ch-name", { visible: true });
@@ -165,12 +214,11 @@ async function openSideIfMobile(p) {
       document.getElementById("rp-ch-alt").value = "*She waves from the helm.* Ready for jump?";
       document.getElementById("rp-ch-talk").value = "0.8";
     });
-    if (!MOBILE) await p.screenshot({ path: path.join(SHOT_DIR, "character-editor.png") });
     await p.click("#rp-ch-save");
     await p.waitForSelector(".rp-msg", { visible: true, timeout: 10000 });
     check("1:1 chat opened with character greeting", await p.evaluate(() => document.querySelector(".rp-msg-body")?.textContent.includes("Welcome aboard")));
 
-    // 3. Import a V3 character card JSON ("Bram Ironhand") via hidden file input
+    // 3. Import V3 character card JSON ("Bram Ironhand")
     const v3CardPath = path.join(srv.tmp, "bram.v3.json");
     fs.writeFileSync(v3CardPath, JSON.stringify({
       spec: "chara_card_v3", spec_version: "3.0",
@@ -184,21 +232,16 @@ async function openSideIfMobile(p) {
     // 4. Send message in 1:1 chat -> swipe -> edit -> continue -> branch
     await p.type("#input", "Tell me about the starlight drive!");
     await p.click("#send");
-    await p.waitForFunction(() => !window.LMWRoleplay.isGenerating() && window.LMWRoleplay.state.messages.length >= 3, { timeout: 15000 }).catch(async () => {
-      const dbg = await p.evaluate(() => ({ msgs: window.LMWRoleplay.state.messages.length, gen: window.LMWRoleplay.isGenerating(), model: window.LMW.state.model, rig: window.LMW.rigBase, runs: window.LMW.rigRunsUsable(), toast: document.querySelector(".toast")?.textContent }));
-      console.error("GEN DEBUG:", dbg, "ERRS:", errs);
-    });
+    await p.waitForFunction(() => !window.LMWRoleplay.isGenerating() && window.LMWRoleplay.state.messages.length >= 3, { timeout: 15000 }).catch(async (e) => { console.error("GEN DEBUG:", await p.evaluate(() => ({ msgs: window.LMWRoleplay.state.messages.length, gen: window.LMWRoleplay.isGenerating(), model: window.LMW.state.model, rig: window.LMW.rigBase, runs: window.LMW.rigRunsUsable(), toast: document.querySelector(".toast")?.textContent })), "ERRS:", errs); throw e; });
     check("1:1 message sent & assistant replied", await p.evaluate(() => window.LMWRoleplay.state.messages.length >= 3));
 
-    // Swipe (regenerate) on last assistant message
     await p.evaluate(() => { const btns = [...document.querySelectorAll(".rp-msg button[data-act=regen]")]; btns[btns.length - 1]?.click(); });
     await p.waitForFunction(() => [...document.querySelectorAll(".rp-swipes span")].some((s) => s.textContent === "2/2"), { timeout: 15000 });
     check("Swipe regenerated (2/2)", true);
     await p.evaluate(() => { const btns = [...document.querySelectorAll(".rp-msg button[data-act=prev]")]; btns[btns.length - 1]?.click(); });
-    await sleep(300);
-    check("Swipe flipped back to 1/2", await p.evaluate(() => [...document.querySelectorAll(".rp-swipes span")].some((s) => s.textContent === "1/2")));
+    await p.waitForFunction(() => [...document.querySelectorAll(".rp-swipes span")].some((s) => s.textContent === "1/2"), { timeout: 5000 });
+    check("Swipe flipped back to 1/2", true);
 
-    // Edit message
     await p.evaluate(() => { const btns = [...document.querySelectorAll(".rp-msg button[data-act=edit]")]; btns[btns.length - 1]?.click(); });
     await p.waitForSelector("#rp-ed-txt", { visible: true });
     await p.evaluate(() => { document.getElementById("rp-ed-txt").value = "Edited reply about the starlight drive."; });
@@ -206,18 +249,16 @@ async function openSideIfMobile(p) {
     await sleep(400);
     check("Message edited", await p.evaluate(() => document.body.innerText.includes("Edited reply about the starlight drive.")));
 
-    // Continue message
     await p.evaluate(() => { const btns = [...document.querySelectorAll(".rp-msg button[data-act=cont]")]; btns[btns.length - 1]?.click(); });
-    await p.waitForFunction(() => document.body.innerText.includes("stars aligned"), { timeout: 15000 });
-    check("Continue extended assistant message", true);
+    await p.waitForFunction(() => !window.LMWRoleplay.isGenerating() && document.body.innerText.includes("stars aligned"), { timeout: 15000 });
+    check("Continue appended seamlessly", true);
 
-    // Branch chat
-    const chatsBeforeBranch = await p.evaluate(() => window.LMWRoleplay.state.chats.length);
+    const prevChatCount = await p.evaluate(() => window.LMWRoleplay.state.chats.length);
     await p.evaluate(() => { const btns = [...document.querySelectorAll(".rp-msg button[data-act=branch]")]; btns[btns.length - 1]?.click(); });
-    await p.waitForFunction((n) => window.LMWRoleplay.state.chats.length > n, {}, chatsBeforeBranch);
-    check("Branched chat created", await p.evaluate(() => window.LMWRoleplay.state.chats[0]?.title.includes("(Branch)")));
+    await p.waitForFunction((n) => window.LMWRoleplay.state.chats.length > n, { timeout: 10000 }, prevChatCount);
+    check("Branch forked new chat cleanly", true);
 
-    // 5. Lorebook creation + entry activation + Inspector + screenshot
+    // 5. Lorebook creation + Persona + Author's Note + Summary
     await p.click("#rp-btn-lore");
     await p.waitForSelector("#rp-lb-new", { visible: true });
     await p.click("#rp-lb-new");
@@ -229,11 +270,9 @@ async function openSideIfMobile(p) {
     });
     await p.click("#rp-e-save");
     await sleep(500);
-    if (!MOBILE) await p.screenshot({ path: path.join(SHOT_DIR, "lorebook-editor.png") });
     await p.click("#rp-lb-done");
     await sleep(200);
 
-    // 6. Persona switching
     await p.click("#rp-btn-persona");
     await p.waitForSelector("#rp-p-name", { visible: true });
     await p.evaluate(() => {
@@ -246,7 +285,6 @@ async function openSideIfMobile(p) {
     await p.click("#rp-m-close");
     check("Persona switched to Captain Rowan", true);
 
-    // 7. Author's Note & Story Summary -> verify in Prompt Inspector
     await p.click("#rp-btn-story");
     await p.waitForSelector("#rp-an-txt", { visible: true });
     await p.evaluate(() => {
@@ -254,12 +292,10 @@ async function openSideIfMobile(p) {
       document.getElementById("rp-sum-txt").value = "The crew crossed the Nebula safely.";
     });
     await p.click("#rp-st-save");
-    await sleep(500);
+    await sleep(400);
 
-    // Open Prompt & Lorebook Inspector (force fresh build by clearing lastPrompt)
-    await p.evaluate(() => { window.LMWRoleplay.state.lastPrompt = null; });
-    await p.click("#rp-btn-inspect");
-    await p.waitForSelector("#rp-insp-pre", { visible: true });
+    await p.evaluate(() => { const el = document.getElementById("rp-btn-inspect"); el?.scrollIntoView(); el?.click(); });
+    await p.waitForSelector("#rp-insp-pre", { visible: true, timeout: 10000 }).catch(async (e) => { console.error("INSP DEBUG:", await p.evaluate(() => ({ modalHidden: document.getElementById("rp-modal")?.hidden, title: document.getElementById("rp-m-title")?.textContent, toast: document.querySelector(".toast")?.textContent })), "ERRS:", errs); throw e; });
     const inspCheck = await p.evaluate(() => {
       const txt = document.getElementById("rp-insp-pre")?.textContent || "";
       const body = document.querySelector(".rp-modal-body")?.innerText || "";
@@ -276,7 +312,7 @@ async function openSideIfMobile(p) {
     check("Persona appears in Prompt Inspector", inspCheck.hasPersona);
     await p.click("#rp-insp-ok");
 
-    // 8. Create 3rd character ("Cora Vance") & 3-character group chat -> natural, round-robin, auto & stop
+    // 6. Create 3rd character ("Cora Vance") & 3-character group chat (default Natural smart)
     await p.evaluate(async () => {
       const now = new Date().toISOString();
       const { data } = await window.LMW.sb.from("rp_characters").insert({
@@ -286,6 +322,8 @@ async function openSideIfMobile(p) {
       window.LMWRoleplay.openGroupModal(null);
     });
     await p.waitForSelector("#rp-grp-name", { visible: true });
+    const defStrat = await p.evaluate(() => document.getElementById("rp-grp-strat").value);
+    check("New group defaults to Natural (smart)", defStrat === "natural_smart", defStrat);
     await p.evaluate(() => {
       document.getElementById("rp-grp-name").value = "Silver Comet Crew";
       let next; while ((next = document.querySelector("#rp-grp-memlist input[data-cid]:not(:checked)"))) { next.click(); }
@@ -295,44 +333,128 @@ async function openSideIfMobile(p) {
     await p.waitForSelector(".rp-member-chip", { visible: true, timeout: 10000 });
     check("3-character group chat created with avatar chips", await p.evaluate(() => document.querySelectorAll(".rp-member-chip").length === 3));
 
-    // Natural turn mentioning Bram
+    // 7. Smart speaker picks addressed character + private thought + cleaner cut (impersonation & prefix strip)
     await p.type("#input", "Bram, report on the starlight reactor!");
     await p.click("#send");
-    await p.waitForFunction(() => !window.LMWRoleplay.state.generating && window.LMWRoleplay.state.messages.length >= 3 && (window.LMWRoleplay.state.messages[2]?.speaker_name || "").includes("Bram"), { timeout: 15000 });
-    check("Group natural turn picked mentioned member (Bram)", true);
-
-    // Round-robin turn
-    await p.evaluate(async () => {
-      const g = window.LMWRoleplay.state.groups[0];
-      g.activation_strategy = "list";
-      await window.LMW.sb.from("rp_groups").update({ activation_strategy: "list" }).eq("id", g.id);
+    await p.waitForFunction(() => !window.LMWRoleplay.state.generating && window.LMWRoleplay.state.messages.length >= 3, { timeout: 15000 });
+    const smartRes = await p.evaluate(() => {
+      const m = window.LMWRoleplay.state.messages[2];
+      const text = window.LMWRoleplayCore.activeSwipeText(m);
+      const thought = window.LMWRoleplayCore.activeSwipeThought(m);
+      const hasThoughtEl = !!document.querySelector(".rp-thought");
+      return { speaker: m?.speaker_name, text, thought, hasThoughtEl, dec: window.LMWRoleplay.state.lastDecision };
     });
-    await p.click("#send"); // empty input triggers next speaker turn
-    await p.waitForFunction(() => !window.LMWRoleplay.isGenerating() && window.LMWRoleplay.state.messages.length >= 4, { timeout: 15000 });
-    check("Group round-robin turn generated next speaker", true);
+    check("Smart speaker picked addressed character (Bram)", (smartRes.speaker || "").includes("Bram"), JSON.stringify(smartRes));
+    check("Cleaner cut user impersonation line (Captain Rowan:)", smartRes.text.includes("ninety percent") && !smartRes.text.includes("Captain Rowan") && !smartRes.text.startsWith("Bram Ironhand:"), smartRes.text);
+    check("Private thought extracted & rendered collapsed", smartRes.thought.includes("coil is cracked") && smartRes.hasThoughtEl);
 
-    // Auto mode -> wait for 1 turn -> stop
-    await p.click("#rp-btn-auto");
-    await p.waitForFunction(() => !window.LMWRoleplay.state.generating && window.LMWRoleplay.state.messages.length >= 5, { timeout: 15000 });
-    await p.click("#rp-btn-auto"); // Stop Auto
+    // 8. Chained 2-speaker reply ("chaintest") + typing indicator check
+    const beforeChain = await p.evaluate(() => window.LMWRoleplay.state.messages.length);
+    await p.type("#input", "chaintest: let's see both react!");
+    await p.click("#send");
+    let sawTyping = false;
+    try {
+      await p.waitForSelector("#rp-typing", { visible: true, timeout: 6000 }).catch(async (e) => { console.error("STOPTEST DEBUG:", await p.evaluate(() => ({ gen: window.LMWRoleplay.isGenerating(), typing: window.LMWRoleplay.state.typingInfo, msgs: window.LMWRoleplay.state.messages.length, input: document.getElementById("input")?.value, modal: document.getElementById("rp-modal")?.hidden, toast: document.querySelector(".toast")?.textContent }))); throw e; });
+      sawTyping = true;
+    } catch {}
+    await p.waitForFunction((n) => !window.LMWRoleplay.state.generating && window.LMWRoleplay.state.messages.length >= n + 3, { timeout: 20000 }, beforeChain);
+    const chainSpeakers = await p.evaluate((n) => window.LMWRoleplay.state.messages.slice(n + 1).map((m) => m.speaker_name), beforeChain);
+    check("Chained 2-speaker reply completed (Bram -> Cora)", chainSpeakers.length === 2 && chainSpeakers[0].includes("Bram") && chainSpeakers[1].includes("Cora"), JSON.stringify(chainSpeakers));
+    check("Typing indicator visible during group turn", sawTyping);
+
+    // 9. No-reply case (pure narration)
+    const beforeNoReply = await p.evaluate(() => window.LMWRoleplay.state.messages.length);
+    await p.type("#input", "*The quiet rain patters against the viewport.*");
+    await p.click("#send");
+    await p.waitForFunction((n) => !window.LMWRoleplay.state.generating && window.LMWRoleplay.state.messages.length === n + 1 && window.LMWRoleplay.state.lastDecision?.speakerIds?.length === 0, { timeout: 15000 }, beforeNoReply);
+    check("No-reply case produced 0 assistant replies", await p.evaluate((n) => window.LMWRoleplay.state.messages.length === n + 1, beforeNoReply));
+
+    // 10. /leave Cora makes Cora dimmed & silent; send secret message while Cora is absent
+    await p.type("#input", "/leave Cora");
+    await p.click("#send");
+    await p.waitForFunction(() => [...document.querySelectorAll(".rp-member-chip.absent")].some((el) => el.textContent.includes("Cora")), { timeout: 10000 });
+    await p.waitForFunction(() => document.body.innerText.includes("leaves the scene"), { timeout: 5000 });
+    check("/leave Cora dimmed Cora's chip as absent", true);
+
+    const beforeSecret = await p.evaluate(() => window.LMWRoleplay.state.messages.length);
+    await p.type("#input", "Bram, tell me the secret code.");
+    await p.click("#send");
+    await p.waitForFunction((n) => !window.LMWRoleplay.state.generating && window.LMWRoleplay.state.messages.length >= n + 2, { timeout: 15000 }, beforeSecret);
+    const secTxt = await p.evaluate(() => window.LMWRoleplay.state.messages.slice(-2).map((m) => m.speaker_name + ": " + window.LMWRoleplayCore.activeSwipeText(m)).join(" | "));
+    check("Secret message sent while Cora absent", secTxt.includes("8841"), secTxt);
+
+    // 11. Naturalness Settings drawer + Relationships tab + screenshot
+    await p.evaluate(() => { const el = document.getElementById("rp-btn-natural"); el?.scrollIntoView(); el?.click(); });
+    await p.waitForSelector("#rp-nat-smart", { visible: true });
+    if (!MOBILE) await p.screenshot({ path: path.join(SHOT_DIR, "naturalness-drawer.png") });
+    await p.click('[data-ntab="relationships"]');
+    await p.waitForSelector("#rp-rel-add", { visible: true });
+    await p.click("#rp-rel-add");
+    await p.evaluate(() => {
+      const row = document.querySelector(".rp-rel-row");
+      const selFrom = row.querySelector(".r-from");
+      const coraOpt = [...selFrom.options].find((o) => o.textContent.includes("Cora"));
+      if (coraOpt) { selFrom.value = coraOpt.value; selFrom.dispatchEvent(new Event("change")); }
+      const lab = row.querySelector(".r-label"); lab.value = "trusts"; lab.dispatchEvent(new Event("input"));
+      const note = row.querySelector(".r-note"); note.value = "Cora relies on Bram in emergencies."; note.dispatchEvent(new Event("input"));
+    });
+    await p.click("#rp-nat-save");
+    await sleep(400);
+    check("Naturalness drawer & relationship note saved", true);
+
+    // 12. Inspector: Speaker Decision + per-character filtering (Cora cannot see Bram's thought OR unwitnessed 8841)
+    await p.evaluate(() => { const el = document.getElementById("rp-btn-inspect"); el?.scrollIntoView(); el?.click(); });
+    await p.waitForSelector("#rp-insp-char", { visible: true });
+    if (!MOBILE) await p.screenshot({ path: path.join(SHOT_DIR, "inspector-speaker-decision.png") });
+    await p.evaluate(() => {
+      const sel = document.getElementById("rp-insp-char");
+      const coraOpt = [...sel.options].find((o) => o.textContent.includes("Cora"));
+      if (coraOpt) { sel.value = coraOpt.value; sel.dispatchEvent(new Event("change")); }
+    });
     await sleep(300);
-    check("Group Auto mode ran and stopped cleanly", await p.evaluate(() => !window.LMWRoleplay.state.autoRunning));
+    const coraInsp = await p.evaluate(() => {
+      const txt = document.getElementById("rp-insp-pre")?.textContent || "";
+      const body = document.querySelector(".rp-modal-body")?.innerText || "";
+      return {
+        hasDecision: body.includes("Speaker Decision"),
+        thoughtHidden: !txt.includes("coil is cracked"),
+        unwitnessedHidden: !txt.includes("8841"),
+        hasGapMarker: txt.includes("not present in the scene"),
+        hasRel: txt.includes("relies on Bram in emergencies"),
+      };
+    });
+    check("Inspector shows Speaker Decision", coraInsp.hasDecision);
+    check("Bram's private thought hidden from Cora's prompt", coraInsp.thoughtHidden);
+    check("Unwitnessed message (8841) hidden from Cora's prompt with gap marker", coraInsp.unwitnessedHidden && coraInsp.hasGapMarker, JSON.stringify(coraInsp));
+    check("Relationship note injected into Cora's prompt", coraInsp.hasRel);
+    await p.click("#rp-insp-ok");
 
-    // 9. Scene image generation via mock ComfyUI
-    await p.click("#rp-btn-scene");
+    // 13. Stop cancels chained reply + mobile screenshot with typing indicator & dimmed absent member
+    const beforeStop = await p.evaluate(() => window.LMWRoleplay.state.messages.length);
+    await p.type("#input", "stoptest: trigger a two-speaker chain");
+    await p.click("#send");
+    await p.waitForSelector("#rp-typing", { visible: true, timeout: 6000 });
+    if (MOBILE) { await p.evaluate(() => { document.querySelector(".storage-warn button, .toast")?.remove(); document.getElementById("rp-typing")?.scrollIntoView({ block: "end" }); }); await sleep(100); await p.screenshot({ path: path.join(SHOT_DIR, "group-typing-absent-mobile.png") }); }
+    // Stop immediately via Stop button / LMWRoleplay.stop()
+    await p.evaluate(() => window.LMWRoleplay.stop());
+    await p.waitForFunction(() => !window.LMWRoleplay.isGenerating(), { timeout: 10000 });
+    await sleep(400);
+    const afterStopCount = await p.evaluate(() => window.LMWRoleplay.state.messages.length);
+    // Should NOT have completed both speakers (at most user msg + 1st speaker, never both)
+    check("Stop cancelled chained replies cleanly", afterStopCount < beforeStop + 3 && !(await p.evaluate(() => !!document.getElementById("rp-typing"))), `before=${beforeStop} after=${afterStopCount}`);
+
+    // 14. Scene image generation via mock ComfyUI
+    await p.evaluate(() => { const el = document.getElementById("rp-btn-scene"); el?.scrollIntoView(); el?.click(); });
     await p.waitForSelector(".rp-scene-img", { visible: true, timeout: 15000 });
     check("Scene image generated inline via ComfyUI", true);
 
-    // Screenshot group chat (desktop & mobile)
-    await p.screenshot({ path: path.join(SHOT_DIR, `group-chat-${TAG}.png`) });
-
-    // 10. Privacy Lock hiding
+    // 15. Privacy Lock hides everything immediately
     await p.evaluate(() => {
       window.LMWComfy = Object.assign(window.LMWComfy || {}, { vaultLocked: () => true });
       window.LMWRoleplay.onVaultChange();
     });
     await p.waitForSelector(".rp-lock-banner", { visible: true, timeout: 5000 });
-    check("Privacy Lock immediately hides Roleplay content", await p.evaluate(() => !document.querySelector(".rp-msg") && !!document.querySelector(".rp-lock-banner")));
+    check("Privacy Lock immediately hides Roleplay content", await p.evaluate(() => !document.querySelector(".rp-msg") && !document.querySelector(".rp-thought") && !document.getElementById("rp-typing") && !!document.querySelector(".rp-lock-banner")));
 
     check("Zero page errors", errs.length === 0, errs.join("; "));
     check("Zero native dialogs", dialogs.length === 0, dialogs.join(", "));

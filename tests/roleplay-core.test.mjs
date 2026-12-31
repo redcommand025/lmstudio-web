@@ -256,3 +256,255 @@ test("Swipes, branching, summarization trigger, JSONL round-trip, and slash comm
   assert.deepEqual(RP.parseSlashCommand("/memory add Rowan found the key"), { cmd: "memory", arg: "add Rowan found the key" });
   assert.equal(RP.parseSlashCommand("normal message"), null);
 });
+
+
+// =============================================================================
+// v2.6.0 Natural Group Conversations Unit Tests
+// =============================================================================
+
+test("Natural 1 & 2: Speaker-decision prompt, JSON/fuzzy parsing, fallback, multi/zero & direct-question force", () => {
+  const bram = RP.normalizeCharacter({ id: "b1", name: "Bram Ironwood", personality: "gruff, loyal", talkativeness: 0.7 });
+  const cora = RP.normalizeCharacter({ id: "c1", name: "Cora Vance", personality: "witty, observant", talkativeness: 0.6 });
+  const rowan = RP.normalizeCharacter({ id: "r1", name: "Rowan", personality: "quiet, stoic", talkativeness: 0.2 });
+  const charsById = new Map([[bram.id, bram], [cora.id, cora], [rowan.id, rowan]]);
+  const group = {
+    id: "g1", name: "Tavern", activation_strategy: "natural_smart",
+    members: [
+      { character_id: "b1", muted: false, talkativeness: 0.7 },
+      { character_id: "c1", muted: false, talkativeness: 0.6 },
+      { character_id: "r1", muted: false, talkativeness: 0.2 },
+    ],
+  };
+
+  // Direct question detection
+  assert.equal(RP.isDirectQuestion("Bram, where did you hide the key?", [bram, cora]), true);
+  assert.equal(RP.isDirectQuestion("What do you all think about this", [bram, cora]), true);
+  assert.equal(RP.isDirectQuestion("*The rain patters softly against the windowpane.*", [bram, cora]), false);
+
+  // Prompt includes present & absent characters and mustReply flag
+  const qMsgs = [{ role: "user", speaker_name: "Alex", swipes: ["Bram, what happened to the map?"], swipe_id: 0 }];
+  const decPrompt = RP.buildSpeakerDecisionPrompt({
+    group, charactersById: charsById, presentIds: ["b1", "c1"], messages: qMsgs, persona: { name: "Alex" },
+  });
+  assert.equal(decPrompt.mustReply, true);
+  assert.ok(decPrompt.messages[1].content.includes("Bram Ironwood"));
+  assert.ok(decPrompt.messages[1].content.includes("Rowan [ABSENT]"));
+
+  // Parse valid multi-speaker JSON (respects cap)
+  const parsedMulti = RP.parseSpeakerDecision(
+    '```json\n{"speakers":["Bram","Cora","Rowan"],"reason":"Bram answers, Cora chimes in","events":[]}\n```',
+    { presentChars: [bram, cora], allChars: [bram, cora, rowan], maxSpeakers: 2, allowNoReply: true, multiReply: true }
+  );
+  assert.equal(parsedMulti.ok, true);
+  assert.equal(parsedMulti.needsFallback, false);
+  assert.deepEqual(parsedMulti.speakerIds, ["b1", "c1"]); // Rowan is absent so excluded
+
+  // Fuzzy name match (typo "Braam")
+  const parsedFuzzy = RP.parseSpeakerDecision('{"speakers":["Braam"],"reason":"addressed"}', {
+    presentChars: [bram, cora], allChars: [bram, cora, rowan],
+  });
+  assert.deepEqual(parsedFuzzy.speakerIds, ["b1"]);
+
+  // Zero-speaker allowed on narration
+  const parsedNone = RP.parseSpeakerDecision('{"speakers":[],"reason":"pure narration"}', {
+    presentChars: [bram, cora], allChars: [bram, cora, rowan], allowNoReply: true, forceAtLeastOne: false,
+  });
+  assert.equal(parsedNone.ok, true);
+  assert.equal(parsedNone.needsFallback, false);
+  assert.equal(parsedNone.speakers.length, 0);
+
+  // Zero-speaker triggers fallback when forceAtLeastOne (direct question) is true
+  const parsedForced = RP.parseSpeakerDecision('{"speakers":[],"reason":"quiet"}', {
+    presentChars: [bram, cora], allChars: [bram, cora, rowan], allowNoReply: true, forceAtLeastOne: true,
+  });
+  assert.equal(parsedForced.needsFallback, true);
+
+  // Garbage output triggers fallback
+  const parsedGarbage = RP.parseSpeakerDecision("I cannot decide right now sorry!", {
+    presentChars: [bram, cora], allChars: [bram, cora, rowan],
+  });
+  assert.equal(parsedGarbage.ok, false);
+  assert.equal(parsedGarbage.needsFallback, true);
+
+  // multiReply: false caps at 1 speaker
+  const parsedSingle = RP.parseSpeakerDecision('{"speakers":["Bram","Cora"]}', {
+    presentChars: [bram, cora], allChars: [bram, cora, rowan], multiReply: false,
+  });
+  assert.deepEqual(parsedSingle.speakerIds, ["b1"]);
+});
+
+test("Natural 3: Scene presence filtering, enter/leave events, Join mode exclusion & slash commands", () => {
+  const bram = RP.normalizeCharacter({ id: "b1", name: "Bram", description: "Blacksmith" });
+  const cora = RP.normalizeCharacter({ id: "c1", name: "Cora", description: "Scout" });
+  const rowan = RP.normalizeCharacter({ id: "r1", name: "Rowan", description: "Alchemist" });
+  const charsById = new Map([[bram.id, bram], [cora.id, cora], [rowan.id, rowan]]);
+  const group = {
+    id: "g1", name: "Camp", activation_strategy: "natural", join_mode: "join",
+    members: [{ character_id: "b1" }, { character_id: "c1" }, { character_id: "r1" }],
+  };
+
+  // Default: all present
+  const defPres = RP.resolvePresenceIds(group, {});
+  assert.deepEqual([...defPres].sort(), ["b1", "c1", "r1"]);
+
+  // Leave event removes Bram; enter adds back
+  const afterLeave = RP.applyPresenceEvent(defPres, ["b1", "c1", "r1"], "b1", "leave");
+  assert.ok(!afterLeave.includes("b1"));
+  const afterEnter = RP.applyPresenceEvent(afterLeave, ["b1", "c1", "r1"], "b1", "enter");
+  assert.ok(afterEnter.includes("b1"));
+
+  // pickNextSpeaker skips absent member even if mentioned
+  const picked = RP.pickNextSpeaker(group, charsById, [
+    { role: "user", swipes: ["Hey Bram, what do you think?"], swipe_id: 0 },
+  ], { presentIds: ["c1", "r1"], rng: () => 0.1 });
+  assert.ok(picked && picked.id !== "b1");
+
+  // Auto-detected enter event allows entering character to speak in same turn
+  const withEnter = RP.parseSpeakerDecision(
+    '{"speakers":["Rowan"],"events":[{"char":"Rowan","action":"enter"}]}',
+    { presentChars: [bram, cora], allChars: [bram, cora, rowan], autoDetectPresence: true }
+  );
+  assert.equal(withEnter.events.length, 1);
+  assert.equal(withEnter.events[0].action, "enter");
+  assert.deepEqual(withEnter.speakerIds, ["r1"]);
+
+  // Join mode prompt excludes absent character's card
+  const prompt = RP.buildRoleplayPrompt({
+    character: cora, group, groupMembers: [bram, cora, rowan],
+    presentIds: ["c1", "r1"],
+    naturalSettings: { scenePresence: true, excludeAbsentInJoin: true },
+  });
+  assert.ok(prompt.formattedText.includes("### Cora"));
+  assert.ok(prompt.formattedText.includes("### Rowan"));
+  assert.ok(!prompt.formattedText.includes("### Bram"));
+  assert.deepEqual(prompt.naturalMeta.absentNames, ["Bram"]);
+
+  // Slash commands /enter and /leave
+  assert.deepEqual(RP.parseSlashCommand('/leave "Bram Ironwood"'), { cmd: "leave", target: "Bram Ironwood", arg: '"Bram Ironwood"' });
+  assert.deepEqual(RP.parseSlashCommand("/enter Rowan"), { cmd: "enter", target: "Rowan", arg: "Rowan" });
+});
+
+test("Natural 4: Per-character knowledge — witnesses, gap markers, private thoughts & relationships", () => {
+  const bram = RP.normalizeCharacter({ id: "b1", name: "Bram" });
+  const rowan = RP.normalizeCharacter({ id: "r1", name: "Rowan" });
+  const group = { id: "g1", name: "Hall", join_mode: "swap", members: [{ character_id: "b1" }, { character_id: "r1" }] };
+
+  // Private thought extraction (closed & streaming unclosed)
+  const ex1 = RP.extractThought("<thought>I do not trust Rowan with the compass.</thought>\nSure, take a look.");
+  assert.equal(ex1.thought, "I do not trust Rowan with the compass.");
+  assert.equal(ex1.publicText, "Sure, take a look.");
+  const ex2 = RP.extractThought("Hello! <thought>still thinking...");
+  assert.equal(ex2.thought, "still thinking...");
+  assert.equal(ex2.publicText, "Hello!");
+
+  const messages = [
+    { id: "m1", role: "user", speaker_name: "Alex", swipes: ["Hello everyone."], swipe_id: 0, extra: { witnesses: ["b1", "r1"] } },
+    { id: "m2", role: "assistant", speaker_id: "b1", speaker_name: "Bram", swipes: ["The vault code is 4912."], swipe_id: 0, extra: { witnesses: ["b1"], thoughts: ["Secretly hiding the key in my boot."] } },
+    { id: "m3", role: "assistant", speaker_id: "b1", speaker_name: "Bram", swipes: ["Good to see you back, Rowan."], swipe_id: 0, extra: { witnesses: ["b1", "r1"], thoughts: ["Hope he did not hear the code."] } },
+  ];
+
+  // Prompt for Rowan: m2 unwitnessed -> hidden + gap marker; Bram's thoughts hidden!
+  const rowanPrompt = RP.buildRoleplayPrompt({
+    character: rowan, group, groupMembers: [bram, rowan], persona: { name: "Alex" }, messages,
+    presentIds: ["b1", "r1"],
+    relationships: [
+      { from_id: "r1", to_id: "b1", label: "suspicious", affinity: -40, note: "Thinks Bram is hiding something" },
+      { from_id: "b1", to_id: "r1", label: "distrusts", affinity: -50, note: "Should NOT leak into Rowan prompt" },
+    ],
+    naturalSettings: RP.DEFAULT_NATURAL_SETTINGS,
+  });
+  assert.ok(!rowanPrompt.formattedText.includes("4912"), "Unwitnessed message must not appear in Rowan's prompt");
+  assert.ok(rowanPrompt.formattedText.includes("not present in the scene"), "Gap marker should appear");
+  assert.ok(!rowanPrompt.formattedText.includes("hiding the key"), "Bram's private thought must not leak to Rowan");
+  assert.ok(!rowanPrompt.formattedText.includes("Hope he did not hear"), "Bram's private thought on witnessed msg must not leak to Rowan");
+  assert.ok(rowanPrompt.formattedText.includes("Thinks Bram is hiding something"), "Rowan's own relationship note injected");
+  assert.ok(!rowanPrompt.formattedText.includes("Should NOT leak"), "Bram's relationship note must not leak to Rowan");
+  assert.equal(rowanPrompt.naturalMeta.witnessFilteredCount, 1);
+  assert.equal(rowanPrompt.naturalMeta.thoughtsHiddenCount, 1);
+  assert.equal(rowanPrompt.naturalMeta.relationshipsCount, 1);
+
+  // Prompt for Bram: sees m2 AND his own private thoughts!
+  const bramPrompt = RP.buildRoleplayPrompt({
+    character: bram, group, groupMembers: [bram, rowan], persona: { name: "Alex" }, messages,
+    presentIds: ["b1", "r1"],
+    naturalSettings: RP.DEFAULT_NATURAL_SETTINGS,
+  });
+  assert.ok(bramPrompt.formattedText.includes("4912"));
+  assert.ok(bramPrompt.formattedText.includes("Hope he did not hear"));
+
+  // Relationship suggestion parser
+  const sugg = RP.parseRelationshipSuggestions(
+    '{"updates":[{"from":"Rowan","to":"Bram","label":"wary","affinity":-35,"note":"Caught him whispering"}]}',
+    [bram, rowan], "Alex"
+  );
+  assert.equal(sugg.length, 1);
+  assert.equal(sugg[0].from_id, "r1");
+  assert.equal(sugg[0].to_id, "b1");
+  assert.equal(sugg[0].affinity, -35);
+});
+
+test("Natural 5: Cleaner replies — streaming chunk-boundary cut, prefix strip, trim, n-gram dedup & length hint", () => {
+  // Streaming cleaner cuts cleanly when "\nAlex:" is split across chunks!
+  const cleaner = RP.createStreamCleaner({
+    speakerName: "Bram", userName: "Alex", otherNames: ["Cora"],
+    stopAtOtherSpeakers: true, stripLeadingName: true,
+  });
+  const chunks = ["Bra", "m: I agree with ", "that plan.\nAl", "ex: Wait no!", " Let me speak."];
+  let out = "";
+  let hitStop = false;
+  for (const ch of chunks) {
+    const r = cleaner.push(ch);
+    out += r.emit;
+    if (r.stopped) { hitStop = true; break; }
+  }
+  if (!hitStop) out += cleaner.flush().emit;
+  assert.equal(hitStop, true);
+  assert.equal(out.trim(), "I agree with that plan.");
+
+  // Post-processor: strips prefix, cuts impersonation, trims trailing incomplete sentence, preserves thought
+  const cleaned = RP.cleanReplyText(
+    "<thought>Stay calm.</thought>\nBram: We leave at dawn. Pack your gear and meet me at the\nAlex: Sure thing!",
+    { speakerName: "Bram", userName: "Alex", otherNames: ["Cora"], stopAtOtherSpeakers: true, trimIncomplete: true, stripLeadingName: true }
+  );
+  assert.equal(cleaned.thought, "Stay calm.");
+  assert.equal(cleaned.strippedPrefix, true);
+  assert.equal(cleaned.cut, true);
+  assert.equal(cleaned.trimmed, true);
+  assert.equal(cleaned.text, "We leave at dawn.");
+
+  // N-gram repetition detector
+  const recent = [
+    "He leaned against the weathered oak doorframe and let out a slow breath.",
+    "The lanterns flickered across the rain-slicked cobblestones outside the tavern.",
+  ];
+  const rep = RP.detectRepeatedPhrases(
+    "He leaned against the weathered oak doorframe while the lanterns flickered across the rain-slicked cobblestones.",
+    recent
+  );
+  assert.equal(rep.hasRepetition, true);
+  assert.ok(rep.phrases.length >= 2);
+
+  const fresh = RP.detectRepeatedPhrases("She drew her sword and stepped into the courtyard.", recent);
+  assert.equal(fresh.hasRepetition, false);
+
+  // Length hint driven by talkativeness / personality
+  assert.ok(/brief|concise/i.test(RP.buildLengthHint({ talkativeness: 0.15, personality: "stoic" })));
+  assert.ok(/medium/i.test(RP.buildLengthHint({ talkativeness: 0.5, personality: "friendly" })));
+  assert.ok(/expressive|detailed/i.test(RP.buildLengthHint({ talkativeness: 0.9, personality: "dramatic" })));
+});
+
+test("Natural 6: Typing & pacing delay calculation", () => {
+  // Group chat scales between min and max
+  const shortD = RP.computePacingDelay("Hi!", { typingAndPacing: true, pacingMinMs: 800, pacingMaxMs: 2500 }, { isGroup: true, rng: () => 0.5 });
+  const longD = RP.computePacingDelay("A".repeat(400), { typingAndPacing: true, pacingMinMs: 800, pacingMaxMs: 2500 }, { isGroup: true, rng: () => 0.5 });
+  assert.ok(shortD >= 640 && shortD <= 1200, "short delay reasonable: " + shortD);
+  assert.ok(longD > shortD && longD <= 2500, "long delay > short delay: " + longD);
+
+  // 1:1 chat is 0 by default
+  assert.equal(RP.computePacingDelay("Hello there", { typingAndPacing: true }, { isGroup: false }), 0);
+  // 1:1 chat non-zero if opted in
+  assert.ok(RP.computePacingDelay("Hello there", { typingAndPacing: true, pacingInOneOnOne: true }, { isGroup: false }) > 0);
+  // Disabled or max=0 returns 0
+  assert.equal(RP.computePacingDelay("Hello", { typingAndPacing: false }, { isGroup: true }), 0);
+  assert.equal(RP.computePacingDelay("Hello", { typingAndPacing: true, pacingMinMs: 0, pacingMaxMs: 0 }, { isGroup: true }), 0);
+});

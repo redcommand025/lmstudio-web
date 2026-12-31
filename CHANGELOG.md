@@ -4,6 +4,16 @@ All notable changes to [LM Studio Web](README.md). Newest first.
 
 Entries from 1.6.1 to 1.7.42 are the detailed release notes that used to live in the README, kept word for word. Earlier versions had no separate release notes: the next part keeps the feature descriptions the old README carried for them (also word for word), and the last part lists every commit from the git history.
 
+## 2.6.0: natural group conversations in Roleplay mode
+
+- **Model-chosen speaker ("Natural (smart)"):** new default group turn mode uses a short, low-temperature LM call (with fuzzy name matching and rule-based Natural fallback) to decide who would realistically speak next from recent messages, character traits, and scene presence. Runs inside rig helper background runs too.
+- **Multiple or no replies:** a turn can chain up to 3 speakers (configurable 1–5) where each later speaker sees earlier replies, or return 0 replies when natural (e.g. pure narration), while never leaving direct questions unanswered.
+- **Scene presence:** per-chat tracking of who is currently in the scene via top-bar presence dots (absent chips are dimmed), `/enter <char>` and `/leave <char>` slash commands, and optional auto-detection from story events. Absent characters stay quiet and are excluded in Join mode.
+- **Per-character knowledge:** messages record which characters witnessed them; unwitnessed messages are hidden from absent characters' prompts (with a brief gap marker). Characters can emit private `<thought>…</thought>` blocks shown collapsed to the user and excluded from other characters' prompts. Per-chat, per-pair editable relationship notes (with -100..100 affinity and optional LM suggestions) are injected into each character's prompt.
+- **Cleaner replies:** streaming and post-processing cutoffs prevent characters from writing the user's or other characters' lines (handling chunk boundaries), strip leading `Name:` prefixes, trim incomplete trailing sentences, detect repeated n-gram phrases across recent replies (1x light regeneration), and vary reply length by talkativeness/personality.
+- **Typing indicator & pacing:** live `"Bram is typing…"` pill with avatar and configurable human-like delays between chained group replies (default 0.8–2.5 s, off in 1:1 chats by default). Stop cancels pending chained replies immediately.
+- **Naturalness drawer & upgraded Inspector:** new `✨ Natural` drawer with toggles/knobs for all six features and a Relationships editor, plus the Prompt Inspector now shows the last Speaker Decision and lets you inspect the filtered prompt as any group member.
+
 ## 2.5.0: native Roleplay mode (SillyTavern-style multi-character stories & expansive worlds)
 
 - **Characters (V2/V3 cards):** create, edit, duplicate, search, tag, favorite, and import/export Character Card V2 and V3 PNG (`chara`/`ccv3` tEXt chunks) and JSON (plus legacy TavernAI/Pygmalion JSON), including embedded `character_book` lorebooks and in-browser avatar compression.

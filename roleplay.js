@@ -12,7 +12,8 @@
     currentChatId: null, currentCharId: null, currentGroupId: null,
     generating: false, abortCtrl: null, activeRunId: null, speakingCharId: null,
     autoRunning: false, autoTimer: null,
-    lastPrompt: null,
+    lastPrompt: null, lastDecision: null,
+    typingInfo: null, pacingTimer: null, stopFlag: false,
     streamText: "", streamReasoning: "", streamMsgEl: null,
   };
 
@@ -27,6 +28,60 @@
     if (c?.persona_id) { const p = byId(S.personas, c.persona_id); if (p) return p; }
     return S.personas.find((p) => p.is_default) || S.personas[0] || { id: null, name: "User", avatar: "", description: "", position: "in_prompt", depth: 2, role: "system" };
   };
+
+  const getNaturalState = (c = currentChat()) => (c?.natural_state && typeof c.natural_state === "object" ? c.natural_state : {});
+  const getNaturalSettings = (c = currentChat(), grp = currentGroup()) => RP().normalizeNaturalSettings(getNaturalState(c).settings, grp?.natural_settings);
+  const getPresentIds = (grp = currentGroup(), c = currentChat()) => RP().resolvePresenceIds(grp, getNaturalState(c));
+  const getRelationships = (c = currentChat()) => (Array.isArray(getNaturalState(c).relationships) ? getNaturalState(c).relationships : []);
+
+  async function saveNaturalState(chatId, patch) {
+    const c = byId(S.chats, chatId); if (!c) return;
+    const next = { ...getNaturalState(c), ...patch };
+    await patchChat(chatId, { natural_state: next });
+    return next;
+  }
+
+  async function setMemberPresence(charId, action) {
+    const c = currentChat(); const grp = currentGroup();
+    if (!c || !grp) return;
+    const allIds = (grp.members || []).filter((m) => !m.muted).map((m) => m.character_id);
+    const cur = getPresentIds(grp, c);
+    const nextArr = RP().applyPresenceEvent(cur, allIds, charId, action);
+    await saveNaturalState(c.id, { present_ids: nextArr });
+    renderBar();
+    return nextArr;
+  }
+
+  function showTyping(info) {
+    S.typingInfo = info || null;
+    renderTyping();
+  }
+  function hideTyping() {
+    S.typingInfo = null;
+    const el = $("#rp-typing");
+    if (el) el.remove();
+  }
+  function renderTyping() {
+    const box = $("#messages");
+    const existing = $("#rp-typing");
+    if (!box || !S.active || isLocked() || !S.typingInfo) {
+      if (existing) existing.remove();
+      return;
+    }
+    const info = S.typingInfo;
+    const label = info.label || ((info.speakerName || "Character") + " is typing");
+    const el = existing || document.createElement("div");
+    el.id = "rp-typing";
+    el.className = "rp-typing";
+    el.innerHTML =
+      (info.speakerName ? '<span class="rp-typing-av">' + avHtml(info.avatar || "", info.speakerName) + '</span>' : '<span class="rp-typing-av">✦</span>') +
+      '<span class="rp-typing-text">' + esc(label) + '</span>' +
+      '<span class="rp-typing-dots" aria-hidden="true"><i></i><i></i><i></i></span>';
+    if (!existing) box.appendChild(el);
+    else if (box.lastElementChild !== el) box.appendChild(el);
+    el.scrollIntoView({ block: "end" });
+    L.followIfAtBottom(true);
+  }
 
   function initials(name) {
     const parts = String(name || "?").trim().split(/\s+/);
@@ -158,6 +213,8 @@
     S.currentGroupId = c?.group_id || null;
     S.messages = [];
     S.lastPrompt = null;
+    S.lastDecision = getNaturalState(c).last_decision || null;
+    hideTyping();
     if (chatId) {
       const { data, error } = await sb.from("rp_messages").select("*").eq("chat_id", chatId).order("seq", { ascending: true }).order("created_at", { ascending: true }).limit(1000);
       if (error) toast("Failed to load messages: " + error.message, true);
@@ -242,12 +299,18 @@
     const c = currentChat(); if (!c || !uid()) return null;
     const now = new Date().toISOString();
     const seq = S.messages.length ? (Math.max(...S.messages.map((m) => Number(m.seq) || 0)) + 1) : 0;
+    const grp = currentGroup();
+    const nat = getNaturalSettings(c, grp);
+    const extra = { ...(fields.extra || {}) };
+    if (grp && nat.scenePresence && !fields.is_system && !Array.isArray(extra.witnesses)) {
+      extra.witnesses = [...getPresentIds(grp, c)];
+    }
     const row = {
       user_id: uid(), chat_id: c.id, role: fields.role || "user",
       speaker_id: fields.speaker_id || null, speaker_name: fields.speaker_name || "",
       swipes: Array.isArray(fields.swipes) ? fields.swipes : [String(fields.content ?? "")],
       swipe_id: Number(fields.swipe_id) || 0, hidden: !!fields.hidden, pinned: !!fields.pinned,
-      is_system: !!fields.is_system, extra: fields.extra || {}, seq, created_at: now, updated_at: now,
+      is_system: !!fields.is_system, extra, seq, created_at: now, updated_at: now,
     };
     const { data, error } = await sb.from("rp_messages").insert(row).select().single();
     if (error) { toast(error.message, true); return null; }
@@ -288,11 +351,13 @@
     return { ...base, ...(chat?.sampler_override || {}) };
   }
 
-  // ---------- Prompt Assembly & Generation ----------
+  // ---------- Prompt Assembly & Generation (v2.6.0 Natural) ----------
   function buildPromptForSpeaker(speakerChar, opts = {}) {
     const c = currentChat();
     const grp = currentGroup();
+    const nat = getNaturalSettings(c, grp);
     const groupMembers = grp ? (grp.members || []).filter((m) => !m.muted).map((m) => byId(S.characters, m.character_id)).filter(Boolean) : [];
+    const presentIds = (grp && nat.scenePresence) ? [...getPresentIds(grp, c)] : null;
     const persona = activePersona();
     const books = getActiveLorebooks();
     const sampler = getSamplerConfig(c);
@@ -306,9 +371,28 @@
       templatePreset: c?.template_preset || "chat_completion",
       maxContext: maxCtx, maxResponseTokens: sampler.max_tokens || 512,
       mode: opts.mode || "normal", impersonateHint: opts.impersonateHint || "",
+      naturalSettings: nat, presentIds, relationships: getRelationships(c),
+      antiRepeatPhrases: opts.antiRepeatPhrases || [],
     });
-    S.lastPrompt = built;
-    return { built, sampler };
+    if (!opts.skipSaveLast) S.lastPrompt = built;
+    return { built, sampler, nat, groupMembers, presentIds };
+  }
+
+  async function sleepPacing(ms) {
+    if (!ms || ms <= 0 || S.stopFlag) return;
+    await new Promise((resolve) => {
+      S.pacingTimer = setTimeout(() => { S.pacingTimer = null; resolve(); }, ms);
+    });
+  }
+
+  async function callSimpleLm(model, messages, { maxTokens = 140, temperature = 0.2 } = {}) {
+    const ctrl = new AbortController();
+    S.abortCtrl = ctrl;
+    const body = { model, messages, stream: false, temperature, max_tokens: maxTokens };
+    const res = await rigFetch("/v1/chat/completions", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal: ctrl.signal });
+    if (!res.ok) throw new Error("LM HTTP " + res.status);
+    const j = await res.json();
+    return String(j?.choices?.[0]?.message?.content || "");
   }
 
   async function runGeneration({ speakerChar = null, mode = "normal", swipeMsg = null, continueMsg = null, impersonateHint = "" } = {}) {
@@ -320,37 +404,58 @@
     if (!model) { openModelMenu(); toast("Pick a model first", true); return false; }
 
     const grp = currentGroup();
+    const nat = getNaturalSettings(c, grp);
     const charsById = new Map(S.characters.map((x) => [x.id, x]));
+
+    if (grp && mode === "normal" && !swipeMsg && !continueMsg) {
+      if (grp.activation_strategy === "manual" && !speakerChar) {
+        toast("Manual turn order: tap a character avatar above to pick who speaks next.");
+        return false;
+      }
+      const presentSet = getPresentIds(grp, c);
+      if (speakerChar && nat.scenePresence && !presentSet.has(speakerChar.id)) {
+        toast(speakerChar.name + " is absent from the scene — tap their presence dot to bring them back.");
+        return false;
+      }
+      return runGroupTurnPlan({ c, grp, nat, model, charsById, forceSpeaker: speakerChar });
+    }
+
     let speaker = speakerChar;
     if (!speaker && mode !== "impersonate") {
-      if (grp) {
-        speaker = RP().pickNextSpeaker(grp, charsById, S.messages);
-        if (!speaker) { toast("Manual turn order: tap a character avatar above to pick who speaks next."); return false; }
-      } else {
-        speaker = currentChar();
-      }
+      speaker = grp ? RP().pickNextSpeaker(grp, charsById, S.messages, { presentIds: nat.scenePresence ? getPresentIds(grp, c) : null }) : currentChar();
     }
     if (!speaker && mode !== "impersonate") { toast("No character available to reply.", true); return false; }
 
     const messagesOverride = swipeMsg ? S.messages.filter((m) => m.id !== swipeMsg.id) : S.messages;
-    const { built, sampler } = buildPromptForSpeaker(speaker || currentChar(), { mode, impersonateHint, messagesOverride });
+    const { built, sampler, groupMembers, presentIds } = buildPromptForSpeaker(speaker || currentChar(), { mode, impersonateHint, messagesOverride });
+    const persona = activePersona();
+    const userName = persona?.name || "User";
+    const otherNames = grp ? groupMembers.filter((m) => m.id !== speaker?.id).map((m) => m.name) : [];
+    const mergedSampler = {
+      ...sampler,
+      stop: [...(Array.isArray(sampler.stop) ? sampler.stop : []), ...(built.naturalMeta?.stopStrings || [])].slice(0, 8),
+    };
 
     S.generating = true;
+    S.stopFlag = false;
     S.speakingCharId = speaker?.id || null;
     S.streamText = ""; S.streamReasoning = "";
     renderBar();
     updateSend();
 
-    const persona = activePersona();
-    const targetName = mode === "impersonate" ? (persona?.name || "User") : (speaker?.name || "Character");
+    const targetName = mode === "impersonate" ? userName : (speaker?.name || "Character");
     const targetAv = mode === "impersonate" ? (persona?.avatar || "") : (speaker?.avatar || "");
+    if (nat.typingAndPacing) showTyping({ speakerId: speaker?.id || null, speakerName: targetName, avatar: targetAv });
+
     const streamRow = createStreamingRow(targetName, targetAv, mode === "impersonate");
     $("#messages").appendChild(streamRow);
     S.streamMsgEl = streamRow;
+    renderTyping();
     L.followIfAtBottom(true);
 
     const seq = S.messages.length ? (Math.max(...S.messages.map((m) => Number(m.seq) || 0)) + 1) : 0;
     let finalText = "";
+    let finalThought = "";
     let savedViaRun = false;
 
     try {
@@ -358,13 +463,19 @@
         const rpMeta = {
           role: mode === "impersonate" ? "user" : "assistant",
           speakerId: mode === "impersonate" ? null : (speaker?.id || null),
-          speakerName: targetName, seq,
-          ...(swipeMsg ? { swipeMsgId: swipeMsg.id, prevSwipes: swipeMsg.swipes || [RP().activeSwipeText(swipeMsg)] } : {}),
-          ...(continueMsg ? { continueMsgId: continueMsg.id, prevSwipes: continueMsg.swipes || [RP().activeSwipeText(continueMsg)], swipeIdx: continueMsg.swipe_id || 0 } : {}),
+          speakerName: targetName, userName, otherNames, seq,
+          naturalSettings: nat,
+          ...(presentIds ? { witnesses: presentIds } : {}),
+          ...(swipeMsg ? { swipeMsgId: swipeMsg.id, prevSwipes: swipeMsg.swipes || [RP().activeSwipeText(swipeMsg)], prevExtra: swipeMsg.extra || {} } : {}),
+          ...(continueMsg ? { continueMsgId: continueMsg.id, prevSwipes: continueMsg.swipes || [RP().activeSwipeText(continueMsg)], continueSwipeId: Number(continueMsg.swipe_id) || 0 } : {}),
         };
         const started = await rigApi("/api/runs", {
           method: "POST", timeout: 20000, headers: vaultHeaders(),
-          body: JSON.stringify({ kind: "roleplay", convId: c.id, model, messages: built.messages, sampler, rp: rpMeta, session: await sessionPayload() }),
+          body: JSON.stringify({
+            kind: "roleplay", convId: c.id, model, effort: state.effort || null,
+            messages: built.messages, sampler: mergedSampler, rp: rpMeta,
+            session: await sessionPayload(),
+          }),
         });
         const runId = started.run?.id || started.id;
         S.activeRunId = runId;
@@ -374,30 +485,51 @@
           savedViaRun = true;
           if (res.rpmsg.mode === "swipe" && swipeMsg) {
             swipeMsg.swipes = res.rpmsg.swipes; swipeMsg.swipe_id = res.rpmsg.swipe_id;
+            if (res.rpmsg.extra) swipeMsg.extra = res.rpmsg.extra;
           } else if (res.rpmsg.mode === "continue" && continueMsg) {
-            continueMsg.swipes = res.rpmsg.swipes; continueMsg.swipe_id = res.rpmsg.swipe_id;
+            continueMsg.swipes = res.rpmsg.swipes;
           } else if (res.rpmsg.row) {
             if (!byId(S.messages, res.rpmsg.row.id)) S.messages.push(res.rpmsg.row);
           }
         }
       } else {
-        finalText = await streamDirectLm(model, built.messages, sampler, streamRow);
+        const cleanerOpts = (nat.cleanerReplies && mode !== "impersonate")
+          ? { enabled: true, speakerName: targetName, userName, otherNames, stopAtOtherSpeakers: nat.stopAtOtherSpeakers !== false, stripLeadingName: nat.stripLeadingName !== false }
+          : { enabled: false };
+        const rawOut = await streamDirectLm(model, built.messages, mergedSampler, streamRow, cleanerOpts);
+        if (cleanerOpts.enabled) {
+          const cleaned = RP().cleanReplyText(rawOut, { ...cleanerOpts, trimIncomplete: nat.trimIncomplete !== false });
+          finalText = cleaned.text; finalThought = cleaned.thought;
+        } else if (nat.perCharKnowledge && nat.privateThoughts && mode !== "impersonate") {
+          const ex = RP().extractThought(rawOut);
+          finalText = ex.publicText; finalThought = ex.thought;
+        } else {
+          finalText = rawOut;
+        }
       }
 
       if (!savedViaRun && finalText.trim()) {
         if (swipeMsg) {
           const upd = RP().addSwipe(swipeMsg, finalText);
-          await patchRpMessage(swipeMsg.id, { swipes: upd.swipes, swipe_id: upd.swipe_id });
+          const nextExtra = { ...(swipeMsg.extra || {}) };
+          if (finalThought) {
+            const th = Array.isArray(nextExtra.thoughts) ? nextExtra.thoughts.slice() : new Array(upd.swipes.length - 1).fill("");
+            th[upd.swipe_id] = finalThought;
+            nextExtra.thoughts = th;
+          }
+          await patchRpMessage(swipeMsg.id, { swipes: upd.swipes, swipe_id: upd.swipe_id, extra: nextExtra });
         } else if (continueMsg) {
           const swipes = (continueMsg.swipes || [RP().activeSwipeText(continueMsg)]).slice();
           const idx = Math.max(0, Math.min(swipes.length - 1, Number(continueMsg.swipe_id) || 0));
           swipes[idx] = (swipes[idx] || "") + (swipes[idx] ? " " : "") + finalText;
           await patchRpMessage(continueMsg.id, { swipes });
         } else {
+          const extra = { model };
+          if (finalThought) extra.thoughts = [finalThought];
           await insertRpMessage({
             role: mode === "impersonate" ? "user" : "assistant",
             speaker_id: mode === "impersonate" ? null : (speaker?.id || null),
-            speaker_name: targetName, content: finalText, extra: { model },
+            speaker_name: targetName, content: finalText, extra,
           });
         }
       }
@@ -407,20 +539,289 @@
       }
       const sumCfg = c.summary_settings || { auto: true, every: 12, position: "in_system", depth: 4 };
       const sumCheck = RP().shouldSummarize(S.messages, { summaryUpToId: c.summary_up_to_id, every: sumCfg.every || 12, auto: sumCfg.auto !== false });
-      if (sumCheck.needed) {
-        runRollingSummary(c, sumCheck.slice, sumCheck.upToId).catch(() => {});
-      }
+      if (sumCheck.needed) runRollingSummary(c, sumCheck.slice, sumCheck.upToId).catch(() => {});
       return true;
     } catch (e) {
       if (e.name !== "AbortError") toast("Generation failed: " + (e.message || e), true);
       return false;
     } finally {
       S.generating = false; S.activeRunId = null; S.abortCtrl = null; S.speakingCharId = null;
+      hideTyping();
       if (S.streamMsgEl) { S.streamMsgEl.remove(); S.streamMsgEl = null; }
       renderMessages();
       renderBar();
       updateSend();
       L.followIfAtBottom(true);
+    }
+  }
+
+  async function runGroupTurnPlan({ c, grp, nat, model, charsById, forceSpeaker = null }) {
+    const persona = activePersona();
+    const userName = persona?.name || "User";
+    const sampler = getSamplerConfig(c);
+    const maxCtx = Number(L.currentModel?.max_context_length) || 8192;
+    const books = getActiveLorebooks();
+    const presentIds = [...getPresentIds(grp, c)];
+    const relationships = getRelationships(c);
+    const nextSeq = S.messages.length ? (Math.max(...S.messages.map((m) => Number(m.seq) || 0)) + 1) : 0;
+
+    S.generating = true;
+    S.stopFlag = false;
+    S.speakingCharId = forceSpeaker?.id || null;
+    renderBar();
+    updateSend();
+
+    try {
+      if (rigRunsUsable()) {
+        if (nat.typingAndPacing) {
+          showTyping(forceSpeaker
+            ? { speakerId: forceSpeaker.id, speakerName: forceSpeaker.name, avatar: forceSpeaker.avatar || "" }
+            : { speakerId: null, speakerName: "", label: "Deciding who speaks…" });
+        }
+        const memberChars = (grp.members || []).map((m) => byId(S.characters, m.character_id)).filter(Boolean);
+        const turnPlan = {
+          group: grp, characters: memberChars, presentIds, naturalSettings: nat, naturalState: getNaturalState(c),
+          messages: S.messages, persona, lorebooks: books, timedState: c.timed_state || null,
+          authorNote: c.author_note || null, summary: c.summary || "", summarySettings: c.summary_settings || null,
+          memoryNotes: Array.isArray(c.memory_notes) ? c.memory_notes : [], relationships,
+          templatePreset: c.template_preset || "chat_completion", maxContext: maxCtx, nextSeq,
+          forceSpeakerId: forceSpeaker?.id || null,
+        };
+        const started = await rigApi("/api/runs", {
+          method: "POST", timeout: 20000, headers: vaultHeaders(),
+          body: JSON.stringify({
+            kind: "roleplay", convId: c.id, model, effort: state.effort || null,
+            sampler, rp: { turnPlan },
+            session: await sessionPayload(),
+          }),
+        });
+        const runId = started.run?.id || started.id;
+        S.activeRunId = runId;
+        await consumeRoleplayTurnRun(runId, c);
+      } else {
+        await runGroupTurnDirect({ c, grp, nat, model, charsById, forceSpeaker, sampler, persona, userName, presentIds, relationships });
+      }
+
+      const lastAsst = [...S.messages].reverse().find((m) => m.role === "assistant" && m.speaker_id);
+      const inspChar = (lastAsst && byId(S.characters, lastAsst.speaker_id)) || forceSpeaker || byId(S.characters, (grp.members || [])[0]?.character_id);
+      if (inspChar) buildPromptForSpeaker(inspChar, { mode: "normal" });
+
+      const sumCfg = c.summary_settings || { auto: true, every: 12, position: "in_system", depth: 4 };
+      const sumCheck = RP().shouldSummarize(S.messages, { summaryUpToId: c.summary_up_to_id, every: sumCfg.every || 12, auto: sumCfg.auto !== false });
+      if (sumCheck.needed) runRollingSummary(c, sumCheck.slice, sumCheck.upToId).catch(() => {});
+      return !S.stopFlag;
+    } catch (e) {
+      if (e.name !== "AbortError") toast("Generation failed: " + (e.message || e), true);
+      return false;
+    } finally {
+      S.generating = false; S.activeRunId = null; S.abortCtrl = null; S.speakingCharId = null;
+      if (S.pacingTimer) { clearTimeout(S.pacingTimer); S.pacingTimer = null; }
+      hideTyping();
+      if (S.streamMsgEl) { S.streamMsgEl.remove(); S.streamMsgEl = null; }
+      renderMessages();
+      renderBar();
+      updateSend();
+      L.followIfAtBottom(true);
+    }
+  }
+
+  async function consumeRoleplayTurnRun(runId, chat) {
+    const ctrl = new AbortController();
+    S.abortCtrl = ctrl;
+    const res = await fetch(L.rigBase + "/api/runs/" + encodeURIComponent(runId) + "/events", {
+      headers: { Authorization: "Bearer " + helperToken(), ...vaultHeaders() },
+      signal: ctrl.signal,
+    });
+    if (!res.ok) throw new Error("Run stream HTTP " + res.status);
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "", curContent = "", curReasoning = "", errMsg = null;
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let idx;
+      while ((idx = buf.indexOf("\n\n")) !== -1) {
+        const block = buf.slice(0, idx); buf = buf.slice(idx + 2);
+        let evData = "";
+        for (const line of block.split("\n")) {
+          if (line.startsWith("data:")) evData += line.slice(5).trim();
+        }
+        if (!evData) continue;
+        let env = null; try { env = JSON.parse(evData); } catch { continue; }
+        const evType = env.type || "";
+        const j = env.data || {};
+        if (evType === "rpdecision") {
+          S.lastDecision = j;
+          if (chat) {
+            chat.natural_state = { ...(chat.natural_state || {}), last_decision: j, ...(Array.isArray(j.presentIds) ? { present_ids: j.presentIds } : {}) };
+          }
+          renderBar();
+        } else if (evType === "rpnoreply") {
+          hideTyping();
+          toast("No one spoke" + (j.reason ? " (" + j.reason + ")" : ""));
+        } else if (evType === "rptyping") {
+          S.speakingCharId = j.speakerId || null;
+          renderBar();
+          if (getNaturalSettings().typingAndPacing) {
+            showTyping({ speakerId: j.speakerId || null, speakerName: j.speakerName || "", avatar: j.avatar || "", label: j.label || "" });
+          }
+        } else if (evType === "rpturn") {
+          if (S.streamMsgEl) { S.streamMsgEl.remove(); S.streamMsgEl = null; }
+          curContent = ""; curReasoning = "";
+          S.speakingCharId = j.speakerId || null;
+          const row = createStreamingRow(j.speakerName || "Character", j.avatar || "", false);
+          $("#messages").appendChild(row);
+          S.streamMsgEl = row;
+          renderTyping();
+          renderBar();
+          L.followIfAtBottom(true);
+        } else if (evType === "rpretry") {
+          curContent = ""; curReasoning = "";
+          if (S.streamMsgEl) paintStreamRow(S.streamMsgEl, "Rephrasing…", "");
+        } else if (evType === "delta") {
+          curContent += j.content || ""; curReasoning += j.reasoning || "";
+          if (S.streamMsgEl) paintStreamRow(S.streamMsgEl, curContent, curReasoning);
+        } else if (evType === "rpmsg") {
+          if (S.streamMsgEl) { S.streamMsgEl.remove(); S.streamMsgEl = null; }
+          curContent = ""; curReasoning = "";
+          if (j.row && !byId(S.messages, j.row.id)) S.messages.push(j.row);
+          renderMessages();
+          renderTyping();
+          L.followIfAtBottom(true);
+        } else if (evType === "error") {
+          errMsg = j.message || "Generation error";
+        } else if (evType === "end") {
+          if (errMsg) throw new Error(errMsg);
+          return;
+        }
+      }
+    }
+    if (errMsg) throw new Error(errMsg);
+  }
+
+  async function runGroupTurnDirect({ c, grp, nat, model, charsById, forceSpeaker, sampler, persona, userName, presentIds }) {
+    const allMemberIds = (grp.members || []).filter((m) => !m.muted && charsById.has(m.character_id)).map((m) => m.character_id);
+    let curPresent = presentIds.slice();
+    let speakers = [];
+    let decision = null;
+    const strategy = grp.activation_strategy || "natural_smart";
+    const useSmart = !forceSpeaker && (strategy === "natural_smart" || (strategy === "natural" && nat.smartSpeaker));
+
+    if (forceSpeaker) {
+      speakers = [forceSpeaker];
+      decision = { mode: "manual", speakerIds: [forceSpeaker.id], speakerNames: [forceSpeaker.name], reason: "Manually selected", events: [], fallback: false, presentIds: curPresent, at: new Date().toISOString() };
+    } else if (useSmart) {
+      if (nat.typingAndPacing) showTyping({ label: "Deciding who speaks…" });
+      const decPrompt = RP().buildSpeakerDecisionPrompt({ group: grp, charactersById: charsById, presentIds: curPresent, messages: S.messages, persona, settings: nat });
+      let parsed = null;
+      try {
+        const raw = await callSimpleLm(model, decPrompt.messages, { maxTokens: 140, temperature: 0.2 });
+        parsed = RP().parseSpeakerDecision(raw, {
+          presentChars: decPrompt.presentChars, allChars: decPrompt.allChars, maxSpeakers: decPrompt.cap,
+          allowNoReply: nat.allowNoReply, forceAtLeastOne: decPrompt.mustReply, multiReply: nat.multiReply,
+          autoDetectPresence: nat.scenePresence && nat.autoDetectPresence,
+        });
+      } catch (e) {
+        if (S.stopFlag || e.name === "AbortError") return;
+        parsed = { ok: false, needsFallback: true, speakers: [], speakerIds: [], speakerNames: [], reason: "Fallback (" + (e.message || e) + ")", events: [], raw: "" };
+      }
+      if (nat.scenePresence && nat.autoDetectPresence && parsed.events?.length) {
+        for (const ev of parsed.events) curPresent = RP().applyPresenceEvent(curPresent, allMemberIds, ev.charId, ev.action);
+      }
+      if (parsed.needsFallback) {
+        const fb = RP().pickNextSpeaker(grp, charsById, S.messages, { presentIds: nat.scenePresence ? curPresent : null });
+        speakers = fb ? [fb] : [];
+        decision = { mode: "smart", speakerIds: speakers.map((x) => x.id), speakerNames: speakers.map((x) => x.name), reason: parsed.reason || "Fallback to Natural", events: parsed.events || [], raw: parsed.raw || "", promptPreview: decPrompt.promptPreview, fallback: true, presentIds: curPresent, at: new Date().toISOString() };
+      } else {
+        speakers = parsed.speakers;
+        decision = { mode: "smart", speakerIds: parsed.speakerIds, speakerNames: parsed.speakerNames, reason: parsed.reason || "", events: parsed.events || [], raw: parsed.raw || "", promptPreview: decPrompt.promptPreview, fallback: false, presentIds: curPresent, at: new Date().toISOString() };
+      }
+    } else {
+      const sp = RP().pickNextSpeaker(grp, charsById, S.messages, { presentIds: nat.scenePresence ? curPresent : null });
+      speakers = sp ? [sp] : [];
+      decision = { mode: strategy, speakerIds: speakers.map((x) => x.id), speakerNames: speakers.map((x) => x.name), reason: "Rule-based (" + strategy + ")", events: [], fallback: false, presentIds: curPresent, at: new Date().toISOString() };
+    }
+
+    S.lastDecision = decision;
+    await saveNaturalState(c.id, { present_ids: curPresent, last_decision: decision });
+    renderBar();
+
+    if (!speakers.length) {
+      hideTyping();
+      toast("No one spoke" + (decision.reason ? " (" + decision.reason + ")" : ""));
+      return;
+    }
+
+    let prevReply = "";
+    for (let i = 0; i < speakers.length; i++) {
+      if (S.stopFlag) break;
+      const sp = speakers[i];
+      if (i > 0 && nat.typingAndPacing) {
+        const delayMs = RP().computePacingDelay(prevReply, nat, { isGroup: true });
+        if (delayMs > 0) {
+          S.speakingCharId = sp.id;
+          renderBar();
+          showTyping({ speakerId: sp.id, speakerName: sp.name, avatar: sp.avatar || "" });
+          await sleepPacing(delayMs);
+          if (S.stopFlag) break;
+        }
+      }
+      S.speakingCharId = sp.id;
+      renderBar();
+      if (nat.typingAndPacing) showTyping({ speakerId: sp.id, speakerName: sp.name, avatar: sp.avatar || "" });
+
+      let { built, groupMembers } = buildPromptForSpeaker(sp, { mode: "normal" });
+      const otherNames = groupMembers.filter((m) => m.id !== sp.id).map((m) => m.name);
+      const mergedSampler = { ...sampler, stop: [...(Array.isArray(sampler.stop) ? sampler.stop : []), ...(built.naturalMeta?.stopStrings || [])].slice(0, 8) };
+      const cleanerOpts = nat.cleanerReplies
+        ? { enabled: true, speakerName: sp.name, userName, otherNames, stopAtOtherSpeakers: nat.stopAtOtherSpeakers !== false, stripLeadingName: nat.stripLeadingName !== false }
+        : { enabled: false };
+
+      const streamRow = createStreamingRow(sp.name, sp.avatar || "", false);
+      $("#messages").appendChild(streamRow);
+      S.streamMsgEl = streamRow;
+      renderTyping();
+      L.followIfAtBottom(true);
+
+      let rawOut = await streamDirectLm(model, built.messages, mergedSampler, streamRow, cleanerOpts);
+      if (S.stopFlag) break;
+
+      if (nat.cleanerReplies && nat.dedupPhrases && rawOut) {
+        const recentAsst = S.messages.filter((m) => m.role === "assistant" && !m.hidden).slice(-6).map((m) => RP().activeSwipeText(m));
+        const rep = RP().detectRepeatedPhrases(rawOut, recentAsst);
+        if (rep.hasRepetition && rep.phrases.length) {
+          ({ built } = buildPromptForSpeaker(sp, { mode: "normal", antiRepeatPhrases: rep.phrases }));
+          paintStreamRow(streamRow, "Rephrasing…", "");
+          const retryOut = await streamDirectLm(model, built.messages, mergedSampler, streamRow, cleanerOpts);
+          if (retryOut && retryOut.trim()) rawOut = retryOut;
+        }
+      }
+
+      let finalText = rawOut, thought = "";
+      if (cleanerOpts.enabled) {
+        const cleaned = RP().cleanReplyText(rawOut, { ...cleanerOpts, trimIncomplete: nat.trimIncomplete !== false });
+        finalText = cleaned.text; thought = cleaned.thought;
+      } else if (nat.perCharKnowledge && nat.privateThoughts) {
+        const ex = RP().extractThought(rawOut);
+        finalText = ex.publicText; thought = ex.thought;
+      }
+
+      if (S.streamMsgEl) { S.streamMsgEl.remove(); S.streamMsgEl = null; }
+      if (finalText.trim()) {
+        const extra = { model };
+        if (nat.scenePresence) extra.witnesses = curPresent.slice();
+        if (thought) extra.thoughts = [thought];
+        if (i === 0 && decision) extra.speaker_decision = { speakers: decision.speakerNames, reason: decision.reason, events: decision.events, mode: decision.mode, fallback: decision.fallback };
+        await insertRpMessage({ role: "assistant", speaker_id: sp.id, speaker_name: sp.name, content: finalText, extra });
+        renderMessages();
+        renderTyping();
+        L.followIfAtBottom(true);
+        prevReply = finalText;
+      }
+      if (built.lorebookResult?.nextTimedState) {
+        await patchChat(c.id, { timed_state: built.lorebookResult.nextTimedState, model });
+      }
     }
   }
 
@@ -462,7 +863,7 @@
     return { content: (reasoning ? "<think>" + reasoning + "</think>\n\n" : "") + content, rpmsg };
   }
 
-  async function streamDirectLm(model, messages, sampler, streamRow) {
+  async function streamDirectLm(model, messages, sampler, streamRow, cleanerOpts = { enabled: false }) {
     const ctrl = new AbortController();
     S.abortCtrl = ctrl;
     const body = { model, messages, stream: true, temperature: sampler.temperature, top_p: sampler.top_p, max_tokens: sampler.max_tokens };
@@ -472,32 +873,53 @@
     if (!res.ok) throw new Error("LM Studio HTTP " + res.status);
     const reader = res.body.getReader();
     const dec = new TextDecoder();
-    let buf = "", content = "", reasoning = "";
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buf += dec.decode(value, { stream: true });
-      let nl;
-      while ((nl = buf.indexOf("\n")) !== -1) {
-        const line = buf.slice(0, nl).trim(); buf = buf.slice(nl + 1);
-        if (!line.startsWith("data:")) continue;
-        const d = line.slice(5).trim(); if (d === "[DONE]") break;
-        try {
-          const j = JSON.parse(d); const delta = j.choices?.[0]?.delta || {};
-          content += delta.content || ""; reasoning += delta.reasoning_content || delta.reasoning || "";
-          paintStreamRow(streamRow, content, reasoning);
-        } catch {}
+    const cleaner = cleanerOpts?.enabled ? RP().createStreamCleaner(cleanerOpts) : null;
+    let buf = "", content = "", reasoning = "", cutByStop = false;
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let nl;
+        while ((nl = buf.indexOf("\n")) !== -1) {
+          const line = buf.slice(0, nl).trim(); buf = buf.slice(nl + 1);
+          if (!line.startsWith("data:")) continue;
+          const d = line.slice(5).trim(); if (d === "[DONE]") break;
+          try {
+            const j = JSON.parse(d); const delta = j.choices?.[0]?.delta || {};
+            const c = delta.content || "";
+            const rc = delta.reasoning_content || delta.reasoning || "";
+            if (rc) reasoning += rc;
+            if (cleaner && c) {
+              const step = cleaner.push(c);
+              content += step.emit;
+              if (step.stopped) { cutByStop = true; ctrl.abort(); break; }
+            } else {
+              content += c;
+            }
+            paintStreamRow(streamRow, content, reasoning);
+          } catch {}
+        }
+        if (cutByStop) break;
       }
+      if (cleaner && !cutByStop) {
+        content += cleaner.flush().emit;
+        paintStreamRow(streamRow, content, reasoning);
+      }
+    } catch (e) {
+      if (!(cutByStop && e.name === "AbortError")) throw e;
     }
     return (reasoning ? "<think>" + reasoning + "</think>\n\n" : "") + content.trim();
   }
 
   function stopGeneration() {
+    S.stopFlag = true;
     stopAutoMode();
+    if (S.pacingTimer) { clearTimeout(S.pacingTimer); S.pacingTimer = null; }
+    hideTyping();
     if (S.activeRunId) rigApi("/api/runs/" + encodeURIComponent(S.activeRunId) + "/stop", { method: "POST" }).catch(() => {});
     if (S.abortCtrl) { try { S.abortCtrl.abort(); } catch {} }
   }
-
   // ---------- Auto Mode for Group Chats ----------
   function startAutoMode() {
     const grp = currentGroup(); if (!grp) return;
@@ -619,6 +1041,29 @@
       }
       if (slash.cmd === "gen") {
         return generateSceneImage(slash.arg);
+      }
+      if (slash.cmd === "enter" || slash.cmd === "leave") {
+        const grp = currentGroup();
+        if (!grp) { toast("/" + slash.cmd + " is for group chats.", true); return; }
+        const members = (grp.members || []).map((m) => byId(S.characters, m.character_id)).filter(Boolean);
+        if (!slash.target) { toast("Usage: /" + slash.cmd + " <character name>", true); return; }
+        if (slash.target.toLowerCase() === "all") {
+          await setMemberPresence("__all__", slash.cmd);
+          await insertRpMessage({ role: "system", is_system: true, speaker_name: "Scene", content: slash.cmd === "enter" ? "*Everyone enters the scene.*" : "*Everyone leaves the scene.*" });
+          renderMessages(); L.jumpToBottom();
+          toast(slash.cmd === "enter" ? "All members are now present." : "All members marked absent.");
+          return;
+        }
+        const target = RP().matchCharacterByName(slash.target, members);
+        if (!target) { toast("Character not found in group: " + slash.target, true); return; }
+        await setMemberPresence(target.id, slash.cmd);
+        await insertRpMessage({
+          role: "system", is_system: true, speaker_name: "Scene",
+          content: slash.cmd === "enter" ? ("*" + target.name + " enters the scene.*") : ("*" + target.name + " leaves the scene.*"),
+        });
+        renderMessages(); L.jumpToBottom();
+        toast(target.name + (slash.cmd === "enter" ? " is now present." : " left the scene."));
+        return;
       }
       if (slash.cmd === "as") {
         const target = S.characters.find((x) => x.name.toLowerCase() === slash.target.toLowerCase() || x.name.toLowerCase().startsWith(slash.target.toLowerCase()));
@@ -742,6 +1187,7 @@
       '    <button type="button" class="rp-pill" id="rp-btn-persona" title="Switch or edit persona">🧑 ' + esc(pers?.name || "User") + '</button>',
       '    <button type="button" class="rp-pill" id="rp-btn-lore" title="World Info / Lorebooks">🌍 Lorebooks</button>',
       '    <button type="button" class="rp-pill" id="rp-btn-story" title="Author\'s Note, Summary & Memory">📝 Story</button>',
+      '    <button type="button" class="rp-pill" id="rp-btn-natural" title="Natural Conversation Settings & Relationships">✨ Natural</button>',
       '    <button type="button" class="rp-pill" id="rp-btn-prompt" title="Templates & Sampler Presets">⚙ Prompt</button>',
       '    <button type="button" class="rp-pill" id="rp-btn-inspect" title="Prompt & Lorebook Inspector">🔍 Inspect' + (wiCount ? " (" + wiCount + ")" : "") + '</button>',
       '    <button type="button" class="rp-pill" id="rp-btn-scene" title="Generate scene image with ComfyUI">🎨 Scene</button>',
@@ -749,10 +1195,16 @@
       '</div>',
     ];
     if (grp) {
+      const nat = getNaturalSettings(c, grp);
+      const presentSet = nat.scenePresence ? getPresentIds(grp, c) : null;
       const chips = (grp.members || []).map((m) => {
         const mc = byId(S.characters, m.character_id); if (!mc) return "";
-        const cls = "rp-member-chip" + (m.muted ? " muted" : "") + (S.speakingCharId === mc.id ? " speaking" : "");
-        return '<button type="button" class="' + cls + '" data-speak="' + esc(mc.id) + '" title="Tap to let ' + esc(mc.name) + ' speak next"><span class="rp-chip-av">' + avHtml(mc.avatar, mc.name, mc.sealed) + '</span>' + esc(mc.name) + '</button>';
+        const isPresent = !presentSet || presentSet.has(mc.id);
+        const cls = "rp-member-chip" + (m.muted ? " muted" : "") + (!isPresent ? " absent" : "") + (S.speakingCharId === mc.id ? " speaking" : "");
+        const presBtn = nat.scenePresence && !m.muted
+          ? '<span class="rp-pres-dot' + (isPresent ? " in" : " out") + '" data-pres="' + esc(mc.id) + '" title="' + (isPresent ? "Present in scene (tap to mark absent)" : "Absent from scene (tap to bring back)") + '" role="button" tabindex="0">' + (isPresent ? "●" : "○") + '</span>'
+          : "";
+        return '<button type="button" class="' + cls + '" data-speak="' + esc(mc.id) + '" data-present="' + (isPresent ? "1" : "0") + '" title="' + (isPresent ? ("Tap to let " + esc(mc.name) + " speak next") : (esc(mc.name) + " is absent from the scene")) + '"><span class="rp-chip-av">' + avHtml(mc.avatar, mc.name, mc.sealed) + '</span><span class="rp-chip-name">' + esc(mc.name) + '</span>' + presBtn + '</button>';
       }).join("");
       html.push([
         '<div class="rp-bar-row">',
@@ -766,11 +1218,20 @@
     $("#rp-btn-persona")?.addEventListener("click", openPersonaModal);
     $("#rp-btn-lore")?.addEventListener("click", openLorebookModal);
     $("#rp-btn-story")?.addEventListener("click", () => openStoryModal("an"));
+    $("#rp-btn-natural")?.addEventListener("click", () => openNaturalModal("settings"));
     $("#rp-btn-prompt")?.addEventListener("click", openPromptModal);
-    $("#rp-btn-inspect")?.addEventListener("click", openInspectorModal);
+    $("#rp-btn-inspect")?.addEventListener("click", () => openInspectorModal(null));
     $("#rp-btn-scene")?.addEventListener("click", () => generateSceneImage(""));
     $("#rp-btn-auto")?.addEventListener("click", () => { if (S.autoRunning) stopAutoMode(); else startAutoMode(); });
     $("#rp-btn-grp-edit")?.addEventListener("click", () => { if (grp) openGroupModal(grp); });
+    bar.querySelectorAll("[data-pres]").forEach((dot) => dot.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      const id = dot.dataset.pres;
+      const isIn = dot.classList.contains("in");
+      const mc = byId(S.characters, id);
+      await setMemberPresence(id, isIn ? "leave" : "enter");
+      if (mc) toast(mc.name + (isIn ? " marked absent from scene." : " returned to scene."));
+    }));
     bar.querySelectorAll("[data-speak]").forEach((btn) => btn.addEventListener("click", () => {
       const mc = byId(S.characters, btn.dataset.speak);
       if (mc) runGeneration({ speakerChar: mc });
@@ -804,6 +1265,8 @@
       return;
     }
     if (isLocked()) {
+      hideTyping();
+      const m = $("#rp-modal"); if (m) m.hidden = true;
       box.innerHTML = '<div class="rp-lock-banner"><h2>🔒 Roleplay hidden by Privacy Lock</h2><p class="muted">Unlock Privacy Lock to view messages, character portraits, and scene images.</p><button type="button" class="btn primary" id="rp-unlock-btn">Unlock Privacy Lock</button></div>';
       $("#rp-unlock-btn")?.addEventListener("click", async () => {
         if (!L.lazy.ready("comfy")) await L.lazy.need("comfy").catch(() => {});
@@ -817,7 +1280,11 @@
       const spChar = m.speaker_id ? byId(S.characters, m.speaker_id) : (m.role === "assistant" ? currentChar() : null);
       const name = m.role === "user" ? (persona?.name || m.speaker_name || "User") : (m.speaker_name || spChar?.name || "Character");
       const av = m.role === "user" ? (persona?.avatar || "") : (spChar?.avatar || "");
-      const text = RP().activeSwipeText(m);
+      const rawText = RP().activeSwipeText(m);
+      const exThought = RP().extractThought(rawText);
+      const thought = RP().activeSwipeThought(m) || exThought.thought;
+      const text = exThought.publicText || rawText;
+      const thoughtHtml = thought ? '<details class="rp-thought"><summary>💭 Private thought</summary><div class="rp-thought-body">' + esc(thought) + '</div></details>' : "";
       const swipes = Array.isArray(m.swipes) && m.swipes.length ? m.swipes : [text];
       const sIdx = Math.max(0, Math.min(swipes.length - 1, Number(m.swipe_id) || 0));
       const row = document.createElement("div");
@@ -829,7 +1296,7 @@
       row.innerHTML = '<div class="rp-msg-av">' + avHtml(av, name, spChar?.sealed) + '</div>' +
         '<div class="rp-msg-main">' +
         '  <div class="rp-msg-head"><span class="rp-msg-name">' + esc(name) + '</span>' + (m.pinned ? '<span class="rp-msg-badge pin">📌 Pinned</span>' : "") + (m.hidden ? '<span class="rp-msg-badge hid">Hidden</span>' : "") + '</div>' +
-        '  <div class="rp-msg-body md">' + renderMarkdown(text) + '</div>' + scenesHtml +
+        '  <div class="rp-msg-body md">' + thoughtHtml + renderMarkdown(text) + '</div>' + scenesHtml +
         '  <div class="rp-msg-foot">' + swipeHtml +
         '    <button type="button" class="rp-act" data-act="edit">Edit</button>' +
         '    <button type="button" class="rp-act" data-act="branch" title="Fork new branch from here">🔀 Branch</button>' +
@@ -846,6 +1313,7 @@
       });
       box.appendChild(row);
     }
+    if (S.typingInfo) renderTyping();
   }
 
   async function handleMsgAction(m, act) {
@@ -1079,7 +1547,7 @@
   // ---------- Group Editor Modal ----------
   function openGroupModal(grp) {
     const isNew = !grp;
-    const g = grp ? { ...grp, members: (grp.members || []).map((m) => ({ ...m })) } : { name: "New Party", members: [], activation_strategy: "natural", auto_delay_ms: 3500, join_mode: "swap", scenario_override: "", allow_self_response: false };
+    const g = grp ? { ...grp, members: (grp.members || []).map((m) => ({ ...m })) } : { name: "New Party", members: [], activation_strategy: "natural_smart", auto_delay_ms: 3500, join_mode: "swap", scenario_override: "", allow_self_response: false };
     const renderMembers = () => {
       const box = $("#rp-grp-memlist"); if (!box) return;
       box.innerHTML = S.characters.map((ch) => {
@@ -1099,7 +1567,7 @@
     const body = [
       '<label class="rp-field"><span>Group Name</span><input id="rp-grp-name" type="text" value="' + esc(g.name) + '" /></label>',
       '<div class="rp-grid-3">',
-      '  <label class="rp-field"><span>Turn Order</span><select id="rp-grp-strat"><option value="natural">Natural (mentions & talkativeness)</option><option value="list">Round-robin (list)</option><option value="manual">Manual (tap avatar)</option><option value="pooled">Random (pooled)</option></select></label>',
+      '  <label class="rp-field"><span>Turn Order</span><select id="rp-grp-strat"><option value="natural_smart">Natural (smart — model chooses)</option><option value="natural">Natural (rules — mentions & talkativeness)</option><option value="list">Round-robin (list)</option><option value="manual">Manual (tap avatar)</option><option value="pooled">Random (pooled)</option></select></label>',
       '  <label class="rp-field"><span>Join Mode</span><select id="rp-grp-join"><option value="swap">Swap active card</option><option value="join">Join all descriptions</option></select></label>',
       '  <label class="rp-field"><span>Auto Delay (ms)</span><input id="rp-grp-delay" type="number" min="800" max="30000" step="200" value="' + esc(String(g.auto_delay_ms || 3500)) + '" /></label>',
       '</div>',
@@ -1108,7 +1576,7 @@
       '<div><strong style="font-size:13px">Members</strong><div id="rp-grp-memlist" class="rp-list-box" style="margin-top:6px"></div></div>',
     ].join("");
     const { close } = showModal(isNew ? "New Group Chat" : "Edit Group: " + g.name, body, '<span class="spacer"></span><button type="button" class="btn" id="rp-grp-cancel">Cancel</button><button type="button" class="btn primary" id="rp-grp-save">Save Group</button>');
-    $("#rp-grp-strat").value = g.activation_strategy || "natural";
+    $("#rp-grp-strat").value = g.activation_strategy || "natural_smart";
     $("#rp-grp-join").value = g.join_mode || "swap";
     renderMembers();
     $("#rp-grp-cancel").addEventListener("click", close);
@@ -1437,32 +1905,230 @@
   }
 
   // ---------- Live Prompt & Lorebook Inspector Modal ----------
-  function openInspectorModal() {
-    const c = currentChat(); if (!c) { toast("Open a story first.", true); return; }
+  // ---------- Naturalness Settings & Relationships Drawer (v2.6.0) ----------
+  function openNaturalModal(initialTab = "settings") {
+    const c = currentChat();
+    if (!c) { toast("Open a Roleplay chat first.", true); return; }
     const grp = currentGroup();
-    const firstMember = grp ? (grp.members || []).map((m) => byId(S.characters, m.character_id)).find(Boolean) : currentChar();
-    const built = S.lastPrompt || buildPromptForSpeaker(firstMember || {}).built;
+    const nat = getNaturalSettings(c, grp);
+    const presentSet = grp ? getPresentIds(grp, c) : new Set();
+    const members = grp ? (grp.members || []).map((m) => byId(S.characters, m.character_id)).filter(Boolean) : (currentChar() ? [currentChar()] : []);
+    let rels = getRelationships(c).map((r) => ({ ...r }));
+    const persona = activePersona();
+    const userName = persona?.name || "User";
+    const chk = (id, label, on, hint = "") =>
+      '<label class="rp-chk-row"><input type="checkbox" id="' + id + '" ' + (on ? "checked" : "") + ' /><span><strong>' + esc(label) + '</strong>' + (hint ? '<small class="muted"> — ' + esc(hint) + '</small>' : "") + '</span></label>';
+    const presenceChips = grp ? members.map((m) =>
+      '<label class="rp-chk-row"><input type="checkbox" class="rp-nat-pres" data-id="' + esc(m.id) + '" ' + (presentSet.has(m.id) ? "checked" : "") + ' /><span>' + esc(m.name) + '</span></label>'
+    ).join("") : '<div class="muted" style="font-size:12px">Scene presence applies to group chats.</div>';
+    const body = [
+      '<div class="rp-tabs" style="margin-bottom:8px">',
+      '  <button type="button" class="rp-tab' + (initialTab === "settings" ? " on" : "") + '" data-ntab="settings">✨ Naturalness</button>',
+      '  <button type="button" class="rp-tab' + (initialTab === "relationships" ? " on" : "") + '" data-ntab="relationships">💞 Relationships (' + rels.length + ')</button>',
+      '</div>',
+      '<div id="rp-nat-pane-settings"' + (initialTab === "settings" ? "" : " hidden") + '>',
+      '  <div class="rp-nat-sec"><h4>1. Model-Chosen Speaker</h4>',
+      chk("rp-nat-smart", "Natural (smart) speaker", nat.smartSpeaker, "cheap LM call picks who would naturally respond"),
+      '  </div>',
+      '  <div class="rp-nat-sec"><h4>2. Multiple or No Replies</h4>',
+      chk("rp-nat-multi", "Allow chained multi-speaker replies", nat.multiReply, "later speakers see earlier replies"),
+      '    <div class="rp-grid2" style="margin-top:6px"><label>Max chained replies (1–5)<input id="rp-nat-maxchain" type="number" min="1" max="5" value="' + nat.maxChainReplies + '" /></label><div></div></div>',
+      chk("rp-nat-noreply", "Allow no reply when natural", nat.allowNoReply, "e.g. pure narration with nobody addressed"),
+      chk("rp-nat-forceq", "Never leave direct questions unanswered", nat.forceReplyOnQuestion, "forces at least 1 speaker on questions"),
+      '  </div>',
+      '  <div class="rp-nat-sec"><h4>3. Scene Presence</h4>',
+      chk("rp-nat-pres-on", "Track who is present in the scene", nat.scenePresence, "absent characters stay quiet"),
+      chk("rp-nat-pres-auto", "Auto-detect enter / leave events", nat.autoDetectPresence, "speaker chooser updates presence from story"),
+      chk("rp-nat-pres-join", "Exclude absent cards in Join mode", nat.excludeAbsentInJoin),
+      '    <div class="rp-nat-pres-list">' + presenceChips + '</div>',
+      '  </div>',
+      '  <div class="rp-nat-sec"><h4>4. Per-Character Knowledge</h4>',
+      chk("rp-nat-know", "Filter unwitnessed messages per character", nat.perCharKnowledge, "characters only know what they saw"),
+      chk("rp-nat-gap", "Show (you weren\'t present) gap markers", nat.witnessGapMarker),
+      chk("rp-nat-thoughts", "Private thoughts (<thought>…</thought>)", nat.privateThoughts, "shown collapsed to you, hidden from other characters"),
+      chk("rp-nat-rels", "Inject relationship notes into prompts", nat.relationships),
+      '    <div class="rp-grid2" style="margin-top:6px">' + chk("rp-nat-relsug", "Auto-suggest relationship updates", nat.autoSuggestRelationships) + '<label>Every N messages<input id="rp-nat-relevery" type="number" min="3" max="50" value="' + nat.relSuggestEvery + '" /></label></div>',
+      '  </div>',
+      '  <div class="rp-nat-sec"><h4>5. Cleaner Replies</h4>',
+      chk("rp-nat-clean", "Enable cleaner replies", nat.cleanerReplies),
+      chk("rp-nat-stop", "Stop before writing user / other character lines", nat.stopAtOtherSpeakers),
+      chk("rp-nat-trim", "Trim incomplete trailing sentences", nat.trimIncomplete),
+      chk("rp-nat-strip", "Strip leading Name: prefix", nat.stripLeadingName),
+      chk("rp-nat-dedup", "De-duplicate repeated phrases", nat.dedupPhrases, "retries once if n-grams repeat"),
+      chk("rp-nat-len", "Vary reply length by personality & talkativeness", nat.varyLengthByPersonality),
+      '  </div>',
+      '  <div class="rp-nat-sec"><h4>6. Typing & Pacing</h4>',
+      chk("rp-nat-pace", "Show typing indicator & group reply delays", nat.typingAndPacing),
+      '    <div class="rp-grid2" style="margin-top:6px"><label>Min delay (ms)<input id="rp-nat-pmin" type="number" min="0" max="15000" step="100" value="' + nat.pacingMinMs + '" /></label><label>Max delay (ms)<input id="rp-nat-pmax" type="number" min="0" max="20000" step="100" value="' + nat.pacingMaxMs + '" /></label></div>',
+      chk("rp-nat-p1on1", "Apply pacing delay in 1:1 chats too", nat.pacingInOneOnOne, "off by default"),
+      '  </div>',
+      '</div>',
+      '<div id="rp-nat-pane-relationships"' + (initialTab === "relationships" ? "" : " hidden") + '>',
+      '  <div class="row-btns" style="margin-bottom:8px"><button type="button" class="btn" id="rp-rel-add">＋ Add Note</button><button type="button" class="btn" id="rp-rel-suggest">✨ Suggest from Chat</button></div>',
+      '  <div id="rp-rel-list" class="rp-list-box" style="max-height:340px"></div>',
+      '</div>',
+    ].join("");
+    const { close } = showModal("Natural Conversation Settings", body, '<span class="spacer"></span><button type="button" class="btn" id="rp-nat-cancel">Cancel</button><button type="button" class="btn primary" id="rp-nat-save">Save</button>');
+    const fromOpts = members.map((m) => '<option value="' + esc(m.id) + '">' + esc(m.name) + '</option>').join("");
+    const toOpts = '<option value="user">' + esc(userName) + ' (User)</option>' + fromOpts;
+    function renderRels() {
+      const box = $("#rp-rel-list"); if (!box) return;
+      if (!rels.length) {
+        box.innerHTML = '<div class="muted" style="padding:10px;font-size:12px">No relationship notes yet. Add one (e.g. Bram → Rowan: dislikes, -40) so each character remembers how they feel about others.</div>';
+        return;
+      }
+      box.innerHTML = rels.map((r, i) =>
+        '<div class="rp-rel-row" data-idx="' + i + '">' +
+        '  <div class="rp-grid2"><label>Character<select class="r-from">' + fromOpts + '</select></label><label>Feels about<select class="r-to">' + toOpts + '</select></label></div>' +
+        '  <div class="rp-grid2"><label>Label<input class="r-label" value="' + esc(r.label || "") + '" placeholder="trusts, dislikes, rival…" /></label><label>Affinity (-100..100)<input class="r-aff" type="number" min="-100" max="100" value="' + (Number.isFinite(Number(r.affinity)) ? Number(r.affinity) : 0) + '" /></label></div>' +
+        '  <label>Note<input class="r-note" value="' + esc(r.note || "") + '" placeholder="Suspects Rowan hid the key…" /></label>' +
+        '  <div style="text-align:right;margin-top:4px"><button type="button" class="rp-act r-del">Remove</button></div>' +
+        '</div>'
+      ).join("");
+      box.querySelectorAll(".rp-rel-row").forEach((row) => {
+        const i = Number(row.dataset.idx);
+        row.querySelector(".r-from").value = rels[i].from_id || members[0]?.id || "";
+        row.querySelector(".r-to").value = rels[i].to_id || "user";
+        row.querySelector(".r-from").addEventListener("change", (e) => { rels[i].from_id = e.target.value; });
+        row.querySelector(".r-to").addEventListener("change", (e) => { rels[i].to_id = e.target.value; });
+        row.querySelector(".r-label").addEventListener("input", (e) => { rels[i].label = e.target.value; });
+        row.querySelector(".r-aff").addEventListener("input", (e) => { rels[i].affinity = Number(e.target.value) || 0; });
+        row.querySelector(".r-note").addEventListener("input", (e) => { rels[i].note = e.target.value; });
+        row.querySelector(".r-del").addEventListener("click", () => { rels.splice(i, 1); renderRels(); });
+      });
+    }
+    renderRels();
+    document.querySelectorAll("[data-ntab]").forEach((t) => t.addEventListener("click", () => {
+      document.querySelectorAll("[data-ntab]").forEach((x) => x.classList.toggle("on", x === t));
+      const which = t.dataset.ntab;
+      $("#rp-nat-pane-settings").hidden = which !== "settings";
+      $("#rp-nat-pane-relationships").hidden = which !== "relationships";
+    }));
+    $("#rp-rel-add").addEventListener("click", () => {
+      rels.push({ from_id: members[0]?.id || "", to_id: members[1]?.id || "user", label: "", affinity: 0, note: "" });
+      renderRels();
+    });
+    $("#rp-rel-suggest").addEventListener("click", async () => {
+      const model = state.model || c.model;
+      if (!model || !baseUrl()) { toast("Connect rig & pick a model first.", true); return; }
+      const btn = $("#rp-rel-suggest");
+      btn.disabled = true; btn.textContent = "Analyzing…";
+      try {
+        const prompt = RP().buildRelationshipSuggestPrompt({ groupMembers: members, messages: S.messages, relationships: rels, persona });
+        const raw = await callSimpleLm(model, prompt.messages, { maxTokens: 240, temperature: 0.2 });
+        const sugg = RP().parseRelationshipSuggestions(raw, members, userName);
+        if (!sugg.length) { toast("No relationship changes suggested."); }
+        else {
+          for (const s of sugg) {
+            const existing = rels.find((r) => r.from_id === s.from_id && r.to_id === s.to_id);
+            if (existing) Object.assign(existing, s);
+            else rels.push(s);
+          }
+          renderRels();
+          toast("Added " + sugg.length + " relationship suggestion(s). Review and Save.");
+        }
+      } catch (e) { toast("Suggestion failed: " + (e.message || e), true); }
+      finally { btn.disabled = false; btn.textContent = "✨ Suggest from Chat"; }
+    });
+    $("#rp-nat-cancel").addEventListener("click", close);
+    $("#rp-nat-save").addEventListener("click", async () => {
+      const nextSettings = RP().normalizeNaturalSettings({
+        smartSpeaker: $("#rp-nat-smart").checked,
+        multiReply: $("#rp-nat-multi").checked,
+        maxChainReplies: Number($("#rp-nat-maxchain").value) || 3,
+        allowNoReply: $("#rp-nat-noreply").checked,
+        forceReplyOnQuestion: $("#rp-nat-forceq").checked,
+        scenePresence: $("#rp-nat-pres-on").checked,
+        autoDetectPresence: $("#rp-nat-pres-auto").checked,
+        excludeAbsentInJoin: $("#rp-nat-pres-join").checked,
+        perCharKnowledge: $("#rp-nat-know").checked,
+        witnessGapMarker: $("#rp-nat-gap").checked,
+        privateThoughts: $("#rp-nat-thoughts").checked,
+        relationships: $("#rp-nat-rels").checked,
+        autoSuggestRelationships: $("#rp-nat-relsug").checked,
+        relSuggestEvery: Number($("#rp-nat-relevery").value) || 10,
+        cleanerReplies: $("#rp-nat-clean").checked,
+        stopAtOtherSpeakers: $("#rp-nat-stop").checked,
+        trimIncomplete: $("#rp-nat-trim").checked,
+        stripLeadingName: $("#rp-nat-strip").checked,
+        dedupPhrases: $("#rp-nat-dedup").checked,
+        varyLengthByPersonality: $("#rp-nat-len").checked,
+        typingAndPacing: $("#rp-nat-pace").checked,
+        pacingMinMs: Number($("#rp-nat-pmin").value),
+        pacingMaxMs: Number($("#rp-nat-pmax").value),
+        pacingInOneOnOne: $("#rp-nat-p1on1").checked,
+      });
+      const patch = { settings: nextSettings, relationships: rels.filter((r) => r.from_id && r.to_id) };
+      if (grp) {
+        const checkedIds = [...document.querySelectorAll(".rp-nat-pres")].filter((el) => el.checked).map((el) => el.dataset.id);
+        patch.present_ids = checkedIds;
+        try { await sb.from("rp_groups").update({ natural_settings: nextSettings, updated_at: new Date().toISOString() }).eq("id", grp.id); } catch {}
+        grp.natural_settings = nextSettings;
+      }
+      await saveNaturalState(c.id, patch);
+      close();
+      renderBar();
+      toast("Natural conversation settings saved");
+    });
+  }
+
+  // ---------- Prompt, Speaker Decision & Lorebook Inspector ----------
+  function openInspectorModal(selectedCharId = null) {
+    const c = currentChat(); if (!c) { toast("Open a Roleplay chat first.", true); return; }
+    const grp = currentGroup();
+    const members = grp ? (grp.members || []).map((m) => byId(S.characters, m.character_id)).filter(Boolean) : [];
+    const targetChar = (typeof selectedCharId === "string" && byId(S.characters, selectedCharId))
+      || (S.lastPrompt?.naturalMeta?.speakerId && byId(S.characters, S.lastPrompt.naturalMeta.speakerId))
+      || currentChar() || members[0] || S.characters[0];
+    if (!targetChar) { toast("No character selected.", true); return; }
+    const { built } = buildPromptForSpeaker(targetChar, { mode: "normal", skipSaveLast: true });
     const wi = built.lorebookResult;
-    const actHtml = wi.activated.map((a) => '<div class="rp-entry-row"><span class="rp-tag ok">' + esc(a.reason) + '</span><div style="flex:1"><strong>' + esc(a.entry.comment || "(untitled)") + '</strong> <span class="muted">[' + esc(a.bookName) + " · " + esc(a.entry.position) + " · " + a.tokens + ' tok]</span>' + (a.matchedKeys?.length ? '<div class="muted" style="font-size:11.5px">Matched: ' + esc(a.matchedKeys.join(", ")) + '</div>' : "") + '</div></div>').join("") || '<div class="muted small">No lorebook entries activated for this turn.</div>';
+    const nm = built.naturalMeta || {};
+    const dec = S.lastDecision || getNaturalState(c).last_decision || null;
+    const charPicker = members.length > 1
+      ? '<label style="margin-bottom:6px">Inspect filtered context as character<select id="rp-insp-char">' +
+        members.map((m) => '<option value="' + esc(m.id) + '"' + (m.id === targetChar.id ? " selected" : "") + '>' + esc(m.name) + '</option>').join("") +
+        '</select></label>'
+      : "";
+    const decHtml = dec ? [
+      '<div class="rp-insp-dec">',
+      '  <div class="rp-insp-dec-head"><strong>Speaker Decision</strong>' +
+        ' <span class="rp-tag">' + esc(dec.mode || "smart") + '</span>' +
+        (dec.fallback ? ' <span class="rp-tag warn">fallback</span>' : "") +
+        '</div>',
+      '  <div style="font-size:12px;margin-top:4px"><strong>Chosen:</strong> ' + esc((dec.speakerNames && dec.speakerNames.length) ? dec.speakerNames.join(" → ") : "(no reply)") + '</div>',
+      (dec.reason ? '  <div style="font-size:12px" class="muted"><strong>Reason:</strong> ' + esc(dec.reason) + '</div>' : ""),
+      (dec.events && dec.events.length ? '  <div style="font-size:12px"><strong>Presence events:</strong> ' + esc(dec.events.map((e) => e.charName + " (" + e.action + ")").join(", ")) + '</div>' : ""),
+      (dec.raw ? '  <details style="margin-top:4px"><summary style="font-size:11px;cursor:pointer" class="muted">Raw decision output</summary><pre class="rp-pre" style="max-height:110px">' + esc(dec.raw) + '</pre></details>' : ""),
+      '</div>',
+    ].join("") : "";
+    const actHtml = wi.activated.length
+      ? wi.activated.map((a) => '<div class="rp-list-item"><div><strong>' + esc(a.entry.comment || "(untitled)") + '</strong> <span class="rp-tag ok">' + esc(a.reason) + '</span> <span class="rp-tag">' + esc(a.entry.position) + '</span><div class="muted" style="font-size:11px">' + esc(a.bookName) + ' · ' + a.tokens + ' tok' + (a.matchedKeys?.length ? (' · matched: ' + esc(a.matchedKeys.join(", "))) : "") + '</div></div></div>').join("")
+      : '<div class="muted" style="padding:8px;font-size:12px">No lorebook entries triggered on this turn.</div>';
     const skippedCount = wi.skippedBudget.length + wi.skippedGroup.length + wi.skippedCooldown.length + wi.skippedDelay.length + wi.skippedProb.length;
     const body = [
-      '<div style="display:flex;gap:8px;flex-wrap:wrap">',
-      '  <span class="rp-tag">Prompt: ~' + built.promptTokens + " / " + built.maxContext + ' tokens</span>',
+      charPicker,
+      decHtml,
+      '<div class="rp-insp-stats">',
+      '  <span class="rp-tag">Tokens: ' + built.promptTokens + " / " + built.maxContext + '</span>',
       '  <span class="rp-tag ok">Lorebook: ' + wi.activated.length + " active (" + wi.totalTokens + ' tok)</span>',
+      (nm.witnessFilteredCount ? '<span class="rp-tag warn">Unwitnessed hidden: ' + nm.witnessFilteredCount + '</span>' : ""),
+      (nm.thoughtsHiddenCount ? '<span class="rp-tag ok">Private thoughts hidden: ' + nm.thoughtsHiddenCount + '</span>' : ""),
+      (nm.relationshipsCount ? '<span class="rp-tag ok">Relationships: ' + nm.relationshipsCount + '</span>' : ""),
       (built.trimmedCount ? '<span class="rp-tag warn">Trimmed: ' + built.trimmedCount + ' old msgs</span>' : ""),
       (built.pinnedKept ? '<span class="rp-tag ok">Pinned kept: ' + built.pinnedKept + '</span>' : ""),
       (skippedCount ? '<span class="rp-tag">Skipped WI: ' + skippedCount + '</span>' : ""),
       '</div>',
       '<strong style="font-size:13px">Activated Lorebook Entries</strong>',
       '<div class="rp-list-box">' + actHtml + '</div>',
-      '<strong style="font-size:13px">Exact Prompt Sent (' + esc(built.template.name) + ')</strong>',
+      '<strong style="font-size:13px">Exact Prompt Sent as ' + esc(targetChar.name) + ' (' + esc(built.template.name) + ')</strong>',
       '<pre class="rp-pre" id="rp-insp-pre">' + esc(built.formattedText) + '</pre>',
     ].join("");
-    const { close } = showModal("Prompt & Lorebook Inspector", body, '<button type="button" class="btn" id="rp-insp-copy">Copy Prompt</button><span class="spacer"></span><button type="button" class="btn primary" id="rp-insp-ok">Close</button>');
+    const { close } = showModal("Prompt & Naturalness Inspector", body, '<button type="button" class="btn" id="rp-insp-copy">Copy Prompt</button><span class="spacer"></span><button type="button" class="btn primary" id="rp-insp-ok">Close</button>');
+    $("#rp-insp-char")?.addEventListener("change", (e) => { close(); openInspectorModal(e.target.value); });
     $("#rp-insp-ok").addEventListener("click", close);
     $("#rp-insp-copy").addEventListener("click", () => { copyText(built.formattedText); toast("Prompt copied"); });
   }
-
   // ---------- Module API & Lifecycle ----------
   window.LMWRoleplay = {
     activate: async () => {
@@ -1484,7 +2150,7 @@
     canTriggerTurn: () => !!currentChat(),
     onVaultChange: () => { if (S.active) renderAll(); },
     state: S,
-    openCharacterModal, openGroupModal, openPersonaModal, openLorebookModal, openStoryModal, openPromptModal, openInspectorModal, generateSceneImage,
+    openCharacterModal, openGroupModal, openPersonaModal, openLorebookModal, openStoryModal, openPromptModal, openInspectorModal, openNaturalModal, generateSceneImage,
   };
   window.__startRoleplay = () => { ensureDom(); };
 })();
