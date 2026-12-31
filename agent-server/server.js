@@ -39,9 +39,10 @@ import zlib from "node:zlib";
 import { makeTailscaleCheck, tailscaleOptionsFromArgs } from "./tailscale.js";
 import { makePanic, panicArgs } from "./panic.js";
 import { makeLoraCreate } from "./loracreate.js";
+import * as DS from "./dataset-core.js";
 import { makeKeepAwake } from "./keepawake.js";
 
-const VERSION = "2.4.4";
+const VERSION = "2.5.0";
 // 1.6.3: which code is this? A stale npx cache can keep running an older helper. npx github:… unpacks the repo tarball,
 // whose package.json has no commit, so the commit is stamped here on each release (and read from git when run from a clone).
 const RELEASE_COMMIT = "";
@@ -510,6 +511,14 @@ async function handleImageGenerate(req, res, cors) {
     let initBuffer = null;
     if (args?.reference_image && convId) {
       initBuffer = await chatRefs.resolveRef(convId, args.reference_image, { vaultSecret });
+    }
+    const promptText = String(args?.prompt || "");
+    if (promptText) {
+      const locked = loraCreate.lockedTags();
+      if (locked.length) {
+        const hit = DS.bannedHit(DS.textSafetyTokens(promptText), DS.banMatcher(locked));
+        if (hit) return emit({ type: "result", ok: false, content: "Blocked: prompt contains a restricted tag from banned-tags.txt (" + hit + ")." });
+      }
     }
     const r = await imageIO.generate(args, settings, { signal: ctrl.signal, initBuffer, onPhase: (kind, label, detail) => emit({ type: "phase", kind, label, detail }) });
     if (!r.ok) return emit({ type: "result", ok: false, content: r.content, comfyDown: !!r.comfyDown });

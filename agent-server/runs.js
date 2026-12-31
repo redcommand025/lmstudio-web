@@ -277,9 +277,24 @@ export class RunEngine {
         r.pendingCkpts.shift();
         this._emit(r, "compact_saved", { id: cp.id });
       }
+      while (r.pendingRpSave?.length) {
+        const op = r.pendingRpSave[0];
+        try {
+          if (op.method === "PATCH") await this._rest(r.userId, "PATCH", `rp_messages?id=eq.${encodeURIComponent(op.id)}`, op.body);
+          else await this._rest(r.userId, "POST", "rp_messages?on_conflict=id", op.body, "resolution=ignore-duplicates,return=minimal");
+        } catch (e) {
+          if (r.lastSaveWhy !== e.message) this.log.warn?.(`[runs] ${r.id} couldn't save roleplay reply: ${e.message}`);
+          r.lastSaveWhy = e.message;
+          this._scheduleRetry();
+          break;
+        }
+        r.pendingRpSave.shift();
+        r.lastSaveWhy = null;
+      }
       if (r.convPatch && (await this._ensureSession(r.userId))) {
         const patch = r.convPatch;
-        try { await this._rest(r.userId, "PATCH", `conversations?id=eq.${encodeURIComponent(r.convId)}`, patch); if (r.convPatch === patch) r.convPatch = null; } catch {}
+        const tbl = r.kind === "roleplay" ? "rp_chats" : "conversations";
+        try { await this._rest(r.userId, "PATCH", `${tbl}?id=eq.${encodeURIComponent(r.convId)}`, patch); if (r.convPatch === patch) r.convPatch = null; } catch {}
       }
       this._journal(r, true);
     })().finally(() => { r.flushing = null; });
@@ -512,8 +527,8 @@ export class RunEngine {
   }
 
   start(body, { vaultSecret = "" } = {}) {
-    const kind = body.kind === "agent" ? "agent" : body.kind === "chat" ? "chat" : null;
-    if (!kind) throw Object.assign(new Error('kind must be "chat" or "agent"'), { status: 400 });
+    const kind = body.kind === "agent" ? "agent" : body.kind === "chat" ? "chat" : body.kind === "roleplay" ? "roleplay" : null;
+    if (!kind) throw Object.assign(new Error('kind must be "chat", "agent", or "roleplay"'), { status: 400 });
     if (!body.convId || !/^[0-9a-f-]{36}$/i.test(body.convId)) throw Object.assign(new Error("convId is required"), { status: 400 });
     if (!body.model) throw Object.assign(new Error("model is required"), { status: 400 });
     // The site's queue re-sends a message after a dropped connection; the same clientId gets the run it already started.
@@ -552,7 +567,7 @@ export class RunEngine {
     this._patchConv(r, { run_status: "running", unseen: false }).catch(() => {});
     // Keep the PC awake until the run has ended (done, error, stopped or the stop-everything button).
     const awake = this.keepAwake?.acquire(kind === "agent" ? "agent task" : "chat reply") || (() => {});
-    const job = kind === "chat" ? this._runChat(r) : this._runAgent(r);
+    const job = kind === "chat" ? this._runChat(r) : kind === "roleplay" ? this._runRoleplay(r) : this._runAgent(r);
     job.then(awake, awake);
     job.catch((e) => {
       const why = describeUpstreamError(e) || e.message || String(e);
@@ -812,6 +827,100 @@ export class RunEngine {
   activeCount() { let n = 0; for (const r of this.runs.values()) if (ACTIVE.has(r.status)) n++; return n; }
   // Runs that are waiting on LM Studio (a run that is making an image isn't, so the GPU can be handed to ComfyUI).
   lmActiveCount() { let n = 0; for (const r of this.runs.values()) if (ACTIVE.has(r.status) && !r.imaging) n++; return n; }
+  // ---------- roleplay (v2.5.0) ----------
+  async _runRoleplay(r) {
+    await this._gpuReady(r);
+    const o = r.opts || {};
+    const rp = o.rp && typeof o.rp === "object" ? o.rp : {};
+    const s = o.sampler && typeof o.sampler === "object" ? o.sampler : {};
+    const msgs = Array.isArray(o.messages) ? o.messages : [];
+    let content = "", reasoning = "", usage = null, err = null;
+    r.partial = { content: "", reasoning: "" };
+    r.gen = { content: "", reasoning: "", contentAt: 0 };
+    r.pendingRpSave = r.pendingRpSave || [];
+    this._stage(r, "thinking");
+    if (r.stopRequested) return this._finish(r, "stopped");
+    const buildBody = (strict) => {
+      const b = { model: r.model, messages: msgs, stream: true, stream_options: { include_usage: true } };
+      if (Number.isFinite(Number(s.temperature))) b.temperature = Number(s.temperature);
+      if (Number.isFinite(Number(s.top_p))) b.top_p = Number(s.top_p);
+      if (Number.isFinite(Number(s.max_tokens)) && Number(s.max_tokens) > 0) b.max_tokens = Math.round(Number(s.max_tokens));
+      if (Array.isArray(s.stop) && s.stop.length) b.stop = s.stop.map(String).filter(Boolean).slice(0, 8);
+      if (Number.isFinite(Number(s.seed)) && Number(s.seed) >= 0) b.seed = Math.round(Number(s.seed));
+      if (!strict) {
+        if (Number.isFinite(Number(s.top_k)) && Number(s.top_k) > 0) b.top_k = Math.round(Number(s.top_k));
+        if (Number.isFinite(Number(s.min_p)) && Number(s.min_p) > 0) b.min_p = Number(s.min_p);
+        if (Number.isFinite(Number(s.repeat_penalty)) && Number(s.repeat_penalty) > 0) b.repeat_penalty = Number(s.repeat_penalty);
+      }
+      return applyEffort(b, r.effort);
+    };
+    try {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        content = ""; reasoning = ""; usage = null;
+        try {
+          usage = await this._stream(r, buildBody(attempt === 1), (d) => {
+            const rc = d.reasoning_content || d.reasoning || "", c = d.content || "";
+            if (!rc && !c) return;
+            reasoning += rc; content += c;
+            r.partial.content = content; r.partial.reasoning = reasoning;
+            this._delta(r, "delta", { content: c, reasoning: rc });
+            this._trackDelta(r, c, rc);
+            this._journal(r);
+          });
+          err = null; break;
+        } catch (e) {
+          if (e.name === "AbortError" || r.stopRequested) { err = null; break; }
+          err = e;
+          if (attempt === 0 && /400|422|unknown|unsupported|invalid/i.test(String(e.message || ""))) continue;
+          break;
+        }
+      }
+    } catch (e) { if (e.name !== "AbortError") err = e; }
+    this._flushDelta(r);
+    if (usage) this._emit(r, "usage", { usage });
+    const full = (reasoning ? "<think>" + reasoning + "</think>\n\n" : "") + content.trim();
+    if (full.trim() && !rp.ephemeral) {
+      this._stage(r, "reviewing", { reviewText: "Saving reply…" });
+      const nowIso = new Date().toISOString();
+      if (rp.swipeMsgId && Array.isArray(rp.prevSwipes)) {
+        const swipes = [...rp.prevSwipes, full];
+        const swipe_id = swipes.length - 1;
+        r.pendingRpSave.push({ method: "PATCH", id: rp.swipeMsgId, body: { swipes, swipe_id, updated_at: nowIso } });
+        await this._flush(r);
+        this._emit(r, "rpmsg", { id: rp.swipeMsgId, mode: "swipe", swipes, swipe_id, content: full, speaker_id: rp.speakerId || null, speaker_name: rp.speakerName || "" });
+      } else if (rp.continueMsgId && Array.isArray(rp.prevSwipes)) {
+        const idx = Math.max(0, Math.min(rp.prevSwipes.length - 1, Number(rp.swipeIdx) || 0));
+        const swipes = rp.prevSwipes.slice();
+        const base = String(swipes[idx] || "");
+        swipes[idx] = base + (base ? joinGap(base, full) : "") + full;
+        r.pendingRpSave.push({ method: "PATCH", id: rp.continueMsgId, body: { swipes, updated_at: nowIso } });
+        await this._flush(r);
+        this._emit(r, "rpmsg", { id: rp.continueMsgId, mode: "continue", swipes, swipe_id: idx, content: swipes[idx], speaker_id: rp.speakerId || null, speaker_name: rp.speakerName || "" });
+      } else {
+        const msgId = rp.msgId && /^[0-9a-f-]{36}$/i.test(rp.msgId) ? rp.msgId : crypto.randomUUID();
+        const row = {
+          id: msgId, user_id: r.userId, chat_id: r.convId,
+          role: rp.role === "user" ? "user" : "assistant",
+          speaker_id: rp.speakerId || null, speaker_name: String(rp.speakerName || ""),
+          swipes: [full], swipe_id: 0, hidden: false, pinned: false, is_system: false,
+          extra: { model: r.model }, seq: Number.isFinite(Number(rp.seq)) ? Number(rp.seq) : 0,
+          created_at: nowIso, updated_at: nowIso,
+        };
+        r.pendingRpSave.push({ method: "POST", id: msgId, body: row });
+        await this._flush(r);
+        this._emit(r, "rpmsg", { id: msgId, mode: "new", row, content: full, speaker_id: row.speaker_id, speaker_name: row.speaker_name });
+      }
+    } else if (full.trim() && rp.ephemeral) {
+      this._emit(r, "rpmsg", { mode: "ephemeral", content: full });
+    }
+    if (err) {
+      const why = err.friendly ? err.message : (describeUpstreamError(err) || err.message || String(err));
+      this._emit(r, "error", { message: why });
+      this._stage(r, "error", { message: why });
+      return this._finish(r, "error");
+    }
+    return this._finish(r, r.stopRequested ? "stopped" : "done");
+  }
   async _runChat(r) {
     await this._gpuReady(r);
     const o = r.opts;

@@ -138,12 +138,13 @@ function startApp() {
   const MODES = {
     chat: { icon: "💬", name: "Chat", desc: "Talk with your models in LM Studio" },
     agent: { icon: "⚡", name: "Agent", desc: "Tasks with files, terminal and tools on your PC" },
+    roleplay: { icon: "📖", name: "Roleplay", short: "RP", desc: "Multi-character stories, lorebooks, personas & scenes" },
     st: { icon: "🎭", name: "SillyTavern", short: "Tavern", desc: "The real SillyTavern app, run by your helper" },
     comfy: { icon: "🎨", name: "ComfyUI", desc: "Make images with ComfyUI on your PC" },
     video: { icon: "🎬", name: "Video", desc: "Make videos with ComfyUI on your PC" },
     music: { icon: "🎵", name: "Music", desc: "Make songs and audio with ComfyUI on your PC" },
   };
-  const MODE_ORDER = ["chat", "agent", "st", "comfy", "video", "music"];
+  const MODE_ORDER = ["chat", "agent", "roleplay", "st", "comfy", "video", "music"];
   const isComfyMode = (m = state.mode) => m === "comfy" || m === "video" || m === "music";
   const modeStatus = {};
   const state = {
@@ -2047,7 +2048,7 @@ function startApp() {
     } catch (err) { toast(err.message, true); }
   }
   $("#chat-search").addEventListener("input", (e) => { state.search = e.target.value; renderSidebar(); });
-  $("#new-chat").addEventListener("click", () => { newChat(); closeSidebar(); });
+  $("#new-chat").addEventListener("click", () => { if (state.mode === "roleplay") { window.LMWRoleplay?.newChat?.(); closeSidebar(); return; } newChat(); closeSidebar(); });
   const closeSidebar = () => { $("#sidebar").classList.remove("open"); $("#scrim").classList.remove("open"); };
   $("#open-sidebar").addEventListener("click", () => { $("#sidebar").classList.add("open"); $("#scrim").classList.add("open"); });
   $("#close-sidebar").addEventListener("click", closeSidebar);
@@ -2273,6 +2274,7 @@ function startApp() {
     const btn = $("#send");
     document.body.classList.toggle("run-active", isActive(currentRun()));
     if (isActive(currentRun()) && !(isComfyMode() && (input.value.trim() || comfyPromptless()))) { btn.textContent = "■"; btn.classList.add("stop"); btn.disabled = false; btn.title = "Stop"; }
+    else if (state.mode === "roleplay") { const gen = !!window.LMWRoleplay?.isGenerating?.(); btn.textContent = gen ? "■" : "↑"; btn.classList.toggle("stop", gen); btn.disabled = !gen && !input.value.trim() && !window.LMWRoleplay?.canTriggerTurn?.(); btn.title = gen ? "Stop" : (input.value.trim() ? "Send" : "Next character turn"); }
     else if (isComfyMode()) { const ic = state.mode === "music" ? "🎵" : state.mode === "video" ? "🎬" : "🎨"; btn.textContent = ic; btn.classList.remove("stop"); btn.disabled = !input.value.trim() && !comfyPromptless(); btn.title = state.mode === "music" ? "Generate song" : state.mode === "video" ? "Generate video" : "Generate"; input.placeholder = comfyPromptless() ? `No prompt needed for this workflow: press ${ic} to run it` : state.mode === "music" ? "Describe the song or music style you want…" : state.mode === "video" ? "Describe the video you want…" : "Describe the image you want…"; }
     else { btn.textContent = "↑"; btn.classList.remove("stop"); btn.disabled = !input.value.trim() && !pendingAttachments.length; btn.title = "Send"; }
     syncAttachButton();
@@ -2296,6 +2298,11 @@ function startApp() {
     // ComfyUI queues more jobs while one runs: the button stops only when the box is empty.
     if (isActive(cur) && !(isComfyMode() && (input.value.trim() || comfyPromptless()))) { cur.stop(); return; }
     const text = input.value.trim();
+    if (state.mode === "roleplay") {
+      if (window.LMWRoleplay?.isGenerating?.()) { window.LMWRoleplay.stop(); return; }
+      input.value = ""; autosize();
+      return window.LMWRoleplay?.submit?.(text);
+    }
     const hasAtt = !isComfyMode() && pendingAttachments.length > 0;
     if (!text && !hasAtt && !(isComfyMode() && comfyPromptless())) return;
     if (state.mode === "st") return;
@@ -2960,7 +2967,7 @@ function startApp() {
     }
   }
   // Modes whose code is loaded on demand (see "Lazy feature code" below).
-  const MODE_GROUP = { agent: "agent", comfy: "comfy", video: "comfy", music: "comfy", st: "st" };
+  const MODE_GROUP = { agent: "agent", roleplay: "roleplay", comfy: "comfy", video: "comfy", music: "comfy", st: "st" };
   let modeTok = 0;
   function setMode(mode, opts = {}) {
     if (!MODES[mode]) mode = "chat";
@@ -2986,6 +2993,7 @@ function startApp() {
     leaveCurrent();
     if (isComfyMode(prev) && !isComfyMode(mode)) window.LMWComfy?.deactivate?.();
     if (prev === "st" && mode !== "st") window.LMWST?.deactivate?.();
+    if (prev === "roleplay" && mode !== "roleplay") window.LMWRoleplay?.deactivate?.();
     state.mode = mode;
     if (!opts.keepFilter) state.convFilter = null;
     rememberMode(mode);
@@ -2993,9 +3001,9 @@ function startApp() {
     document.body.classList.toggle("agent-mode", mode === "agent");
     const mb = $("#mode-btn");
     if (mb) { mb.querySelector(".mb-ic").textContent = MODES[mode].icon; mb.querySelector(".mb-name").textContent = MODES[mode].name; mb.querySelector(".mb-short").textContent = MODES[mode].short || MODES[mode].name; mb.title = `Mode: ${MODES[mode].name} (click to switch)`; mb.setAttribute("aria-label", `Mode: ${MODES[mode].name}. Switch mode`); }
-    $("#new-chat").innerHTML = `<span>＋</span> ${mode === "agent" ? "New task" : mode === "comfy" ? "New image session" : mode === "video" ? "New video session" : mode === "music" ? "New music session" : "New chat"}`;
+    $("#new-chat").innerHTML = `<span>＋</span> ${mode === "agent" ? "New task" : mode === "roleplay" ? "New story" : mode === "comfy" ? "New image session" : mode === "video" ? "New video session" : mode === "music" ? "New music session" : "New chat"}`;
     $("#chat-search").placeholder = mode === "agent" ? "Search tasks" : "Search chats";
-    input.placeholder = mode === "agent" ? "Describe a task for the agent…" : mode === "comfy" ? "Describe the image you want…" : mode === "video" ? "Describe the video you want…" : mode === "music" ? "Describe the song or music style you want…" : "Message your model…";
+    input.placeholder = mode === "agent" ? "Describe a task for the agent…" : mode === "roleplay" ? "Write your reply or /roll, /as, /narrate, /gen, /memory…" : mode === "comfy" ? "Describe the image you want…" : mode === "video" ? "Describe the video you want…" : mode === "music" ? "Describe the song or music style you want…" : "Message your model…";
     state.currentId = null;
     state.messages = [];
     mountPane(newPane());
@@ -3003,6 +3011,7 @@ function startApp() {
     renderMessages();
     if (mode === "agent") window.Agent?.activate();
     else if (isComfyMode(mode)) window.LMWComfy?.activate?.();
+    else if (mode === "roleplay") window.LMWRoleplay?.activate?.();
     else if (mode === "st") window.LMWST?.activate?.();
     else { $("#empty h1").textContent = "What can I help with?"; $("#empty-hint").textContent = "Pick a model above and start chatting."; setModel(state.model, false); }
     setUsage(0, false);
@@ -3575,7 +3584,7 @@ function startApp() {
   });
 
   window.LMW = {
-    sb, state, $, esc, toast, show, setMsg, renderMarkdown, stripThink, decorateCode, nearBottom,
+    sb, state, $, esc, toast, show, setMsg, renderMarkdown, stripThink, decorateCode, nearBottom, lmwAsk,
     rigFetch, baseUrl, readError, pollDelay, setUsage, estimateTokens, renderCtx, RigError, refreshModels, saveSettings, createConversation, insertMessage,
     normalizeRigUrl, probeRig, migrateRigSettings, displayRigUrl, isHelperPassthrough, fillSettingsForm,
     updateConversation, bumpConversation, renderSidebar, updateSend, openSettings, openModelMenu, closeSidebar,
@@ -3719,6 +3728,7 @@ function startApp() {
       agent: { files: ["mcp-catalog.js", "skills-catalog.js", "agent.js"], start: ["__startAgent"] },
       comfy: { mods: [["comfy-core.js", "LMWComfyCore"]], files: ["comfy.js", "comfygpu.js"], start: ["__startComfy", "__startGpu"] },
       loras: { mods: [["agent-server/lora-core.js", "LMWLoraCore"]], files: ["lorapage.js"], start: ["__startLoras"] },
+      roleplay: { mods: [["roleplay-core.js", "LMWRoleplayCore"]], files: ["roleplay.js"], start: ["__startRoleplay"] },
       st: { files: ["comfygpu.js", "sillytavern.js"], start: ["__startGpu", "__startST"] },
       aiimg: { files: ["aiimage.js"], start: ["__startAiImage"] },
     };

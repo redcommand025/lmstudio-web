@@ -28,6 +28,13 @@ A pure static site (HTML/CSS/JS) hosted on GitHub Pages. The multi-step work run
 
 ## Features
 
+
+### Roleplay mode (v2.5.0)
+- 📖 Native SillyTavern-inspired **Roleplay** mode in the mode picker, lazy-loaded on demand so Chat stays fast on slow connections.
+- 🎭 **Character Cards (V2 & V3):** full character manager with PNG (`chara`/`ccv3`) and JSON import/export, embedded `character_book` lorebooks, alternate greetings, `<START>` example dialogue, depth prompts, talkativeness, and compressed avatars.
+- 👥 **Multi-character Group Chats:** Natural (mentions + talkativeness), Round-robin, Manual (tap any member avatar), and Random turn order, Auto mode with Stop, Swap vs Join-all modes, per-group scenario overrides, swipes, branching/forking, continue, impersonate, pin, hide, and SillyTavern JSONL export/import.
+- 🌍 **World Info / Lorebooks:** global, character, chat, and persona lorebooks with selective key logic, regex, recursion, inclusion groups, timed effects (sticky/cooldown/delay), token budgets, and a live Prompt & Activated Lorebook Inspector.
+- 📝 **Story tools & ComfyUI Scenes:** Personas, Author's Note, rolling summaries, `/memory` notes, slash commands (`/sys`, `/narrate`, `/as`, `/continue`, `/impersonate`, `/roll`, `/gen`, `/memory`), inline ComfyUI scene images (with `banned-tags.txt` enforcement), rig-side background runs, and Privacy Lock support.
 ### Chat & LM Studio models
 - 🔐 Accounts with email + password or **Continue with Google** (Supabase Auth). Chats are saved per user in Supabase Postgres with Row Level Security.
 - 💬 Streaming replies from LM Studio's OpenAI-compatible `/v1/chat/completions`.

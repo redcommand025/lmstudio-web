@@ -120,7 +120,7 @@ window.__startComfy = () => {
   }
   function onLocked() {
     if (!C.vault) return;
-    C.vault.unlocked = false; setSess(""); dropVaultBlobs(); window.LMWLoras?.onLocked?.();
+    C.vault.unlocked = false; setSess(""); dropVaultBlobs(); window.LMWLoras?.onLocked?.(); window.LMWRoleplay?.onVaultChange?.();
     repaintAll();
   }
   // Lock/unlock changes made elsewhere (Lock everywhere in another tab or device, the idle timeout on the helper,
@@ -2992,7 +2992,7 @@ window.__startComfy = () => {
           const r = await vapi("/unlock", { [rec ? "recoveryKey" : "password"]: pw.value, idleMinutes: idle });
           pw.value = "";
           setSess(r.session); C.sessIdle = r.idleMinutes; lastAct = Date.now();
-          if (C.vault) C.vault.unlocked = true;
+          if (C.vault) { C.vault.unlocked = true; window.LMWRoleplay?.onVaultChange?.(); }
           done(true);
           await loadVault(); onUnlocked();
           toast(rec ? "Unlocked with the recovery key. Set a new password in ⚙ → Privacy." : "Unlocked");
