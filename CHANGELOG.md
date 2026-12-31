@@ -4,6 +4,15 @@ All notable changes to [LM Studio Web](README.md). Newest first.
 
 Entries from 1.6.1 to 1.7.42 are the detailed release notes that used to live in the README, kept word for word. Earlier versions had no separate release notes: the next part keeps the feature descriptions the old README carried for them (also word for word), and the last part lists every commit from the git history.
 
+## 2.7.0: Story Mode & Private Character Minds in Roleplay mode
+
+- **Narrator mode (off by default):** optional narrator voice writes each turn as third-person story prose weaving setting, actions, and dialogue while treating the user's message as their character's action and never leaking private thoughts or unslipped secrets.
+- **Scene header & time skips:** compact header bar tracking location, time/date, weather, and present/impaired characters, with `/location`, `/time`, `/weather`, `/scene`, and `/skip <duration>` commands (inserting scene-break markers and advancing needs).
+- **Expanded Character Goals & Private Minds (`🧠 Minds`):** each character has an isolated private space holding long-term & short-term goals (with evolution & conflict tension), hidden secrets (with slip risk under stress/pain/arousal), shifting mood, proactive unprompted actions, episodic memories (importance scoring, fading, relevance recall with budget in `rp_character_memories`), beliefs (supporting lies & rumors), and knowledge files about other characters.
+- **Configurable per-story Needs system:** customizable per story with presets and a built-in two-group default preset — **Resources** (Health, optional per-character Mana, Stamina) and **Needs** (Pain, Arousal, Fatigue, Stress, Hunger, Thirst, Bladder, Bowels) — shifting with events and time skips and injected as compact behavior guidance.
+- **Perception limits & whispers:** `/whisper <char> <text>` reaches only its target; `/state <char> <present|absent|asleep|unconscious|distant>` prevents sleeping, unconscious, or distant characters from witnessing scenes; per-character lorebooks trigger strictly for their owning character.
+- **Story State, World Events, On-the-fly NPCs & Prose Rules:** `📦 State` panel for inventory, injuries/conditions, key facts, and auto-discovered NPCs (saved to a chat lorebook with one-click Promote to Character); unprompted world events (`/event`); editable Prose Rules with presets; **Author View vs Character View** toggle; combined cheap extraction call running inside rig helper background runs; and upgraded Inspector showing extraction results, recalled memories, beliefs, and needs guidance.
+
 ## 2.6.0: natural group conversations in Roleplay mode
 
 - **Model-chosen speaker ("Natural (smart)"):** new default group turn mode uses a short, low-temperature LM call (with fuzzy name matching and rule-based Natural fallback) to decide who would realistically speak next from recent messages, character traits, and scene presence. Runs inside rig helper background runs too.

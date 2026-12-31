@@ -519,8 +519,11 @@ export function evaluateLorebooks(books = [], messages = [], opts = {}) {
   const globalRecursive = opts.recursive !== undefined ? !!opts.recursive : true;
   const globalMaxRec = Number(opts.maxRecursion) || 5;
 
+  const speakerCharId = opts.speakerCharId || null;
   for (const book of books) {
     if (!book || book.enabled === false) continue;
+    // Per-character lorebooks ONLY trigger for their owning character (v2.7.0)
+    if (book.scope === "character" && book.character_id && speakerCharId && book.character_id !== speakerCharId) continue;
     if (!globalBudget && book.token_budget) globalBudget = Number(book.token_budget);
     const bEntries = Array.isArray(book.entries) ? book.entries : [];
     for (const rawE of bEntries) {
@@ -795,6 +798,7 @@ export function buildRoleplayPrompt({
   templatePreset = "chat_completion", customTemplate = null, systemPromptOverride = "",
   maxContext = 8192, maxResponseTokens = 512, mode = "normal", impersonateHint = "",
   naturalSettings = null, presentIds = null, relationships = [], antiRepeatPhrases = [],
+  storyState = null, recalledMemories = [],
   rng = Math.random, now = new Date(),
 } = {}) {
   const nat = naturalSettings ? normalizeNaturalSettings(naturalSettings) : null;
@@ -820,7 +824,7 @@ export function buildRoleplayPrompt({
   };
 
   const extraScanText = [activeChar.description, activeChar.personality, macroCtx.scenario, persona?.description || ""].filter(Boolean).join("\n");
-  const lorebookResult = evaluateLorebooks(lorebooks, messages, { timedState, macroCtx, extraScanText, rng });
+  const lorebookResult = evaluateLorebooks(lorebooks, messages, { timedState, macroCtx, extraScanText, rng, speakerCharId: activeChar.id || null });
   const wiByPos = (pos) => lorebookResult.activated.filter((a) => a.entry.position === pos).map((a) => a.content).join("\n");
 
   const wiBefore = wiByPos("before_char");
@@ -900,6 +904,71 @@ export function buildRoleplayPrompt({
       naturalGuidance.push("[Avoid repeating these recently used phrases: " + antiRepeatPhrases.map((p) => '"' + p + '"').join(", ") + ".]");
     }
   }
+  const storyMeta = {
+    enabled: false,
+    sceneHeader: "",
+    proseRulesApplied: false,
+    storyStateApplied: false,
+    spaceStats: null,
+    recalledMemories: [],
+    needsGuidance: "",
+    beliefsCount: 0,
+    goalsCount: 0,
+    secretsCount: 0,
+    knowledgeCount: 0,
+  };
+  if (storyState && typeof storyState === "object") {
+    const stNorm = normalizeStoryState(storyState);
+    const stSet = stNorm.settings;
+    storyMeta.enabled = true;
+    const storyBlocks = [];
+    if (stSet.sceneHeader) {
+      const sh = formatSceneHeaderForPrompt(stNorm.scene, presentNames, absentNames, stNorm.presence_states, groupMembers);
+      if (sh) { storyBlocks.push(sh); storyMeta.sceneHeader = sh; }
+    }
+    if (stSet.storyStateEnabled) {
+      const ss = formatStoryStateForPrompt(stNorm.state, activeChar.id, groupMembers, userName);
+      if (ss) { storyBlocks.push(ss); storyMeta.storyStateApplied = true; }
+    }
+    if (stSet.characterSpaces && activeChar.id && mode !== "impersonate") {
+      const charsById = new Map(groupMembers.map((c) => [c.id, c]));
+      charsById.set(activeChar.id, activeChar);
+      const sp = ensureCharacterSpace(stNorm, activeChar.id, activeChar);
+      const spaceFmt = formatCharacterSpaceForPrompt({
+        char: activeChar,
+        space: sp,
+        recalledMemories: Array.isArray(recalledMemories) ? recalledMemories : [],
+        needsConfig: stSet.needsConfig,
+        charsById,
+        allSpaces: stNorm.spaces,
+        relationships,
+        userName,
+        settings: stSet,
+      });
+      if (spaceFmt.text) {
+        storyBlocks.push(spaceFmt.text);
+        storyMeta.spaceStats = spaceFmt.stats;
+        storyMeta.recalledMemories = (Array.isArray(recalledMemories) ? recalledMemories : []).map((m) => ({
+          id: m.id, content: m.content, importance: m.importance, source: m.source || "witnessed",
+        }));
+        storyMeta.needsGuidance = spaceFmt.needsGuidance || "";
+        storyMeta.beliefsCount = spaceFmt.stats.beliefsCount;
+        storyMeta.goalsCount = spaceFmt.stats.goalsCount;
+        storyMeta.secretsCount = spaceFmt.stats.secretsCount;
+        storyMeta.knowledgeCount = spaceFmt.stats.knowledgeCount;
+      }
+    }
+    if (stSet.proseRulesEnabled && stSet.proseRulesText && mode !== "impersonate") {
+      const pr = expandMacros(stSet.proseRulesText, macroCtx).trim();
+      if (pr) {
+        storyBlocks.push("[Writing style rules: " + pr + "]");
+        storyMeta.proseRulesApplied = true;
+      }
+    }
+    if (storyBlocks.length) {
+      naturalGuidance.push(...storyBlocks);
+    }
+  }
   if (naturalGuidance.length) {
     storyString = (storyString ? storyString + "\n\n" : "") + naturalGuidance.join("\n");
   }
@@ -938,10 +1007,12 @@ export function buildRoleplayPrompt({
   let witnessFilteredCount = 0;
   let thoughtsHiddenCount = 0;
   let historySource = visibleMsgs;
-  if (nat?.perCharKnowledge && isGroup && activeChar.id && mode !== "impersonate") {
+  const stPresenceStates = storyState?.presence_states || null;
+  if ((nat?.perCharKnowledge || storyState?.settings?.perceptionLimits) && activeChar.id && mode !== "impersonate") {
     const filtered = filterMessagesForWitness(visibleMsgs, activeChar.id, {
       enabled: true,
-      gapMarker: nat.witnessGapMarker !== false,
+      gapMarker: nat ? nat.witnessGapMarker !== false : true,
+      presenceStates: stPresenceStates,
     });
     historySource = filtered.messages;
     witnessFilteredCount = filtered.filteredCount;
@@ -1049,6 +1120,7 @@ export function buildRoleplayPrompt({
       presentNames,
       absentNames,
     },
+    storyMeta,
   };
 }
 
@@ -1175,7 +1247,19 @@ export function parseSlashCommand(input) {
     const target = q ? q[1].trim() : arg.trim();
     return { cmd, target, arg };
   }
-  if (["sys", "narrate", "continue", "impersonate", "roll", "gen", "memory"].includes(cmd)) return { cmd, arg };
+  if (cmd === "whisper") {
+    const q = /^"([^"]+)"(?:\s+([\s\S]*))?$/.exec(arg);
+    if (q) return { cmd: "whisper", target: q[1].trim(), text: (q[2] || "").trim(), arg };
+    const sp = /^(\S+)(?:\s+([\s\S]*))?$/.exec(arg);
+    return { cmd: "whisper", target: sp ? sp[1] : "", text: sp ? (sp[2] || "").trim() : "", arg };
+  }
+  if (cmd === "state") {
+    const q = /^"([^"]+)"(?:\s+(\S+))?/.exec(arg);
+    if (q) return { cmd: "state", target: q[1].trim(), state: (q[2] || "present").toLowerCase(), arg };
+    const sp = /^(\S+)(?:\s+(\S+))?/.exec(arg);
+    return { cmd: "state", target: sp ? sp[1] : "", state: (sp?.[2] || "present").toLowerCase(), arg };
+  }
+  if (["sys", "narrate", "continue", "impersonate", "roll", "gen", "memory", "skip", "time", "location", "weather", "scene", "event"].includes(cmd)) return { cmd, arg };
   return { cmd, arg, unknown: true };
 }
 
@@ -1553,30 +1637,47 @@ export function activeSwipeThought(msg) {
   return "";
 }
 
-export function filterMessagesForWitness(messages = [], charId, { enabled = true, gapMarker = true } = {}) {
+export function filterMessagesForWitness(messages = [], charId, { enabled = true, gapMarker = true, presenceStates = null } = {}) {
   if (!enabled || !charId) return { messages: messages.slice(), filteredCount: 0 };
   const out = [];
   let filteredCount = 0;
   let gapRun = 0;
+  let gapReason = "not present in the scene";
   const flushGap = () => {
     if (gapRun > 0 && gapMarker) {
       out.push({
         _gapMarker: true,
         role: "system",
-        content: "[Note: " + gapRun + " message" + (gapRun === 1 ? "" : "s") + " occurred while you were not present in the scene.]",
+        content: "[Note: " + gapRun + " message" + (gapRun === 1 ? "" : "s") + " occurred while you were " + gapReason + ".]",
       });
     }
     gapRun = 0;
+    gapReason = "not present in the scene";
   };
   for (const m of messages) {
+    const whisperTo = m?.extra?.whisper_to || null;
+    if (whisperTo) {
+      if (whisperTo === charId || m.speaker_id === charId) {
+        flushGap();
+        out.push(m);
+      } else {
+        filteredCount++;
+      }
+      continue;
+    }
+    const perc = m?.extra?.perception && typeof m.extra.perception === "object" ? m.extra.perception[charId] : null;
     const wits = m?.extra?.witnesses;
-    const isWitness = !Array.isArray(wits) || wits.includes(charId) || m.speaker_id === charId || m.is_system || m.role === "system";
+    const blockedByPerception = perc && perc !== "present";
+    const isWitness = !blockedByPerception && (!Array.isArray(wits) || wits.includes(charId) || m.speaker_id === charId || m.is_system || m.role === "system");
     if (isWitness) {
       flushGap();
       out.push(m);
     } else {
       filteredCount++;
       gapRun++;
+      if (perc === "asleep") gapReason = "asleep";
+      else if (perc === "unconscious") gapReason = "unconscious";
+      else if (perc === "distant") gapReason = "too far away to hear";
     }
   }
   flushGap();
@@ -1876,4 +1977,859 @@ export function computePacingDelay(prevReplyText = "", settings = null, { isGrou
   const base = nat.pacingMinMs + ratio * (nat.pacingMaxMs - nat.pacingMinMs);
   const jitter = 0.85 + (typeof rng === "function" ? rng() : Math.random()) * 0.3;
   return Math.max(0, Math.round(Math.min(nat.pacingMaxMs, Math.max(nat.pacingMinMs * 0.8, base * jitter))));
+}
+
+// =============================================================================
+// 10. Story Mode & Character Minds Engine (v2.7.0)
+//     Narrator mode, Scene header, Expanded character goals, Configurable needs,
+//     World events, On-the-fly NPCs, Story state, Prose rules, Character Spaces
+//     (memories, beliefs, rumors, perception, knowledge files, view modes)
+// =============================================================================
+
+export const PERCEPTION_STATES = ["present", "absent", "asleep", "unconscious", "distant"];
+
+export const DEFAULT_NEEDS_CONFIG = [
+  { key: "health",  label: "Health",  group: "resource", min: 0, max: 100, defaultValue: 100, decayPerHour: 0,  optional: false, description: "Physical vitality and soundness" },
+  { key: "mana",    label: "Mana",    group: "resource", min: 0, max: 100, defaultValue: 100, decayPerHour: 5,  optional: true,  description: "Magical energy (if applicable to the character)" },
+  { key: "stamina", label: "Stamina", group: "resource", min: 0, max: 100, defaultValue: 100, decayPerHour: -2, optional: false, description: "Physical endurance and energy" },
+  { key: "pain",    label: "Pain",    group: "need",     min: 0, max: 100, defaultValue: 0,   decayPerHour: -2, optional: false, description: "Physical pain or discomfort" },
+  { key: "arousal", label: "Arousal", group: "need",     min: 0, max: 100, defaultValue: 0,   decayPerHour: -3, optional: false, description: "Physical or romantic tension" },
+  { key: "fatigue", label: "Fatigue", group: "need",     min: 0, max: 100, defaultValue: 10,  decayPerHour: 4,  optional: false, description: "Tiredness and need for rest" },
+  { key: "stress",  label: "Stress",  group: "need",     min: 0, max: 100, defaultValue: 10,  decayPerHour: -1, optional: false, description: "Mental strain and anxiety" },
+  { key: "hunger",  label: "Hunger",  group: "need",     min: 0, max: 100, defaultValue: 15,  decayPerHour: 6,  optional: false, description: "Need for food" },
+  { key: "thirst",  label: "Thirst",  group: "need",     min: 0, max: 100, defaultValue: 15,  decayPerHour: 8,  optional: false, description: "Need for water" },
+  { key: "bladder", label: "Bladder", group: "need",     min: 0, max: 100, defaultValue: 10,  decayPerHour: 9,  optional: false, description: "Need to urinate" },
+  { key: "bowels",  label: "Bowels",  group: "need",     min: 0, max: 100, defaultValue: 5,   decayPerHour: 4,  optional: false, description: "Need to defecate" },
+];
+
+export const NEEDS_PRESETS = {
+  default: { name: "Full Character Needs (Default)", items: DEFAULT_NEEDS_CONFIG },
+  survival_light: { name: "Survival Light", items: DEFAULT_NEEDS_CONFIG.filter((n) => ["health", "stamina", "fatigue", "stress", "hunger", "thirst"].includes(n.key)) },
+  minimal: { name: "Minimal (Health, Fatigue, Stress)", items: DEFAULT_NEEDS_CONFIG.filter((n) => ["health", "fatigue", "stress"].includes(n.key)) },
+};
+
+export const PROSE_RULE_PRESETS = {
+  third_person: {
+    name: "Third Person (Default)",
+    text: "Write in third-person past tense as literary story prose. Show emotions and reactions through actions, body language, and sensory detail rather than telling. Never address the user directly or ask 'What do you do next?'. Never decide, narrate, or speak for {{user}}'s character.",
+  },
+  first_person: {
+    name: "First Person",
+    text: "Write in first-person past tense from {{char}}'s perspective. Show rather than tell through vivid sensory detail and subtext. Never break character to address the user, and never write {{user}}'s actions or dialogue.",
+  },
+  present_tense: {
+    name: "Third Person Present",
+    text: "Write in vivid third-person present tense as an unfolding scene. Ground each beat in physical action, setting, and subtext. Never address the user out of character or control {{user}}'s character.",
+  },
+  cinematic: {
+    name: "Cinematic / Tight",
+    text: "Write in crisp, cinematic third-person prose with tight pacing, concrete physical details, and natural dialogue. Never address the user directly or decide what {{user}} does.",
+  },
+};
+
+export const DEFAULT_STORY_SETTINGS = {
+  narratorMode: false,
+  sceneHeader: true,
+  autoExtract: true,
+  extractEvery: 1,
+  memoryEvery: 2,
+  goalEvolveEvery: 4,
+  proactiveActions: true,
+  proactiveChance: 0.35,
+  worldEvents: true,
+  worldEventChance: 0.15,
+  autoNpcs: true,
+  storyStateEnabled: true,
+  proseRulesEnabled: true,
+  proseRulesPreset: "third_person",
+  proseRulesText: PROSE_RULE_PRESETS.third_person.text,
+  needsEnabled: true,
+  needsPresetName: "default",
+  needsConfig: DEFAULT_NEEDS_CONFIG,
+  characterSpaces: true,
+  perceptionLimits: true,
+  rumorDistortion: true,
+  viewMode: "author",
+};
+
+export function normalizeNeedsConfig(list) {
+  const src = Array.isArray(list) && list.length ? list : DEFAULT_NEEDS_CONFIG;
+  const seen = new Set();
+  const out = [];
+  for (const raw of src) {
+    if (!raw || typeof raw !== "object") continue;
+    const label = String(raw.label || raw.name || raw.key || "").trim();
+    if (!label) continue;
+    let key = String(raw.key || label.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "") || "need");
+    if (seen.has(key)) key = key + "_" + (out.length + 1);
+    seen.add(key);
+    const min = Number.isFinite(Number(raw.min)) ? Number(raw.min) : 0;
+    const max = Number.isFinite(Number(raw.max)) && Number(raw.max) > min ? Number(raw.max) : min + 100;
+    const group = raw.group === "resource" ? "resource" : "need";
+    const defFallback = group === "resource" ? max : min;
+    const defVal = Number.isFinite(Number(raw.defaultValue)) ? Math.max(min, Math.min(max, Number(raw.defaultValue))) : defFallback;
+    const decayPerHour = Number.isFinite(Number(raw.decayPerHour)) ? Number(raw.decayPerHour) : 0;
+    out.push({
+      key, label, group, min, max, defaultValue: defVal, decayPerHour,
+      optional: !!raw.optional, description: String(raw.description || "").trim(),
+    });
+  }
+  return out.length ? out : DEFAULT_NEEDS_CONFIG.map((x) => ({ ...x }));
+}
+
+export function normalizeStorySettings(raw = null) {
+  const s = raw && typeof raw === "object" ? raw : {};
+  const bool = (k, def) => (s[k] === undefined ? def : !!s[k]);
+  const num = (k, def, lo, hi) => { const v = Number(s[k]); return Number.isFinite(v) ? Math.max(lo, Math.min(hi, v)) : def; };
+  const presetKey = PROSE_RULE_PRESETS[s.proseRulesPreset] ? s.proseRulesPreset : "third_person";
+  return {
+    narratorMode: bool("narratorMode", DEFAULT_STORY_SETTINGS.narratorMode),
+    sceneHeader: bool("sceneHeader", DEFAULT_STORY_SETTINGS.sceneHeader),
+    autoExtract: bool("autoExtract", DEFAULT_STORY_SETTINGS.autoExtract),
+    extractEvery: Math.round(num("extractEvery", DEFAULT_STORY_SETTINGS.extractEvery, 0, 20)),
+    memoryEvery: Math.round(num("memoryEvery", DEFAULT_STORY_SETTINGS.memoryEvery, 0, 20)),
+    goalEvolveEvery: Math.round(num("goalEvolveEvery", DEFAULT_STORY_SETTINGS.goalEvolveEvery, 0, 30)),
+    proactiveActions: bool("proactiveActions", DEFAULT_STORY_SETTINGS.proactiveActions),
+    proactiveChance: num("proactiveChance", DEFAULT_STORY_SETTINGS.proactiveChance, 0, 1),
+    worldEvents: bool("worldEvents", DEFAULT_STORY_SETTINGS.worldEvents),
+    worldEventChance: num("worldEventChance", DEFAULT_STORY_SETTINGS.worldEventChance, 0, 1),
+    autoNpcs: bool("autoNpcs", DEFAULT_STORY_SETTINGS.autoNpcs),
+    storyStateEnabled: bool("storyStateEnabled", DEFAULT_STORY_SETTINGS.storyStateEnabled),
+    proseRulesEnabled: bool("proseRulesEnabled", DEFAULT_STORY_SETTINGS.proseRulesEnabled),
+    proseRulesPreset: presetKey,
+    proseRulesText: typeof s.proseRulesText === "string" ? s.proseRulesText : PROSE_RULE_PRESETS[presetKey].text,
+    needsEnabled: bool("needsEnabled", DEFAULT_STORY_SETTINGS.needsEnabled),
+    needsPresetName: String(s.needsPresetName || "default"),
+    needsConfig: normalizeNeedsConfig(s.needsConfig),
+    characterSpaces: bool("characterSpaces", DEFAULT_STORY_SETTINGS.characterSpaces),
+    perceptionLimits: bool("perceptionLimits", DEFAULT_STORY_SETTINGS.perceptionLimits),
+    rumorDistortion: bool("rumorDistortion", DEFAULT_STORY_SETTINGS.rumorDistortion),
+    viewMode: s.viewMode === "character" ? "character" : "author",
+  };
+}
+
+export function normalizeStoryState(raw = null) {
+  const r = raw && typeof raw === "object" ? raw : {};
+  const settings = normalizeStorySettings(r.settings);
+  const sceneRaw = r.scene && typeof r.scene === "object" ? r.scene : {};
+  const scene = {
+    location: String(sceneRaw.location || ""),
+    time: String(sceneRaw.time || ""),
+    date: String(sceneRaw.date || ""),
+    weather: String(sceneRaw.weather || ""),
+    turnCount: Math.max(0, Number(sceneRaw.turnCount) || 0),
+    elapsedMinutes: Math.max(0, Number(sceneRaw.elapsedMinutes) || 0),
+  };
+  const presence_states = {};
+  if (r.presence_states && typeof r.presence_states === "object") {
+    for (const [k, v] of Object.entries(r.presence_states)) {
+      if (PERCEPTION_STATES.includes(v)) presence_states[k] = v;
+    }
+  }
+  const stRaw = r.state && typeof r.state === "object" ? r.state : {};
+  const state = {
+    inventory: stRaw.inventory && typeof stRaw.inventory === "object" ? { ...stRaw.inventory } : {},
+    conditions: stRaw.conditions && typeof stRaw.conditions === "object" ? { ...stRaw.conditions } : {},
+    facts: Array.isArray(stRaw.facts) ? stRaw.facts.map(String).filter(Boolean) : [],
+  };
+  const spaces = r.spaces && typeof r.spaces === "object" ? { ...r.spaces } : {};
+  return {
+    settings, scene, presence_states, state, spaces,
+    npc_lorebook_id: r.npc_lorebook_id || null,
+    last_extraction: r.last_extraction && typeof r.last_extraction === "object" ? r.last_extraction : null,
+  };
+}
+
+export function initCharacterNeeds(needsConfig, overrides = null, { manaEnabled = false } = {}) {
+  const cfg = normalizeNeedsConfig(needsConfig);
+  const out = {};
+  for (const item of cfg) {
+    if (item.optional && item.key === "mana" && !manaEnabled) continue;
+    const rawVal = overrides && overrides[item.key] !== undefined ? Number(overrides[item.key]) : item.defaultValue;
+    out[item.key] = Math.round(Math.max(item.min, Math.min(item.max, Number.isFinite(rawVal) ? rawVal : item.defaultValue)));
+  }
+  return out;
+}
+
+export function ensureCharacterSpace(storyState, charId, charObj = null) {
+  const st = normalizeStoryState(storyState);
+  const existing = st.spaces[charId] && typeof st.spaces[charId] === "object" ? st.spaces[charId] : {};
+  const descText = String(charObj?.description || "") + " " + String(charObj?.personality || "");
+  const defaultMana = existing.manaEnabled !== undefined
+    ? !!existing.manaEnabled
+    : /\b(mage|wizard|sorcerer|witch|warlock|mana|magic|spellcaster|arcane|enchanter|cleric|druid)\b/i.test(descText);
+  const goalsRaw = existing.goals && typeof existing.goals === "object" ? existing.goals : {};
+  const normGoalList = (arr) => (Array.isArray(arr) ? arr : []).map((g, idx) => {
+    if (typeof g === "string") return { id: "g_" + idx, text: g, status: "active" };
+    return {
+      id: String(g?.id || ("g_" + idx)),
+      text: String(g?.text || "").trim(),
+      status: ["active", "done", "failed", "changed"].includes(g?.status) ? g.status : "active",
+    };
+  }).filter((g) => g.text);
+  const secrets = (Array.isArray(existing.secrets) ? existing.secrets : []).map((s, idx) => {
+    if (typeof s === "string") return { id: "sec_" + idx, text: s, slipRisk: "low", slipped: false };
+    return {
+      id: String(s?.id || ("sec_" + idx)),
+      text: String(s?.text || "").trim(),
+      slipRisk: ["low", "med", "high"].includes(s?.slipRisk) ? s.slipRisk : "low",
+      slipped: !!s?.slipped,
+    };
+  }).filter((s) => s.text);
+  const beliefs = (Array.isArray(existing.beliefs) ? existing.beliefs : []).map((b, idx) => ({
+    id: String(b?.id || ("bel_" + idx)),
+    text: String(typeof b === "string" ? b : (b?.text || "")).trim(),
+    source: String(b?.source || "witnessed"),
+    confidence: Number.isFinite(Number(b?.confidence)) ? Math.max(0, Math.min(1, Number(b.confidence))) : 0.8,
+    possiblyFalse: !!b?.possiblyFalse,
+    createdTurn: Number(b?.createdTurn) || 0,
+  })).filter((b) => b.text);
+  const knowledge = {};
+  if (existing.knowledge && typeof existing.knowledge === "object") {
+    for (const [otherId, entry] of Object.entries(existing.knowledge)) {
+      if (!entry || typeof entry !== "object") continue;
+      knowledge[otherId] = {
+        name: String(entry.name || ""),
+        appearance: String(entry.appearance || ""),
+        secrets: Array.isArray(entry.secrets) ? entry.secrets.map(String).filter(Boolean) : [],
+        history: Array.isArray(entry.history) ? entry.history.map(String).filter(Boolean) : [],
+      };
+    }
+  }
+  return {
+    goals: { longTerm: normGoalList(goalsRaw.longTerm), shortTerm: normGoalList(goalsRaw.shortTerm) },
+    secrets,
+    mood: String(existing.mood || "neutral"),
+    manaEnabled: defaultMana,
+    needs: initCharacterNeeds(st.settings.needsConfig, existing.needs, { manaEnabled: defaultMana }),
+    beliefs,
+    knowledge,
+  };
+}
+
+export function applyNeedsTimeDelta(needs = {}, needsConfig = DEFAULT_NEEDS_CONFIG, minutes = 0, { manaEnabled = false, resting = false } = {}) {
+  const cfg = normalizeNeedsConfig(needsConfig);
+  const hours = Math.max(0, Number(minutes) || 0) / 60;
+  const out = { ...needs };
+  for (const item of cfg) {
+    if (item.optional && item.key === "mana" && !manaEnabled) { delete out[item.key]; continue; }
+    const cur = Number.isFinite(Number(out[item.key])) ? Number(out[item.key]) : item.defaultValue;
+    let rate = item.decayPerHour;
+    if (resting) {
+      if (item.key === "stamina") rate = 20;
+      else if (item.key === "fatigue") rate = -18;
+      else if (item.key === "stress") rate = -8;
+      else if (item.key === "health") rate = 4;
+    }
+    out[item.key] = Math.round(Math.max(item.min, Math.min(item.max, cur + rate * hours)));
+  }
+  return out;
+}
+
+export function applyNeedsChanges(needs = {}, needsConfig = DEFAULT_NEEDS_CONFIG, changes = {}, { manaEnabled = false } = {}) {
+  const cfg = normalizeNeedsConfig(needsConfig);
+  const byKey = new Map(cfg.map((c) => [c.key, c]));
+  const out = initCharacterNeeds(cfg, needs, { manaEnabled });
+  if (!changes || typeof changes !== "object") return out;
+  for (const [kRaw, val] of Object.entries(changes)) {
+    const k = String(kRaw).toLowerCase().trim();
+    const item = byKey.get(k) || cfg.find((c) => c.label.toLowerCase() === k);
+    if (!item) continue;
+    if (item.optional && item.key === "mana" && !manaEnabled) continue;
+    const cur = Number.isFinite(Number(out[item.key])) ? Number(out[item.key]) : item.defaultValue;
+    let next = cur;
+    if (typeof val === "number" && Number.isFinite(val)) next = cur + val;
+    else if (typeof val === "string") {
+      const m = /^([+-])\s*(\d+(?:\.\d+)?)$/.exec(val.trim());
+      if (m) next = cur + (m[1] === "-" ? -Number(m[2]) : Number(m[2]));
+      else if (/^=\s*(\d+(?:\.\d+)?)$/.test(val.trim())) next = Number(val.trim().slice(1));
+      else if (Number.isFinite(Number(val))) next = cur + Number(val);
+    }
+    out[item.key] = Math.round(Math.max(item.min, Math.min(item.max, next)));
+  }
+  return out;
+}
+
+export function formatNeedsGuidance(needs = {}, needsConfig = DEFAULT_NEEDS_CONFIG, { manaEnabled = false, charName = "" } = {}) {
+  const cfg = normalizeNeedsConfig(needsConfig);
+  const parts = [];
+  const alerts = [];
+  for (const item of cfg) {
+    if (item.optional && item.key === "mana" && !manaEnabled) continue;
+    const val = Number.isFinite(Number(needs[item.key])) ? Number(needs[item.key]) : item.defaultValue;
+    const span = Math.max(1, item.max - item.min);
+    const pct = (val - item.min) / span;
+    parts.push(item.label + " " + val + "/" + item.max);
+    if (item.group === "resource") {
+      if (pct <= 0.25) alerts.push("critically low " + item.label.toLowerCase() + " (weak, struggling)");
+      else if (pct <= 0.5) alerts.push("low " + item.label.toLowerCase() + " (visibly drained)");
+    } else {
+      if (pct >= 0.75) alerts.push("severe " + item.label.toLowerCase() + " (strongly affects focus, posture, and decisions)");
+      else if (pct >= 0.5) alerts.push("elevated " + item.label.toLowerCase() + " (noticeable discomfort or distraction)");
+    }
+  }
+  if (!parts.length) return { summary: "", alerts: [], text: "" };
+  const text = (charName ? charName + "'s physical state: " : "Physical state: ") + parts.join(", ") + "."
+    + (alerts.length ? " Behavioral impact: " + alerts.join("; ") + "." : "");
+  return { summary: parts.join(", "), alerts, text };
+}
+
+export function parseTimeSkip(arg = "") {
+  const s = String(arg || "").trim().toLowerCase();
+  if (!s) return { minutes: 60, label: "1 hour" };
+  if (/next\s+morning|dawn/.test(s)) return { minutes: 480, label: "until next morning", targetTod: "Morning" };
+  if (/next\s+night|nightfall|evening/.test(s)) return { minutes: 360, label: "until evening", targetTod: "Evening" };
+  let totalMin = 0;
+  const re = /(\d+(?:\.\d+)?)\s*(d|day|days|h|hr|hrs|hour|hours|m|min|mins|minute|minutes)/g;
+  let m;
+  while ((m = re.exec(s)) !== null) {
+    const n = Number(m[1]); const u = m[2];
+    if (u.startsWith("d")) totalMin += n * 1440;
+    else if (u.startsWith("h")) totalMin += n * 60;
+    else totalMin += n;
+  }
+  if (totalMin <= 0) {
+    const bare = Number(s);
+    totalMin = (Number.isFinite(bare) && bare > 0) ? bare * 60 : 60;
+  }
+  return { minutes: Math.round(totalMin), label: arg.trim() };
+}
+
+const TOD_CYCLE = ["Night", "Dawn", "Morning", "Midday", "Afternoon", "Evening", "Late Night"];
+export function advanceSceneTime(scene = {}, minutes = 0, label = "") {
+  const next = {
+    location: String(scene.location || ""),
+    time: String(scene.time || ""),
+    date: String(scene.date || ""),
+    weather: String(scene.weather || ""),
+    turnCount: Number(scene.turnCount) || 0,
+    elapsedMinutes: (Number(scene.elapsedMinutes) || 0) + Math.max(0, Number(minutes) || 0),
+  };
+  const m24 = /^(\d{1,2}):(\d{2})(?:\s*(am|pm))?$/i.exec(next.time.trim());
+  if (m24) {
+    let hh = Number(m24[1]); const mm = Number(m24[2]); const ampm = m24[3]?.toLowerCase();
+    if (ampm === "pm" && hh < 12) hh += 12;
+    if (ampm === "am" && hh === 12) hh = 0;
+    const total = hh * 60 + mm + Math.max(0, Number(minutes) || 0);
+    const daysAdded = Math.floor(total / 1440);
+    const rem = total % 1440;
+    const nh = Math.floor(rem / 60); const nm = rem % 60;
+    if (ampm) {
+      const suf = nh >= 12 ? "PM" : "AM";
+      const h12 = nh % 12 || 12;
+      next.time = h12 + ":" + String(nm).padStart(2, "0") + " " + suf;
+    } else {
+      next.time = String(nh).padStart(2, "0") + ":" + String(nm).padStart(2, "0");
+    }
+    if (daysAdded > 0) {
+      const dayMatch = /day\s*(\d+)/i.exec(next.date);
+      if (dayMatch) next.date = next.date.replace(/day\s*\d+/i, "Day " + (Number(dayMatch[1]) + daysAdded));
+      else if (!next.date) next.date = "Day " + (1 + daysAdded);
+    }
+  } else if (minutes >= 60) {
+    const idx = TOD_CYCLE.findIndex((t) => t.toLowerCase() === next.time.trim().toLowerCase());
+    const steps = Math.max(1, Math.round(minutes / 180));
+    if (idx >= 0) {
+      next.time = TOD_CYCLE[(idx + steps) % TOD_CYCLE.length];
+      if (idx + steps >= TOD_CYCLE.length) {
+        const dayMatch = /day\s*(\d+)/i.exec(next.date);
+        const daysAdded = Math.floor((idx + steps) / TOD_CYCLE.length);
+        if (dayMatch) next.date = next.date.replace(/day\s*\d+/i, "Day " + (Number(dayMatch[1]) + daysAdded));
+        else if (!next.date) next.date = "Day " + (1 + daysAdded);
+      }
+    } else if (!next.time && label) {
+      next.time = "+" + label;
+    }
+  }
+  return next;
+}
+
+export function formatSceneHeaderForPrompt(scene = {}, presentNames = [], absentNames = [], presenceStates = {}, groupMembers = []) {
+  const parts = [];
+  if (scene.location) parts.push("Location: " + scene.location);
+  const timeStr = [scene.date, scene.time].filter(Boolean).join(", ");
+  if (timeStr) parts.push("Time: " + timeStr);
+  if (scene.weather) parts.push("Weather: " + scene.weather);
+  if (presentNames.length) parts.push("Present: " + presentNames.join(", "));
+  const specialStates = [];
+  if (presenceStates && typeof presenceStates === "object" && Array.isArray(groupMembers)) {
+    for (const m of groupMembers) {
+      const st = presenceStates[m.id];
+      if (st && st !== "present" && st !== "absent") specialStates.push(m.name + " (" + st + ")");
+    }
+  }
+  if (specialStates.length) parts.push("Impaired/distant: " + specialStates.join(", "));
+  if (!parts.length) return "";
+  return "[Scene header: " + parts.join(" | ") + "]";
+}
+
+export function formatStoryStateForPrompt(state = {}, activeCharId = null, groupMembers = [], userName = "User") {
+  const lines = [];
+  const nameOf = (id) => (id === "user" ? userName : (groupMembers.find((m) => m.id === id)?.name || id));
+  const invEntries = Object.entries(state.inventory || {}).filter(([, items]) => Array.isArray(items) && items.length);
+  if (invEntries.length) lines.push("Inventory: " + invEntries.map(([k, v]) => nameOf(k) + " (" + v.join(", ") + ")").join("; "));
+  const condEntries = Object.entries(state.conditions || {}).filter(([, items]) => Array.isArray(items) && items.length);
+  if (condEntries.length) lines.push("Conditions/Injuries: " + condEntries.map(([k, v]) => nameOf(k) + " (" + v.join(", ") + ")").join("; "));
+  if (Array.isArray(state.facts) && state.facts.length) lines.push("Key facts: " + state.facts.slice(-8).join("; "));
+  if (!lines.length) return "";
+  return "[Story state:\n" + lines.join("\n") + "]";
+}
+
+export function computeWitnessesForMessage({ presentIds = [], presenceStates = {}, whisperToId = null, allMemberIds = [] } = {}) {
+  if (whisperToId) return [whisperToId];
+  const ids = Array.isArray(presentIds) && presentIds.length ? presentIds : allMemberIds;
+  return ids.filter((id) => (presenceStates?.[id] || "present") === "present");
+}
+
+const STOP_WORDS = new Set(["the","and","for","that","with","this","from","have","were","been","they","them","their","what","when","where","which","will","would","could","should","about","into","there","here","just","then","than","your","you","his","her","she","him","its","our","are","was","but","not","all","can","had","has","did","does","out","off","too","very"]);
+function tokenizeText(text) {
+  return new Set(String(text || "").toLowerCase().replace(/[^a-z0-9\s]/g, " ").split(/\s+/).filter((w) => w.length > 2 && !STOP_WORDS.has(w)));
+}
+
+export function scoreMemoryRelevance(mem, queryText = "", currentTurn = 0) {
+  if (!mem || !mem.content) return 0;
+  const imp = Math.max(0, Math.min(1, Number(mem.importance ?? 0.5)));
+  const age = Math.max(0, (Number(currentTurn) || 0) - (Number(mem.turn_created) || 0));
+  const recency = 1 / (1 + age * 0.08);
+  const qTokens = tokenizeText(queryText);
+  const mTokens = tokenizeText(mem.content + " " + (Array.isArray(mem.tags) ? mem.tags.join(" ") : ""));
+  let overlap = 0;
+  if (qTokens.size && mTokens.size) {
+    let hits = 0;
+    for (const w of qTokens) if (mTokens.has(w)) hits++;
+    overlap = hits / Math.max(1, Math.min(qTokens.size, 8));
+  }
+  const isFaded = !!mem.faded || (imp < 0.35 && age > 12 && overlap < 0.25);
+  const fadePenalty = isFaded ? 0.15 : 1;
+  return (overlap * 0.45 + imp * 0.38 + recency * 0.17) * fadePenalty;
+}
+
+export function fadeLowImportanceMemories(memories = [], currentTurn = 0, { threshold = 0.35, ageTurns = 15 } = {}) {
+  const fadedIds = [];
+  for (const m of memories) {
+    if (!m || m.faded) continue;
+    const imp = Number(m.importance ?? 0.5);
+    const age = Math.max(0, (Number(currentTurn) || 0) - (Number(m.turn_created) || 0));
+    if (imp < threshold && age >= ageTurns) fadedIds.push(m.id);
+  }
+  return fadedIds;
+}
+
+export function recallCharacterMemories(memories = [], queryText = "", { currentTurn = 0, maxTokens = 280, maxCount = 6 } = {}) {
+  const scored = (Array.isArray(memories) ? memories : [])
+    .filter((m) => m && m.content && !m.faded)
+    .map((m) => ({ mem: m, score: scoreMemoryRelevance(m, queryText, currentTurn) }))
+    .filter((x) => x.score > 0.12)
+    .sort((a, b) => b.score - a.score);
+  const recalled = [];
+  let tokensUsed = 0;
+  for (const item of scored) {
+    if (recalled.length >= maxCount) break;
+    const t = estTokens(item.mem.content) + 6;
+    if (tokensUsed + t > maxTokens && recalled.length > 0) continue;
+    recalled.push({ ...item.mem, _score: Number(item.score.toFixed(3)) });
+    tokensUsed += t;
+  }
+  return { recalled, tokensUsed };
+}
+
+export function distortRumor(text, { rng = Math.random } = {}) {
+  const s = String(text || "").trim();
+  if (!s) return "";
+  const qualifiers = ["supposedly ", "apparently ", "word is that ", "someone claimed "];
+  const q = qualifiers[Math.floor((typeof rng === "function" ? rng() : Math.random()) * qualifiers.length)] || "supposedly ";
+  if (/^(supposedly|apparently|word is|someone claimed|rumor)/i.test(s)) return s;
+  return q + s.charAt(0).toLowerCase() + s.slice(1);
+}
+
+export function formatCharacterSpaceForPrompt({
+  char, space, recalledMemories = [], needsConfig = DEFAULT_NEEDS_CONFIG,
+  charsById = new Map(), allSpaces = {}, relationships = [], userName = "User", settings = null,
+} = {}) {
+  if (!char || !space) return { text: "", needsGuidance: "", stats: { memoriesCount: 0, beliefsCount: 0, goalsCount: 0, secretsCount: 0, knowledgeCount: 0, needsHighlighted: 0 } };
+  const lines = [];
+  lines.push("[PRIVATE MIND OF " + char.name.toUpperCase() + " — only " + char.name + " knows this:]");
+  if (space.mood && space.mood !== "neutral") lines.push("Current mood: " + space.mood);
+  let needsGuidance = "";
+  let needsHighlighted = 0;
+  if (!settings || settings.needsEnabled !== false) {
+    const ng = formatNeedsGuidance(space.needs, needsConfig, { manaEnabled: !!space.manaEnabled, charName: char.name });
+    if (ng.text) { lines.push(ng.text); needsGuidance = ng.text; needsHighlighted = ng.alerts.length; }
+  }
+  const activeLong = (space.goals?.longTerm || []).filter((g) => g.status === "active");
+  const activeShort = (space.goals?.shortTerm || []).filter((g) => g.status === "active");
+  if (activeLong.length) lines.push("Long-term goals: " + activeLong.map((g) => g.text).join("; "));
+  if (activeShort.length) lines.push("Current scene goals: " + activeShort.map((g) => g.text).join("; "));
+  const activeSecrets = (space.secrets || []).filter((s) => !s.slipped);
+  if (activeSecrets.length) {
+    const pressure = Math.max(Number(space.needs?.stress || 0), Number(space.needs?.pain || 0), Number(space.needs?.arousal || 0));
+    lines.push("Secrets " + char.name + " is hiding: " + activeSecrets.map((s) => {
+      const slipNote = (pressure >= 65 || s.slipRisk === "high") ? " (under pressure — might accidentally let a hint slip)" : " (guard closely)";
+      return s.text + slipNote;
+    }).join("; "));
+  }
+  if (Array.isArray(relationships) && relationships.length && (activeLong.length || activeShort.length)) {
+    const tense = relationships.filter((r) => r.from_id === char.id && Number(r.affinity || 0) <= -2);
+    if (tense.length) {
+      const names = tense.map((r) => (r.to_id === "user" ? userName : (charsById.get(r.to_id)?.name || r.to_name || "someone"))).join(", ");
+      lines.push("Goal tension: Your aims are in friction with " + names + "; stay guarded or push back when your goals clash.");
+    }
+  }
+  const beliefs = Array.isArray(space.beliefs) ? space.beliefs : [];
+  if (beliefs.length) {
+    lines.push("What " + char.name + " believes to be true (act on these beliefs, even if mistaken): " + beliefs.slice(-8).map((b) => b.text + (b.source === "rumor" ? " (heard as rumor)" : "")).join("; "));
+  }
+  const kEntries = Object.entries(space.knowledge || {});
+  if (kEntries.length) {
+    const kLines = [];
+    for (const [otherId, info] of kEntries) {
+      const fallbackName = otherId === "user" ? userName : (charsById.get(otherId)?.name || "Stranger");
+      const knownName = info.name || fallbackName;
+      const bits = [];
+      if (info.appearance) bits.push("looks: " + info.appearance);
+      if (info.secrets?.length) bits.push("known secrets: " + info.secrets.join(", "));
+      if (info.history?.length) bits.push("history: " + info.history.slice(-3).join("; "));
+      if (bits.length || info.name) kLines.push(knownName + (bits.length ? " — " + bits.join(" | ") : ""));
+    }
+    if (kLines.length) lines.push("What " + char.name + " knows about others: " + kLines.join(" ;; "));
+  }
+  if (Array.isArray(recalledMemories) && recalledMemories.length) {
+    lines.push("Recalled memories:\n" + recalledMemories.map((m) => "- " + m.content + (m.source === "rumor" ? " (rumor)" : "")).join("\n"));
+  }
+  const text = lines.length > 1 ? lines.join("\n") : "";
+  return {
+    text, needsGuidance,
+    stats: {
+      memoriesCount: recalledMemories.length, beliefsCount: beliefs.length,
+      goalsCount: activeLong.length + activeShort.length, secretsCount: activeSecrets.length,
+      knowledgeCount: kEntries.length, needsHighlighted,
+    },
+  };
+}
+
+export function buildNarratorPrompt({
+  group = null, groupMembers = [], character = null, persona = null, messages = [],
+  lorebooks = [], timedState = null, authorNote = null, summary = "", memoryNotes = [],
+  storyState = null, presentIds = null, maxContext = 8192, maxResponseTokens = 700,
+  rng = Math.random, now = new Date(),
+} = {}) {
+  const stNorm = normalizeStoryState(storyState);
+  const stSet = stNorm.settings;
+  const userName = persona?.name || "User";
+  const allChars = groupMembers.length ? groupMembers : (character ? [character] : []);
+  const presentSet = presentIds ? new Set(presentIds) : new Set(allChars.map((c) => c.id));
+  const presentChars = allChars.filter((c) => presentSet.has(c.id));
+  const absentNames = allChars.filter((c) => !presentSet.has(c.id)).map((c) => c.name);
+  const presentNames = presentChars.map((c) => c.name);
+  const macroCtx = { char: presentNames[0] || "Narrator", user: userName, group: presentNames, messages, rng, now };
+  const sharedBooks = (lorebooks || []).filter((b) => b && b.scope !== "character");
+  const lorebookResult = evaluateLorebooks(sharedBooks, messages, { timedState, macroCtx, rng });
+  const wiText = lorebookResult.activated.map((a) => a.content).join("\n");
+  const sysLines = [
+    "You are the Narrator of an immersive interactive story. Write each turn as cohesive literary story prose weaving together setting, sensory details, physical actions, and dialogue from the characters present.",
+    "Treat " + userName + "'s message as their character's action in the scene rather than a chat prompt that one character must answer.",
+    "STRICT PRIVACY & KNOWLEDGE DISCIPLINE: Each character only knows what they witnessed or were told. NEVER reveal any character's private thoughts (<thought>) or unslipped secrets directly in narration — show internal tension only through visible body language, hesitation, or slips.",
+  ];
+  if (stSet.proseRulesEnabled && stSet.proseRulesText) sysLines.push("Writing rules: " + expandMacros(stSet.proseRulesText, macroCtx));
+  const sh = formatSceneHeaderForPrompt(stNorm.scene, presentNames, absentNames, stNorm.presence_states, allChars);
+  if (sh) sysLines.push(sh);
+  const ss = formatStoryStateForPrompt(stNorm.state, null, allChars, userName);
+  if (ss) sysLines.push(ss);
+  if (persona?.description) sysLines.push("[" + userName + "'s character: " + expandMacros(persona.description, macroCtx) + "]");
+  if (presentChars.length) {
+    const cast = presentChars.map((c) => {
+      const sp = ensureCharacterSpace(stNorm, c.id, c);
+      const goals = [...sp.goals.shortTerm, ...sp.goals.longTerm].filter((g) => g.status === "active").map((g) => g.text);
+      const bits = ["### " + c.name];
+      if (c.description) bits.push(expandMacros(c.description, { ...macroCtx, char: c.name }));
+      if (c.personality) bits.push("Personality: " + expandMacros(c.personality, { ...macroCtx, char: c.name }));
+      if (sp.mood && sp.mood !== "neutral") bits.push("Visible demeanor/mood: " + sp.mood);
+      if (goals.length) bits.push("[Private behavioral driver — show ONLY via action, never state outright: " + goals.join("; ") + "]");
+      return bits.join("\n");
+    }).join("\n\n");
+    sysLines.push("Characters present in this scene:\n" + cast);
+  }
+  if (wiText) sysLines.push("World info:\n" + wiText);
+  if (summary && summary.trim()) sysLines.push("[Story summary so far:\n" + summary.trim() + "]");
+  if (Array.isArray(memoryNotes) && memoryNotes.length) {
+    sysLines.push("[Story notes:\n" + memoryNotes.map((n) => "- " + (typeof n === "string" ? n : n.text || "")).join("\n") + "]");
+  }
+  if (authorNote?.text?.trim()) sysLines.push("[Author's note: " + expandMacros(authorNote.text.trim(), macroCtx) + "]");
+  const visibleMsgs = messages.filter((m) => !m.hidden);
+  const chatMsgs = visibleMsgs.slice(-24).map((m) => {
+    const clean = extractThought(activeSwipeText(m)).publicText;
+    const spName = m.role === "user" ? userName : (m.speaker_name || "Narrator");
+    return {
+      role: m.is_system || m.role === "system" ? "system" : (m.role === "user" ? "user" : "assistant"),
+      content: m.role === "system" || m.is_system ? clean : (spName + ": " + clean),
+    };
+  });
+  const finalMessages = [{ role: "system", content: sysLines.join("\n\n") }, ...chatMsgs];
+  const promptTokens = finalMessages.reduce((s, m) => s + estTokens(m.content) + 4, 0);
+  const formattedText = finalMessages.map((m) => "[" + m.role.toUpperCase() + "]\n" + m.content).join("\n\n---\n\n");
+  return {
+    messages: finalMessages, formattedText, promptTokens, maxContext, lorebookResult,
+    storyMeta: { enabled: true, narratorMode: true, sceneHeader: sh, proseRulesApplied: !!stSet.proseRulesEnabled },
+  };
+}
+
+export function buildExtractionPrompt({
+  recentMessages = [], characters = [], storyState = null, userName = "User",
+  includeMemories = true, includeGoals = false,
+} = {}) {
+  const st = normalizeStoryState(storyState);
+  const charList = characters.map((c) => c.name).join(", ");
+  const needKeys = st.settings.needsConfig.map((n) => n.key).join(", ");
+  const transcript = recentMessages.slice(-6).map((m) => {
+    const who = m.role === "user" ? userName : (m.speaker_name || "Narrator");
+    const txt = extractThought(activeSwipeText(m)).publicText.slice(0, 420);
+    const wTag = m.extra?.whisper_to ? " [whispered privately]" : "";
+    return who + wTag + ": " + txt;
+  }).join("\n");
+  const sys = [
+    "You are a compact story-state extractor. Analyze the latest roleplay turn and return ONLY valid JSON (no markdown, no explanation).",
+    "Extract ONLY changes that clearly happened in the latest turn. Omit unchanged fields or use empty objects/arrays.",
+    "JSON schema:",
+    "{",
+    '  "scene": { "location": "", "time": "", "weather": "" },',
+    '  "needs": { "<CharName>": { "<needKey>": "+10 or -10" } },',
+    '  "moods": { "<CharName>": "brief mood word" },',
+    '  "state": { "inventory_add": { "<Name>": ["item"] }, "inventory_remove": { "<Name>": ["item"] }, "conditions_add": { "<Name>": ["injury/status"] }, "conditions_remove": { "<Name>": [] }, "facts_add": ["important world fact"] },',
+    '  "npcs": [ { "name": "NPC Name", "description": "brief description of new side character" } ],',
+    includeMemories ? '  "memories": [ { "character": "<CharName or ALL_PRESENT>", "content": "short 1-sentence memory", "importance": 0.6, "tags": ["keyword"] } ],' : "",
+    '  "beliefs": [ { "character": "<CharName>", "text": "what they now believe", "possiblyFalse": false, "source": "witnessed|told|rumor" } ],',
+    '  "knowledge": [ { "observer": "<CharName>", "subject": "<OtherName>", "name": "", "appearance": "", "secret": "", "history": "" } ],',
+    includeGoals ? '  "goals": [ { "character": "<CharName>", "scope": "shortTerm|longTerm", "action": "add|done|failed", "text": "goal text" } ]' : "",
+    "}",
+  ].filter(Boolean).join("\n");
+  const user = [
+    "Characters: " + (charList || "none") + " (User: " + userName + ")",
+    "Available need keys: " + needKeys,
+    "Current scene: " + JSON.stringify(st.scene),
+    "Latest exchange:\n" + transcript,
+    "Return JSON only:",
+  ].join("\n\n");
+  return [{ role: "system", content: sys }, { role: "user", content: user }];
+}
+
+function stripCodeFence(s) {
+  return String(s || '').trim().replace(new RegExp('^\\x60{3}(?:json)?\\s*', 'i'), '').replace(new RegExp('\\s*\\x60{3}$', 'i'), '').trim();
+}
+
+export function parseExtractionResult(rawText) {
+  const empty = { ok: false, scene: {}, needs: {}, moods: {}, state: {}, npcs: [], memories: [], beliefs: [], knowledge: [], goals: [] };
+  const unfenced = stripCodeFence(rawText);
+  if (!unfenced) return empty;
+  let parsed = null;
+  try { parsed = JSON.parse(unfenced); } catch {
+    const start = unfenced.indexOf("{"); const end = unfenced.lastIndexOf("}");
+    if (start >= 0 && end > start) { try { parsed = JSON.parse(unfenced.slice(start, end + 1)); } catch {} }
+  }
+  if (!parsed || typeof parsed !== "object") return empty;
+  return {
+    ok: true,
+    scene: parsed.scene && typeof parsed.scene === "object" ? parsed.scene : {},
+    needs: parsed.needs && typeof parsed.needs === "object" ? parsed.needs : {},
+    moods: parsed.moods && typeof parsed.moods === "object" ? parsed.moods : {},
+    state: parsed.state && typeof parsed.state === "object" ? parsed.state : {},
+    npcs: Array.isArray(parsed.npcs) ? parsed.npcs.filter((n) => n && n.name) : [],
+    memories: Array.isArray(parsed.memories) ? parsed.memories.filter((m) => m && m.content) : [],
+    beliefs: Array.isArray(parsed.beliefs) ? parsed.beliefs.filter((b) => b && b.character && b.text) : [],
+    knowledge: Array.isArray(parsed.knowledge) ? parsed.knowledge.filter((k) => k && k.observer && k.subject) : [],
+    goals: Array.isArray(parsed.goals) ? parsed.goals.filter((g) => g && g.character && g.text) : [],
+  };
+}
+
+export function applyExtractionResult(storyState, extracted, {
+  presentIds = [], presenceStates = {}, turnCount = 1, chars = [], userName = "User", whisperToId = null,
+} = {}) {
+  const next = normalizeStoryState(storyState);
+  const ex = extracted || {};
+  const changes = [];
+  const resolveChar = (name) => matchCharacterByName(String(name || ""), chars);
+  const witnesses = computeWitnessesForMessage({
+    presentIds, presenceStates: { ...next.presence_states, ...presenceStates }, whisperToId, allMemberIds: chars.map((c) => c.id),
+  });
+  const witnessSet = new Set(witnesses);
+  if (ex.scene && typeof ex.scene === "object") {
+    if (ex.scene.location && String(ex.scene.location).trim()) { next.scene.location = String(ex.scene.location).trim(); changes.push("location:" + next.scene.location); }
+    if (ex.scene.time && String(ex.scene.time).trim()) { next.scene.time = String(ex.scene.time).trim(); changes.push("time:" + next.scene.time); }
+    if (ex.scene.weather && String(ex.scene.weather).trim()) { next.scene.weather = String(ex.scene.weather).trim(); changes.push("weather:" + next.scene.weather); }
+  }
+  next.scene.turnCount = Math.max(next.scene.turnCount, Number(turnCount) || 0);
+  if (ex.needs && typeof ex.needs === "object" && next.settings.needsEnabled) {
+    for (const [charName, deltas] of Object.entries(ex.needs)) {
+      const ch = resolveChar(charName); if (!ch) continue;
+      const sp = ensureCharacterSpace(next, ch.id, ch);
+      sp.needs = applyNeedsChanges(sp.needs, next.settings.needsConfig, deltas, { manaEnabled: sp.manaEnabled });
+      next.spaces[ch.id] = sp; changes.push("needs:" + ch.name);
+    }
+  }
+  if (ex.moods && typeof ex.moods === "object") {
+    for (const [charName, mood] of Object.entries(ex.moods)) {
+      const ch = resolveChar(charName); if (!ch || !mood) continue;
+      const sp = ensureCharacterSpace(next, ch.id, ch);
+      sp.mood = String(mood).trim().slice(0, 60); next.spaces[ch.id] = sp; changes.push("mood:" + ch.name + "=" + sp.mood);
+    }
+  }
+  const stEx = ex.state || {};
+  const ownerKey = (name) => {
+    if (!name || String(name).toLowerCase() === userName.toLowerCase() || String(name).toLowerCase() === "user") return "user";
+    const ch = resolveChar(name); return ch ? ch.id : String(name);
+  };
+  if (stEx.inventory_add && typeof stEx.inventory_add === "object") {
+    for (const [who, items] of Object.entries(stEx.inventory_add)) {
+      const k = ownerKey(who); const cur = Array.isArray(next.state.inventory[k]) ? next.state.inventory[k].slice() : [];
+      for (const it of (Array.isArray(items) ? items : [items])) {
+        const s = String(it || "").trim();
+        if (s && !cur.some((x) => x.toLowerCase() === s.toLowerCase())) { cur.push(s); changes.push("+inv:" + s); }
+      }
+      next.state.inventory[k] = cur;
+    }
+  }
+  if (stEx.inventory_remove && typeof stEx.inventory_remove === "object") {
+    for (const [who, items] of Object.entries(stEx.inventory_remove)) {
+      const k = ownerKey(who); const cur = Array.isArray(next.state.inventory[k]) ? next.state.inventory[k] : [];
+      const rem = new Set((Array.isArray(items) ? items : [items]).map((x) => String(x || "").toLowerCase().trim()));
+      next.state.inventory[k] = cur.filter((x) => !rem.has(x.toLowerCase()));
+    }
+  }
+  if (stEx.conditions_add && typeof stEx.conditions_add === "object") {
+    for (const [who, items] of Object.entries(stEx.conditions_add)) {
+      const k = ownerKey(who); const cur = Array.isArray(next.state.conditions[k]) ? next.state.conditions[k].slice() : [];
+      for (const it of (Array.isArray(items) ? items : [items])) {
+        const s = String(it || "").trim();
+        if (s && !cur.some((x) => x.toLowerCase() === s.toLowerCase())) { cur.push(s); changes.push("+cond:" + s); }
+      }
+      next.state.conditions[k] = cur;
+    }
+  }
+  if (stEx.conditions_remove && typeof stEx.conditions_remove === "object") {
+    for (const [who, items] of Object.entries(stEx.conditions_remove)) {
+      const k = ownerKey(who); const cur = Array.isArray(next.state.conditions[k]) ? next.state.conditions[k] : [];
+      const rem = new Set((Array.isArray(items) ? items : [items]).map((x) => String(x || "").toLowerCase().trim()));
+      next.state.conditions[k] = cur.filter((x) => !rem.has(x.toLowerCase()));
+    }
+  }
+  if (Array.isArray(stEx.facts_add)) {
+    for (const f of stEx.facts_add) {
+      const s = String(f || "").trim();
+      if (s && !next.state.facts.some((x) => x.toLowerCase() === s.toLowerCase())) { next.state.facts.push(s); changes.push("+fact:" + s.slice(0, 40)); }
+    }
+  }
+  for (const b of (ex.beliefs || [])) {
+    const ch = resolveChar(b.character); if (!ch) continue;
+    if (next.settings.perceptionLimits && witnessSet.size && !witnessSet.has(ch.id)) continue;
+    const sp = ensureCharacterSpace(next, ch.id, ch);
+    const bText = String(b.text || "").trim(); if (!bText) continue;
+    const src = b.source === "rumor" ? "rumor" : (b.source === "told" ? "told" : "witnessed");
+    const finalText = (src === "rumor" && next.settings.rumorDistortion) ? distortRumor(bText) : bText;
+    if (!sp.beliefs.some((x) => x.text.toLowerCase() === finalText.toLowerCase())) {
+      sp.beliefs.push({
+        id: "bel_" + Date.now() + "_" + Math.random().toString(36).slice(2, 6),
+        text: finalText, source: src, confidence: src === "rumor" ? 0.55 : 0.85,
+        possiblyFalse: !!b.possiblyFalse, createdTurn: turnCount,
+      });
+      next.spaces[ch.id] = sp; changes.push("+belief:" + ch.name);
+    }
+  }
+  for (const k of (ex.knowledge || [])) {
+    const obs = resolveChar(k.observer); if (!obs) continue;
+    if (next.settings.perceptionLimits && witnessSet.size && !witnessSet.has(obs.id)) continue;
+    const subjChar = resolveChar(k.subject);
+    const subjId = subjChar ? subjChar.id : (String(k.subject).toLowerCase() === userName.toLowerCase() ? "user" : String(k.subject));
+    const sp = ensureCharacterSpace(next, obs.id, obs);
+    const cur = sp.knowledge[subjId] || { name: "", appearance: "", secrets: [], history: [] };
+    if (k.name) cur.name = String(k.name).trim();
+    if (k.appearance) cur.appearance = String(k.appearance).trim();
+    if (k.secret && !cur.secrets.includes(String(k.secret).trim())) cur.secrets.push(String(k.secret).trim());
+    if (k.history && !cur.history.includes(String(k.history).trim())) cur.history.push(String(k.history).trim());
+    sp.knowledge[subjId] = cur; next.spaces[obs.id] = sp; changes.push("know:" + obs.name + "->" + (subjChar?.name || k.subject));
+  }
+  for (const g of (ex.goals || [])) {
+    const ch = resolveChar(g.character); if (!ch) continue;
+    const sp = ensureCharacterSpace(next, ch.id, ch);
+    const scope = g.scope === "longTerm" ? "longTerm" : "shortTerm";
+    const list = sp.goals[scope];
+    const txt = String(g.text || "").trim(); if (!txt) continue;
+    if (g.action === "done" || g.action === "failed") {
+      const hit = list.find((x) => x.text.toLowerCase().includes(txt.toLowerCase().slice(0, 18)) || txt.toLowerCase().includes(x.text.toLowerCase().slice(0, 18)));
+      if (hit) { hit.status = g.action; changes.push("goal:" + ch.name + ":" + g.action); }
+    } else if (!list.some((x) => x.text.toLowerCase() === txt.toLowerCase())) {
+      list.push({ id: "g_" + Date.now() + "_" + Math.random().toString(36).slice(2, 6), text: txt, status: "active" });
+      changes.push("+goal:" + ch.name);
+    }
+    next.spaces[ch.id] = sp;
+  }
+  const newMemories = [];
+  for (const m of (ex.memories || [])) {
+    const content = String(m.content || "").trim(); if (!content) continue;
+    const imp = Math.max(0.1, Math.min(1, Number(m.importance ?? 0.5)));
+    const tags = Array.isArray(m.tags) ? m.tags.map((t) => String(t).toLowerCase().trim()).filter(Boolean).slice(0, 6) : [];
+    const targetRaw = String(m.character || "ALL_PRESENT").trim();
+    let targets = [];
+    if (targetRaw.toUpperCase() === "ALL_PRESENT" || targetRaw.toUpperCase() === "ALL") {
+      targets = chars.filter((c) => !witnessSet.size || witnessSet.has(c.id));
+    } else {
+      const ch = resolveChar(targetRaw);
+      if (ch && (!next.settings.perceptionLimits || !witnessSet.size || witnessSet.has(ch.id))) targets = [ch];
+    }
+    for (const ch of targets) {
+      newMemories.push({
+        character_id: ch.id, content, importance: imp, tags, turn_created: turnCount, last_recalled_turn: turnCount, source: m.source || "witnessed",
+      });
+    }
+  }
+  const mainNames = new Set([userName.toLowerCase(), ...chars.map((c) => c.name.toLowerCase())]);
+  const newNpcs = (ex.npcs || [])
+    .filter((n) => n.name && !mainNames.has(String(n.name).toLowerCase().trim()))
+    .map((n) => ({ name: String(n.name).trim(), description: String(n.description || "").trim(), firstAppearanceTurn: turnCount }));
+  next.last_extraction = { turn: turnCount, at: new Date().toISOString(), changes, newMemoriesCount: newMemories.length, newNpcsCount: newNpcs.length };
+  return { storyState: next, newMemories, newNpcs, changes };
+}
+
+export function buildProactiveActionPrompt({ char, space, scene = {}, recentMessages = [], presentChars = [], userName = "User" } = {}) {
+  const activeGoals = [...(space?.goals?.shortTerm || []), ...(space?.goals?.longTerm || [])].filter((g) => g.status === "active").map((g) => g.text);
+  const recent = recentMessages.slice(-4).map((m) => (m.role === "user" ? userName : (m.speaker_name || "Narrator")) + ": " + extractThought(activeSwipeText(m)).publicText.slice(0, 220)).join("\n");
+  const sys = 'You decide if a character takes a brief proactive unprompted action to pursue their goals or needs. Return ONLY JSON: {"act":true/false,"action":"1-2 sentence third-person scene action","move":"stay|leave|enter"}.';
+  const user = [
+    "Character: " + (char?.name || "Character") + " (mood: " + (space?.mood || "neutral") + ")",
+    "Active goals: " + (activeGoals.join("; ") || "none"),
+    "Scene: " + (scene.location || "unspecified") + " | Present: " + presentChars.map((c) => c.name).join(", "),
+    "Recent:\n" + recent,
+    "Should " + (char?.name || "Character") + " proactively do something right now? JSON only:",
+  ].join("\n");
+  return [{ role: "system", content: sys }, { role: "user", content: user }];
+}
+
+export function parseProactiveDecision(rawText) {
+  const s = stripCodeFence(rawText);
+  let parsed = null;
+  try { parsed = JSON.parse(s); } catch {
+    const a = s.indexOf("{"); const b = s.lastIndexOf("}");
+    if (a >= 0 && b > a) { try { parsed = JSON.parse(s.slice(a, b + 1)); } catch {} }
+  }
+  if (!parsed || typeof parsed !== "object") return { act: false, action: "", move: "stay" };
+  return {
+    act: !!parsed.act && !!String(parsed.action || "").trim(),
+    action: String(parsed.action || "").trim(),
+    move: ["stay", "leave", "enter"].includes(parsed.move) ? parsed.move : "stay",
+  };
+}
+
+export function buildWorldEventPrompt({ scene = {}, state = {}, recentMessages = [], hint = "" } = {}) {
+  const recent = recentMessages.slice(-4).map((m) => (m.speaker_name || m.role) + ": " + extractThought(activeSwipeText(m)).publicText.slice(0, 200)).join("\n");
+  const sys = "You are a story world-event generator. Write a vivid, concise (2-3 sentence) unprompted world event that naturally disrupts or enriches the current scene (e.g., weather shift, a knock at the door, a stranger arriving, a consequence of earlier actions). Write ONLY the prose event, in third person. Never control the user's character.";
+  const user = [
+    "Scene: " + JSON.stringify(scene),
+    state.facts?.length ? "Key facts: " + state.facts.slice(-5).join("; ") : "",
+    "Recent:\n" + recent,
+    hint ? "Event direction: " + hint : "Generate a fitting unprompted world event:",
+  ].filter(Boolean).join("\n");
+  return [{ role: "system", content: sys }, { role: "user", content: user }];
+}
+
+export function filterForViewMode(viewMode = "author", { characterId = null, space = null, thought = "", memories = [] } = {}) {
+  if (viewMode !== "character") return { showThought: !!thought, thought, showSpace: true, space, memories };
+  return { showThought: false, thought: "", showSpace: false, space: null, memories: [] };
 }

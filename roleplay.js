@@ -15,6 +15,7 @@
     lastPrompt: null, lastDecision: null,
     typingInfo: null, pacingTimer: null, stopFlag: false,
     streamText: "", streamReasoning: "", streamMsgEl: null,
+    memories: [],
   };
 
   const uid = () => state.user?.id || null;
@@ -39,6 +40,121 @@
     const next = { ...getNaturalState(c), ...patch };
     await patchChat(chatId, { natural_state: next });
     return next;
+  }
+
+  // ---------- Story Mode & Character Minds State Helpers (v2.7.0) ----------
+  const getStoryState = (c = currentChat()) => RP().normalizeStoryState(c?.story_state);
+  const getStorySettings = (c = currentChat()) => getStoryState(c).settings;
+  const getViewMode = (c = currentChat()) => getStorySettings(c).viewMode || "author";
+  const getCharMemories = (charId) => (S.memories || []).filter((m) => m.character_id === charId);
+  const getMemoriesByCharMap = () => {
+    const out = {};
+    for (const m of (S.memories || [])) {
+      if (!out[m.character_id]) out[m.character_id] = [];
+      out[m.character_id].push(m);
+    }
+    return out;
+  };
+  const getChatCharacters = (c = currentChat(), grp = currentGroup()) => {
+    if (grp) return (grp.members || []).map((m) => byId(S.characters, m.character_id)).filter(Boolean);
+    const ch = currentChar();
+    return ch ? [ch] : [];
+  };
+
+  async function saveStoryState(chatId, updater) {
+    const c = byId(S.chats, chatId); if (!c) return null;
+    const cur = getStoryState(c);
+    const next = typeof updater === "function" ? RP().normalizeStoryState(updater(cur)) : RP().normalizeStoryState({ ...cur, ...updater });
+    await patchChat(chatId, { story_state: next });
+    return next;
+  }
+
+  async function loadChatMemories(chatId) {
+    if (!chatId) { S.memories = []; return; }
+    try {
+      const { data, error } = await sb.from("rp_character_memories").select("*").eq("chat_id", chatId).order("turn_created", { ascending: false }).limit(400);
+      if (!error) S.memories = data || [];
+    } catch {}
+  }
+
+  async function reloadChatLorebooks() {
+    try {
+      const [lb, le] = await Promise.all([
+        sb.from("rp_lorebooks").select("*").order("updated_at", { ascending: false }),
+        sb.from("rp_lorebook_entries").select("*").order("insertion_order", { ascending: false }),
+      ]);
+      if (!lb.error && lb.data) S.lorebooks = lb.data;
+      if (!le.error && le.data) {
+        S.entriesByBook = new Map();
+        for (const e of le.data) {
+          if (!S.entriesByBook.has(e.lorebook_id)) S.entriesByBook.set(e.lorebook_id, []);
+          S.entriesByBook.get(e.lorebook_id).push(e);
+        }
+      }
+    } catch {}
+  }
+
+  async function setCharacterPerception(charId, stateName) {
+    const c = currentChat(); const grp = currentGroup();
+    if (!c) return;
+    const valid = RP().PERCEPTION_STATES.includes(stateName) ? stateName : "present";
+    await saveStoryState(c.id, (st) => ({ ...st, presence_states: { ...st.presence_states, [charId]: valid } }));
+    if (grp) {
+      if (valid === "absent") await setMemberPresence(charId, "leave");
+      else if (valid === "present") await setMemberPresence(charId, "enter");
+    }
+    renderBar();
+  }
+
+  async function performTimeSkip(arg) {
+    const c = currentChat(); if (!c) return;
+    const parsed = RP().parseTimeSkip(arg);
+    const chars = getChatCharacters(c, currentGroup());
+    const resting = /rest|sleep|nap|overnight|morning/i.test(arg || "");
+    const nextSt = await saveStoryState(c.id, (st) => {
+      const nextScene = RP().advanceSceneTime(st.scene, parsed.minutes, parsed.label);
+      if (parsed.targetTod) nextScene.time = parsed.targetTod;
+      const nextSpaces = { ...st.spaces };
+      if (st.settings.needsEnabled) {
+        for (const ch of chars) {
+          const sp = RP().ensureCharacterSpace(st, ch.id, ch);
+          sp.needs = RP().applyNeedsTimeDelta(sp.needs, st.settings.needsConfig, parsed.minutes, { manaEnabled: sp.manaEnabled, resting });
+          nextSpaces[ch.id] = sp;
+        }
+      }
+      return { ...st, scene: nextScene, spaces: nextSpaces };
+    });
+    const timeLabel = [nextSt?.scene?.date, nextSt?.scene?.time].filter(Boolean).join(", ");
+    await insertRpMessage({
+      role: "system", is_system: true, speaker_name: "Time Skip",
+      content: "⏩ *" + parsed.label + " pass" + (timeLabel ? " — now " + timeLabel : "") + ".*",
+      extra: { scene_break: true, time_skip_minutes: parsed.minutes },
+    });
+    renderBar();
+    renderMessages();
+    toast("Skipped " + parsed.label + (nextSt?.settings?.needsEnabled ? " (needs updated)" : ""));
+  }
+
+  async function triggerWorldEvent(hint = "") {
+    const c = currentChat(); if (!c) return;
+    const model = state.model || c.model;
+    if (!model) { toast("Pick a model first.", true); return; }
+    const st = getStoryState(c);
+    try {
+      const wMsgs = RP().buildWorldEventPrompt({ scene: st.scene, state: st.state, recentMessages: S.messages, hint });
+      const text = (await callSimpleLm(model, wMsgs, { maxTokens: 180, temperature: 0.75 })).trim();
+      if (!text) { toast("No world event generated.", true); return; }
+      const grp = currentGroup();
+      const witnesses = grp ? RP().computeWitnessesForMessage({ presentIds: [...getPresentIds(grp, c)], presenceStates: st.presence_states, allMemberIds: getChatCharacters(c, grp).map((x) => x.id) }) : [];
+      await insertRpMessage({
+        role: "system", is_system: true, speaker_name: "World Event",
+        content: text, extra: { world_event: true, witnesses },
+      });
+      renderMessages();
+      L.followIfAtBottom(true);
+    } catch (e) {
+      toast("World event failed: " + (e.message || e), true);
+    }
   }
 
   async function setMemberPresence(charId, action) {
@@ -219,6 +335,9 @@
       const { data, error } = await sb.from("rp_messages").select("*").eq("chat_id", chatId).order("seq", { ascending: true }).order("created_at", { ascending: true }).limit(1000);
       if (error) toast("Failed to load messages: " + error.message, true);
       else S.messages = data || [];
+      await loadChatMemories(chatId);
+    } else {
+      S.memories = [];
     }
     renderAll();
     L.jumpToBottom({ instant: true });
@@ -373,6 +492,10 @@
       mode: opts.mode || "normal", impersonateHint: opts.impersonateHint || "",
       naturalSettings: nat, presentIds, relationships: getRelationships(c),
       antiRepeatPhrases: opts.antiRepeatPhrases || [],
+      storyState: getStoryState(c),
+      recalledMemories: (speakerChar && getStorySettings(c).characterSpaces)
+        ? RP().recallCharacterMemories(getCharMemories(speakerChar.id), msgs.slice(-4).map((m) => RP().activeSwipeText(m)).join(" "), { currentTurn: getStoryState(c).scene.turnCount }).recalled
+        : [],
     });
     if (!opts.skipSaveLast) S.lastPrompt = built;
     return { built, sampler, nat, groupMembers, presentIds };
@@ -395,7 +518,8 @@
     return String(j?.choices?.[0]?.message?.content || "");
   }
 
-  async function runGeneration({ speakerChar = null, mode = "normal", swipeMsg = null, continueMsg = null, impersonateHint = "" } = {}) {
+  async function runGeneration({ speakerChar = null, mode = "normal", swipeMsg = null, continueMsg = null, impersonateHint = "", whisperToId = null, allowProactive = false } = {}) {
+    const optsWhisperToId = whisperToId;
     const c = currentChat();
     if (!c) { toast("Select or create a character first.", true); return false; }
     if (S.generating) return false;
@@ -407,7 +531,7 @@
     const nat = getNaturalSettings(c, grp);
     const charsById = new Map(S.characters.map((x) => [x.id, x]));
 
-    if (grp && mode === "normal" && !swipeMsg && !continueMsg) {
+    if (grp && mode === "normal" && !swipeMsg && !continueMsg && !optsWhisperToId) {
       if (grp.activation_strategy === "manual" && !speakerChar) {
         toast("Manual turn order: tap a character avatar above to pick who speaks next.");
         return false;
@@ -417,7 +541,7 @@
         toast(speakerChar.name + " is absent from the scene — tap their presence dot to bring them back.");
         return false;
       }
-      return runGroupTurnPlan({ c, grp, nat, model, charsById, forceSpeaker: speakerChar });
+      return runGroupTurnPlan({ c, grp, nat, model, charsById, forceSpeaker: speakerChar, allowProactive: allowProactive || !!S.autoRunning, allowWorldEvent: true });
     }
 
     let speaker = speakerChar;
@@ -427,8 +551,19 @@
     if (!speaker && mode !== "impersonate") { toast("No character available to reply.", true); return false; }
 
     const messagesOverride = swipeMsg ? S.messages.filter((m) => m.id !== swipeMsg.id) : S.messages;
-    const { built, sampler, groupMembers, presentIds } = buildPromptForSpeaker(speaker || currentChar(), { mode, impersonateHint, messagesOverride });
     const persona = activePersona();
+    const stNowGen = getStoryState(c);
+    const useSingleNarrator = !grp && stNowGen.settings.narratorMode && mode === "normal" && !swipeMsg && !continueMsg && !optsWhisperToId;
+    const { built: charBuilt, sampler, groupMembers, presentIds } = buildPromptForSpeaker(speaker || currentChar(), { mode, impersonateHint, messagesOverride });
+    const built = useSingleNarrator
+      ? RP().buildNarratorPrompt({
+          character: speaker || currentChar(), persona, messages: messagesOverride, lorebooks: getActiveLorebooks(),
+          timedState: c?.timed_state || null, authorNote: c?.author_note || null,
+          summary: c?.summary || "", memoryNotes: Array.isArray(c?.memory_notes) ? c.memory_notes : [],
+          storyState: stNowGen, maxContext: Number(L.currentModel?.max_context_length) || 8192,
+          maxResponseTokens: sampler.max_tokens || 700,
+        })
+      : charBuilt;
     const userName = persona?.name || "User";
     const otherNames = grp ? groupMembers.filter((m) => m.id !== speaker?.id).map((m) => m.name) : [];
     const mergedSampler = {
@@ -443,7 +578,7 @@
     renderBar();
     updateSend();
 
-    const targetName = mode === "impersonate" ? userName : (speaker?.name || "Character");
+    const targetName = mode === "impersonate" ? userName : (useSingleNarrator ? "Narrator" : (speaker?.name || "Character"));
     const targetAv = mode === "impersonate" ? (persona?.avatar || "") : (speaker?.avatar || "");
     if (nat.typingAndPacing) showTyping({ speakerId: speaker?.id || null, speakerName: targetName, avatar: targetAv });
 
@@ -466,6 +601,15 @@
           speakerName: targetName, userName, otherNames, seq,
           naturalSettings: nat,
           ...(presentIds ? { witnesses: presentIds } : {}),
+          storyPostTurn: (!swipeMsg && !continueMsg && mode === "normal") ? {
+            storyState: getStoryState(c),
+            messages: S.messages,
+            characters: getChatCharacters(c, grp),
+            presentIds: grp ? [...getPresentIds(grp, c)] : (speaker ? [speaker.id] : []),
+            whisperToId: optsWhisperToId || null,
+            allowProactive: !!S.autoRunning,
+            allowWorldEvent: true,
+          } : null,
           ...(swipeMsg ? { swipeMsgId: swipeMsg.id, prevSwipes: swipeMsg.swipes || [RP().activeSwipeText(swipeMsg)], prevExtra: swipeMsg.extra || {} } : {}),
           ...(continueMsg ? { continueMsgId: continueMsg.id, prevSwipes: continueMsg.swipes || [RP().activeSwipeText(continueMsg)], continueSwipeId: Number(continueMsg.swipe_id) || 0 } : {}),
         };
@@ -555,7 +699,9 @@
     }
   }
 
-  async function runGroupTurnPlan({ c, grp, nat, model, charsById, forceSpeaker = null }) {
+  async function runGroupTurnPlan({ c, grp, nat, model, charsById, forceSpeaker = null, allowProactive = false, allowWorldEvent = false }) {
+    const optsAllowProactive = allowProactive;
+    const optsAllowWorldEvent = allowWorldEvent;
     const persona = activePersona();
     const userName = persona?.name || "User";
     const sampler = getSamplerConfig(c);
@@ -586,6 +732,10 @@
           memoryNotes: Array.isArray(c.memory_notes) ? c.memory_notes : [], relationships,
           templatePreset: c.template_preset || "chat_completion", maxContext: maxCtx, nextSeq,
           forceSpeakerId: forceSpeaker?.id || null,
+          storyState: getStoryState(c),
+          memoriesByChar: getMemoriesByCharMap(),
+          allowProactive: !!S.autoRunning || !!optsAllowProactive,
+          allowWorldEvent: !!optsAllowWorldEvent,
         };
         const started = await rigApi("/api/runs", {
           method: "POST", timeout: 20000, headers: vaultHeaders(),
@@ -689,6 +839,14 @@
           renderMessages();
           renderTyping();
           L.followIfAtBottom(true);
+        } else if (evType === "rpstory") {
+          if (chat && j.storyState) chat.story_state = j.storyState;
+          if (Array.isArray(j.newMemories) && j.newMemories.length && chat) loadChatMemories(chat.id).catch(() => {});
+          if (Array.isArray(j.createdNpcs) && j.createdNpcs.length) {
+            reloadChatLorebooks().catch(() => {});
+            toast("NPC saved to lorebook: " + j.createdNpcs.map((n) => n.name).join(", "));
+          }
+          renderBar();
         } else if (evType === "error") {
           errMsg = j.message || "Generation error";
         } else if (evType === "end") {
@@ -855,6 +1013,16 @@
           content += j.content || ""; reasoning += j.reasoning || "";
           paintStreamRow(streamRow, content, reasoning);
         } else if (evType === "rpmsg") { rpmsg = j; }
+        else if (evType === "rpstory") {
+          const curC = currentChat();
+          if (curC && j.storyState) curC.story_state = j.storyState;
+          if (Array.isArray(j.newMemories) && j.newMemories.length && curC) loadChatMemories(curC.id).catch(() => {});
+          if (Array.isArray(j.createdNpcs) && j.createdNpcs.length) {
+            reloadChatLorebooks().catch(() => {});
+            toast("NPC saved to lorebook: " + j.createdNpcs.map((n) => n.name).join(", "));
+          }
+          renderBar();
+        }
         else if (evType === "error") { errMsg = j.message || "Generation error"; }
         else if (evType === "end") { if (errMsg) throw new Error(errMsg); return { content: (reasoning ? "<think>" + reasoning + "</think>\n\n" : "") + content, rpmsg }; }
       }
@@ -1065,6 +1233,57 @@
         toast(target.name + (slash.cmd === "enter" ? " is now present." : " left the scene."));
         return;
       }
+      if (slash.cmd === "skip") { await performTimeSkip(slash.arg || "1 hour"); return; }
+      if (slash.cmd === "time") {
+        if (!slash.arg) { toast("Usage: /time <time of day>", true); return; }
+        await saveStoryState(c.id, (st) => ({ ...st, scene: { ...st.scene, time: slash.arg } }));
+        renderBar(); toast("Time set to " + slash.arg); return;
+      }
+      if (slash.cmd === "location") {
+        if (!slash.arg) { toast("Usage: /location <place>", true); return; }
+        await saveStoryState(c.id, (st) => ({ ...st, scene: { ...st.scene, location: slash.arg } }));
+        renderBar(); toast("Location set to " + slash.arg); return;
+      }
+      if (slash.cmd === "weather") {
+        await saveStoryState(c.id, (st) => ({ ...st, scene: { ...st.scene, weather: slash.arg } }));
+        renderBar(); toast("Weather updated."); return;
+      }
+      if (slash.cmd === "scene") {
+        const parts = (slash.arg || "").split("|").map((x) => x.trim());
+        await saveStoryState(c.id, (st) => ({
+          ...st,
+          scene: { ...st.scene, location: parts[0] || st.scene.location, time: parts[1] || st.scene.time, weather: parts[2] || st.scene.weather },
+        }));
+        await insertRpMessage({
+          role: "system", is_system: true, speaker_name: "New Scene",
+          content: "🎬 **New Scene:** " + (slash.arg || "Scene transition"),
+          extra: { scene_break: true },
+        });
+        renderBar(); renderMessages(); L.followIfAtBottom(true); return;
+      }
+      if (slash.cmd === "event") { await triggerWorldEvent(slash.arg || ""); return; }
+      if (slash.cmd === "state") {
+        const chars = getChatCharacters(c, currentGroup());
+        const target = RP().matchCharacterByName(slash.target, chars);
+        if (!target) { toast("Character not found: " + slash.target, true); return; }
+        const valid = RP().PERCEPTION_STATES.includes(slash.state) ? slash.state : "present";
+        await setCharacterPerception(target.id, valid);
+        await insertRpMessage({ role: "system", is_system: true, speaker_name: "Scene", content: "*" + target.name + " is now " + valid + ".*" });
+        renderMessages(); toast(target.name + " marked " + valid); return;
+      }
+      if (slash.cmd === "whisper") {
+        const chars = getChatCharacters(c, currentGroup());
+        const target = RP().matchCharacterByName(slash.target, chars);
+        if (!target) { toast("Whisper target not found: " + slash.target, true); return; }
+        if (!slash.text) { toast("Usage: /whisper <character> <message>", true); return; }
+        await insertRpMessage({
+          role: "user", speaker_name: activePersona().name, content: slash.text,
+          extra: { whisper_to: target.id, whisper_to_name: target.name, witnesses: [target.id] },
+        });
+        renderMessages(); L.followIfAtBottom(true);
+        await runGeneration({ speakerChar: target, whisperToId: target.id });
+        return;
+      }
       if (slash.cmd === "as") {
         const target = S.characters.find((x) => x.name.toLowerCase() === slash.target.toLowerCase() || x.name.toLowerCase().startsWith(slash.target.toLowerCase()));
         if (!target) { toast("Character not found: " + slash.target, true); return; }
@@ -1187,6 +1406,9 @@
       '    <button type="button" class="rp-pill" id="rp-btn-persona" title="Switch or edit persona">🧑 ' + esc(pers?.name || "User") + '</button>',
       '    <button type="button" class="rp-pill" id="rp-btn-lore" title="World Info / Lorebooks">🌍 Lorebooks</button>',
       '    <button type="button" class="rp-pill" id="rp-btn-story" title="Author\'s Note, Summary & Memory">📝 Story</button>',
+      '    <button type="button" class="rp-pill" id="rp-btn-storymode" title="Story Mode Settings, Prose Rules & Needs">📜 Story Mode</button>',
+      '    <button type="button" class="rp-pill" id="rp-btn-minds" title="Character Minds: Needs, Goals, Memories & Beliefs">🧠 Minds</button>',
+      '    <button type="button" class="rp-pill" id="rp-btn-state" title="Story State: Inventory, Conditions, Facts & NPCs">📦 State</button>',
       '    <button type="button" class="rp-pill" id="rp-btn-natural" title="Natural Conversation Settings & Relationships">✨ Natural</button>',
       '    <button type="button" class="rp-pill" id="rp-btn-prompt" title="Templates & Sampler Presets">⚙ Prompt</button>',
       '    <button type="button" class="rp-pill" id="rp-btn-inspect" title="Prompt & Lorebook Inspector">🔍 Inspect' + (wiCount ? " (" + wiCount + ")" : "") + '</button>',
@@ -1214,7 +1436,50 @@
         '</div>',
       ].join(""));
     }
+    if (c && !isLocked()) {
+      const st = getStoryState(c);
+      if (st.settings.sceneHeader) {
+        const sc = st.scene || {};
+        const chars = getChatCharacters(c, grp);
+        const presSet = grp ? getPresentIds(grp, c) : new Set(chars.map((x) => x.id));
+        const presLabels = chars.filter((x) => presSet.has(x.id)).map((x) => {
+          const ps = st.presence_states?.[x.id];
+          const icon = ps === "asleep" ? "💤" : ps === "unconscious" ? "😵" : ps === "distant" ? "📡" : "";
+          return icon + x.name;
+        });
+        const viewLbl = st.settings.viewMode === "character" ? "👁 Character" : "👁 Author";
+        html.push([
+          '<div class="rp-scene-header" id="rp-scene-header">',
+          '  <div class="rp-scene-meta">',
+          '    <span class="rp-scene-chip" id="rp-sc-loc">📍 ' + esc(sc.location || "Set location") + '</span>',
+          (sc.date || sc.time ? '    <span class="rp-scene-chip" id="rp-sc-time">🕐 ' + esc([sc.date, sc.time].filter(Boolean).join(", ")) + '</span>' : '    <span class="rp-scene-chip muted" id="rp-sc-time">🕐 Time</span>'),
+          (sc.weather ? '    <span class="rp-scene-chip" id="rp-sc-weather">🌤 ' + esc(sc.weather) + '</span>' : ""),
+          (presLabels.length ? '    <span class="rp-scene-chip">👥 ' + esc(presLabels.join(", ")) + '</span>' : ""),
+          (st.settings.narratorMode ? '    <span class="rp-scene-chip accent">📖 Narrator</span>' : ""),
+          '  </div>',
+          '  <div class="rp-scene-acts">',
+          '    <button type="button" class="rp-mini-pill" id="rp-btn-viewmode" title="Toggle Author View vs Character View">' + viewLbl + '</button>',
+          '    <button type="button" class="rp-mini-pill" id="rp-btn-skip1h" title="Skip 1 hour (+needs decay)">⏩ +1h</button>',
+          '    <button type="button" class="rp-mini-pill" id="rp-btn-sc-edit" title="Edit scene header">✎</button>',
+          '  </div>',
+          '</div>',
+        ].join(""));
+      }
+    }
     bar.innerHTML = html.join("");
+    $("#rp-btn-storymode")?.addEventListener("click", () => openStoryModeModal("settings"));
+    $("#rp-btn-minds")?.addEventListener("click", () => openCharacterSpaceModal(null));
+    $("#rp-btn-state")?.addEventListener("click", () => openStoryStateModal());
+    $("#rp-btn-sc-edit")?.addEventListener("click", () => openStoryStateModal("scene"));
+    $("#rp-btn-skip1h")?.addEventListener("click", () => performTimeSkip("1 hour"));
+    $("#rp-btn-viewmode")?.addEventListener("click", async () => {
+      if (!c) return;
+      const cur = getViewMode(c);
+      const nextMode = cur === "character" ? "author" : "character";
+      await saveStoryState(c.id, (st) => ({ ...st, settings: { ...st.settings, viewMode: nextMode } }));
+      renderBar(); renderMessages();
+      toast(nextMode === "character" ? "Character View: others' private thoughts & needs hidden." : "Author View: all character minds visible.");
+    });
     $("#rp-btn-persona")?.addEventListener("click", openPersonaModal);
     $("#rp-btn-lore")?.addEventListener("click", openLorebookModal);
     $("#rp-btn-story")?.addEventListener("click", () => openStoryModal("an"));
@@ -1282,7 +1547,10 @@
       const av = m.role === "user" ? (persona?.avatar || "") : (spChar?.avatar || "");
       const rawText = RP().activeSwipeText(m);
       const exThought = RP().extractThought(rawText);
-      const thought = RP().activeSwipeThought(m) || exThought.thought;
+      const rawThought = RP().activeSwipeThought(m) || exThought.thought;
+      const viewMode = getViewMode(currentChat());
+      const vFiltered = RP().filterForViewMode(viewMode, { characterId: m.speaker_id, thought: rawThought });
+      const thought = vFiltered.showThought ? vFiltered.thought : "";
       const text = exThought.publicText || rawText;
       const thoughtHtml = thought ? '<details class="rp-thought"><summary>💭 Private thought</summary><div class="rp-thought-body">' + esc(thought) + '</div></details>' : "";
       const swipes = Array.isArray(m.swipes) && m.swipes.length ? m.swipes : [text];
@@ -1295,7 +1563,14 @@
       const swipeHtml = m.role === "assistant" ? '<span class="rp-swipes"><button type="button" data-act="prev" ' + (sIdx <= 0 ? "disabled" : "") + '>‹</button><span>' + (sIdx + 1) + "/" + swipes.length + '</span><button type="button" data-act="next" ' + (sIdx >= swipes.length - 1 ? "disabled" : "") + '>›</button><button type="button" data-act="regen" title="Generate new swipe">↻</button></span>' : "";
       row.innerHTML = '<div class="rp-msg-av">' + avHtml(av, name, spChar?.sealed) + '</div>' +
         '<div class="rp-msg-main">' +
-        '  <div class="rp-msg-head"><span class="rp-msg-name">' + esc(name) + '</span>' + (m.pinned ? '<span class="rp-msg-badge pin">📌 Pinned</span>' : "") + (m.hidden ? '<span class="rp-msg-badge hid">Hidden</span>' : "") + '</div>' +
+        '  <div class="rp-msg-head"><span class="rp-msg-name">' + esc(name) + '</span>' +
+        (m.extra?.whisper_to ? '<span class="rp-msg-badge whisper">🤫 Whisper' + (m.extra.whisper_to_name ? " → " + esc(m.extra.whisper_to_name) : "") + '</span>' : "") +
+        (m.extra?.narrator ? '<span class="rp-msg-badge narrator">📖 Narrator</span>' : "") +
+        (m.extra?.proactive ? '<span class="rp-msg-badge proactive">⚡ Proactive</span>' : "") +
+        (m.extra?.world_event ? '<span class="rp-msg-badge event">🌩 World Event</span>' : "") +
+        (m.extra?.scene_break ? '<span class="rp-msg-badge scene">🎬 Scene</span>' : "") +
+        (m.pinned ? '<span class="rp-msg-badge pin">📌 Pinned</span>' : "") +
+        (m.hidden ? '<span class="rp-msg-badge hid">Hidden</span>' : "") + '</div>' +
         '  <div class="rp-msg-body md">' + thoughtHtml + renderMarkdown(text) + '</div>' + scenesHtml +
         '  <div class="rp-msg-foot">' + swipeHtml +
         '    <button type="button" class="rp-act" data-act="edit">Edit</button>' +
@@ -2119,6 +2394,28 @@
       (built.pinnedKept ? '<span class="rp-tag ok">Pinned kept: ' + built.pinnedKept + '</span>' : ""),
       (skippedCount ? '<span class="rp-tag">Skipped WI: ' + skippedCount + '</span>' : ""),
       '</div>',
+      (() => {
+        const st = getStoryState(c);
+        const sm = built.storyMeta || {};
+        const le = st.last_extraction || null;
+        const memsHtml = (sm.recalledMemories && sm.recalledMemories.length)
+          ? sm.recalledMemories.map((m) => '<div class="rp-item"><div><strong>' + esc(m.source || "memory") + '</strong> · imp ' + Number(m.importance || 0).toFixed(2) + '</div><div class="rp-item-sub">' + esc(m.content) + '</div></div>').join("")
+          : '<div class="muted small" style="padding:6px">No episodic memories recalled for this turn.</div>';
+        const exHtml = le
+          ? '<div class="rp-insp-card"><strong>Last Story Extraction (Turn ' + (le.turn || 0) + ')</strong><div class="rp-item-sub">' + esc((le.changes || []).join(" · ") || "No changes detected") + (le.proactiveAction ? " · ⚡ Proactive: " + esc(le.proactiveAction.character) : "") + (le.worldEvent ? " · 🌩 World Event" : "") + '</div></div>'
+          : "";
+        return exHtml +
+          '<div class="rp-insp-grid" style="margin:6px 0">' +
+          '  <span class="rp-tag">Memories recalled: ' + (sm.recalledMemories?.length || 0) + '</span>' +
+          '  <span class="rp-tag">Beliefs: ' + (sm.beliefsCount || 0) + '</span>' +
+          '  <span class="rp-tag">Goals: ' + (sm.goalsCount || 0) + '</span>' +
+          '  <span class="rp-tag">Knowledge files: ' + (sm.knowledgeCount || 0) + '</span>' +
+          (sm.proseRulesApplied ? '  <span class="rp-tag ok">Prose rules active</span>' : "") +
+          '</div>' +
+          (sm.needsGuidance ? '<div class="rp-insp-card"><strong>Needs Guidance Injected</strong><div class="rp-item-sub">' + esc(sm.needsGuidance) + '</div></div>' : "") +
+          '<strong style="font-size:13px">Recalled Memories (' + esc(targetChar.name) + ')</strong>' +
+          '<div class="rp-list-box" id="rp-insp-memories">' + memsHtml + '</div>';
+      })(),
       '<strong style="font-size:13px">Activated Lorebook Entries</strong>',
       '<div class="rp-list-box">' + actHtml + '</div>',
       '<strong style="font-size:13px">Exact Prompt Sent as ' + esc(targetChar.name) + ' (' + esc(built.template.name) + ')</strong>',
@@ -2129,6 +2426,289 @@
     $("#rp-insp-ok").addEventListener("click", close);
     $("#rp-insp-copy").addEventListener("click", () => { copyText(built.formattedText); toast("Prompt copied"); });
   }
+
+  // ---------- Story Mode Drawer (v2.7.0): Settings, Prose Rules, Needs Config ----------
+  function openStoryModeModal(initialTab = "settings") {
+    const c = currentChat(); if (!c) { toast("Open a story first.", true); return; }
+    if (isLocked()) { toast("Unlock Privacy Lock first.", true); return; }
+    const st = getStoryState(c);
+    const set = st.settings;
+    let draftNeeds = set.needsConfig.map((n) => ({ ...n }));
+    const body = [
+      '<div class="rp-tabs" style="margin-bottom:10px">',
+      '  <button type="button" class="rp-tab' + (initialTab === "settings" ? " active" : "") + '" data-smt="settings">📜 Story</button>',
+      '  <button type="button" class="rp-tab' + (initialTab === "prose" ? " active" : "") + '" data-smt="prose">✍ Prose Rules</button>',
+      '  <button type="button" class="rp-tab' + (initialTab === "needs" ? " active" : "") + '" data-smt="needs">💧 Needs</button>',
+      '</div>',
+      '<div id="rp-sm-pane-settings"' + (initialTab === "settings" ? "" : " hidden") + '>',
+      '  <div class="rp-nat-list">',
+      '    <label class="rp-check-card"><input id="rp-sm-narrator" type="checkbox"' + (set.narratorMode ? " checked" : "") + ' /><div><strong>📖 Narrator mode (off by default)</strong><div class="muted small">Single narrator voice writes each turn as story prose weaving setting, actions &amp; dialogue.</div></div></label>',
+      '    <label class="rp-check-card"><input id="rp-sm-header" type="checkbox"' + (set.sceneHeader ? " checked" : "") + ' /><div><strong>📍 Scene header bar</strong><div class="muted small">Track location, time, weather &amp; presence with /skip and /scene transitions.</div></div></label>',
+      '    <label class="rp-check-card"><input id="rp-sm-spaces" type="checkbox"' + (set.characterSpaces ? " checked" : "") + ' /><div><strong>🧠 Private Character Spaces</strong><div class="muted small">Each character keeps isolated memories, needs, goals, secrets, beliefs &amp; knowledge files.</div></div></label>',
+      '    <label class="rp-check-card"><input id="rp-sm-extract" type="checkbox"' + (set.autoExtract ? " checked" : "") + ' /><div><strong>🔄 Auto-extract story updates</strong><div class="muted small">One cheap background call updates scene, needs, story state, NPCs, beliefs &amp; memories.</div></div></label>',
+      '    <div class="rp-grid3" style="margin:2px 0 6px">',
+      '      <label>Extract / N turns<input id="rp-sm-exn" type="number" min="0" max="20" value="' + set.extractEvery + '" /></label>',
+      '      <label>Memories / N turns<input id="rp-sm-memn" type="number" min="0" max="20" value="' + set.memoryEvery + '" /></label>',
+      '      <label>Goals / N turns<input id="rp-sm-goaln" type="number" min="0" max="30" value="' + set.goalEvolveEvery + '" /></label>',
+      '    </div>',
+      '    <label class="rp-check-card"><input id="rp-sm-proact" type="checkbox"' + (set.proactiveActions ? " checked" : "") + ' /><div><strong>⚡ Proactive character actions</strong><div class="muted small">Characters act on their goals unprompted in auto mode or between turns.</div></div></label>',
+      '    <div class="rp-grid2" style="margin:2px 0 6px">',
+      '      <label>Proactive chance (0–1)<input id="rp-sm-pchance" type="number" min="0" max="1" step="0.05" value="' + set.proactiveChance + '" /></label>',
+      '      <label>World event chance (0–1)<input id="rp-sm-wchance" type="number" min="0" max="1" step="0.05" value="' + set.worldEventChance + '" /></label>',
+      '    </div>',
+      '    <label class="rp-check-card"><input id="rp-sm-wevents" type="checkbox"' + (set.worldEvents ? " checked" : "") + ' /><div><strong>🌩 World events</strong><div class="muted small">Occasional unprompted events (weather, arrivals, consequences). Also via /event.</div></div></label>',
+      '    <label class="rp-check-card"><input id="rp-sm-npcs" type="checkbox"' + (set.autoNpcs ? " checked" : "") + ' /><div><strong>🎭 On-the-fly NPCs</strong><div class="muted small">Auto-save invented side characters to a chat lorebook.</div></div></label>',
+      '    <label class="rp-check-card"><input id="rp-sm-sstate" type="checkbox"' + (set.storyStateEnabled ? " checked" : "") + ' /><div><strong>📦 Story state tracking</strong><div class="muted small">Track inventory, injuries/conditions &amp; key facts.</div></div></label>',
+      '    <label class="rp-check-card"><input id="rp-sm-perc" type="checkbox"' + (set.perceptionLimits ? " checked" : "") + ' /><div><strong>👂 Perception limits &amp; whispers</strong><div class="muted small">Whispers only reach targets; asleep/unconscious/distant characters miss scenes.</div></div></label>',
+      '    <label class="rp-check-card"><input id="rp-sm-rumor" type="checkbox"' + (set.rumorDistortion ? " checked" : "") + ' /><div><strong>🗣 Rumor distortion</strong><div class="muted small">Second-hand information carries rumor qualifiers when passed on.</div></div></label>',
+      '    <label style="margin-top:4px"><span>👁 View mode</span><select id="rp-sm-view"><option value="author"' + (set.viewMode === "author" ? " selected" : "") + '>Author View (see all thoughts, needs &amp; secrets)</option><option value="character"' + (set.viewMode === "character" ? " selected" : "") + '>Character View (only what your character knows)</option></select></label>',
+      '  </div>',
+      '</div>',
+      '<div id="rp-sm-pane-prose"' + (initialTab === "prose" ? "" : " hidden") + '>',
+      '  <label class="rp-check-card" style="margin-bottom:8px"><input id="rp-sm-prose-on" type="checkbox"' + (set.proseRulesEnabled ? " checked" : "") + ' /><div><strong>✍ Enable Prose Rules</strong><div class="muted small">Injected into every prompt so replies read like story prose.</div></div></label>',
+      '  <label style="margin-bottom:8px"><span>Preset</span><select id="rp-sm-prose-preset">' + Object.entries(RP().PROSE_RULE_PRESETS).map(([k, v]) => '<option value="' + esc(k) + '"' + (set.proseRulesPreset === k ? " selected" : "") + '>' + esc(v.name) + '</option>').join("") + '</select></label>',
+      '  <label><span>Editable Prose Rules (supports {{user}}, {{char}})</span><textarea id="rp-sm-prose-txt" rows="6">' + esc(set.proseRulesText) + '</textarea></label>',
+      '</div>',
+      '<div id="rp-sm-pane-needs"' + (initialTab === "needs" ? "" : " hidden") + '>',
+      '  <label class="rp-check-card" style="margin-bottom:8px"><input id="rp-sm-needs-on" type="checkbox"' + (set.needsEnabled ? " checked" : "") + ' /><div><strong>💧 Enable Character Needs</strong><div class="muted small">Resources (higher = better) &amp; Needs (higher = worse), per story.</div></div></label>',
+      '  <div class="row-btns" style="margin-bottom:8px;flex-wrap:wrap">',
+      '    <select id="rp-sm-needs-preset" style="flex:1;min-width:160px">' + Object.entries(RP().NEEDS_PRESETS).map(([k, v]) => '<option value="' + esc(k) + '"' + (set.needsPresetName === k ? " selected" : "") + '>' + esc(v.name) + '</option>').join("") + '</select>',
+      '    <button type="button" class="btn sm" id="rp-sm-needs-load">Load Preset</button>',
+      '    <button type="button" class="btn sm" id="rp-sm-needs-add">＋ Add Need</button>',
+      '  </div>',
+      '  <div id="rp-sm-needs-list" class="rp-list-box" style="max-height:320px"></div>',
+      '</div>',
+    ].join("");
+    const { close } = showModal("📜 Story Mode Settings", body, '<span class="spacer"></span><button type="button" class="btn" id="rp-sm-cancel">Cancel</button><button type="button" class="btn primary" id="rp-sm-save">Save</button>');
+    document.querySelectorAll("[data-smt]").forEach((btn) => btn.addEventListener("click", () => {
+      const t = btn.dataset.smt;
+      document.querySelectorAll("[data-smt]").forEach((b) => b.classList.toggle("active", b === btn));
+      ["settings", "prose", "needs"].forEach((k) => { const p = $("#rp-sm-pane-" + k); if (p) p.hidden = k !== t; });
+    }));
+    $("#rp-sm-prose-preset")?.addEventListener("change", (e) => { const p = RP().PROSE_RULE_PRESETS[e.target.value]; if (p) $("#rp-sm-prose-txt").value = p.text; });
+    function renderNeedsEditor() {
+      const box = $("#rp-sm-needs-list"); if (!box) return;
+      const resItems = draftNeeds.filter((n) => n.group === "resource");
+      const needItems = draftNeeds.filter((n) => n.group !== "resource");
+      const rowHtml = (item) => {
+        const idx = draftNeeds.indexOf(item);
+        return '<div class="rp-need-cfg-row" data-idx="' + idx + '">' +
+          '<input type="text" class="rp-nc-lbl" value="' + esc(item.label) + '" placeholder="Name" style="width:90px" />' +
+          '<select class="rp-nc-grp" style="width:86px"><option value="resource"' + (item.group === "resource" ? " selected" : "") + '>Resource</option><option value="need"' + (item.group !== "resource" ? " selected" : "") + '>Need</option></select>' +
+          '<input type="number" class="rp-nc-decay" value="' + item.decayPerHour + '" title="Change per hour" style="width:58px" />' +
+          '<label class="small" style="display:flex;align-items:center;gap:3px"><input type="checkbox" class="rp-nc-opt"' + (item.optional ? " checked" : "") + ' />Opt</label>' +
+          '<button type="button" class="rp-mini-btn" data-nact="up" title="Move up">↑</button>' +
+          '<button type="button" class="rp-mini-btn" data-nact="del" title="Remove">🗑</button></div>';
+      };
+      box.innerHTML = '<div class="rp-need-grp-hdr">Resources (higher = better)</div>' + (resItems.map(rowHtml).join("") || '<div class="muted small" style="padding:4px">None</div>') + '<div class="rp-need-sep"></div><div class="rp-need-grp-hdr">Needs (higher = worse) · Δ/hr</div>' + (needItems.map(rowHtml).join("") || '<div class="muted small" style="padding:4px">None</div>');
+      box.querySelectorAll(".rp-need-cfg-row").forEach((el) => {
+        const idx = Number(el.dataset.idx);
+        el.querySelector(".rp-nc-lbl")?.addEventListener("input", (e) => { draftNeeds[idx].label = e.target.value; });
+        el.querySelector(".rp-nc-grp")?.addEventListener("change", (e) => { draftNeeds[idx].group = e.target.value; renderNeedsEditor(); });
+        el.querySelector(".rp-nc-decay")?.addEventListener("input", (e) => { draftNeeds[idx].decayPerHour = Number(e.target.value) || 0; });
+        el.querySelector(".rp-nc-opt")?.addEventListener("change", (e) => { draftNeeds[idx].optional = e.target.checked; });
+        el.querySelector('[data-nact="del"]')?.addEventListener("click", () => { draftNeeds.splice(idx, 1); renderNeedsEditor(); });
+        el.querySelector('[data-nact="up"]')?.addEventListener("click", () => { if (idx > 0) { const tmp = draftNeeds[idx - 1]; draftNeeds[idx - 1] = draftNeeds[idx]; draftNeeds[idx] = tmp; renderNeedsEditor(); } });
+      });
+    }
+    renderNeedsEditor();
+    $("#rp-sm-needs-load")?.addEventListener("click", () => { const k = $("#rp-sm-needs-preset").value; const p = RP().NEEDS_PRESETS[k]; if (p) { draftNeeds = p.items.map((x) => ({ ...x })); renderNeedsEditor(); toast("Loaded preset: " + p.name); } });
+    $("#rp-sm-needs-add")?.addEventListener("click", () => { draftNeeds.push({ key: "custom_" + Date.now(), label: "Custom", group: "need", min: 0, max: 100, defaultValue: 0, decayPerHour: 2, optional: false, description: "" }); renderNeedsEditor(); });
+    $("#rp-sm-cancel").addEventListener("click", close);
+    $("#rp-sm-save").addEventListener("click", async () => {
+      const nextSettings = RP().normalizeStorySettings({
+        narratorMode: $("#rp-sm-narrator").checked, sceneHeader: $("#rp-sm-header").checked, characterSpaces: $("#rp-sm-spaces").checked,
+        autoExtract: $("#rp-sm-extract").checked, extractEvery: Number($("#rp-sm-exn").value), memoryEvery: Number($("#rp-sm-memn").value), goalEvolveEvery: Number($("#rp-sm-goaln").value),
+        proactiveActions: $("#rp-sm-proact").checked, proactiveChance: Number($("#rp-sm-pchance").value), worldEvents: $("#rp-sm-wevents").checked, worldEventChance: Number($("#rp-sm-wchance").value),
+        autoNpcs: $("#rp-sm-npcs").checked, storyStateEnabled: $("#rp-sm-sstate").checked, perceptionLimits: $("#rp-sm-perc").checked, rumorDistortion: $("#rp-sm-rumor").checked,
+        viewMode: $("#rp-sm-view").value, proseRulesEnabled: $("#rp-sm-prose-on").checked, proseRulesPreset: $("#rp-sm-prose-preset").value, proseRulesText: $("#rp-sm-prose-txt").value,
+        needsEnabled: $("#rp-sm-needs-on").checked, needsPresetName: $("#rp-sm-needs-preset").value, needsConfig: draftNeeds,
+      });
+      await saveStoryState(c.id, (cur) => ({ ...cur, settings: nextSettings }));
+      close(); renderBar(); renderMessages(); toast("Story Mode settings saved.");
+    });
+  }
+
+  // ---------- Character Minds Panel (v2.7.0) ----------
+  function openCharacterSpaceModal(initialCharId = null) {
+    const c = currentChat(); if (!c) { toast("Open a story first.", true); return; }
+    if (isLocked()) { toast("Unlock Privacy Lock first.", true); return; }
+    const chars = getChatCharacters(c, currentGroup());
+    if (!chars.length) { toast("No characters in this story.", true); return; }
+    let activeId = initialCharId || chars[0].id;
+    let activeSubTab = "needs";
+    const st = getStoryState(c);
+    if (st.settings.viewMode === "character") {
+      const { close } = showModal("🧠 Character Minds (Character View)", '<div class="rp-insp-card" id="rp-charview-notice"><strong>👁 Character View is active</strong><p class="muted small" style="margin:6px 0 0">Other characters\' private thoughts, needs, goals, secrets, beliefs, and memories are hidden so you only see what your character knows.</p></div>', '<button type="button" class="btn" id="rp-cv-switch">Switch to Author View</button><span class="spacer"></span><button type="button" class="btn primary" id="rp-cv-ok">Close</button>');
+      $("#rp-cv-ok").addEventListener("click", close);
+      $("#rp-cv-switch").addEventListener("click", async () => { await saveStoryState(c.id, (cur) => ({ ...cur, settings: { ...cur.settings, viewMode: "author" } })); close(); renderBar(); renderMessages(); openCharacterSpaceModal(activeId); });
+      return;
+    }
+    const body = [
+      '<div class="rp-char-pills" id="rp-mind-chars">' + chars.map((ch) => '<button type="button" class="rp-pill' + (ch.id === activeId ? " active" : "") + '" data-mchar="' + esc(ch.id) + '">' + esc(ch.name) + '</button>').join("") + '</div>',
+      '<div class="rp-tabs" style="margin:8px 0">',
+      '  <button type="button" class="rp-tab active" data-mtab="needs">💧 Needs &amp; Mood</button>',
+      '  <button type="button" class="rp-tab" data-mtab="goals">🎯 Goals &amp; Secrets</button>',
+      '  <button type="button" class="rp-tab" data-mtab="memories">🧠 Memories</button>',
+      '  <button type="button" class="rp-tab" data-mtab="beliefs">💭 Beliefs &amp; Files</button>',
+      '</div>',
+      '<div id="rp-mind-body"></div>',
+    ].join("");
+    const { close } = showModal("🧠 Character Minds", body, '<span class="spacer"></span><button type="button" class="btn primary" id="rp-mind-done">Done</button>');
+    $("#rp-mind-done").addEventListener("click", close);
+    function renderMindBody() {
+      const box = $("#rp-mind-body"); if (!box) return;
+      const curSt = getStoryState(c);
+      const ch = byId(S.characters, activeId) || chars[0];
+      const sp = RP().ensureCharacterSpace(curSt, ch.id, ch);
+      const perc = curSt.presence_states?.[ch.id] || "present";
+      if (activeSubTab === "needs") {
+        const resCfg = curSt.settings.needsConfig.filter((n) => n.group === "resource");
+        const needCfg = curSt.settings.needsConfig.filter((n) => n.group !== "resource");
+        const barHtml = (item) => {
+          if (item.optional && item.key === "mana" && !sp.manaEnabled) return "";
+          const val = Number(sp.needs[item.key] ?? item.defaultValue);
+          const pct = Math.max(0, Math.min(100, Math.round(((val - item.min) / Math.max(1, item.max - item.min)) * 100)));
+          const tone = item.group === "resource" ? (pct <= 25 ? "crit" : pct <= 50 ? "warn" : "good") : (pct >= 75 ? "crit" : pct >= 50 ? "warn" : "calm");
+          return '<div class="rp-need-row" data-need="' + esc(item.key) + '"><div class="rp-need-head"><span class="rp-need-name">' + esc(item.label) + '</span><span class="rp-need-val">' + val + "/" + item.max + '</span></div><div class="rp-need-track"><div class="rp-need-fill ' + tone + '" style="width:' + pct + '%"></div></div><input type="range" class="rp-need-slider" min="' + item.min + '" max="' + item.max + '" value="' + val + '" /></div>';
+        };
+        box.innerHTML = [
+          '<div class="rp-grid2" style="margin-bottom:8px">',
+          '  <label><span>Mood</span><input id="rp-mind-mood" value="' + esc(sp.mood || "neutral") + '" /></label>',
+          '  <label><span>Perception</span><select id="rp-mind-perc">' + RP().PERCEPTION_STATES.map((p) => '<option value="' + p + '"' + (perc === p ? " selected" : "") + '>' + p + '</option>').join("") + '</select></label>',
+          '</div>',
+          '<label class="rp-check-inline" style="margin-bottom:8px"><input id="rp-mind-mana" type="checkbox"' + (sp.manaEnabled ? " checked" : "") + ' /><span>Mana applicable to ' + esc(ch.name) + '</span></label>',
+          '<div class="rp-needs-group" data-group="resource"><div class="rp-need-grp-hdr">Resources (higher = better)</div>' + resCfg.map(barHtml).join("") + '</div>',
+          '<div class="rp-need-sep"></div>',
+          '<div class="rp-needs-group" data-group="need"><div class="rp-need-grp-hdr">Needs (higher = worse)</div>' + needCfg.map(barHtml).join("") + '</div>',
+        ].join("");
+        $("#rp-mind-mood")?.addEventListener("change", async (e) => { sp.mood = e.target.value.trim() || "neutral"; await saveStoryState(c.id, (s) => ({ ...s, spaces: { ...s.spaces, [ch.id]: sp } })); });
+        $("#rp-mind-perc")?.addEventListener("change", async (e) => { await setCharacterPerception(ch.id, e.target.value); toast(ch.name + " perception: " + e.target.value); });
+        $("#rp-mind-mana")?.addEventListener("change", async (e) => { sp.manaEnabled = e.target.checked; sp.needs = RP().initCharacterNeeds(curSt.settings.needsConfig, sp.needs, { manaEnabled: sp.manaEnabled }); await saveStoryState(c.id, (s) => ({ ...s, spaces: { ...s.spaces, [ch.id]: sp } })); renderMindBody(); });
+        box.querySelectorAll(".rp-need-row").forEach((row) => { const k = row.dataset.need; row.querySelector(".rp-need-slider")?.addEventListener("change", async (e) => { sp.needs[k] = Number(e.target.value); await saveStoryState(c.id, (s) => ({ ...s, spaces: { ...s.spaces, [ch.id]: sp } })); renderMindBody(); }); });
+        return;
+      }
+      if (activeSubTab === "goals") {
+        const gRow = (scope, g, idx) => '<div class="rp-item"><div class="rp-item-body"><div class="rp-item-name">' + esc(g.text) + '</div><div class="rp-item-sub">Status: ' + esc(g.status) + '</div></div><div class="rp-item-acts"><button type="button" class="rp-mini-btn" data-gdone="' + scope + ":" + idx + '" title="Toggle done">✓</button><button type="button" class="rp-mini-btn" data-gdel="' + scope + ":" + idx + '" title="Delete">🗑</button></div></div>';
+        const sRow = (sec, idx) => '<div class="rp-item"><div class="rp-item-body"><div class="rp-item-name">' + esc(sec.text) + '</div><div class="rp-item-sub">Slip risk: ' + esc(sec.slipRisk) + (sec.slipped ? " · Slipped!" : "") + '</div></div><div class="rp-item-acts"><button type="button" class="rp-mini-btn" data-sdel="' + idx + '">🗑</button></div></div>';
+        box.innerHTML = [
+          '<strong class="small">Long-term goals</strong>',
+          '<div class="rp-list-box" style="max-height:110px">' + (sp.goals.longTerm.map((g, i) => gRow("longTerm", g, i)).join("") || '<div class="muted small" style="padding:6px">None yet.</div>') + '</div>',
+          '<div class="row-btns" style="margin:4px 0 8px"><input id="rp-add-lt" placeholder="Add long-term goal…" style="flex:1" /><button type="button" class="btn sm" id="rp-btn-add-lt">Add</button></div>',
+          '<strong class="small">Current scene goals</strong>',
+          '<div class="rp-list-box" style="max-height:110px">' + (sp.goals.shortTerm.map((g, i) => gRow("shortTerm", g, i)).join("") || '<div class="muted small" style="padding:6px">None yet.</div>') + '</div>',
+          '<div class="row-btns" style="margin:4px 0 8px"><input id="rp-add-st" placeholder="Add scene goal…" style="flex:1" /><button type="button" class="btn sm" id="rp-btn-add-st">Add</button></div>',
+          '<strong class="small">Hidden secrets</strong>',
+          '<div class="rp-list-box" style="max-height:110px">' + (sp.secrets.map(sRow).join("") || '<div class="muted small" style="padding:6px">No hidden secrets.</div>') + '</div>',
+          '<div class="row-btns" style="margin-top:4px"><input id="rp-add-sec" placeholder="Add secret…" style="flex:1" /><select id="rp-add-sec-risk" style="width:76px"><option value="low">Low</option><option value="med">Med</option><option value="high">High</option></select><button type="button" class="btn sm" id="rp-btn-add-sec">Add</button></div>',
+        ].join("");
+        $("#rp-btn-add-lt")?.addEventListener("click", async () => { const v = $("#rp-add-lt").value.trim(); if (!v) return; sp.goals.longTerm.push({ id: "g_" + Date.now(), text: v, status: "active" }); await saveStoryState(c.id, (s) => ({ ...s, spaces: { ...s.spaces, [ch.id]: sp } })); renderMindBody(); });
+        $("#rp-btn-add-st")?.addEventListener("click", async () => { const v = $("#rp-add-st").value.trim(); if (!v) return; sp.goals.shortTerm.push({ id: "g_" + Date.now(), text: v, status: "active" }); await saveStoryState(c.id, (s) => ({ ...s, spaces: { ...s.spaces, [ch.id]: sp } })); renderMindBody(); });
+        $("#rp-btn-add-sec")?.addEventListener("click", async () => { const v = $("#rp-add-sec").value.trim(); if (!v) return; sp.secrets.push({ id: "sec_" + Date.now(), text: v, slipRisk: $("#rp-add-sec-risk").value, slipped: false }); await saveStoryState(c.id, (s) => ({ ...s, spaces: { ...s.spaces, [ch.id]: sp } })); renderMindBody(); });
+        box.querySelectorAll("[data-gdone]").forEach((b) => b.addEventListener("click", async () => { const [sc, idx] = b.dataset.gdone.split(":"); const g = sp.goals[sc]?.[Number(idx)]; if (!g) return; g.status = g.status === "done" ? "active" : "done"; await saveStoryState(c.id, (s) => ({ ...s, spaces: { ...s.spaces, [ch.id]: sp } })); renderMindBody(); }));
+        box.querySelectorAll("[data-gdel]").forEach((b) => b.addEventListener("click", async () => { const [sc, idx] = b.dataset.gdel.split(":"); sp.goals[sc]?.splice(Number(idx), 1); await saveStoryState(c.id, (s) => ({ ...s, spaces: { ...s.spaces, [ch.id]: sp } })); renderMindBody(); }));
+        box.querySelectorAll("[data-sdel]").forEach((b) => b.addEventListener("click", async () => { sp.secrets.splice(Number(b.dataset.sdel), 1); await saveStoryState(c.id, (s) => ({ ...s, spaces: { ...s.spaces, [ch.id]: sp } })); renderMindBody(); }));
+        return;
+      }
+      if (activeSubTab === "memories") {
+        const mems = getCharMemories(ch.id);
+        box.innerHTML = [
+          '<div class="rp-list-box" style="max-height:240px">' + (mems.map((m) => '<div class="rp-item"><div class="rp-item-body"><div class="rp-item-name">' + esc(m.content) + '</div><div class="rp-item-sub">Imp: ' + Number(m.importance || 0.5).toFixed(2) + " · Turn " + (m.turn_created || 0) + " · " + esc(m.source || "witnessed") + (m.faded ? " · faded" : "") + '</div></div><button type="button" class="rp-mini-btn" data-mdel="' + esc(m.id) + '">🗑</button></div>').join("") || '<div class="muted small" style="padding:8px">No memories stored for ' + esc(ch.name) + ' yet.</div>') + '</div>',
+          '<div class="row-btns" style="margin-top:8px"><input id="rp-add-mem" placeholder="Add memory for ' + esc(ch.name) + '…" style="flex:1" /><input id="rp-add-mem-imp" type="number" min="0.1" max="1" step="0.1" value="0.7" style="width:62px" title="Importance (0.1–1.0)" /><button type="button" class="btn sm" id="rp-btn-add-mem">Add</button></div>',
+        ].join("");
+        $("#rp-btn-add-mem")?.addEventListener("click", async () => { const content = $("#rp-add-mem").value.trim(); if (!content || !uid()) return; const nowIso = new Date().toISOString(); const row = { user_id: uid(), chat_id: c.id, character_id: ch.id, content, importance: Math.max(0.1, Math.min(1, Number($("#rp-add-mem-imp").value) || 0.7)), tags: [], turn_created: curSt.scene.turnCount || 0, last_recalled_turn: curSt.scene.turnCount || 0, source: "manual", faded: false, created_at: nowIso, updated_at: nowIso }; const { data, error } = await sb.from("rp_character_memories").insert(row).select().single(); if (error) { toast(error.message, true); return; } S.memories.unshift(data); renderMindBody(); });
+        box.querySelectorAll("[data-mdel]").forEach((b) => b.addEventListener("click", async () => { const id = b.dataset.mdel; await sb.from("rp_character_memories").delete().eq("id", id); S.memories = S.memories.filter((x) => x.id !== id); renderMindBody(); }));
+        return;
+      }
+      const kEntries = Object.entries(sp.knowledge || {});
+      box.innerHTML = [
+        '<strong class="small">Beliefs (what ' + esc(ch.name) + ' thinks is true)</strong>',
+        '<div class="rp-list-box" style="max-height:130px">' + (sp.beliefs.map((b, i) => '<div class="rp-item"><div class="rp-item-body"><div class="rp-item-name">' + esc(b.text) + '</div><div class="rp-item-sub">' + esc(b.source) + (b.possiblyFalse ? " · ⚠ possibly false / lie" : "") + '</div></div><button type="button" class="rp-mini-btn" data-bdel="' + i + '">🗑</button></div>').join("") || '<div class="muted small" style="padding:6px">No beliefs recorded yet.</div>') + '</div>',
+        '<div class="row-btns" style="margin:4px 0 10px"><input id="rp-add-bel" placeholder="Add belief…" style="flex:1" /><label class="small" style="display:flex;align-items:center;gap:3px"><input id="rp-add-bel-false" type="checkbox" />Lie?</label><button type="button" class="btn sm" id="rp-btn-add-bel">Add</button></div>',
+        '<strong class="small">Knowledge files (about others)</strong>',
+        '<div class="rp-list-box" style="max-height:140px">' + (kEntries.map(([oid, info]) => { const oName = oid === "user" ? activePersona().name : (byId(S.characters, oid)?.name || info.name || oid); return '<div class="rp-item"><div class="rp-item-body"><div class="rp-item-name">' + esc(info.name || oName) + '</div><div class="rp-item-sub">' + esc([info.appearance, info.secrets?.length ? "Secrets: " + info.secrets.join(", ") : "", info.history?.join("; ")].filter(Boolean).join(" · ") || "Met") + '</div></div></div>'; }).join("") || '<div class="muted small" style="padding:6px">No knowledge files yet.</div>') + '</div>',
+      ].join("");
+      $("#rp-btn-add-bel")?.addEventListener("click", async () => { const text = $("#rp-add-bel").value.trim(); if (!text) return; sp.beliefs.push({ id: "bel_" + Date.now(), text, source: "told", confidence: 0.85, possiblyFalse: $("#rp-add-bel-false").checked, createdTurn: curSt.scene.turnCount || 0 }); await saveStoryState(c.id, (s) => ({ ...s, spaces: { ...s.spaces, [ch.id]: sp } })); renderMindBody(); });
+      box.querySelectorAll("[data-bdel]").forEach((b) => b.addEventListener("click", async () => { sp.beliefs.splice(Number(b.dataset.bdel), 1); await saveStoryState(c.id, (s) => ({ ...s, spaces: { ...s.spaces, [ch.id]: sp } })); renderMindBody(); }));
+    }
+    document.querySelectorAll("[data-mchar]").forEach((btn) => btn.addEventListener("click", () => { activeId = btn.dataset.mchar; document.querySelectorAll("[data-mchar]").forEach((b) => b.classList.toggle("active", b === btn)); renderMindBody(); }));
+    document.querySelectorAll("[data-mtab]").forEach((btn) => btn.addEventListener("click", () => { activeSubTab = btn.dataset.mtab; document.querySelectorAll("[data-mtab]").forEach((b) => b.classList.toggle("active", b === btn)); renderMindBody(); }));
+    renderMindBody();
+  }
+
+  // ---------- Story State & NPCs Panel (v2.7.0) ----------
+  function openStoryStateModal(initialTab = "state") {
+    const c = currentChat(); if (!c) { toast("Open a story first.", true); return; }
+    if (isLocked()) { toast("Unlock Privacy Lock first.", true); return; }
+    const st = getStoryState(c);
+    const chars = getChatCharacters(c, currentGroup());
+    const persona = activePersona();
+    const ownerOpts = [{ id: "user", name: persona.name }, ...chars.map((x) => ({ id: x.id, name: x.name }))];
+    const npcBook = st.npc_lorebook_id ? byId(S.lorebooks, st.npc_lorebook_id) : S.lorebooks.find((b) => b.scope === "chat" && b.chat_id === c.id);
+    const npcEntries = npcBook ? (S.entriesByBook.get(npcBook.id) || []) : [];
+    const body = [
+      '<div class="rp-tabs" style="margin-bottom:10px">',
+      '  <button type="button" class="rp-tab' + (initialTab === "state" ? " active" : "") + '" data-sst="state">📦 Inventory &amp; Facts</button>',
+      '  <button type="button" class="rp-tab' + (initialTab === "scene" ? " active" : "") + '" data-sst="scene">📍 Scene Header</button>',
+      '  <button type="button" class="rp-tab' + (initialTab === "npcs" ? " active" : "") + '" data-sst="npcs">🎭 NPCs (' + npcEntries.length + ')</button>',
+      '</div>',
+      '<div id="rp-ss-pane-state"' + (initialTab === "state" ? "" : " hidden") + '>',
+      '  <strong class="small">Inventory</strong><div id="rp-ss-inv" class="rp-list-box" style="max-height:110px"></div>',
+      '  <div class="row-btns" style="margin:4px 0 8px"><select id="rp-ss-inv-who" style="width:110px">' + ownerOpts.map((o) => '<option value="' + esc(o.id) + '">' + esc(o.name) + '</option>').join("") + '</select><input id="rp-ss-inv-item" placeholder="Add item…" style="flex:1" /><button type="button" class="btn sm" id="rp-ss-inv-add">Add</button></div>',
+      '  <strong class="small">Injuries &amp; Conditions</strong><div id="rp-ss-cond" class="rp-list-box" style="max-height:100px"></div>',
+      '  <div class="row-btns" style="margin:4px 0 8px"><select id="rp-ss-cond-who" style="width:110px">' + ownerOpts.map((o) => '<option value="' + esc(o.id) + '">' + esc(o.name) + '</option>').join("") + '</select><input id="rp-ss-cond-item" placeholder="Add condition…" style="flex:1" /><button type="button" class="btn sm" id="rp-ss-cond-add">Add</button></div>',
+      '  <strong class="small">Key Story Facts</strong><div id="rp-ss-facts" class="rp-list-box" style="max-height:110px"></div>',
+      '  <div class="row-btns" style="margin-top:4px"><input id="rp-ss-fact-txt" placeholder="Add important fact…" style="flex:1" /><button type="button" class="btn sm" id="rp-ss-fact-add">Add</button></div>',
+      '</div>',
+      '<div id="rp-ss-pane-scene"' + (initialTab === "scene" ? "" : " hidden") + '>',
+      '  <div class="rp-grid2">',
+      '    <label>Location<input id="rp-sc-in-loc" value="' + esc(st.scene.location) + '" placeholder="Silver Comet bridge" /></label>',
+      '    <label>Time<input id="rp-sc-in-time" value="' + esc(st.scene.time) + '" placeholder="8:00 PM / Night" /></label>',
+      '    <label>Date / Day<input id="rp-sc-in-date" value="' + esc(st.scene.date) + '" placeholder="Day 1" /></label>',
+      '    <label>Weather<input id="rp-sc-in-weather" value="' + esc(st.scene.weather) + '" placeholder="Rainy, cold" /></label>',
+      '  </div>',
+      '  <div class="row-btns" style="margin-top:10px;flex-wrap:wrap"><button type="button" class="btn sm" id="rp-sc-save-btn">Save Scene Header</button><button type="button" class="btn sm" id="rp-sc-skip-3h">⏩ Skip 3 hours</button><button type="button" class="btn sm" id="rp-sc-ev-btn">🌩 Trigger World Event</button></div>',
+      '</div>',
+      '<div id="rp-ss-pane-npcs"' + (initialTab === "npcs" ? "" : " hidden") + '>',
+      '  <div class="rp-list-box" style="max-height:280px">' + (npcEntries.map((e) => '<div class="rp-item"><div class="rp-item-body"><div class="rp-item-name">' + esc((e.comment || "").replace(/^NPC:\s*/i, "") || e.keys?.[0] || "NPC") + '</div><div class="rp-item-sub">' + esc(e.content) + '</div></div><button type="button" class="btn sm" data-promote="' + esc(e.id) + '">Promote</button></div>').join("") || '<div class="muted small" style="padding:8px">No auto-discovered NPCs yet.</div>') + '</div>',
+      '</div>',
+    ].join("");
+    const { close } = showModal("📦 Story State & World", body, '<span class="spacer"></span><button type="button" class="btn primary" id="rp-ss-ok">Close</button>');
+    $("#rp-ss-ok").addEventListener("click", close);
+    document.querySelectorAll("[data-sst]").forEach((btn) => btn.addEventListener("click", () => { const t = btn.dataset.sst; document.querySelectorAll("[data-sst]").forEach((b) => b.classList.toggle("active", b === btn)); ["state", "scene", "npcs"].forEach((k) => { const p = $("#rp-ss-pane-" + k); if (p) p.hidden = k !== t; }); }));
+    function renderStateLists() {
+      const cur = getStoryState(c).state;
+      const nameOf = (id) => ownerOpts.find((o) => o.id === id)?.name || id;
+      const invBox = $("#rp-ss-inv");
+      if (invBox) {
+        const rows = [];
+        for (const [who, items] of Object.entries(cur.inventory || {})) for (const it of (items || [])) rows.push('<div class="rp-item"><div class="rp-item-body"><div class="rp-item-name">' + esc(it) + '</div><div class="rp-item-sub">' + esc(nameOf(who)) + '</div></div><button type="button" class="rp-mini-btn" data-dinv="' + esc(who) + "::" + esc(it) + '">🗑</button></div>');
+        invBox.innerHTML = rows.join("") || '<div class="muted small" style="padding:6px">No items tracked.</div>';
+        invBox.querySelectorAll("[data-dinv]").forEach((b) => b.addEventListener("click", async () => { const [w, it] = b.dataset.dinv.split("::"); await saveStoryState(c.id, (s) => ({ ...s, state: { ...s.state, inventory: { ...s.state.inventory, [w]: (s.state.inventory[w] || []).filter((x) => x !== it) } } })); renderStateLists(); }));
+      }
+      const condBox = $("#rp-ss-cond");
+      if (condBox) {
+        const rows = [];
+        for (const [who, items] of Object.entries(cur.conditions || {})) for (const it of (items || [])) rows.push('<div class="rp-item"><div class="rp-item-body"><div class="rp-item-name">' + esc(it) + '</div><div class="rp-item-sub">' + esc(nameOf(who)) + '</div></div><button type="button" class="rp-mini-btn" data-dcond="' + esc(who) + "::" + esc(it) + '">🗑</button></div>');
+        condBox.innerHTML = rows.join("") || '<div class="muted small" style="padding:6px">No conditions tracked.</div>';
+        condBox.querySelectorAll("[data-dcond]").forEach((b) => b.addEventListener("click", async () => { const [w, it] = b.dataset.dcond.split("::"); await saveStoryState(c.id, (s) => ({ ...s, state: { ...s.state, conditions: { ...s.state.conditions, [w]: (s.state.conditions[w] || []).filter((x) => x !== it) } } })); renderStateLists(); }));
+      }
+      const fBox = $("#rp-ss-facts");
+      if (fBox) {
+        fBox.innerHTML = (cur.facts || []).map((f, i) => '<div class="rp-item"><div class="rp-item-body"><div class="rp-item-name">' + esc(f) + '</div></div><button type="button" class="rp-mini-btn" data-dfact="' + i + '">🗑</button></div>').join("") || '<div class="muted small" style="padding:6px">No facts recorded.</div>';
+        fBox.querySelectorAll("[data-dfact]").forEach((b) => b.addEventListener("click", async () => { const idx = Number(b.dataset.dfact); await saveStoryState(c.id, (s) => ({ ...s, state: { ...s.state, facts: s.state.facts.filter((_, j) => j !== idx) } })); renderStateLists(); }));
+      }
+    }
+    renderStateLists();
+    $("#rp-ss-inv-add")?.addEventListener("click", async () => { const who = $("#rp-ss-inv-who").value; const it = $("#rp-ss-inv-item").value.trim(); if (!it) return; $("#rp-ss-inv-item").value = ""; await saveStoryState(c.id, (s) => ({ ...s, state: { ...s.state, inventory: { ...s.state.inventory, [who]: [...(s.state.inventory[who] || []), it] } } })); renderStateLists(); });
+    $("#rp-ss-cond-add")?.addEventListener("click", async () => { const who = $("#rp-ss-cond-who").value; const it = $("#rp-ss-cond-item").value.trim(); if (!it) return; $("#rp-ss-cond-item").value = ""; await saveStoryState(c.id, (s) => ({ ...s, state: { ...s.state, conditions: { ...s.state.conditions, [who]: [...(s.state.conditions[who] || []), it] } } })); renderStateLists(); });
+    $("#rp-ss-fact-add")?.addEventListener("click", async () => { const f = $("#rp-ss-fact-txt").value.trim(); if (!f) return; $("#rp-ss-fact-txt").value = ""; await saveStoryState(c.id, (s) => ({ ...s, state: { ...s.state, facts: [...s.state.facts, f] } })); renderStateLists(); });
+    $("#rp-sc-save-btn")?.addEventListener("click", async () => { await saveStoryState(c.id, (s) => ({ ...s, scene: { ...s.scene, location: $("#rp-sc-in-loc").value.trim(), time: $("#rp-sc-in-time").value.trim(), date: $("#rp-sc-in-date").value.trim(), weather: $("#rp-sc-in-weather").value.trim() } })); renderBar(); toast("Scene header updated."); });
+    $("#rp-sc-skip-3h")?.addEventListener("click", async () => { close(); await performTimeSkip("3 hours"); });
+    $("#rp-sc-ev-btn")?.addEventListener("click", async () => { close(); await triggerWorldEvent(""); });
+    document.querySelectorAll("[data-promote]").forEach((btn) => btn.addEventListener("click", async () => { const ent = npcEntries.find((e) => e.id === btn.dataset.promote); if (!ent || !uid()) return; const npcName = (ent.comment || "").replace(/^NPC:\s*/i, "") || ent.keys?.[0] || "NPC"; const nowIso = new Date().toISOString(); const { data, error } = await sb.from("rp_characters").insert({ user_id: uid(), name: npcName, description: ent.content || "", personality: "", scenario: "", first_mes: "", created_at: nowIso, updated_at: nowIso }).select().single(); if (error) { toast(error.message, true); return; } S.characters.unshift(data); renderSidebar(); toast("Promoted " + npcName + " to a full character!"); }));
+  }
+
   // ---------- Module API & Lifecycle ----------
   window.LMWRoleplay = {
     activate: async () => {
@@ -2150,7 +2730,7 @@
     canTriggerTurn: () => !!currentChat(),
     onVaultChange: () => { if (S.active) renderAll(); },
     state: S,
-    openCharacterModal, openGroupModal, openPersonaModal, openLorebookModal, openStoryModal, openPromptModal, openInspectorModal, openNaturalModal, generateSceneImage,
+    openCharacterModal, openGroupModal, openPersonaModal, openLorebookModal, openStoryModal, openPromptModal, openInspectorModal, openNaturalModal, openStoryModeModal, openCharacterSpaceModal, openStoryStateModal, generateSceneImage, performTimeSkip, triggerWorldEvent,
   };
   window.__startRoleplay = () => { ensureDom(); };
 })();

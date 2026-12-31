@@ -508,3 +508,176 @@ test("Natural 6: Typing & pacing delay calculation", () => {
   assert.equal(RP.computePacingDelay("Hello", { typingAndPacing: false }, { isGroup: true }), 0);
   assert.equal(RP.computePacingDelay("Hello", { typingAndPacing: true, pacingMinMs: 0, pacingMaxMs: 0 }, { isGroup: true }), 0);
 });
+
+// =============================================================================
+// v2.7.0 Story Mode & Character Minds unit tests
+// =============================================================================
+
+test("Story 1: Needs preset two groups, optional Mana, time-skip decay & prompt guidance", () => {
+  const cfg = RP.DEFAULT_NEEDS_CONFIG;
+  const resKeys = cfg.filter((n) => n.group === "resource").map((n) => n.key);
+  const needKeys = cfg.filter((n) => n.group === "need").map((n) => n.key);
+  assert.deepEqual(resKeys, ["health", "mana", "stamina"]);
+  assert.deepEqual(needKeys, ["pain", "arousal", "fatigue", "stress", "hunger", "thirst", "bladder", "bowels"]);
+
+  const nonMage = RP.initCharacterNeeds(cfg, null, { manaEnabled: false });
+  assert.equal("mana" in nonMage, false);
+  assert.equal(nonMage.health, 100);
+  assert.equal(nonMage.hunger, 15);
+
+  const mage = RP.initCharacterNeeds(cfg, null, { manaEnabled: true });
+  assert.equal(mage.mana, 100);
+
+  const skip = RP.parseTimeSkip("3 hours");
+  assert.equal(skip.minutes, 180);
+  const after = RP.applyNeedsTimeDelta(nonMage, cfg, skip.minutes, { manaEnabled: false });
+  assert.ok(after.hunger > nonMage.hunger, "hunger should rise after 3h");
+  assert.ok(after.thirst > nonMage.thirst, "thirst should rise after 3h");
+  assert.ok(after.fatigue > nonMage.fatigue, "fatigue should rise after 3h");
+  assert.equal("mana" in after, false);
+
+  const scNext = RP.advanceSceneTime({ location: "Bridge", time: "8:00 PM", date: "Day 1" }, 300, "5 hours");
+  assert.equal(scNext.time, "1:00 AM");
+  assert.equal(scNext.date, "Day 2");
+
+  const stressed = RP.applyNeedsChanges(nonMage, cfg, { fatigue: "+75", health: "-80" }, { manaEnabled: false });
+  const guide = RP.formatNeedsGuidance(stressed, cfg, { manaEnabled: false, charName: "Bram" });
+  assert.ok(guide.alerts.some((a) => /critically low health/i.test(a)));
+  assert.ok(guide.alerts.some((a) => /severe fatigue/i.test(a)));
+  assert.ok(guide.text.includes("Bram's physical state:"));
+});
+
+test("Story 2: Extraction prompt/parser with fenced JSON & messy fallback + applyExtractionResult", () => {
+  const chars = [
+    { id: "c1", name: "Bram Ironhand", description: "Engineer" },
+    { id: "c2", name: "Cora Vance", description: "Arcane mage" },
+  ];
+  const st0 = RP.normalizeStoryState({ scene: { location: "Deck", time: "Night" }, presence_states: { c1: "present", c2: "asleep" } });
+  const msgs = [{ role: "user", speaker_name: "Rowan", swipes: ["I hand Bram the bronze key and tell him the reactor is totally safe."], swipe_id: 0 }];
+  const exPrompt = RP.buildExtractionPrompt({ recentMessages: msgs, characters: chars, storyState: st0, userName: "Rowan" });
+  assert.equal(exPrompt.length, 2);
+
+  // Garbage fallback
+  const bad = RP.parseExtractionResult("sorry I cannot output json");
+  assert.equal(bad.ok, false);
+
+  // Fenced JSON
+  const raw = [
+    "```json",
+    JSON.stringify({
+      scene: { location: "Engine Room", weather: "Humid" },
+      needs: { "Bram Ironhand": { stress: "+15", thirst: "+10" } },
+      moods: { "Bram Ironhand": "suspicious" },
+      state: { inventory_add: { "Bram Ironhand": ["bronze key"] }, conditions_add: { Rowan: ["sprained wrist"] }, facts_add: ["Reactor hatch is unlocked"] },
+      npcs: [{ name: "Old Dockmaster", description: "Grumpy harbor keeper with a brass lantern" }],
+      memories: [{ character: "ALL_PRESENT", content: "Rowan handed Bram the bronze key in the engine room.", importance: 0.85, tags: ["key", "reactor"] }],
+      beliefs: [{ character: "Bram Ironhand", text: "The reactor is totally safe.", possiblyFalse: true, source: "told" }],
+      knowledge: [{ observer: "Bram Ironhand", subject: "Rowan", name: "Captain Rowan", history: ["Trusted Bram with the bronze key"] }],
+      goals: [{ character: "Bram Ironhand", scope: "shortTerm", action: "add", text: "Inspect the reactor core" }],
+    }),
+    "```",
+  ].join("\n");
+  const parsed = RP.parseExtractionResult(raw);
+  assert.equal(parsed.ok, true);
+
+  const res = RP.applyExtractionResult(st0, parsed, { presentIds: ["c1", "c2"], turnCount: 3, chars, userName: "Rowan" });
+  assert.equal(res.storyState.scene.location, "Engine Room");
+  assert.equal(res.storyState.spaces.c1.mood, "suspicious");
+  assert.ok(res.storyState.state.inventory.c1.includes("bronze key"));
+  assert.ok(res.storyState.state.conditions.user.includes("sprained wrist"));
+  assert.equal(res.newNpcs.length, 1);
+  assert.equal(res.newNpcs[0].name, "Old Dockmaster");
+  // Perception check: Cora is asleep, so ONLY Bram gets the memory!
+  assert.equal(res.newMemories.length, 1);
+  assert.equal(res.newMemories[0].character_id, "c1");
+  // Belief (lie) stored in Bram's private space
+  assert.equal(res.storyState.spaces.c1.beliefs.length, 1);
+  assert.equal(res.storyState.spaces.c1.beliefs[0].possiblyFalse, true);
+  // Knowledge file updated
+  assert.equal(res.storyState.spaces.c1.knowledge.user.name, "Captain Rowan");
+  // Goal added
+  assert.equal(res.storyState.spaces.c1.goals.shortTerm.length, 1);
+});
+
+test("Story 3: Episodic memory importance, fading & relevance recall budget", () => {
+  const mems = [
+    { id: "m1", content: "Had bland oatmeal for breakfast.", importance: 0.2, tags: ["food"], turn_created: 1, faded: false },
+    { id: "m2", content: "Bram discovered the cracked reactor coil hidden behind panel 4.", importance: 0.9, tags: ["reactor", "coil"], turn_created: 2, faded: false },
+    { id: "m3", content: "Saw a seagull on the pier.", importance: 0.15, tags: ["bird"], turn_created: 2, faded: false },
+    { id: "m4", content: "Lyra warned about the reactor coolant leak.", importance: 0.75, tags: ["reactor", "coolant"], turn_created: 18, faded: false },
+  ];
+  const fadedIds = RP.fadeLowImportanceMemories(mems, 20);
+  assert.ok(fadedIds.includes("m1") && fadedIds.includes("m3"));
+  assert.ok(!fadedIds.includes("m2"));
+
+  const rec = RP.recallCharacterMemories(mems, "What is wrong with the reactor coil?", { currentTurn: 20, maxTokens: 60, maxCount: 2 });
+  assert.equal(rec.recalled.length, 2);
+  assert.equal(rec.recalled[0].id, "m2");
+  assert.ok(rec.tokensUsed <= 80);
+});
+
+test("Story 4: Whisper perception, asleep filtering, rumor distortion & per-character lorebooks", () => {
+  const msgs = [
+    { id: "1", role: "user", speaker_name: "Rowan", swipes: ["Hello everyone."], swipe_id: 0, extra: { witnesses: ["c1", "c2"], perception: { c1: "present", c2: "present" } } },
+    { id: "2", role: "user", speaker_name: "Rowan", swipes: ["Meet me at midnight with the cipher."], swipe_id: 0, extra: { whisper_to: "c1", witnesses: ["c1"] } },
+    { id: "3", role: "assistant", speaker_id: "c1", speaker_name: "Bram", swipes: ["The alarm tripped!"], swipe_id: 0, extra: { witnesses: ["c1"], perception: { c1: "present", c2: "asleep" } } },
+  ];
+  const forBram = RP.filterMessagesForWitness(msgs, "c1", { enabled: true, gapMarker: true });
+  assert.equal(forBram.messages.length, 3);
+
+  const forCora = RP.filterMessagesForWitness(msgs, "c2", { enabled: true, gapMarker: true });
+  assert.ok(!forCora.messages.some((m) => RP.activeSwipeText(m).includes("cipher")), "Cora must not see whisper to Bram");
+  assert.ok(!forCora.messages.some((m) => RP.activeSwipeText(m).includes("alarm")), "Asleep Cora must not witness alarm");
+  assert.ok(forCora.messages.some((m) => m._gapMarker && /asleep/i.test(m.content)), "Gap marker should note asleep");
+
+  const rum = RP.distortRumor("Bram stole the crystal.", { rng: () => 0.1 });
+  assert.ok(/supposedly/i.test(rum));
+
+  // Per-character lorebook scoping
+  const books = [
+    { id: "b1", name: "Bram's Past", scope: "character", character_id: "c1", enabled: true, entries: [{ uid: 1, keys: ["forge"], content: "Bram's secret forge oath.", enabled: true }] },
+    { id: "b2", name: "Global", scope: "global", enabled: true, entries: [{ uid: 2, keys: ["forge"], content: "The harbor forge is old.", enabled: true }] },
+  ];
+  const evalBram = RP.evaluateLorebooks(books, [{ role: "user", swipes: ["Tell me about the forge."], swipe_id: 0 }], { speakerCharId: "c1" });
+  const evalCora = RP.evaluateLorebooks(books, [{ role: "user", swipes: ["Tell me about the forge."], swipe_id: 0 }], { speakerCharId: "c2" });
+  assert.equal(evalBram.activated.length, 2);
+  assert.equal(evalCora.activated.length, 1);
+  assert.equal(evalCora.activated[0].bookName, "Global");
+});
+
+test("Story 5: Narrator prompt never leaks private thoughts, prose rules inject, proactive & Author/Character view", () => {
+  const chars = [{ id: "c1", name: "Bram Ironhand", description: "Engineer", personality: "Guarded" }];
+  const st = RP.normalizeStoryState({
+    settings: { narratorMode: true, proseRulesEnabled: true, proseRulesPreset: "third_person", viewMode: "character" },
+    scene: { location: "Silver Comet Bridge", time: "Night", weather: "Stormy" },
+    spaces: { c1: { mood: "tense", goals: { longTerm: [{ id: "g1", text: "Protect the ship", status: "active" }], shortTerm: [] }, secrets: [{ id: "s1", text: "Hid the fuel rods", slipRisk: "low", slipped: false }] } },
+  });
+  const msgs = [
+    { id: "m1", role: "assistant", speaker_id: "c1", speaker_name: "Bram Ironhand", swipes: ["<thought>TOP_SECRET_THOUGHT_999</thought>\nBram grips the railing."], swipe_id: 0 },
+  ];
+  const nar = RP.buildNarratorPrompt({
+    groupMembers: chars, persona: { name: "Rowan" }, messages: msgs, storyState: st, presentIds: ["c1"],
+  });
+  assert.ok(!nar.formattedText.includes("TOP_SECRET_THOUGHT_999"), "Narrator prompt must never leak <thought>");
+  assert.ok(nar.formattedText.includes("Silver Comet Bridge"));
+  assert.ok(nar.formattedText.includes("third-person past tense"));
+
+  // Proactive action parser
+  const pDec = RP.parseProactiveDecision('{"act":true,"action":"Bram slips toward the engine hatch.","move":"leave"}');
+  assert.equal(pDec.act, true);
+  assert.equal(pDec.move, "leave");
+
+  // Author vs Character view
+  const av = RP.filterForViewMode("author", { thought: "Secret!", space: st.spaces.c1 });
+  const cv = RP.filterForViewMode("character", { thought: "Secret!", space: st.spaces.c1 });
+  assert.equal(av.showThought, true);
+  assert.equal(av.showSpace, true);
+  assert.equal(cv.showThought, false);
+  assert.equal(cv.showSpace, false);
+
+  // New slash commands
+  assert.deepEqual(RP.parseSlashCommand("/skip 3 hours"), { cmd: "skip", arg: "3 hours" });
+  assert.deepEqual(RP.parseSlashCommand('/whisper "Bram Ironhand" meet me at dusk'), { cmd: "whisper", target: "Bram Ironhand", text: "meet me at dusk", arg: '"Bram Ironhand" meet me at dusk' });
+  assert.deepEqual(RP.parseSlashCommand("/state Cora asleep"), { cmd: "state", target: "Cora", state: "asleep", arg: "Cora asleep" });
+  assert.deepEqual(RP.parseSlashCommand("/event a sudden storm"), { cmd: "event", arg: "a sudden storm" });
+});

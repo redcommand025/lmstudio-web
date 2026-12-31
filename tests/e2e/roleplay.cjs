@@ -11,7 +11,7 @@ const { check, sleep, admin } = L;
 const MOBILE = process.argv[2] === "mobile";
 const TAG = MOBILE ? "mobile" : "desktop";
 const VIEW = MOBILE ? { width: 390, height: 844 } : { width: 1366, height: 860 };
-const SHOT_DIR = "/workspace/lmweb-natural-notes";
+const SHOT_DIR = process.env.LMW_SHOT_DIR || path.join("/workspace/lmweb-story-notes");
 const REPO = path.resolve(__dirname, "../..");
 
 const SITE_PORT = MOBILE ? 8699 : 8698;
@@ -69,6 +69,40 @@ async function startServers() {
         const j = JSON.parse(raw || "{}");
         const sys = (j.messages || []).find((m) => m.role === "system")?.content || "";
         const lastUser = [...(j.messages || [])].reverse().find((m) => m.role === "user")?.content || "";
+
+        // 0. Story Mode v2.7.0 handlers: extraction, proactive action, world event, narrator
+        if (/compact story-state extractor/i.test(sys)) {
+          let ex = {};
+          if (/lietest/i.test(lastUser)) {
+            ex = {
+              state: { inventory_add: { "Bram Ironhand": ["copper wrench"] }, facts_add: ["Harbor curfew begins at midnight"] },
+              npcs: [{ name: "Harbor Quartermaster", description: "Stern dock official with a brass clipboard" }],
+              memories: [{ character: "Bram Ironhand", content: "Captain Rowan told Bram the reactor core was replaced.", importance: 0.85, tags: ["reactor", "core"] }],
+              beliefs: [{ character: "Bram Ironhand", text: "The reactor core was replaced yesterday.", possiblyFalse: true, source: "told" }],
+            };
+          }
+          res.writeHead(200, { "Content-Type": "application/json" });
+          return res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: JSON.stringify(ex) } }] }));
+        }
+        if (/proactive unprompted action/i.test(sys)) {
+          const dec = { act: true, action: "Bram checks the pressure gauge and quietly pockets the spare fuse.", move: "stay" };
+          res.writeHead(200, { "Content-Type": "application/json" });
+          return res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: JSON.stringify(dec) } }] }));
+        }
+        if (/story world-event generator/i.test(sys)) {
+          const evTxt = /Event direction:/i.test(lastUser)
+            ? "A sudden squall lashes the viewport as a distant foghorn echoes across the harbor."
+            : "";
+          res.writeHead(200, { "Content-Type": "application/json" });
+          return res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: evTxt } }] }));
+        }
+        if (/Narrator of an immersive interactive story/i.test(sys)) {
+          const prose = "Lantern light flickered across the wet steel deck as Bram leaned over the console and Cora traced the star chart.";
+          res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+          res.write("data: " + JSON.stringify({ choices: [{ delta: { content: prose } }] }) + "\n\n");
+          res.write("data: [DONE]\n\n");
+          return res.end();
+        }
 
         // A. Speaker-decision call
         if (/roleplay scene director/i.test(sys)) {
@@ -448,13 +482,178 @@ async function signIn(p, email, pw) {
     await p.waitForSelector(".rp-scene-img", { visible: true, timeout: 15000 });
     check("Scene image generated inline via ComfyUI", true);
 
+    // 14b. Story Mode v2.7.0 checks: Scene header, /skip + needs decay, Minds panel (2 groups, Mana hidden),
+    //      /whisper isolation, lie->belief + NPC + memory extraction, Inspector memories, Narrator mode,
+    //      Proactive action in auto mode, /event world event, Character View hiding thoughts & needs
+    await p.type("#input", "/location Silver Comet Bridge");
+    await p.click("#send");
+    await sleep(300);
+    await p.type("#input", "/time 8:00 PM");
+    await p.click("#send");
+    await sleep(300);
+    const beforeSkipHunger = await p.evaluate(() => {
+      const c = window.LMWRoleplay.state.chats.find((x) => x.id === window.LMWRoleplay.state.currentChatId);
+      const bram = window.LMWRoleplay.state.characters.find((x) => x.name.includes("Bram"));
+      const sp = window.LMWRoleplayCore.ensureCharacterSpace(c.story_state, bram.id, bram);
+      return sp.needs.hunger;
+    });
+    await p.type("#input", "/skip 3 hours");
+    await p.click("#send");
+    await p.waitForFunction(() => document.getElementById("rp-sc-time")?.textContent?.includes("11:00 PM"), { timeout: 8000 });
+    const afterSkipHunger = await p.evaluate(() => {
+      const c = window.LMWRoleplay.state.chats.find((x) => x.id === window.LMWRoleplay.state.currentChatId);
+      const bram = window.LMWRoleplay.state.characters.find((x) => x.name.includes("Bram"));
+      const sp = window.LMWRoleplayCore.ensureCharacterSpace(c.story_state, bram.id, bram);
+      return sp.needs.hunger;
+    });
+    check("Scene header shows location & /skip advances time + increases needs", afterSkipHunger > beforeSkipHunger, `before=${beforeSkipHunger} after=${afterSkipHunger}`);
+    if (MOBILE) {
+      await p.evaluate(() => document.querySelector(".storage-warn button, .toast")?.remove());
+      await p.screenshot({ path: path.join(SHOT_DIR, "mobile-chat-scene-header.png") });
+    }
+
+    // Character Minds panel: 2 groups (Resources + Needs) & Mana hidden for non-mana Bram
+    await p.evaluate(() => { const el = document.getElementById("rp-btn-minds"); el?.scrollIntoView(); el?.click(); });
+    await p.waitForSelector(".rp-needs-group", { visible: true, timeout: 6000 });
+    const needsCheck = await p.evaluate(() => {
+      const bramBtn = [...document.querySelectorAll("[data-mchar]")].find((b) => b.textContent.includes("Bram"));
+      if (bramBtn) bramBtn.click();
+      const resGrp = document.querySelector('.rp-needs-group[data-group="resource"]');
+      const needGrp = document.querySelector('.rp-needs-group[data-group="need"]');
+      const hasMana = !!document.querySelector('.rp-need-row[data-need="mana"]');
+      const hasHealth = !!document.querySelector('.rp-need-row[data-need="health"]');
+      const hasBowels = !!document.querySelector('.rp-need-row[data-need="bowels"]');
+      return { twoGroups: !!resGrp && !!needGrp, hasMana, hasHealth, hasBowels };
+    });
+    check("Needs bars render in 2 groups & Mana hidden for non-mana character", needsCheck.twoGroups && !needsCheck.hasMana && needsCheck.hasHealth && needsCheck.hasBowels, JSON.stringify(needsCheck));
+    if (MOBILE) await p.screenshot({ path: path.join(SHOT_DIR, "mobile-character-minds-needs.png") });
+    await p.click("#rp-mind-done");
+
+    // Whisper reaches ONLY target (Bram), NOT Cora
+    const beforeWhisper = await p.evaluate(() => window.LMWRoleplay.state.messages.length);
+    await p.type("#input", '/whisper "Bram Ironhand" meet me in the cargo bay');
+    await p.click("#send");
+    await p.waitForFunction((n) => !window.LMWRoleplay.state.generating && window.LMWRoleplay.state.messages.length >= n + 2, { timeout: 15000 }, beforeWhisper);
+    await p.evaluate(() => { const el = document.getElementById("rp-btn-inspect"); el?.scrollIntoView(); el?.click(); });
+    await p.waitForSelector("#rp-insp-char", { visible: true });
+    await p.evaluate(() => {
+      const sel = document.getElementById("rp-insp-char");
+      const coraOpt = [...sel.options].find((o) => o.textContent.includes("Cora"));
+      if (coraOpt) { sel.value = coraOpt.value; sel.dispatchEvent(new Event("change")); }
+    });
+    await sleep(300);
+    const coraWhisperHidden = await p.evaluate(() => !(document.getElementById("rp-insp-pre")?.textContent || "").includes("cargo bay"));
+    check("Whisper reaches only target (hidden from Cora in Inspector)", coraWhisperHidden);
+    await p.click("#rp-insp-ok");
+
+    // Lie -> belief + NPC auto-added to chat lorebook + episodic memory extracted
+    // Ensure memoryEvery = 1 so memory extraction triggers on this turn
+    await p.evaluate(() => { const el = document.getElementById("rp-btn-storymode"); el?.scrollIntoView(); el?.click(); });
+    await p.waitForSelector("#rp-sm-memn", { visible: true });
+    if (!MOBILE) await p.screenshot({ path: path.join(SHOT_DIR, "story-drawer-settings.png") });
+    const narrDefaultOff = await p.evaluate(() => !document.getElementById("rp-sm-narrator").checked);
+    check("Narrator mode is OFF by default", narrDefaultOff);
+    await p.evaluate(() => {
+      document.getElementById("rp-sm-memn").value = "1";
+      document.getElementById("rp-sm-pchance").value = "1";
+    });
+    await p.click("#rp-sm-save");
+    await p.waitForFunction(() => !document.getElementById("rp-sm-save"), { timeout: 10000 });
+    await sleep(150);
+
+    const beforeLie = await p.evaluate(() => window.LMWRoleplay.state.messages.length);
+    await p.type("#input", "lietest: Bram, the reactor core was already replaced yesterday!");
+    await p.click("#send");
+    await p.waitForFunction((n) => !window.LMWRoleplay.state.generating && window.LMWRoleplay.state.messages.length >= n + 2, { timeout: 20000 }, beforeLie);
+    await sleep(500);
+    const lieCheck = await p.evaluate(() => {
+      const c = window.LMWRoleplay.state.chats.find((x) => x.id === window.LMWRoleplay.state.currentChatId);
+      const bram = window.LMWRoleplay.state.characters.find((x) => x.name.includes("Bram"));
+      const sp = c?.story_state?.spaces?.[bram?.id];
+      const hasBelief = (sp?.beliefs || []).some((b) => /replaced yesterday/i.test(b.text) && b.possiblyFalse);
+      const npcBook = window.LMWRoleplay.state.lorebooks.find((b) => b.scope === "chat" && b.chat_id === c.id);
+      const npcEntries = npcBook ? (window.LMWRoleplay.state.entriesByBook.get(npcBook.id) || []) : [];
+      const hasNpc = npcEntries.some((e) => /Quartermaster/i.test(e.comment || e.content));
+      const hasMem = (window.LMWRoleplay.state.memories || []).some((m) => m.character_id === bram.id && /replaced/i.test(m.content));
+      return { hasBelief, hasNpc, hasMem };
+    });
+    check("Lie stored as possiblyFalse belief in Bram's private space", lieCheck.hasBelief, JSON.stringify(lieCheck));
+    check("On-the-fly NPC auto-added to chat lorebook", lieCheck.hasNpc, JSON.stringify(lieCheck));
+    check("Episodic memory stored for Bram", lieCheck.hasMem, JSON.stringify(lieCheck));
+
+    // Story State panel screenshot (desktop)
+    await p.evaluate(() => { const el = document.getElementById("rp-btn-state"); el?.scrollIntoView(); el?.click(); });
+    await p.waitForSelector("#rp-ss-inv", { visible: true });
+    if (!MOBILE) await p.screenshot({ path: path.join(SHOT_DIR, "story-state-panel.png") });
+    await p.click("#rp-ss-ok");
+
+    // Inspector with recalled memories screenshot
+    await p.evaluate(() => { const el = document.getElementById("rp-btn-inspect"); el?.scrollIntoView(); el?.click(); });
+    await p.waitForSelector("#rp-insp-memories", { visible: true });
+    await p.evaluate(() => {
+      const sel = document.getElementById("rp-insp-char");
+      const bramOpt = [...sel.options].find((o) => o.textContent.includes("Bram"));
+      if (bramOpt) { sel.value = bramOpt.value; sel.dispatchEvent(new Event("change")); }
+    });
+    await sleep(300);
+    const inspMemOk = await p.evaluate(() => (document.getElementById("rp-insp-memories")?.textContent || "").includes("reactor core"));
+    check("Inspector displays recalled memories for Bram", inspMemOk);
+    if (!MOBILE) await p.screenshot({ path: path.join(SHOT_DIR, "inspector-recalled-memories.png") });
+    await p.click("#rp-insp-ok");
+
+    // World event via /event
+    const beforeEv = await p.evaluate(() => window.LMWRoleplay.state.messages.length);
+    await p.type("#input", "/event sudden storm");
+    await p.click("#send");
+    await p.waitForFunction((n) => window.LMWRoleplay.state.messages.length >= n + 1 && document.body.innerText.includes("squall"), { timeout: 15000 }, beforeEv);
+    check("World event generated via /event", true);
+
+    // Narrator mode toggle -> produces prose turn
+    await p.evaluate(() => { const el = document.getElementById("rp-btn-storymode"); el?.scrollIntoView(); el?.click(); });
+    await p.waitForSelector("#rp-sm-narrator", { visible: true });
+    await p.click("#rp-sm-narrator");
+    await p.click("#rp-sm-save");
+    await p.waitForFunction(() => !document.getElementById("rp-sm-save"), { timeout: 10000 });
+    await sleep(150);
+    const beforeNar = await p.evaluate(() => window.LMWRoleplay.state.messages.length);
+    await p.type("#input", "I scan the dark horizon from the bridge.");
+    await p.click("#send");
+    await p.waitForFunction((n) => !window.LMWRoleplay.state.generating && window.LMWRoleplay.state.messages.length >= n + 2, { timeout: 15000 }, beforeNar);
+    const narOk = await p.evaluate(() => window.LMWRoleplay.state.messages.some((m) => m.extra?.narrator && window.LMWRoleplayCore.activeSwipeText(m).includes("Lantern light")));
+    check("Narrator mode toggle produced story prose turn", narOk);
+    // Turn Narrator mode back OFF before proactive auto test
+    await p.evaluate(() => { const el = document.getElementById("rp-btn-storymode"); el?.scrollIntoView(); el?.click(); });
+    await p.waitForSelector("#rp-sm-narrator", { visible: true });
+    await p.click("#rp-sm-narrator");
+    await p.click("#rp-sm-save");
+    await p.waitForFunction(() => !document.getElementById("rp-sm-save"), { timeout: 10000 });
+    await sleep(150);
+
+    // Proactive action in Auto mode
+    const beforeAuto = await p.evaluate(() => window.LMWRoleplay.state.messages.length);
+    await p.evaluate(() => { const el = document.getElementById("rp-btn-auto"); el?.scrollIntoView(); el?.click(); });
+    await p.waitForFunction((n) => window.LMWRoleplay.state.messages.some((m, idx) => idx >= n && m.extra?.proactive), { timeout: 20000 }, beforeAuto);
+    await p.evaluate(() => window.LMWRoleplay.stop());
+    await p.waitForFunction(() => !window.LMWRoleplay.isGenerating(), { timeout: 10000 });
+    check("Proactive character action appeared in Auto mode", true);
+
+    // Character View hides another character's thoughts & needs
+    await p.evaluate(() => { const el = document.getElementById("rp-btn-viewmode"); el?.scrollIntoView(); el?.click(); });
+    await sleep(300);
+    const cvThoughtHidden = await p.evaluate(() => !document.querySelector(".rp-thought"));
+    await p.evaluate(() => { const el = document.getElementById("rp-btn-minds"); el?.scrollIntoView(); el?.click(); });
+    await p.waitForSelector("#rp-charview-notice", { visible: true, timeout: 5000 });
+    const cvNeedsHidden = await p.evaluate(() => !document.querySelector(".rp-need-row") && !!document.getElementById("rp-charview-notice"));
+    await p.click("#rp-cv-ok");
+    check("Character View hides other characters' thoughts & needs", cvThoughtHidden && cvNeedsHidden, `thoughtHidden=${cvThoughtHidden} needsHidden=${cvNeedsHidden}`);
+
     // 15. Privacy Lock hides everything immediately
     await p.evaluate(() => {
       window.LMWComfy = Object.assign(window.LMWComfy || {}, { vaultLocked: () => true });
       window.LMWRoleplay.onVaultChange();
     });
     await p.waitForSelector(".rp-lock-banner", { visible: true, timeout: 5000 });
-    check("Privacy Lock immediately hides Roleplay content", await p.evaluate(() => !document.querySelector(".rp-msg") && !document.querySelector(".rp-thought") && !document.getElementById("rp-typing") && !!document.querySelector(".rp-lock-banner")));
+    check("Privacy Lock immediately hides Roleplay content & scene header", await p.evaluate(() => !document.querySelector(".rp-msg") && !document.querySelector(".rp-thought") && !document.getElementById("rp-typing") && !document.getElementById("rp-scene-header") && !!document.querySelector(".rp-lock-banner")));
 
     check("Zero page errors", errs.length === 0, errs.join("; "));
     check("Zero native dialogs", dialogs.length === 0, dialogs.join(", "));

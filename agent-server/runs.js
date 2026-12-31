@@ -1022,7 +1022,207 @@ export class RunEngine {
       this._stage(r, "error", { message: why });
       return this._finish(r, "error");
     }
+    if (!r.stopRequested && !rp.ephemeral && rp.storyPostTurn && rp.storyPostTurn.storyState) {
+      const sp = rp.storyPostTurn;
+      const latestTurnMsgs = Array.isArray(sp.messages) ? sp.messages.slice() : [];
+      if (full.trim()) latestTurnMsgs.push({ role: "assistant", speaker_id: rp.speakerId || null, speaker_name: rp.speakerName || "Character", swipes: [full], swipe_id: 0, extra: {} });
+      await this._runStoryPostTurn(r, {
+        storyState: sp.storyState,
+        turnMessages: latestTurnMsgs,
+        allChars: Array.isArray(sp.characters) ? sp.characters.map((c) => RP.normalizeCharacter(c)) : [],
+        presentIds: Array.isArray(sp.presentIds) ? sp.presentIds : null,
+        userName: rp.userName || "User",
+        whisperToId: sp.whisperToId || null,
+        allowProactive: !!sp.allowProactive,
+        allowWorldEvent: !!sp.allowWorldEvent,
+        nextSeq: (Number(rp.seq) || 0) + 1,
+      });
+    }
     return this._finish(r, r.stopRequested ? "stopped" : "done");
+  }
+
+  // ---------- roleplay Story Mode post-turn (v2.7.0): combined extraction, memories, NPCs, proactive & world events ----------
+  async _runStoryPostTurn(r, { storyState, turnMessages, allChars, presentIds, userName, whisperToId = null, allowProactive = false, allowWorldEvent = false, nextSeq = 0 } = {}) {
+    if (!storyState || typeof storyState !== "object" || r.stopRequested) return { storyState, nextSeq };
+    let st = RP.normalizeStoryState(storyState);
+    const set = st.settings;
+    const turnCount = (st.scene.turnCount || 0) + 1;
+    st.scene.turnCount = turnCount;
+    const allMemberIds = allChars.map((c) => c.id);
+    const effectivePresentIds = Array.isArray(presentIds) ? presentIds.slice() : allMemberIds.slice();
+    const effectiveWitnesses = RP.computeWitnessesForMessage({
+      presentIds: effectivePresentIds,
+      presenceStates: st.presence_states,
+      whisperToId,
+      allMemberIds,
+    });
+
+    // 1. Combined cheap extraction call (scene + needs + moods + state + NPCs + memories + beliefs + knowledge + goals)
+    let newMemories = [];
+    let newNpcs = [];
+    if (set.autoExtract && set.extractEvery > 0 && turnCount % set.extractEvery === 0 && !r.stopRequested) {
+      const includeMemories = set.characterSpaces && set.memoryEvery > 0 && turnCount % set.memoryEvery === 0;
+      const includeGoals = set.characterSpaces && set.goalEvolveEvery > 0 && turnCount % set.goalEvolveEvery === 0;
+      try {
+        const exMsgs = RP.buildExtractionPrompt({
+          recentMessages: turnMessages,
+          characters: allChars,
+          storyState: st,
+          userName,
+          includeMemories,
+          includeGoals,
+        });
+        const raw = await this._lmSimpleCall(r, exMsgs, { maxTokens: 420, temperature: 0.15, timeoutMs: 18000 });
+        const parsed = RP.parseExtractionResult(raw);
+        if (parsed.ok) {
+          const applied = RP.applyExtractionResult(st, parsed, {
+            presentIds: effectivePresentIds,
+            presenceStates: st.presence_states,
+            turnCount,
+            chars: allChars,
+            userName,
+            whisperToId,
+          });
+          st = applied.storyState;
+          newMemories = applied.newMemories;
+          newNpcs = applied.newNpcs;
+        }
+      } catch (e) {
+        if (!r.stopRequested) this.log.warn?.(`[runs] story extraction skipped: ${e.message || e}`);
+      }
+    }
+
+    // 2. Persist new per-character memories to rp_character_memories (sealed/RLS per-user)
+    if (newMemories.length && r.userId && r.convId && !r.stopRequested) {
+      try {
+        const nowIso = new Date().toISOString();
+        const rows = newMemories.map((m) => ({
+          id: crypto.randomUUID(),
+          user_id: r.userId,
+          chat_id: r.convId,
+          character_id: m.character_id,
+          content: m.content,
+          importance: m.importance,
+          tags: m.tags || [],
+          turn_created: m.turn_created || turnCount,
+          last_recalled_turn: m.last_recalled_turn || turnCount,
+          source: m.source || "witnessed",
+          faded: false,
+          created_at: nowIso,
+          updated_at: nowIso,
+        }));
+        await this._rest(r.userId, "POST", "rp_character_memories", rows, "return=minimal");
+      } catch (e) {
+        this.log.warn?.(`[runs] rp_character_memories save failed: ${e.message || e}`);
+      }
+    }
+
+    // 3. Auto-save on-the-fly NPCs into a chat-scoped lorebook
+    const createdNpcs = [];
+    if (set.autoNpcs && newNpcs.length && r.userId && r.convId && !r.stopRequested) {
+      try {
+        let bookId = st.npc_lorebook_id;
+        const nowIso = new Date().toISOString();
+        if (!bookId) {
+          bookId = crypto.randomUUID();
+          await this._rest(r.userId, "POST", "rp_lorebooks", {
+            id: bookId, user_id: r.userId, name: "Story NPCs", description: "Auto-discovered side characters for this story",
+            scope: "chat", chat_id: r.convId, scan_depth: 6, token_budget: 768, recursive: false, enabled: true,
+            created_at: nowIso, updated_at: nowIso,
+          }, "return=minimal");
+          st.npc_lorebook_id = bookId;
+        }
+        for (const npc of newNpcs) {
+          const entryRow = {
+            id: crypto.randomUUID(),
+            user_id: r.userId,
+            lorebook_id: bookId,
+            uid: Math.floor(Math.random() * 100000),
+            comment: "NPC: " + npc.name,
+            keys: [npc.name],
+            content: npc.name + (npc.description ? " — " + npc.description : "") + " (First appeared turn " + npc.firstAppearanceTurn + ")",
+            enabled: true,
+            position: "before_char",
+            insertion_order: 80,
+            created_at: nowIso,
+            updated_at: nowIso,
+          };
+          await this._rest(r.userId, "POST", "rp_lorebook_entries", entryRow, "return=minimal");
+          createdNpcs.push({ ...npc, entryId: entryRow.id, lorebookId: bookId });
+        }
+      } catch (e) {
+        this.log.warn?.(`[runs] auto-NPC save failed: ${e.message || e}`);
+      }
+    }
+
+    // 4. Optional proactive character action (when allowed, e.g. auto mode or configured chance)
+    let proactiveRow = null;
+    if (allowProactive && set.proactiveActions && set.proactiveChance > 0 && allChars.length && !r.stopRequested) {
+      const presentChars = allChars.filter((c) => effectiveWitnesses.includes(c.id));
+      const candidates = presentChars.filter((c) => {
+        const sp = RP.ensureCharacterSpace(st, c.id, c);
+        return (sp.goals.shortTerm.some((g) => g.status === "active") || sp.goals.longTerm.some((g) => g.status === "active"));
+      });
+      const pool = candidates.length ? candidates : presentChars;
+      if (pool.length && Math.random() <= set.proactiveChance) {
+        const pick = pool[Math.floor(Math.random() * pool.length)];
+        const sp = RP.ensureCharacterSpace(st, pick.id, pick);
+        try {
+          const pMsgs = RP.buildProactiveActionPrompt({ char: pick, space: sp, scene: st.scene, recentMessages: turnMessages, presentChars, userName });
+          const raw = await this._lmSimpleCall(r, pMsgs, { maxTokens: 160, temperature: 0.5, timeoutMs: 15000 });
+          const dec = RP.parseProactiveDecision(raw);
+          if (dec.act && dec.action) {
+            const nowIso = new Date().toISOString();
+            const msgId = crypto.randomUUID();
+            const extra = { model: r.model, proactive: true, move: dec.move, witnesses: effectiveWitnesses.slice() };
+            proactiveRow = {
+              id: msgId, user_id: r.userId, chat_id: r.convId,
+              role: "assistant", speaker_id: pick.id, speaker_name: pick.name,
+              swipes: ["*" + dec.action + "*"], swipe_id: 0, hidden: false, pinned: false, is_system: false,
+              extra, seq: nextSeq++, created_at: nowIso, updated_at: nowIso,
+            };
+            r.pendingRpSave.push({ method: "POST", id: msgId, body: proactiveRow });
+            await this._flush(r);
+            this._emit(r, "rpmsg", { id: msgId, mode: "new", row: proactiveRow, content: proactiveRow.swipes[0], extra, speaker_id: pick.id, speaker_name: pick.name });
+            turnMessages.push(proactiveRow);
+            if (st.last_extraction) st.last_extraction.proactiveAction = { character: pick.name, action: dec.action, move: dec.move };
+          }
+        } catch (e) {
+          if (!r.stopRequested) this.log.warn?.(`[runs] proactive action skipped: ${e.message || e}`);
+        }
+      }
+    }
+
+    // 5. Optional probabilistic world event
+    if (allowWorldEvent && set.worldEvents && set.worldEventChance > 0 && Math.random() <= set.worldEventChance && !r.stopRequested) {
+      try {
+        const wMsgs = RP.buildWorldEventPrompt({ scene: st.scene, state: st.state, recentMessages: turnMessages });
+        const evText = (await this._lmSimpleCall(r, wMsgs, { maxTokens: 180, temperature: 0.75, timeoutMs: 15000 })).trim();
+        if (evText) {
+          const nowIso = new Date().toISOString();
+          const msgId = crypto.randomUUID();
+          const extra = { model: r.model, world_event: true, witnesses: effectiveWitnesses.slice() };
+          const row = {
+            id: msgId, user_id: r.userId, chat_id: r.convId,
+            role: "system", speaker_id: null, speaker_name: "World Event",
+            swipes: [evText], swipe_id: 0, hidden: false, pinned: false, is_system: true,
+            extra, seq: nextSeq++, created_at: nowIso, updated_at: nowIso,
+          };
+          r.pendingRpSave.push({ method: "POST", id: msgId, body: row });
+          await this._flush(r);
+          this._emit(r, "rpmsg", { id: msgId, mode: "new", row, content: evText, extra, speaker_id: null, speaker_name: "World Event" });
+          turnMessages.push(row);
+          if (st.last_extraction) st.last_extraction.worldEvent = evText;
+        }
+      } catch (e) {
+        if (!r.stopRequested) this.log.warn?.(`[runs] world event skipped: ${e.message || e}`);
+      }
+    }
+
+    // Persist updated story_state to rp_chats and emit rpstory SSE
+    await this._patchConv(r, { story_state: st, updated_at: new Date().toISOString() });
+    this._emit(r, "rpstory", { storyState: st, newMemories, createdNpcs });
+    return { storyState: st, nextSeq };
   }
 
   async _runRoleplayTurnPlan(r, plan, sampler) {
@@ -1040,6 +1240,57 @@ export class RunEngine {
     const lorebooks = Array.isArray(plan.lorebooks) ? plan.lorebooks : [];
     const relationships = Array.isArray(plan.relationships) ? plan.relationships : [];
     let nextSeq = Number.isFinite(Number(plan.nextSeq)) ? Number(plan.nextSeq) : turnMessages.length;
+    const storyState = plan.storyState ? RP.normalizeStoryState(plan.storyState) : null;
+    const memoriesByChar = plan.memoriesByChar && typeof plan.memoriesByChar === "object" ? plan.memoriesByChar : {};
+    const presenceStates = storyState?.presence_states || {};
+    const effectiveWitnesses = RP.computeWitnessesForMessage({ presentIds, presenceStates, allMemberIds });
+
+    // Step 0 (v2.7.0): Narrator mode — single story-prose voice weaving setting, actions & dialogue
+    if (storyState?.settings?.narratorMode && !plan.forceSpeakerId) {
+      const activeGroupMembers = allMemberIds.map((id) => charsById.get(id)).filter(Boolean);
+      const built = RP.buildNarratorPrompt({
+        group, groupMembers: activeGroupMembers, persona, messages: turnMessages,
+        lorebooks, timedState: plan.timedState || null, authorNote: plan.authorNote || null,
+        summary: plan.summary || "", memoryNotes: Array.isArray(plan.memoryNotes) ? plan.memoryNotes : [],
+        storyState, presentIds: nat.scenePresence ? presentIds : allMemberIds,
+        maxContext: Number(plan.maxContext) || 8192, maxResponseTokens: Number(sampler?.max_tokens) || 700,
+      });
+      this._emit(r, "rpturn", { index: 0, total: 1, speakerId: null, speakerName: "Narrator", avatar: "", promptTokens: built.promptTokens, storyMeta: built.storyMeta });
+      this._emit(r, "rptyping", { speakerId: null, speakerName: "Narrator", label: "Narrator is writing…", delayMs: 0, index: 0, total: 1 });
+      const res = await this._streamRoleplayOnce(r, built.messages, sampler, { enabled: false }, { speakerId: null, turnIndex: 0 });
+      if (r.stopRequested) return this._finish(r, "stopped");
+      if (res.err) {
+        const why = res.err.friendly ? res.err.message : (describeUpstreamError(res.err) || res.err.message || String(res.err));
+        this._emit(r, "error", { message: why });
+        this._stage(r, "error", { message: why });
+        return this._finish(r, "error");
+      }
+      const cleanProse = RP.extractThought(res.content).publicText.trim();
+      const full = (res.reasoning ? "<think>" + res.reasoning + "</think>\n\n" : "") + cleanProse;
+      if (full.trim()) {
+        const nowIso = new Date().toISOString();
+        const msgId = crypto.randomUUID();
+        const extra = { model: r.model, narrator: true, witnesses: effectiveWitnesses.slice() };
+        const row = {
+          id: msgId, user_id: r.userId, chat_id: r.convId,
+          role: "assistant", speaker_id: null, speaker_name: "Narrator",
+          swipes: [full], swipe_id: 0, hidden: false, pinned: false, is_system: false,
+          extra, seq: nextSeq++, created_at: nowIso, updated_at: nowIso,
+        };
+        r.pendingRpSave.push({ method: "POST", id: msgId, body: row });
+        await this._flush(r);
+        this._emit(r, "rpmsg", { id: msgId, mode: "new", row, content: full, extra, speaker_id: null, speaker_name: "Narrator", turnIndex: 0 });
+        turnMessages.push(row);
+      }
+      if (built.lorebookResult?.nextTimedState) {
+        await this._patchConv(r, { timed_state: built.lorebookResult.nextTimedState, updated_at: new Date().toISOString() });
+      }
+      await this._runStoryPostTurn(r, {
+        storyState, turnMessages, allChars: activeGroupMembers, presentIds, userName,
+        allowProactive: !!plan.allowProactive, allowWorldEvent: !!plan.allowWorldEvent, nextSeq,
+      });
+      return this._finish(r, r.stopRequested ? "stopped" : "done");
+    }
 
     // Step 1: Decide speaker(s) (smart LM call or forced/fallback)
     let speakers = [];
@@ -1143,6 +1394,11 @@ export class RunEngine {
       }
 
       const otherNames = activeGroupMembers.filter((m) => m.id !== sp.id).map((m) => m.name);
+      const recentQuery = turnMessages.slice(-4).map((m) => RP.activeSwipeText(m)).join(" ");
+      const charMems = Array.isArray(memoriesByChar[sp.id]) ? memoriesByChar[sp.id] : [];
+      const recalled = storyState?.settings?.characterSpaces
+        ? RP.recallCharacterMemories(charMems, recentQuery, { currentTurn: storyState.scene?.turnCount || 0 }).recalled
+        : [];
       const buildForSpeaker = (antiRepeatPhrases = []) => RP.buildRoleplayPrompt({
         character: sp, group, groupMembers: activeGroupMembers, persona, messages: turnMessages,
         lorebooks, timedState, authorNote: plan.authorNote || null,
@@ -1151,7 +1407,7 @@ export class RunEngine {
         templatePreset: plan.templatePreset || "chat_completion",
         maxContext: Number(plan.maxContext) || 8192, maxResponseTokens: Number(sampler?.max_tokens) || 512,
         mode: "normal", naturalSettings: nat, presentIds: nat.scenePresence ? presentIds : null,
-        relationships, antiRepeatPhrases,
+        relationships, antiRepeatPhrases, storyState, recalledMemories: recalled,
       });
 
       let built = buildForSpeaker([]);
@@ -1208,7 +1464,10 @@ export class RunEngine {
       const nowIso = new Date().toISOString();
       const msgId = crypto.randomUUID();
       const extra = { model: r.model };
-      if (nat.scenePresence) extra.witnesses = presentIds.slice();
+      if (nat.scenePresence || storyState?.settings?.perceptionLimits) {
+        extra.witnesses = RP.computeWitnessesForMessage({ presentIds, presenceStates, allMemberIds });
+        if (Object.keys(presenceStates).length) extra.perception = { ...presenceStates };
+      }
       if (thought) extra.thoughts = [thought];
       if (i === 0 && decision) extra.speaker_decision = { speakers: decision.speakerNames, reason: decision.reason, events: decision.events, mode: decision.mode, fallback: decision.fallback };
       const row = {
@@ -1232,6 +1491,12 @@ export class RunEngine {
       this._emit(r, "error", { message: why });
       this._stage(r, "error", { message: why });
       return this._finish(r, "error");
+    }
+    if (!r.stopRequested && storyState) {
+      await this._runStoryPostTurn(r, {
+        storyState, turnMessages, allChars: activeGroupMembers, presentIds, userName,
+        allowProactive: !!plan.allowProactive, allowWorldEvent: !!plan.allowWorldEvent, nextSeq,
+      });
     }
     return this._finish(r, r.stopRequested ? "stopped" : "done");
   }
