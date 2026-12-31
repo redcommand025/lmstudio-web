@@ -2299,3 +2299,53 @@ window.__startAgent = () => {
   };
 };
 
+
+(() => {
+  // Help subtitles: agent
+  const HELP_AGENT = {
+    "start=>.as-pane[data-pane=connection]": "Check the helper connection and choose where the agent works on your PC.",
+    "#ag-roots": "Folders on your PC the agent may use; put one folder on each line.",
+    "after=>.as-pane h4~~Browser": "Set whether the agent's browser keeps logins and which service it uses for searches.",
+    "#ag-browser-persist": "Keep website logins between browser sessions on your PC.",
+    "#ag-search-endpoint": "Enter a SearXNG address that returns JSON, or leave blank for DuckDuckGo.",
+    "start=>.as-pane[data-pane=approvals]": "Decide which agent actions run without asking for your approval first.",
+    "#ap-read": "Skip approval for actions that only look at files, pages, or other information.",
+    "#ap-edit": "Let the agent create and change files without asking each time.",
+    "#ap-cmd": "Run terminal commands without asking, except commands flagged as dangerous.",
+    "#ap-browser": "Let the agent interact with websites without requesting approval for each action.",
+    "#ap-mcp": "Allow tools from connected MCP services to run without asking.",
+    "#ap-memory": "Let the agent save or forget memories without asking you first.",
+    "#ap-all": "Approve every category of action automatically; use only when you trust the task.",
+    "#ap-steps": "Stop a run after this many tool steps, up to 500.",
+    "before=>#tools-table~~~~#tools-table [data-on], #tools-table [data-allow]": "On makes a tool available to the agent; Always allow skips its approval prompt.",
+    "after=>.as-pane h4~~Connected~~[data-mcp-toggle]": "Services already connected to your helper; switch one off to hide its tools.",
+    "after=>.as-pane h4~~Add a tool~~#mcp-search": "Search the catalog or pick a category to connect another service.",
+    "#ms-name": "The name used to identify this connection in your list of servers.",
+    "before=>#ms-fields~~~~#ms-fields input, #ms-fields select, #ms-fields textarea": "Fill in the connection details required by this service; follow the steps above.",
+    "end=>.mcp-add > summary": "Connect a server that isn't in the catalog by entering its command or address.",
+    "#mcp-name": "A unique name for this server, e.g. files.",
+    "#mcp-type": "Choose Local command for a program on your PC, or a remote option for a URL.",
+    "#mcp-command": "Program the helper starts on your PC, e.g. npx.",
+    "#mcp-args": "Arguments passed to that program; enter one argument per line.",
+    "#mcp-env": "Settings or tokens passed to the local program, one KEY=value per line.",
+    "#mcp-url": "Address of the remote MCP server.",
+    "#mcp-headers": "Extra request headers, such as an authorization token, one per line.",
+    "#mcp-oauth": "Sign in through the service instead of entering an access token.",
+    "end=>.mcp-json > summary~~~~#mcp-json": "Paste or edit a complete server configuration, then save to reconnect.",
+    "#in-rules": "Rules included in every agent task, e.g. run the tests after changing code.",
+    "#in-protocol": "Choose how the model calls tools; Auto is recommended for most models.",
+    "#in-outlimit": "Limit how much of each tool result is passed back to the model.",
+    "#rt-name": "A short name to recognize this scheduled task.",
+    "#rt-schedule": "Enter when it runs, e.g. @daily 09:00, or tap a preset below.",
+    "#rt-prompt": "The task the agent should perform each time this routine runs.",
+    "#rt-approve": "Choose which actions this routine may perform while you are away.",
+    "#rt-steps": "Maximum tool steps for each run of this routine.",
+    "#rt-model": "Enter a specific model name, or leave blank to use the loaded model.",
+    "end=>#skill-add > summary": "Write your own instructions that the agent can load for certain tasks.",
+    "#sk-name": "A name to recognize this skill in the list.",
+    "#sk-keys": "Turn this skill on automatically when the task mentions one of these keywords.",
+    "#sk-desc": "A brief explanation shown in your skills list.",
+    "#sk-body": "The instructions the model receives whenever this skill is enabled.",
+  };
+  window.LMWUI?.hints("agent", HELP_AGENT, "");
+})();

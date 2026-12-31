@@ -4,6 +4,13 @@ All notable changes to [LM Studio Web](README.md). Newest first.
 
 Entries from 1.6.1 to 1.7.42 are the detailed release notes that used to live in the README, kept word for word. Earlier versions had no separate release notes: the next part keeps the feature descriptions the old README carried for them (also word for word), and the last part lists every commit from the git history.
 
+## 2.7.2: Help subtitles across editors and settings
+
+- **Character and group editors:** the Create/Edit Character and Create/Edit Group editors show a short subtitle under each field and section title explaining what it does and how to use it. Turn order and join mode options each have their own explanation.
+- **More editors and settings:** short help subtitles also appear in Roleplay personas, lorebooks, Natural, Story, Minds, State, prompt and memory panels, and in Chat, Agent, image, video, music, LoRA, privacy and Gallery settings.
+- Subtitles are linked to their controls for screen readers and wrap on small phones.
+- **Switching out of Roleplay:** leaving Roleplay restores the normal chat view and removes Roleplay messages and open panels, so Chat, Agent, and other modes continue to work.
+
 ## 2.7.1: Declutter mobile mode
 
 - **Roleplay on phones:** the toolbar pills (User, Lorebooks, Story, Story Mode, Minds, State, Natural, Prompt, Inspect, Scene) and Group settings move behind one ⋯ button that opens a bottom sheet. Member chips stay on one sideways-scrolling row with Auto, and the scene header is one compact row that expands on tap to show Author/Character view, +1h, and edit.

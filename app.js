@@ -3879,3 +3879,43 @@ function startApp() {
   });
   setAuthMode("signin");
 }
+
+(() => {
+  // Help subtitles: settings
+  const HELP_SETTINGS = {
+    "after=>#settings-form > h2": "Connect this site to your PC and set defaults for your conversations.",
+    "#set-url": "Paste your helper's public address to use chat and agent tools from this site.",
+    "#set-token": "Enter the token from your helper so only authorized requests can reach your PC.",
+    "#set-system": "Instructions sent before conversations, e.g. answer briefly and use plain language.",
+    "#set-temp": "Lower values make replies more predictable; higher values make them more varied.",
+    "#set-keepawake": "Prevent Windows from sleeping while the helper is working; the screen can still turn off.",
+    "end=>#set-net > summary": "Reduce data use for images, media, and background updates on slow connections.",
+    "#set-datasaver": "Choose Auto, Off, Low, or 600 kbps; your choice is saved to your account.",
+    "end=>#set-long > summary": "Control summaries and remembered facts when conversations grow long.",
+    "#lc-auto": "Replace older messages in requests with a summary when the context fills up.",
+    "#lc-threshold": "Start compressing the conversation when this percentage of context is used.",
+    "#lc-keep": "Number of latest messages to keep word for word after summarizing.",
+    "#lc-keeppct": "Maximum share of context that those retained recent messages may use.",
+    "#lc-memory": "Include saved facts about you in chats and agent tasks.",
+    "#lc-memcap": "Maximum tokens of saved memory added to each request.",
+    "#lc-chattools": "Choose how chat calls history and memory tools, or turn those tools off.",
+    "#lc-suggest": "Propose new memories during summarization; nothing suggested is saved without your approval.",
+    "#lc-webtools": "Allow the chat model to search the web, browse pages, and collect reference images.",
+    "#lc-image": "Choose whether the model can generate images with your ComfyUI setup.",
+    "end=>#set-advanced > summary": "Extra connection option for setups that use separate chat and helper addresses.",
+    "#set-lms-url": "Send chat to a different LM Studio address; leave blank to use the rig address.",
+    "#new-password": "Enter at least six characters, then press Update password.",
+  };
+  window.LMWUI?.hints("settings", HELP_SETTINGS, "");
+})();
+
+(() => {
+  // Help subtitles: chat
+  const HELP_CHAT = {
+    "after=>#model-menu .menu-head": "Pick a model to answer your messages; use ↻ to refresh the list.",
+    "#gallery-scope": "Show media from every chat or only the current one.",
+    "#gallery-ckpt": "Filter by the image model used to create each item.",
+    "#gallery-sort": "Choose whether the newest or oldest items appear first.",
+  };
+  window.LMWUI?.hints("chat", HELP_CHAT, "");
+})();

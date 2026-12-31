@@ -276,3 +276,16 @@ window.__startST = () => {
   // Keep the menu status fresh even outside the mode (slow poll).
   setTimeout(() => refresh(true), 2500);
 };
+
+(() => {
+  // Help subtitles: sillytavern
+  const HELP_SILLYTAVERN = {
+    "[data-a=\"stvimg\"]": "Apply encryption to images stored by SillyTavern.",
+    "[data-a=\"stvextra\"]": "Include SillyTavern background images and persona avatars in that protection.",
+    "[data-a=\"autostart\"]": "Launch SillyTavern automatically whenever the helper starts.",
+    "[data-a=\"nostorage\"]": "Run SillyTavern without relying on storage in this browser.",
+    ".st-port": "Local port SillyTavern uses on your PC, between 1024 and 65535.",
+    ".st-pub": "Choose the Tailscale Funnel port used to open SillyTavern remotely.",
+  };
+  window.LMWUI?.hints("sillytavern", HELP_SILLYTAVERN, "");
+})();

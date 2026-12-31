@@ -717,3 +717,47 @@ window.__startLoraCreate = (ctx) => {
     get state() { return S; },
   };
 };
+
+(() => {
+  // Help subtitles: lora-create
+  const HELP_LORA_CREATE = {
+    "[data-lk=\"lc-tags\"]": "Enter the subject or style to find, e.g. a character name or art style.",
+    "[data-lk=\"lc-trigger\"]": "Word you'll put in a prompt to activate this LoRA after training.",
+    "[data-lk=\"lc-count\"]": "Number of pictures to collect for training, from 10 to 1000.",
+    "[data-lk=\"lc-minScore\"]": "Collect only posts scoring above this number; higher scores find fewer pictures.",
+    "[data-lk=\"lc-order\"]": "Choose which matching pictures to collect first.",
+    "[data-lk=\"lc-exclude\"]": "Skip pictures with these tags; separate tags with spaces.",
+    "[data-lk=\"lc-ckpt\"]": "Choose the checkpoint you plan to use with the finished LoRA.",
+    "[data-lk=\"lc-size\"]": "Resolution used for training; larger sizes need more GPU memory and time.",
+    "[data-lk=\"lc-review\"]": "Pause after gathering so you can check pictures and captions before training.",
+    "[data-lk=\"lc-localDir\"]": "Folder on your PC containing pictures and optional matching caption files.",
+    "[data-lk=\"lc-localRecursive\"]": "Also collect pictures from folders inside the selected folder.",
+    "[data-lk=\"lc-adv-rank\"]": "Capacity of the LoRA; higher ranks create larger files and need more memory.",
+    "[data-lk=\"lc-adv-alpha\"]": "Scales the LoRA's effect relative to its rank; leave blank for the recommendation.",
+    "[data-lk=\"lc-adv-unetLr\"]": "How quickly training changes the image generation model.",
+    "[data-lk=\"lc-adv-teLr\"]": "How quickly training changes the text encoder.",
+    "[data-lk=\"lc-adv-epochs\"]": "Number of complete passes through the training pictures.",
+    "[data-lk=\"lc-adv-repeats\"]": "How many times each picture is used within one epoch.",
+    "[data-lk=\"lc-adv-batch\"]": "Pictures processed together; lower this if the GPU runs out of memory.",
+    "[data-lk=\"lc-adv-noiseOffset\"]": "Adds noise offset during training, which can help with very dark or bright images.",
+    "[data-lk=\"lc-adv-optimizer\"]": "Algorithm used to adjust the LoRA during training.",
+    "[data-lk=\"lc-adv-precision\"]": "Numerical precision used during training; keep the recommendation unless you need otherwise.",
+    "[data-lk=\"lc-adv-scheduler\"]": "Controls how the learning rate changes as training progresses.",
+    "[data-lk=\"lc-adv-maxTags\"]": "Maximum number of tags included in each picture's caption.",
+    "[data-lk=\"lc-adv-nearAll\"]": "Drop tags shared by this fraction of pictures, e.g. 0.9 drops very common tags.",
+    "[data-lk=\"lc-adv-unetOnly\"]": "Train only the image generation model to use less memory.",
+    "[data-lk=\"lc-adv-gradCheckpoint\"]": "Save GPU memory during training in exchange for slightly slower training.",
+    "[data-lk=\"lc-adv-shuffle\"]": "Randomize caption tag order while keeping the trigger word first.",
+    "[data-lk=\"lc-adv-keepCopyright\"]": "Keep names of series and franchises in the training captions.",
+    "[data-lk=\"lc-adv-flipAug\"]": "Also train on mirrored pictures; turn off for subjects that aren't symmetric.",
+    "[data-lk=\"lc-adv-samples\"]": "Generate a sample picture during training to check progress.",
+    "after=>.lc-form > .cf-sec-h~~New LoRA": "Gather a picture set and train a LoRA on your PC.",
+    "before=>.lc-row:has([data-lk='lc-e621'])~~~~[data-lk=\"lc-e621\"],[data-lk=\"lc-rule34\"],[data-lk=\"lc-gelbooru\"],[data-lk=\"lc-deviantart\"],[data-lk=\"lc-local\"]": "Tick the websites or local folder to collect training pictures from.",
+    "end=>.lc-sitetags > summary~~~~[data-lk^='lc-tags-']": "Use different search tags on individual sites; blank fields use the main tags.",
+    "end=>summary[data-lc=adv]": "Adjust training settings, or leave them empty to use recommended values.",
+    "after=>.lc-sites > .cf-sec-h~~Sites~~#lc-sites input": "Save optional site credentials for collecting pictures; they stay on your PC.",
+    "parent-before=>[data-lk=\"lc-tdir\"]~~~~[data-lk=\"lc-tdir\"],[data-lk=\"lc-tpy\"]": "Use an existing trainer by entering its sd-scripts folder and, optionally, its Python executable.",
+    "parent-before=>[data-lk=\"lc-bannew\"]~~~~[data-lk=\"lc-bannew\"]": "Add another tag to block; use * to match several tags.",
+  };
+  window.LMWUI?.hints("lora-create", HELP_LORA_CREATE, "");
+})();

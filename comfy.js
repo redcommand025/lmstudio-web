@@ -2477,7 +2477,7 @@ window.__startComfy = () => {
            </div>`}
       <div class="cf-grid">
         <label class="cf-l">Duration (seconds)<input type="number" min="1" max="600" step="1" data-k="seconds" value="${esc(p.seconds ?? 30)}"/><div class="cf-aud-presets">${K().MUSIC_DURATION_PRESETS.slice(0, 4).map((d) => `<button type="button" class="btn sm" data-p="durpreset" data-s="${d.s}">${d.s}s</button>`).join("")}</div></label>
-        ${mo.saveNodes.length > 1 ? `<label class="cf-l">Audio format<select data-k="saveNode">${mo.saveNodes.map((s) => `<option value="${esc(s)}" ${s === p.saveNode ? "selected" : ""}>${esc(saveLabel(s))}</option>`).join("")}</select></label>` : `<label class="cf-l">Audio format<input type="text" value="${esc(saveLabel(mo.saveNodes[0] || "SaveAudioMP3"))}" disabled/></label>`}
+        ${mo.saveNodes.length > 1 ? `<label class="cf-l">Audio format<select data-k="saveNode">${mo.saveNodes.map((s) => `<option value="${esc(s)}" ${s === p.saveNode ? "selected" : ""}>${esc(saveLabel(s))}</option>`).join("")}</select></label>` : `<label class="cf-l">Audio format<input type="text" value="${esc(saveLabel(mo.saveNodes[0] || "SaveAudioMP3"))}" class="cf-fixed-audio" disabled/></label>`}
       </div>
       <label class="cf-l">Lyrics <span class="muted small">(optional — leave blank for instrumental)</span><textarea class="cf-f-lyrics" rows="4" data-k="lyrics" placeholder="[verse]&#10;Write your song lyrics here…&#10;&#10;[chorus]&#10;Or leave empty for an instrumental track">${esc(p.lyrics || "")}</textarea></label>
       ${ace15SongHtml}
@@ -4113,3 +4113,94 @@ window.__startComfy = () => {
   setTimeout(function boot() { if (!state.user) return setTimeout(boot, 1500); if (base()) probe(true); }, 2000);
   document.addEventListener("visibilitychange", () => { if (!document.hidden && [...C.gens.values()].some((g) => PENDING.includes(g.status))) { connectWs(); schedulePoll(); } });
 };
+
+(() => {
+  // Help subtitles: comfy
+  const HELP_COMFY = {
+    ".cf-fixed-audio": "The audio format available in this ComfyUI; songs are saved in this format.",
+    ":is(input,select,textarea)[data-k=\"ckpt\"]": "An all-in-one model file that determines the visual or musical style.",
+    ":is(input,select,textarea)[data-k=\"unet\"]": "The main generation model; choose one that matches your selected engine.",
+    ":is(input,select,textarea)[data-k=\"unetLow\"]": "Second-stage model that refines details after the split step.",
+    ":is(input,select,textarea)[data-k=\"ckptLow\"]": "All-in-one model used for the second, low-noise stage.",
+    ":is(input,select,textarea)[data-k=\"clip\"]": "Converts your text prompt into information the generation model can use.",
+    ":is(input,select,textarea)[data-k=\"clip2\"]": "An additional text encoder; select one only if your model requires it.",
+    ":is(input,select,textarea)[data-k=\"clipType\"]": "Set the encoder type expected by your model, or leave Auto to detect it.",
+    ":is(input,select,textarea)[data-k=\"vae\"]": "Converts between generated data and viewable images or playable audio; match it to your model.",
+    ":is(input,select,textarea)[data-k=\"weightDtype\"]": "Sets the precision used to load model weights; default is usually safest.",
+    ":is(input,select,textarea)[data-k=\"dualstage\"]": "Generate in two stages, using separate models for early structure and later detail.",
+    ":is(input,select,textarea)[data-k=\"splitStep\"]": "Step where generation switches to the low-noise model; leave blank for an automatic split.",
+    ":is(input,select,textarea)[data-k=\"cfgLow\"]": "How strictly the second stage follows the prompt; leave blank to use the main CFG.",
+    ":is(input,select,textarea)[data-k=\"shift\"]": "Changes how noise is distributed across steps; leave blank for the model default.",
+    ":is(input,select,textarea)[data-k=\"bpm\"]": "Tempo of the song in beats per minute.",
+    ":is(input,select,textarea)[data-k=\"timesignature\"]": "Choose the rhythmic pattern, such as 4/4 for common time.",
+    ":is(input,select,textarea)[data-k=\"keyscale\"]": "Choose the musical key and whether the song is major or minor.",
+    ":is(input,select,textarea)[data-k=\"language\"]": "Choose the language of the sung lyrics.",
+    ":is(input,select,textarea)[data-k=\"seconds\"]": "Length of the generated song in seconds.",
+    ":is(input,select,textarea)[data-k=\"saveNode\"]": "Choose the audio format used to save the song.",
+    ":is(input,select,textarea)[data-k=\"lyrics\"]": "Write the words to sing, or leave blank for an instrumental.",
+    ":is(input,select,textarea)[data-k=\"lyricsStrength\"]": "Adjust how strongly the supplied lyrics influence the generated song.",
+    ":is(input,select,textarea)[data-k=\"negative\"]": "List things you don't want in the result, e.g. blurry, distorted, extra text.",
+    ":is(input,select,textarea)[data-k=\"steps\"]": "Number of refinement passes; more steps take longer and don't always improve results.",
+    ":is(input,select,textarea)[data-k=\"cfg\"]": "How closely to follow your prompt; very high values can look or sound unnatural.",
+    ":is(input,select,textarea)[data-k=\"sampler\"]": "Algorithm that turns noise into the result; use one recommended for your model.",
+    ":is(input,select,textarea)[data-k=\"scheduler\"]": "Controls how much noise remains at each sampling step.",
+    ":is(input,select,textarea)[data-k=\"seedMode\"]": "Choose a new random seed each run, or fix one to reproduce a result.",
+    ":is(input,select,textarea)[data-k=\"seed\"]": "Enter a number to reuse the same starting noise when the seed is fixed.",
+    ":is(input,select,textarea)[data-k=\"engine\"]": "Choose which type of model and workflow to use for this generation.",
+    ":is(input,select,textarea)[data-k=\"adeModel\"]": "Choose the motion model that animates images with AnimateDiff.",
+    ":is(input,select,textarea)[data-k=\"size\"]": "Pick preset dimensions; larger sizes need more memory and time.",
+    ":is(input,select,textarea)[data-k=\"width\"]": "Output width in pixels, in multiples of 8.",
+    ":is(input,select,textarea)[data-k=\"height\"]": "Output height in pixels, in multiples of 8.",
+    ":is(input,select,textarea)[data-k=\"frames\"]": "Number of video frames; more frames make a longer video at the same FPS.",
+    ":is(input,select,textarea)[data-k=\"fps\"]": "Frames played per second; higher values make motion smoother.",
+    ":is(input,select,textarea)[data-k=\"batch\"]": "Number of images to generate in one run, from 1 to 8.",
+    ":is(input,select,textarea)[data-k=\"denoise\"]": "Use a low value to keep the start image, or a higher one to change it more.",
+    "[data-p=\"dualstage\"]": "Generate early structure and later detail with two separate models.",
+    "[data-p=\"musicdual\"]": "Use separate high-noise and low-noise models to generate the song in two stages.",
+    "[data-p=\"ace15codes\"]": "Generate audio codes for better quality at the cost of some speed.",
+    "after=>.cf-sec-h~~LoRAs~~.cf-lora [data-lk]": "Add styles or subjects with LoRAs; set each one's model and text-encoder strength.",
+    "after=>.cf-sec-h~~Start image~~[data-p=\"initfile\"]": "Upload a starting image, or send one from an existing result.",
+    "after=>.cf-sec-h~~Image to image~~[data-p=\"initfile\"]": "Choose an existing image to transform using your prompt.",
+    "[data-p=\"i2itarget\"]": "Choose which workflow input receives an image sent from a result.",
+    ".cf-f-strength": "Lower values stay closer to the starting image; higher values change more.",
+    ".cf-f-advdn": "Lower values keep more of the start image; higher values change more.",
+    "parent-before=>[data-p=\"wffile\"]~~~~[data-p=\"wffile\"], .cf-wf-saved": "Import an API-format workflow from ComfyUI, paste its JSON, or open a saved workflow.",
+    "[data-p=\"useadv\"]": "Generate new results with this imported workflow instead of the simple settings.",
+    "[data-p=\"advseed\"]": "Randomize the workflow's seed each run, or keep it fixed.",
+    "[data-p=\"advloras\"]": "Insert your enabled LoRAs and their trigger words into this workflow.",
+    "parent-before=>.cf-wf-name~~~~.cf-wf-name": "Name this workflow to save it for later.",
+    "before=>.cf-panel label:has([data-p=\"advseed\"])~~~~:is(input,select,textarea)[data-fk]:not(.cf-f-advdn)": "Workflow inputs come from the imported file; edit a value to override it for new runs.",
+    "label.cf-l input.cf-url": "Address where your PC can reach ComfyUI, usually http://127.0.0.1:8188.",
+    "before=>input.cf-url~~~~input.cf-url": "Address where your PC can reach ComfyUI; enter it and reconnect.",
+    "[data-p=\"helpertoggle\"]": "Show a control that turns a short idea into a detailed generation prompt.",
+    "[data-p=\"expandmodel\"]": "Choose the language model that writes expanded prompts, or use Auto.",
+    "[data-p=\"expandsys\"]": "Tell the prompt model how to expand your ideas.",
+    "[data-p=\"expandneg\"]": "Also ask the prompt model to suggest things the generation should avoid.",
+  };
+  window.LMWUI?.hints("comfy", HELP_COMFY, ".cf-panel");
+})();
+
+(() => {
+  // Help subtitles: privacy
+  const HELP_PRIVACY = {
+    "after=>.cf-sec-h~~Protect images on this PC~~[data-p=\"vchoice\"]": "Choose a protection level for images; each option below describes what it does.",
+    ".vp-pw": "Create a password of at least eight characters and keep it somewhere safe.",
+    ".vp-pw2": "Enter the same password again to check for typing mistakes.",
+    ".vp-ack": "Confirm that protected images cannot be recovered without the password or recovery key.",
+    ".vp-cur": "Enter your current password or saved recovery key to authorize this change.",
+    ".vp-newrec": "Replace the existing recovery key; save the new key when it appears.",
+    "[data-p=\"vidle\"], .vu-idle": "Automatically lock protected content after this period of inactivity.",
+    "after=>.cf-sec-h~~ComfyUI's output folder~~.vp-out": "Folder on your PC where ComfyUI saves images; use Auto-detect or enter the path.",
+    ".vp-tmp": "Folder ComfyUI uses for temporary previews.",
+    ".vp-in": "Folder ComfyUI uses for uploaded images used as generation inputs.",
+    "after=>.cf-sec-h~~Options": "Choose additional ways to protect prompts and images.",
+    "[data-p=\"vhide\"]": "Encrypt prompts in your account; encrypted prompts won't match searches.",
+    "[data-p=\"vpreview\"]": "Use temporary previews so new images aren't written to the output folder.",
+    "[data-p=\"vallp\"]": "Also encrypt images created by other apps using this ComfyUI.",
+    "after=>.cf-sec-h~~Images made before": "Protect images that were created before you turned protection on.",
+    "[data-p=\"vall\"]": "Include all other images in the output folder when protecting existing images.",
+    ".vu-pw": "Enter your protection password to view private content in this browser.",
+    "end=>.vp-more > summary~~Temp and input folders": "Set these folders only if they aren't located next to the output folder.",
+  };
+  window.LMWUI?.hints("privacy", HELP_PRIVACY, "");
+})();

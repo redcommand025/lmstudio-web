@@ -572,3 +572,13 @@ window.__startActions = () => {
 
   window.LMWActions = { decorate, refreshPane, afterRun, errorRetry, editLast, versionsAt, branchesAt, ensureIds, threadOf, confirmBox };
 };
+
+(() => {
+  // Help subtitles: actions
+  const HELP_ACTIONS = {
+    ".ma-model": "Choose which model should generate the new answer.",
+    ".ma-effort": "Choose how much reasoning to use for this regenerated answer.",
+    ".ma-edit-ta": "Change your message before sending it again.",
+  };
+  window.LMWUI?.hints("actions", HELP_ACTIONS, "");
+})();

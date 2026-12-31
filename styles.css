@@ -4323,6 +4323,18 @@ body.mode-roleplay .rp-bar { display: flex; }
   background: var(--bg); border: 1px solid var(--border); border-radius: 9px; padding: 8px 10px; color: var(--text); width: 100%;
 }
 .rp-field textarea { min-height: 76px; resize: vertical; }
+/* Roleplay character & group editor subtitles */
+.rp-modal .rp-editor-hint { display: block; margin: 0; color: var(--muted); font-size: 12px; font-weight: 400; line-height: 1.35; white-space: normal; overflow-wrap: anywhere; text-align: left; }
+.rp-modal .rp-field > span + .rp-editor-hint { margin-top: -3px; }
+.rp-editor-heading { min-width: 0; flex: 1; overflow-wrap: anywhere; }
+.rp-editor-heading .rp-editor-hint { margin-top: 2px; }
+.rp-editor-section { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; font-size: 13px; }
+.rp-editor-buttons { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 4px; }
+.rp-editor-options { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 3px 12px; padding: 1px 0 3px; }
+.rp-editor-option { min-width: 0; font-size: 12px; font-weight: 500; line-height: 1.35; }
+.rp-modal label.rp-editor-check { align-items: flex-start; }
+.rp-editor-checktext { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
+@media (max-width: 820px) { .rp-editor-options { grid-template-columns: minmax(0, 1fr); } }
 .rp-av-row { display: flex; align-items: center; gap: 14px; }
 .rp-av-preview { width: 68px; height: 68px; border-radius: 14px; background: var(--bg); border: 1px solid var(--border); overflow: hidden; display: grid; place-items: center; font-size: 24px; color: var(--accent-2); flex-shrink: 0; }
 .rp-av-preview img { width: 100%; height: 100%; object-fit: cover; }
@@ -4593,3 +4605,22 @@ body.mode-roleplay .rp-bar { display: flex; }
   .rp-swipes button { min-width: 40px; min-height: 40px; }
   .rp-pres-dot { min-width: 36px; min-height: 40px; }
 }
+
+/* Help subtitles across editors and settings */
+.help-sub { display: block; margin: 1px 0 3px; padding: 0; color: var(--muted); font-size: 12px; font-weight: 400; font-style: normal; line-height: 1.35; letter-spacing: normal; text-transform: none; white-space: normal; overflow-wrap: anywhere; text-align: left; min-width: 0; max-width: 100%; }
+label.help-field, .help-wrap { display: flex; flex-direction: column; align-items: stretch; gap: 3px; min-width: 0; }
+label.help-field > .help-sub { margin: -1px 0 1px; }
+.help-check-body { display: flex; flex-direction: column; gap: 1px; flex: 1 1 auto; min-width: 0; }
+label.help-check { display: flex; flex-direction: row; align-items: flex-start; gap: 8px; }
+label.help-check > input { flex: none; margin-top: 2px; }
+.help-title { min-width: 0; }
+.cf-sec-h + .help-sub, .rp-nat-sec > h4 + .help-sub { margin-top: -1px; margin-bottom: 5px; }
+label.help-field > input, label.help-field > textarea, label.help-field > select { margin-top: 0; }
+label.help-field > .help-sub, label.help-check .help-sub { margin: 0; }
+.rp-field.help-field { gap: 5px; }
+.rp-field.help-field > .help-sub { margin-top: -3px; }
+summary > .help-sub { display: block; margin-top: 2px; }
+.lp-tools + .help-sub { margin-top: -4px; margin-bottom: 8px; }
+#rp-lb-heading, #rp-lb-entries-heading { grid-column: 1 / -1; font-size: 13px; min-width: 0; }
+#rp-grp-memlist .rp-entry-row > label { flex-direction: row !important; align-items: center; text-align: left; min-width: 0; overflow-wrap: anywhere; }
+#rp-grp-memlist .rp-entry-row > label > input { flex: none; margin: 0; width: auto; }

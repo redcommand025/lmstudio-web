@@ -324,3 +324,27 @@ window.__startGpu = () => {
   window.LMWGpu = { kick, refresh, summary, menuText, menuAction, menuClick, lineHtml, chipHtml, chipClick, panelHtml, cardHtml, click, input, ensureStarted, doFree, doLoad, pullLogs, get state() { return G; } };
   setTimeout(function boot() { if (!state.user) return setTimeout(boot, 1500); if (base()) refresh(true); }, 2500);
 };
+
+(() => {
+  // Help subtitles: gpu
+  const HELP_GPU = {
+    "[data-gxk=\"autoFreeMin\"]": "Choose how long ComfyUI can sit idle before freeing GPU memory.",
+    "[data-gxk=\"idleAction\"]": "Unload models to keep ComfyUI running, or stop ComfyUI completely.",
+    "[data-gxk=\"mr.enabled\"]": "Automatically free GPU memory when switching between language models and ComfyUI.",
+    "[data-gxk=\"mr.imageUnloadsLm\"]": "Unload the LM Studio model before generating an image.",
+    "[data-gxk=\"mr.lmFreesImage\"]": "Free ComfyUI's GPU memory before chatting, then reload your language model.",
+    "[data-gxk=\"mr.st\"]": "Use the same automatic GPU sharing for SillyTavern images and chat.",
+    "[data-gxk=\"mr.reloadAfterMin\"]": "Reload LM Studio after ComfyUI has been idle this long, or wait until you chat.",
+    "[data-gxk=\"proc.mode\"]": "Let the helper detect ComfyUI, enter your own launch command, or start it yourself.",
+    "[data-gxk=\"startOnGenerate\"]": "Start ComfyUI when a generation request arrives and it isn't running.",
+    "[data-gxk=\"proc.startWithHelper\"]": "Launch ComfyUI whenever the helper starts on your PC.",
+    "after=>.gx .cf-sec-h~~Free GPU": "Release graphics memory after ComfyUI finishes working.",
+    "after=>.gx .cf-sec-h~~Make room": "Share one graphics card between image generation and chat.",
+    "after=>.gx .cf-sec-h~~ComfyUI process": "View, start, or stop the ComfyUI process on your PC.",
+    "parent-before=>.gx-path~~~~.gx-path": "Enter the ComfyUI folder or executable, or leave empty to search for it.",
+    ".gx-cmd": "Command the helper runs to start ComfyUI on the configured address.",
+    ".gx-cwd": "Folder where the launch command should run; optional.",
+    "after=>.gx h3~~GPU memory": "Manage graphics memory shared by ComfyUI and LM Studio.",
+  };
+  window.LMWUI?.hints("gpu", HELP_GPU, "");
+})();

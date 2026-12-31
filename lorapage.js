@@ -1847,3 +1847,32 @@ window.__startLoras = () => {
 
   window.LMWLoras = { rowEdited, open, close, load, sendQueued, get browseItems() { return br().items; }, repaint: () => paint(), openInfo: (name, anchor) => { const it = byName(name); if (it && !it.readonly) openInfo({ kind: "lib", id: it.id }, anchor); else toast("No info for this LoRA yet", true); }, openInfoId: (id, anchor) => openInfo({ kind: "lib", id }, anchor), ensure: () => (S.lib || S.old ? Promise.resolve(S.lib) : load().catch(() => null)), byName, triggers, removeTrigger, used, ckptBase, matchNote, applyStack, saveStack, get stacks() { return S.lib?.stacks || []; }, get lib() { return S.lib; }, get old() { return S.old; }, onLocked: () => { dropPreviews(); window.LMWLoraCreate?.onLocked(); if (S.el) paint(); }, get isOpen() { return !!S.el; } };
 };
+
+(() => {
+  // Help subtitles: lora
+  const HELP_LORA = {
+    "after=>.lp-d-body .cf-sec-h~~Base model~~.lp-detail [data-d=\"base\"]": "The model family this file was made for; use a matching checkpoint.",
+    "after=>.lp-d-body .cf-sec-h~~Trigger words~~.lp-detail [data-lk=\"neww\"]": "Select words to add to your prompt, or type new words separated by commas.",
+    ".lp-detail [data-d=\"autoAdd\"]": "Automatically insert selected trigger words whenever this LoRA is enabled.",
+    ".lp-detail [data-d=\"strength\"]": "Default strength for how much this LoRA changes the generated image.",
+    ".lp-detail [data-d=\"clipStrength\"]": "Default strength for how much this LoRA changes text interpretation.",
+    "after=>.lp-d-body .cf-sec-h~~Categories~~.lp-detail [data-lk=\"newc\"]": "Group LoRAs for easier browsing; type a category name and press Enter.",
+    "parent-before=>.lp-detail [data-lk=\"lorarename\"]~~~~.lp-detail [data-lk=\"lorarename\"]": "Enter the new file name without its extension, then save.",
+    "after=>.lp-tools:has([data-lk=\"q\"])~~~~.lp-tools:has([data-lk=\"q\"]) input, .lp-tools:has([data-lk=\"q\"]) select": "Search names and trigger words, then filter by category or base model and choose a sort order.",
+    "after=>.lp-tools:has([data-lk=\"cq\"])~~~~.lp-tools:has([data-lk=\"cq\"]) input, .lp-tools:has([data-lk=\"cq\"]) select": "Search checkpoints, filter by base model, and choose how to sort them.",
+    "after=>.lp-tools:has([data-lk=\"bq\"]), .lp-tools:has([data-lb=\"base\"])~~~~.lp-tools [data-lk=\"bq\"], .lp-tools [data-lb]": "Search online models and filter by base model; press Search to update results.",
+    "parent-before=>[data-lk=\"stackname\"]~~~~[data-lk=\"stackname\"]": "Save the currently enabled LoRAs together so you can reuse this combination.",
+    "parent-before=>[data-lk=\"stackrename\"]~~~~[data-lk=\"stackrename\"]": "Enter a new name for this saved stack.",
+    "after=>.lp-settings .cf-sec-h~~LoRA folder on the PC~~[data-lk=\"dir\"]": "Enter ComfyUI's LoRA folder, or find it automatically.",
+    "after=>.lp-settings .cf-sec-h~~Checkpoints folder on the PC~~[data-lk=\"ckptdir\"]": "Enter ComfyUI's checkpoints folder, or find it automatically.",
+    "after=>.lp-settings .cf-sec-h~~Civitai API key~~[data-lk=\"civkey\"]": "Paste a key for downloads that require a Civitai account.",
+    "after=>.lp-settings .cf-sec-h~~Hugging Face token~~[data-lk=\"hftok\"]": "Paste a token only if you need to download from gated repositories.",
+    "after=>.lp-settings .cf-sec-h~~ModelScope token~~[data-lk=\"mstok\"]": "Paste a token only for private or restricted ModelScope models.",
+    "after=>.lp-settings .cf-sec-h~~Previews": "Shows where preview images are stored and whether they are encrypted.",
+    "parent-before=>[data-lk=\"catnew\"]~~~~[data-lk^=\"cat\"]": "Edit a category's name, or add a new category and press Enter.",
+    "[data-ip=\"author\"]": "Record who created this LoRA.",
+    "[data-ip=\"desc\"]": "Describe what this LoRA does and how to use it.",
+    "before=>[data-ip=\"tq\"]~~~~[data-ip=\"tq\"]": "Filter tags found during training; tap a tag to use it as a trigger.",
+  };
+  window.LMWUI?.hints("lora", HELP_LORA, "#lora-page, .lp-detail, .lp-pop");
+})();

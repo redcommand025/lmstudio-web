@@ -224,6 +224,8 @@
 
   // ---------- DOM Mounting ----------
   let domReady = false;
+  // Roleplay temporarily uses the shared message area; keep the normal chat's empty state.
+  let savedEmpty = null;
   function ensureDom() {
     if (domReady) return; domReady = true;
     const side = $("#sidebar");
@@ -583,7 +585,7 @@
     if (nat.typingAndPacing) showTyping({ speakerId: speaker?.id || null, speakerName: targetName, avatar: targetAv });
 
     const streamRow = createStreamingRow(targetName, targetAv, mode === "impersonate");
-    $("#messages").appendChild(streamRow);
+    if (S.active) $("#messages").appendChild(streamRow);
     S.streamMsgEl = streamRow;
     renderTyping();
     L.followIfAtBottom(true);
@@ -821,7 +823,7 @@
           curContent = ""; curReasoning = "";
           S.speakingCharId = j.speakerId || null;
           const row = createStreamingRow(j.speakerName || "Character", j.avatar || "", false);
-          $("#messages").appendChild(row);
+          if (S.active) $("#messages").appendChild(row);
           S.streamMsgEl = row;
           renderTyping();
           renderBar();
@@ -937,7 +939,7 @@
         : { enabled: false };
 
       const streamRow = createStreamingRow(sp.name, sp.avatar || "", false);
-      $("#messages").appendChild(streamRow);
+      if (S.active) $("#messages").appendChild(streamRow);
       S.streamMsgEl = streamRow;
       renderTyping();
       L.followIfAtBottom(true);
@@ -1563,6 +1565,8 @@
   function renderMessages() {
     const box = $("#messages"); if (!box || !S.active) return;
     const c = currentChat();
+    const empty = box.querySelector(":scope > #empty");
+    if (empty) savedEmpty = empty;
     box.innerHTML = "";
     if (!c) {
       box.innerHTML = '<div class="empty"><div class="logo big">RP</div><h1>Roleplay Studio</h1><p class="muted">Create or import a character card in the sidebar, build a group party, or load a lorebook to start your story.</p><div class="row-btns" style="justify-content:center;margin-top:12px"><button type="button" class="btn primary" id="rp-empty-newchar">＋ New Character</button><button type="button" class="btn" id="rp-empty-imp">⤒ Import V2/V3 Card</button><button type="button" class="btn" id="rp-empty-grp">👥 New Group</button></div></div>';
@@ -1711,6 +1715,61 @@
     });
   }
 
+  // ---------- Character & Group Editor Hints ----------
+  const RP_EDITOR_HINTS = {
+    chHeader: "Define a character the AI will play, or import one from a SillyTavern card.",
+    chAvatar: "Picture shown beside their messages; upload any image and it will be resized automatically.",
+    chTransferNew: "Import a PNG or JSON card to create a separate character and open a new chat.",
+    chTransferEdit: "Import creates a separate character; exports and Duplicate use your last saved version.",
+    chName: "Displayed name that replaces {{char}} in text and lets others call on them in groups.",
+    chTags: "Labels for searching the sidebar, separated by commas, e.g. crew, sci-fi, friend.",
+    chDesc: "Their looks, background, and quirks, sent with every reply; use {{char}} and {{user}} for names.",
+    chPers: "How they tend to act, e.g. shy but loyal; list a few traits briefly.",
+    chScen: "The situation of the story, e.g. {{char}} meets {{user}} at a foggy harbor.",
+    chFirst: "Their opening message in a new chat; write it in the tone and format you want.",
+    chAlt: "Other solo-chat openings you can swipe through on the first message; separate them with a --- line.",
+    chEx: "Sample exchanges showing their voice; start each with <START>, then write {{user}}: and {{char}}: lines.",
+    chSys: "Replaces the prompt template's main instructions, e.g. write {{char}}'s replies as short letters; leave empty otherwise.",
+    chPhi: "Last instructions the AI reads after the chat history, e.g. end {{char}}'s reply with an action.",
+    chDp: "Reminder inserted into recent chat history, e.g. {{char}} hides a limp; leave empty to skip.",
+    chDpd: "Number of messages before the end to place that reminder; choose 1–20, usually 4.",
+    chTalk: "Use 0.1–1: higher values give more rule-based group turns and longer replies.",
+    chNotes: "Notes for you only, such as recommended settings; not sent to the AI.",
+    grpHeader: "Put several characters into one story and choose how they take turns speaking.",
+    grpName: "Name shown in the sidebar and used for new chats, e.g. Silver Comet Crew.",
+    grpTurn: "Chooses who replies after you send a message; compare the options below.",
+    grpSmart: "The AI reads recent messages and picks several speakers, one speaker, or nobody.",
+    grpNatural: "Uses the AI by default; turn that off in Natural to pick by mentions and talkativeness.",
+    grpList: "Takes turns in the order members were added; uncheck and recheck a member to move them last.",
+    grpManual: "Waits until you tap a member's avatar in the top bar to choose the speaker.",
+    grpRandom: "Picks any unmuted member who is present, giving each of them an equal chance.",
+    grpJoin: "Sets which character descriptions the AI receives when it writes a reply.",
+    grpSwap: "Sends only the current speaker's description and personality, saving context space.",
+    grpJoinAll: "Sends descriptions and personalities of present members, which uses more context space.",
+    grpDelay: "Pause between automatic turns in milliseconds, e.g. 3500 equals 3.5 seconds; minimum 800.",
+    grpScen: "Replaces every character's scenario with one shared setting; use {{user}} for your persona or leave empty.",
+    grpSelf: "Turn on to let the last speaker speak again in rule-based Natural or Random turns.",
+    grpMembers: "Tick the characters who belong to this group; untick one to remove them.",
+    grpMute: "Mute keeps a character in the group but stops them speaking until you untick it.",
+  };
+  const edHint = (key) => '<small class="rp-editor-hint" id="rp-hint-' + key + '">' + esc(RP_EDITOR_HINTS[key]) + '</small>';
+  const edTitle = (key, title) => '<span id="rp-title-' + key + '">' + title + '</span>' + edHint(key);
+  const edAria = (key, more = "") => ' aria-labelledby="rp-title-' + key + '" aria-describedby="rp-hint-' + key + (more ? " " + more : "") + '"';
+  const edOptions = (id, items) => '<span class="rp-editor-options"' + (id ? ' id="' + id + '"' : "") + '>' +
+    items.map(([name, key]) => '<span class="rp-editor-option"><span>' + esc(name) + '</span>' + edHint(key) + '</span>').join("") + '</span>';
+  function addEditorHeaderHint(root, key) {
+    const h = root.querySelector(".rp-modal-head h2");
+    const wrap = document.createElement("div");
+    wrap.className = "rp-editor-heading";
+    h.replaceWith(wrap);
+    wrap.appendChild(h);
+    wrap.insertAdjacentHTML("beforeend", edHint(key));
+    h.id = "rp-title-" + key;
+    const dialog = root.querySelector(".rp-modal");
+    dialog.setAttribute("aria-labelledby", h.id);
+    dialog.setAttribute("aria-describedby", "rp-hint-" + key);
+  }
+
   // ---------- Character Editor Modal ----------
   function openCharacterModal(ch) {
     const isNew = !ch;
@@ -1718,34 +1777,36 @@
     let avatarData = c.avatar || "";
     const body = [
       '<div class="rp-av-row"><div class="rp-av-preview" id="rp-ch-avprev">' + avHtml(avatarData, c.name) + '</div>',
-      '  <div style="display:flex;gap:8px;flex-wrap:wrap"><label class="btn sm" style="margin:0;cursor:pointer">Upload Avatar<input id="rp-ch-avfile" type="file" accept="image/*" class="hidden" /></label><button type="button" class="btn sm" id="rp-ch-imp">⤒ Import PNG/JSON</button>',
-      (!isNew ? '<button type="button" class="btn sm" id="rp-ch-exppng">⤓ Export PNG</button><button type="button" class="btn sm" id="rp-ch-expjson">⤓ Export V3 JSON</button><button type="button" class="btn sm" id="rp-ch-dup">Duplicate</button>' : ""),
+      '  <div class="rp-editor-section"><strong>Avatar</strong>' + edHint("chAvatar") + '<div class="rp-editor-buttons"><label class="btn sm" style="margin:0;cursor:pointer">Upload Avatar<input id="rp-ch-avfile" type="file" accept="image/*" class="hidden" aria-describedby="rp-hint-chAvatar" /></label></div></div></div>',
+      '<div class="rp-editor-section" role="group" aria-labelledby="rp-title-chTransfer" aria-describedby="rp-hint-' + (isNew ? "chTransferNew" : "chTransferEdit") + '"><strong id="rp-title-chTransfer">' + (isNew ? "Import Character Card" : "Import, Export & Duplicate") + '</strong>' + edHint(isNew ? "chTransferNew" : "chTransferEdit") + '<div class="rp-editor-buttons"><button type="button" class="btn sm" aria-describedby="rp-hint-' + (isNew ? "chTransferNew" : "chTransferEdit") + '" id="rp-ch-imp">⤒ Import PNG/JSON</button>',
+      (!isNew ? '<button type="button" class="btn sm" aria-describedby="rp-hint-chTransferEdit" id="rp-ch-exppng">⤓ Export PNG</button><button type="button" class="btn sm" aria-describedby="rp-hint-chTransferEdit" id="rp-ch-expjson">⤓ Export V3 JSON</button><button type="button" class="btn sm" aria-describedby="rp-hint-chTransferEdit" id="rp-ch-dup">Duplicate</button>' : ""),
       '  </div></div>',
       '<div class="rp-grid-2">',
-      '  <label class="rp-field"><span>Name</span><input id="rp-ch-name" type="text" value="' + esc(c.name) + '" /></label>',
-      '  <label class="rp-field"><span>Tags (comma-separated)</span><input id="rp-ch-tags" type="text" value="' + esc((c.tags || []).join(", ")) + '" /></label>',
+      '  <label class="rp-field">' + edTitle("chName", "Name") + '<input id="rp-ch-name"' + edAria("chName") + ' type="text" value="' + esc(c.name) + '" /></label>',
+      '  <label class="rp-field">' + edTitle("chTags", "Tags (comma-separated)") + '<input id="rp-ch-tags"' + edAria("chTags") + ' type="text" value="' + esc((c.tags || []).join(", ")) + '" /></label>',
       '</div>',
-      '<label class="rp-field"><span>Description</span><textarea id="rp-ch-desc" rows="3">' + esc(c.description) + '</textarea></label>',
+      '<label class="rp-field">' + edTitle("chDesc", "Description") + '<textarea id="rp-ch-desc"' + edAria("chDesc") + ' rows="3">' + esc(c.description) + '</textarea></label>',
       '<div class="rp-grid-2">',
-      '  <label class="rp-field"><span>Personality</span><textarea id="rp-ch-pers" rows="2">' + esc(c.personality) + '</textarea></label>',
-      '  <label class="rp-field"><span>Scenario</span><textarea id="rp-ch-scen" rows="2">' + esc(c.scenario) + '</textarea></label>',
+      '  <label class="rp-field">' + edTitle("chPers", "Personality") + '<textarea id="rp-ch-pers"' + edAria("chPers") + ' rows="2">' + esc(c.personality) + '</textarea></label>',
+      '  <label class="rp-field">' + edTitle("chScen", "Scenario") + '<textarea id="rp-ch-scen"' + edAria("chScen") + ' rows="2">' + esc(c.scenario) + '</textarea></label>',
       '</div>',
-      '<label class="rp-field"><span>First Message (Greeting)</span><textarea id="rp-ch-first" rows="3">' + esc(c.first_mes) + '</textarea></label>',
-      '<label class="rp-field"><span>Alternate Greetings (separated by ---)</span><textarea id="rp-ch-alt" rows="2">' + esc((c.alternate_greetings || []).join("\n---\n")) + '</textarea></label>',
-      '<label class="rp-field"><span>Example Dialogue (&lt;START&gt; blocks)</span><textarea id="rp-ch-ex" rows="2">' + esc(c.mes_example) + '</textarea></label>',
+      '<label class="rp-field">' + edTitle("chFirst", "First Message (Greeting)") + '<textarea id="rp-ch-first"' + edAria("chFirst") + ' rows="3">' + esc(c.first_mes) + '</textarea></label>',
+      '<label class="rp-field">' + edTitle("chAlt", "Alternate Greetings (separated by ---)") + '<textarea id="rp-ch-alt"' + edAria("chAlt") + ' rows="2">' + esc((c.alternate_greetings || []).join("\n---\n")) + '</textarea></label>',
+      '<label class="rp-field">' + edTitle("chEx", "Example Dialogue (&lt;START&gt; blocks)") + '<textarea id="rp-ch-ex"' + edAria("chEx") + ' rows="2">' + esc(c.mes_example) + '</textarea></label>',
       '<div class="rp-grid-2">',
-      '  <label class="rp-field"><span>System Prompt Override</span><textarea id="rp-ch-sys" rows="2">' + esc(c.system_prompt) + '</textarea></label>',
-      '  <label class="rp-field"><span>Post-History Instructions</span><textarea id="rp-ch-phi" rows="2">' + esc(c.post_history_instructions) + '</textarea></label>',
+      '  <label class="rp-field">' + edTitle("chSys", "System Prompt Override") + '<textarea id="rp-ch-sys"' + edAria("chSys") + ' rows="2">' + esc(c.system_prompt) + '</textarea></label>',
+      '  <label class="rp-field">' + edTitle("chPhi", "Post-History Instructions") + '<textarea id="rp-ch-phi"' + edAria("chPhi") + ' rows="2">' + esc(c.post_history_instructions) + '</textarea></label>',
       '</div>',
       '<div class="rp-grid-3">',
-      '  <label class="rp-field"><span>Depth Prompt</span><input id="rp-ch-dp" type="text" value="' + esc(c.depth_prompt?.prompt || "") + '" /></label>',
-      '  <label class="rp-field"><span>Depth</span><input id="rp-ch-dpd" type="number" min="0" max="20" value="' + esc(String(c.depth_prompt?.depth ?? 4)) + '" /></label>',
-      '  <label class="rp-field"><span>Talkativeness (0–1)</span><input id="rp-ch-talk" type="number" min="0" max="1" step="0.05" value="' + esc(String(c.talkativeness)) + '" /></label>',
+      '  <label class="rp-field">' + edTitle("chDp", "Depth Prompt") + '<input id="rp-ch-dp"' + edAria("chDp") + ' type="text" value="' + esc(c.depth_prompt?.prompt || "") + '" /></label>',
+      '  <label class="rp-field">' + edTitle("chDpd", "Depth") + '<input id="rp-ch-dpd"' + edAria("chDpd") + ' type="number" min="0" max="20" value="' + esc(String(c.depth_prompt?.depth ?? 4)) + '" /></label>',
+      '  <label class="rp-field">' + edTitle("chTalk", "Talkativeness (0–1)") + '<input id="rp-ch-talk"' + edAria("chTalk") + ' type="number" min="0" max="1" step="0.05" value="' + esc(String(c.talkativeness)) + '" /></label>',
       '</div>',
-      '<label class="rp-field"><span>Creator Notes</span><textarea id="rp-ch-notes" rows="2">' + esc(c.creator_notes) + '</textarea></label>',
+      '<label class="rp-field">' + edTitle("chNotes", "Creator Notes") + '<textarea id="rp-ch-notes"' + edAria("chNotes") + ' rows="2">' + esc(c.creator_notes) + '</textarea></label>',
     ].join("");
     const foot = '<span class="spacer"></span><button type="button" class="btn" id="rp-ch-cancel">Cancel</button><button type="button" class="btn primary" id="rp-ch-save">' + (isNew ? "Create Character" : "Save Changes") + '</button>';
-    const { close } = showModal(isNew ? "New Character" : "Edit Character: " + c.name, body, foot);
+    const { root, close } = showModal(isNew ? "New Character" : "Edit Character: " + c.name, body, foot);
+    addEditorHeaderHint(root, "chHeader");
     $("#rp-ch-cancel").addEventListener("click", close);
     $("#rp-ch-imp").addEventListener("click", () => { close(); triggerCardImport(); });
     $("#rp-ch-avfile").addEventListener("change", async (e) => {
@@ -1875,8 +1936,8 @@
       const box = $("#rp-grp-memlist"); if (!box) return;
       box.innerHTML = S.characters.map((ch) => {
         const mem = g.members.find((m) => m.character_id === ch.id);
-        return '<div class="rp-entry-row"><label style="display:flex;align-items:center;gap:8px;flex:1;margin:0;cursor:pointer"><input type="checkbox" data-cid="' + esc(ch.id) + '" ' + (mem ? "checked" : "") + ' /> <strong>' + esc(ch.name) + '</strong></label>' +
-          (mem ? '<label style="display:flex;align-items:center;gap:4px;margin:0;font-size:12px"><input type="checkbox" data-mute="' + esc(ch.id) + '" ' + (mem.muted ? "checked" : "") + ' /> Mute</label>' : "") + '</div>';
+        return '<div class="rp-entry-row"><label style="display:flex;align-items:center;gap:8px;flex:1;margin:0;cursor:pointer"><input type="checkbox" aria-describedby="rp-hint-grpMembers" data-cid="' + esc(ch.id) + '" ' + (mem ? "checked" : "") + ' /> <strong>' + esc(ch.name) + '</strong></label>' +
+          (mem ? '<label style="display:flex;align-items:center;gap:4px;margin:0;font-size:12px"><input type="checkbox" aria-describedby="rp-hint-grpMute" data-mute="' + esc(ch.id) + '" ' + (mem.muted ? "checked" : "") + ' /> Mute</label>' : "") + '</div>';
       }).join("") || '<div class="muted small">Create characters first to add them to a group.</div>';
       box.querySelectorAll("[data-cid]").forEach((cb) => cb.addEventListener("change", () => {
         if (cb.checked) { if (!g.members.some((m) => m.character_id === cb.dataset.cid)) g.members.push({ character_id: cb.dataset.cid, muted: false }); }
@@ -1888,17 +1949,18 @@
       }));
     };
     const body = [
-      '<label class="rp-field"><span>Group Name</span><input id="rp-grp-name" type="text" value="' + esc(g.name) + '" /></label>',
-      '<div class="rp-grid-3">',
-      '  <label class="rp-field"><span>Turn Order</span><select id="rp-grp-strat"><option value="natural_smart">Natural (smart — model chooses)</option><option value="natural">Natural (rules — mentions & talkativeness)</option><option value="list">Round-robin (list)</option><option value="manual">Manual (tap avatar)</option><option value="pooled">Random (pooled)</option></select></label>',
-      '  <label class="rp-field"><span>Join Mode</span><select id="rp-grp-join"><option value="swap">Swap active card</option><option value="join">Join all descriptions</option></select></label>',
-      '  <label class="rp-field"><span>Auto Delay (ms)</span><input id="rp-grp-delay" type="number" min="800" max="30000" step="200" value="' + esc(String(g.auto_delay_ms || 3500)) + '" /></label>',
+      '<label class="rp-field">' + edTitle("grpName", "Group Name") + '<input id="rp-grp-name"' + edAria("grpName") + ' type="text" value="' + esc(g.name) + '" /></label>',
+      '  <label class="rp-field">' + edTitle("grpTurn", "Turn Order") + edOptions("rp-grp-turn-options", [["Natural (smart)", "grpSmart"], ["Natural (rules)", "grpNatural"], ["Round-robin", "grpList"], ["Manual", "grpManual"], ["Random", "grpRandom"]]) + '<select id="rp-grp-strat"' + edAria("grpTurn", "rp-grp-turn-options") + '><option value="natural_smart">Natural (smart — model chooses)</option><option value="natural">Natural (rules — mentions & talkativeness)</option><option value="list">Round-robin (list)</option><option value="manual">Manual (tap avatar)</option><option value="pooled">Random (pooled)</option></select></label>',
+      '<div class="rp-grid-2">',
+      '  <label class="rp-field">' + edTitle("grpJoin", "Join Mode") + edOptions("", [["Swap active card", "grpSwap"], ["Join all descriptions", "grpJoinAll"]]) + '<select id="rp-grp-join"' + edAria("grpJoin", "rp-hint-grpSwap rp-hint-grpJoinAll") + '><option value="swap">Swap active card</option><option value="join">Join all descriptions</option></select></label>',
+      '  <label class="rp-field">' + edTitle("grpDelay", "Auto Delay (ms)") + '<input id="rp-grp-delay"' + edAria("grpDelay") + ' type="number" min="800" max="30000" step="200" value="' + esc(String(g.auto_delay_ms || 3500)) + '" /></label>',
       '</div>',
-      '<label class="rp-field"><span>Group Scenario Override</span><textarea id="rp-grp-scen" rows="2">' + esc(g.scenario_override || "") + '</textarea></label>',
-      '<label class="row-check"><input id="rp-grp-self" type="checkbox" ' + (g.allow_self_response ? "checked" : "") + ' /> Allow character to reply to themselves</label>',
-      '<div><strong style="font-size:13px">Members</strong><div id="rp-grp-memlist" class="rp-list-box" style="margin-top:6px"></div></div>',
+      '<label class="rp-field">' + edTitle("grpScen", "Group Scenario Override") + '<textarea id="rp-grp-scen"' + edAria("grpScen") + ' rows="2">' + esc(g.scenario_override || "") + '</textarea></label>',
+      '<label class="row-check rp-editor-check"><input id="rp-grp-self" type="checkbox" ' + (g.allow_self_response ? "checked" : "") + edAria("grpSelf") + ' /> <span class="rp-editor-checktext">' + edTitle("grpSelf", "Allow character to reply to themselves") + '</span></label>',
+      '<div class="rp-editor-section" role="group" aria-labelledby="rp-title-grpMembers" aria-describedby="rp-hint-grpMembers rp-hint-grpMute"><strong id="rp-title-grpMembers">Members</strong>' + edHint("grpMembers") + edHint("grpMute") + '<div id="rp-grp-memlist" class="rp-list-box" style="margin-top:4px"></div></div>',
     ].join("");
-    const { close } = showModal(isNew ? "New Group Chat" : "Edit Group: " + g.name, body, '<span class="spacer"></span><button type="button" class="btn" id="rp-grp-cancel">Cancel</button><button type="button" class="btn primary" id="rp-grp-save">Save Group</button>');
+    const { root, close } = showModal(isNew ? "New Group Chat" : "Edit Group: " + g.name, body, '<span class="spacer"></span><button type="button" class="btn" id="rp-grp-cancel">Cancel</button><button type="button" class="btn primary" id="rp-grp-save">Save Group</button>');
+    addEditorHeaderHint(root, "grpHeader");
     $("#rp-grp-strat").value = g.activation_strategy || "natural_smart";
     $("#rp-grp-join").value = g.join_mode || "swap";
     renderMembers();
@@ -1985,6 +2047,7 @@
       const bookOpts = S.lorebooks.map((b) => '<option value="' + esc(b.id) + '">' + esc(b.name) + " (" + esc(b.scope) + ")</option>").join("");
       const entryListHtml = filtered.map((e) => '<div class="rp-entry-row' + (e.id === editEntryId ? " selected" : "") + '" data-eid="' + esc(e.id) + '"><input type="checkbox" data-en="' + esc(e.id) + '" ' + (e.enabled ? "checked" : "") + ' /><div style="flex:1;min-width:0"><div style="font-weight:600;font-size:13px">' + esc(e.comment || (e.keys || []).join(", ") || "Entry") + (e.constant ? " 🔵" : "") + '</div><div class="muted" style="font-size:11.5px">' + esc((e.keys || []).join(", ")) + " · " + esc(e.position) + " · order " + e.insertion_order + '</div></div></div>').join("") || '<div class="muted small">No entries yet.</div>';
       const body = [
+        '<div id="rp-lb-heading"><strong>Lorebooks</strong></div>',
         '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">',
         '  <select id="rp-lb-sel" style="flex:1;min-width:160px;background:var(--bg);border:1px solid var(--border);border-radius:9px;padding:7px">' + (bookOpts || "<option value=\"\">No lorebooks</option>") + '</select>',
         '  <button type="button" class="btn sm primary" id="rp-lb-new">＋ New Book</button>',
@@ -1995,7 +2058,7 @@
           '<div class="rp-grid-3"><label class="rp-field"><span>Book Name</span><input id="rp-lb-name" type="text" value="' + esc(book.name) + '" /></label>',
           '<label class="rp-field"><span>Scope</span><select id="rp-lb-scope"><option value="global">Global</option><option value="character">Character</option><option value="chat">This Chat</option><option value="persona">Persona</option></select></label>',
           '<label class="rp-field"><span>Token Budget</span><input id="rp-lb-bud" type="number" min="64" max="8192" value="' + esc(String(book.token_budget || 1024)) + '" /></label></div>',
-          '<div style="display:flex;gap:8px;align-items:center"><input id="rp-lb-q" type="search" placeholder="Filter entries…" value="' + esc(entrySearch) + '" style="flex:1;padding:6px 10px" /><button type="button" class="btn sm primary" id="rp-lb-adde">＋ Entry</button><button type="button" class="btn sm" id="rp-lb-bulkon">Enable All</button><button type="button" class="btn sm" id="rp-lb-bulkoff">Disable All</button></div>',
+          '<div id="rp-lb-entries-heading"><strong>Entries</strong></div><div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center"><input id="rp-lb-q" type="search" placeholder="Filter entries…" value="' + esc(entrySearch) + '" style="flex:1 1 140px;min-width:0;padding:6px 10px" /><button type="button" class="btn sm primary" id="rp-lb-adde">＋ Entry</button><button type="button" class="btn sm" id="rp-lb-bulkon">Enable All</button><button type="button" class="btn sm" id="rp-lb-bulkoff">Disable All</button></div>',
           '<div class="rp-list-box" id="rp-lb-elist">' + entryListHtml + '</div>',
           '<div style="border-top:1px solid var(--border);padding-top:10px"><strong style="font-size:13px">' + (curE ? "Edit Entry" : "New Entry") + '</strong>',
           '<div class="rp-grid-2" style="margin-top:8px"><label class="rp-field"><span>Title / Comment</span><input id="rp-e-com" type="text" value="' + esc(curE?.comment || "") + '" /></label>',
@@ -2763,13 +2826,25 @@
       S.active = true;
       ensureDom();
       await loadAll();
+      if (!S.active) return;
       renderAll();
       L.jumpToBottom({ instant: true });
       updateSend();
     },
     deactivate: () => {
       stopAutoMode();
+      closeToolsSheet();
       S.active = false;
+      const modals = $("#rp-modal-root");
+      if (modals) modals.replaceChildren();
+      const box = $("#messages");
+      if (box) {
+        const empty = box.querySelector(":scope > #empty") || savedEmpty;
+        box.replaceChildren();
+        if (empty) box.appendChild(empty);
+      }
+      savedEmpty = null;
+      S.streamMsgEl = null;
     },
     submit,
     stop: stopGeneration,
@@ -2781,4 +2856,166 @@
     openCharacterModal, openGroupModal, openPersonaModal, openLorebookModal, openStoryModal, openPromptModal, openInspectorModal, openNaturalModal, openStoryModeModal, openCharacterSpaceModal, openStoryStateModal, generateSceneImage, performTimeSkip, triggerWorldEvent,
   };
   window.__startRoleplay = () => { ensureDom(); };
+  // Help subtitles: persona
+  const HELP_PERSONA = {
+    "after=>.rp-modal-body > div > strong~~Your Personas": "Your own characters; tap one to edit it, or Use in Chat to lock it to this story.",
+    "#rp-p-name": "The name of your own character; {{user}} is replaced with this name.",
+    "#rp-p-pos": "Put your persona with the initial instructions, or insert it into recent chat history.",
+    "#rp-p-depth": "For At Depth: how many messages before the end to place your persona.",
+    "#rp-p-desc": "Describe your character for the AI, e.g. {{user}} is a visiting ship's doctor.",
+    "#rp-p-def": "Use this persona automatically when starting a new story.",
+    "#rp-ed-txt": "Changes the currently selected version of this message; other swipes stay unchanged.",
+  };
+  window.LMWUI?.hints("persona", HELP_PERSONA, "#rp-modal-root");
+  // Help subtitles: lorebook
+  const HELP_LOREBOOK = {
+    "end=>#rp-lb-heading~~~~#rp-lb-sel": "Choose a lorebook, create one, or import and export books as JSON.",
+    "#rp-lb-name": "A name for this book; press Save Book Settings to keep your changes.",
+    "#rp-lb-scope": "Save to apply everywhere, or only to the current character, chat, or persona.",
+    "#rp-lb-bud": "Approximate lore limit per prompt; the first active book's budget is used for all.",
+    "end=>#rp-lb-entries-heading~~~~#rp-lb-q, #rp-lb-elist [data-en]": "Search by title, keyword, or content; tap an entry to edit it or untick it to disable it.",
+    "after=>.rp-modal-body > div > strong~~Edit Entry": "Change when this entry activates and where its text is added to the prompt.",
+    "after=>.rp-modal-body > div > strong~~New Entry": "Create a piece of world information that the AI sees when its trigger matches.",
+    "#rp-e-com": "A label to help you find this entry, e.g. Harbor Market; not sent as entry content.",
+    "#rp-e-keys": "Any one trigger activates this entry, e.g. harbor, docks, or /ship(s)?/i.",
+    "#rp-e-skeys": "Extra comma-separated conditions checked only when Selective is turned on.",
+    "#rp-e-logic": "Require some secondary keys (AND ANY), every one (AND ALL), none (NOT ANY), or at least one missing (NOT ALL).",
+    "#rp-e-content": "Information sent to the AI when triggered; {{char}} and {{user}} become their names.",
+    "#rp-e-pos": "Place before or after character details, examples, or the Author's Note; @Depth inserts into chat history.",
+    "#rp-e-ord": "Higher numbers get priority when lore exceeds the budget; constant entries come first.",
+    "#rp-e-dep": "For @Depth: messages counted back from the latest one; saved values of 0 become 4.",
+    "#rp-e-grp": "Entries with the same group name compete; usually one matching entry is chosen randomly.",
+    "#rp-e-prob": "Chance that a triggered entry is included, e.g. 25 means one time in four.",
+    "#rp-e-st, #rp-e-cd, #rp-e-dl": "Left to right: turns to stay active, checks to wait before triggering again, and messages required before activation.",
+    "#rp-e-const": "Include this entry without needing a keyword match, subject to timing rules.",
+    "#rp-e-sel": "Also check the secondary keys before activating this entry.",
+    "#rp-e-rx": "Treat all primary and secondary keys as regular expressions, e.g. cat|dog.",
+    "#rp-e-prev": "Stop this entry's content from triggering other lore entries.",
+    "#rp-e-drec": "Activate only when another lore entry triggers it, not from the chat itself.",
+  };
+  window.LMWUI?.hints("lorebook", HELP_LOREBOOK, "#rp-modal-root");
+  // Help subtitles: author
+  const HELP_AUTHOR = {
+    "after=>.rp-modal-body > strong~~Author's Note": "A reminder placed near the end of the chat to steer upcoming replies.",
+    "#rp-an-txt": "Write a direction for the story, e.g. {{char}} is hiding the key from {{user}}.",
+    "#rp-an-dep": "How many messages before the end to insert the note; 0 puts it last.",
+    "#rp-an-freq": "Insert every N visible messages; 1 means always and 0 turns it off.",
+    "#rp-an-role": "Choose whether the AI receives this note as system, user, or assistant text.",
+    "after=>.rp-modal-body > strong~~Rolling Story Summary": "Condense older events so the story remains consistent in long chats.",
+    "#rp-sum-txt": "Recap sent with the prompt; edit it to correct anything the summary got wrong.",
+    "#rp-sum-auto": "Automatically update the summary after the chosen number of messages.",
+    "#rp-sum-ev": "Number of messages between automatic summaries, from 4 to 60.",
+    "#rp-sum-pos": "Send the summary with initial instructions, before the chat, or four messages from the end.",
+    "after=>.rp-modal-body > strong~~Chat Memory Notes~~#rp-mem-in": "Facts sent to every character in this chat; use Minds for private memories.",
+  };
+  window.LMWUI?.hints("author", HELP_AUTHOR, "#rp-modal-root");
+  // Help subtitles: prompt
+  const HELP_PROMPT = {
+    "#rp-pr-tpl": "Formats instructions for your model; choose the one that matches how your model expects prompts.",
+    "#rp-pr-smp": "Fills the sampling fields with a ready-made set; adjust any value before saving.",
+    "#rp-s-temp": "Lower values give more predictable replies; higher values give more varied ones.",
+    "#rp-s-topp": "Consider only the most likely words whose combined probability reaches this value.",
+    "#rp-s-topk": "Limit each choice to this many likely next tokens; 0 removes the limit.",
+    "#rp-s-minp": "Discard tokens less likely than this fraction of the top token's probability.",
+    "#rp-s-rep": "Raise above 1 to discourage repeating words; 1 leaves repetition unchanged.",
+    "#rp-s-max": "Maximum length of one generated reply, measured in tokens.",
+    "#rp-s-stop": "End the reply when the model writes any of these texts, separated by commas.",
+    "#rp-s-seed": "Use -1 for varied replies, or a fixed number to make results more repeatable.",
+  };
+  window.LMWUI?.hints("prompt", HELP_PROMPT, "#rp-modal-root");
+  // Help subtitles: natural
+  const HELP_NATURAL = {
+    "after=>.rp-nat-sec > h4~~1.": "Lets the AI decide which group member would naturally speak next.",
+    "after=>.rp-nat-sec > h4~~2.": "Controls how many characters respond to a message when the AI chooses speakers.",
+    "after=>.rp-nat-sec > h4~~3.": "Sets who is in the current scene; tick or untick members below.",
+    "after=>.rp-nat-sec > h4~~4.": "Keeps each character's knowledge, thoughts, and relationships separate.",
+    "after=>.rp-nat-sec > h4~~5.": "Cleans generated replies before they appear in the story.",
+    "after=>.rp-nat-sec > h4~~6.": "Controls the typing indicator and pauses between replies.",
+    "#rp-nat-smart": "For Natural (rules), also use the AI to choose speakers; Natural (smart) always does.",
+    "#rp-nat-multi": "Let several characters respond in sequence, each seeing the replies before theirs.",
+    "#rp-nat-maxchain": "Upper limit on characters speaking in one AI-chosen turn.",
+    "#rp-nat-noreply": "Allow silence when nobody needs to respond, such as after descriptive narration.",
+    "#rp-nat-forceq": "Make at least one character answer whenever you ask a direct question.",
+    "#rp-nat-pres-on": "Keep characters quiet after they leave; use /enter and /leave to move them.",
+    "#rp-nat-pres-auto": "Let the AI mark characters as entering or leaving based on your latest message.",
+    "#rp-nat-pres-join": "When joining all cards, send descriptions only for characters currently present.",
+    "before=>.rp-nat-pres-list~~~~.rp-nat-pres": "Tick the members who are present in this scene.",
+    "#rp-nat-know": "Send each character only messages they witnessed, such as whispers directed to them.",
+    "#rp-nat-gap": "Tell a character that something happened while they were absent, without revealing it.",
+    "#rp-nat-thoughts": "Let characters write private thoughts that other characters cannot read.",
+    "#rp-nat-rels": "Include each speaking character's own relationship notes when private knowledge is on.",
+    "#rp-nat-relsug": "Saves this preference; use the Relationships tab to edit or suggest relationship notes.",
+    "#rp-nat-relevery": "Stored interval for automatic relationship suggestions; set between 3 and 50.",
+    "#rp-nat-clean": "Turn this on to use the reply cleanup and length options below.",
+    "#rp-nat-stop": "Cut off a reply if the character starts writing for you or another character.",
+    "#rp-nat-trim": "Remove an unfinished sentence at the end of a generated reply.",
+    "#rp-nat-strip": "Remove a leading speaker label, such as Bram: from the character's reply.",
+    "#rp-nat-dedup": "Try regenerating once if the reply repeats phrases used recently.",
+    "#rp-nat-len": "Ask quiet characters for shorter replies and talkative characters for longer ones.",
+    "#rp-nat-pace": "Show who is typing and pause briefly between consecutive group replies.",
+    "#rp-nat-pmin": "Shortest pause between group replies, in milliseconds; 1000 equals one second.",
+    "#rp-nat-pmax": "Longest pause between group replies; longer replies wait closer to this limit.",
+    "#rp-nat-p1on1": "Also delay replies in chats with a single character.",
+    "start=>#rp-nat-pane-relationships": "Record each character's personal view of someone else; press Save to keep changes.",
+    "#rp-nat-pane-relationships .r-from": "The character who holds this opinion.",
+    "#rp-nat-pane-relationships .r-to": "The person this relationship is about; choose your persona or another character.",
+    "#rp-nat-pane-relationships .r-label": "A short description of the feeling, e.g. trusts or rival.",
+    "#rp-nat-pane-relationships .r-aff": "Use -100 for strong dislike, 0 for neutral, and 100 for strong affection.",
+    "#rp-nat-pane-relationships .r-note": "Extra detail this character remembers, e.g. suspects Rowan hid the key.",
+  };
+  window.LMWUI?.hints("natural", HELP_NATURAL, "#rp-modal-root");
+  // Help subtitles: story
+  const HELP_STORY = {
+    "#rp-sm-narrator": "Write each turn as one narrator's prose, weaving together setting, actions, and dialogue.",
+    "#rp-sm-header": "Show location, time, weather, and presence; use /skip or /scene to change scenes.",
+    "#rp-sm-spaces": "Give each character private memories, needs, goals, secrets, and beliefs.",
+    "#rp-sm-extract": "Run a background model call to update the story from recent messages.",
+    "#rp-sm-exn": "Update story state every this many turns; 0 disables automatic extraction.",
+    "#rp-sm-memn": "Save character memories every this many turns during extraction; 0 stops saving them.",
+    "#rp-sm-goaln": "Update character goals every this many turns during extraction; 0 disables these updates.",
+    "#rp-sm-proact": "Let characters act on their own goals without being prompted.",
+    "#rp-sm-pchance": "Chance of an unprompted character action, e.g. 0.2 means 20%.",
+    "#rp-sm-wchance": "Chance that the world introduces an event, e.g. 0.1 means 10%.",
+    "#rp-sm-wevents": "Occasionally introduce weather changes, arrivals, or consequences; /event also triggers one.",
+    "#rp-sm-npcs": "Save newly invented side characters to this chat's lorebook for consistency.",
+    "#rp-sm-sstate": "Remember inventory, injuries, conditions, and key facts and include them in prompts.",
+    "#rp-sm-perc": "Limit whispers to their targets; asleep, unconscious, or distant characters miss events.",
+    "#rp-sm-rumor": "Mark information passed between characters as second-hand when it spreads.",
+    "#rp-sm-view": "Author View shows all inner details; Character View shows only what your character knows.",
+    "#rp-sm-prose-on": "Add the writing rules below to prompts so replies read like a story.",
+    "#rp-sm-prose-preset": "Choose a writing style to fill the rules box, which you can then edit.",
+    "#rp-sm-prose-txt": "Write your own style rules; use {{char}} and {{user}} to refer to names.",
+    "#rp-sm-needs-on": "Track resources and needs for this story and let them influence characters.",
+    "parent-before=>#rp-sm-needs-preset~~~~#rp-sm-needs-preset": "Load a preset to replace this story's list, or add a custom need.",
+    "before=>#rp-sm-needs-list~~~~#rp-sm-needs-list input, #rp-sm-needs-list select": "Set each item's name, type, and change per hour; Opt makes that item optional.",
+  };
+  window.LMWUI?.hints("story", HELP_STORY, "#rp-modal-root");
+  // Help subtitles: minds
+  const HELP_MINDS = {
+    "after=>#rp-mind-chars": "Choose a character to view or edit their private mind in this story.",
+    "#rp-mind-mood": "This character's current feeling, e.g. uneasy; saved when you leave the field.",
+    "#rp-mind-perc": "Choose present, absent, asleep, unconscious, or distant to control what they notice.",
+    "#rp-mind-mana": "Turn on if this character uses mana in this story.",
+    "after=>#rp-mind-body .rp-needs-group[data-group=resource] > .rp-need-grp-hdr~~~~#rp-mind-body .rp-needs-group[data-group=resource] input": "Drag a slider to change a resource; changes save automatically.",
+    "after=>#rp-mind-body .rp-needs-group[data-group=need] > .rp-need-grp-hdr~~~~#rp-mind-body .rp-needs-group[data-group=need] input": "Drag a slider higher to make this need more urgent for the character.",
+    "after=>#rp-mind-body > strong~~Long-term goals~~#rp-add-lt": "Aims this character pursues across the story, e.g. find the traitor.",
+    "after=>#rp-mind-body > strong~~Current scene goals~~#rp-add-st": "What this character wants right now, e.g. leave the room unnoticed.",
+    "after=>#rp-mind-body > strong~~Hidden secrets~~#rp-add-sec, #rp-add-sec-risk": "Private facts this character hides; choose how likely each is to slip out.",
+    "parent-before=>#rp-add-mem~~~~#rp-add-mem, #rp-add-mem-imp": "Add something only this character remembers; the number sets importance from 0.1 to 1.",
+    "after=>#rp-mind-body > strong~~Beliefs~~#rp-add-bel, #rp-add-bel-false": "What this character thinks is true; tick Lie? to mark a belief as possibly false.",
+    "after=>#rp-mind-body > strong~~Knowledge files": "What this character has learned about other people, including appearances and past events.",
+  };
+  window.LMWUI?.hints("minds", HELP_MINDS, "#rp-modal-root");
+  // Help subtitles: state
+  const HELP_STATE = {
+    "after=>#rp-ss-pane-state > strong~~Inventory~~#rp-ss-inv-who, #rp-ss-inv-item": "Choose who carries an item and add it, e.g. brass key; this state is shared.",
+    "after=>#rp-ss-pane-state > strong~~Injuries~~#rp-ss-cond-who, #rp-ss-cond-item": "Choose a person and record an injury or condition, e.g. sprained ankle.",
+    "after=>#rp-ss-pane-state > strong~~Key Story Facts~~#rp-ss-fact-txt": "Shared facts for the story; the eight most recent are sent to the AI.",
+    "#rp-sc-in-loc": "Where the current scene happens, e.g. Silver Comet bridge.",
+    "#rp-sc-in-time": "Describe the current time; use /skip if you also want to advance needs.",
+    "#rp-sc-in-date": "Write the story's date or day, e.g. Day 2.",
+    "#rp-sc-in-weather": "Describe conditions in the scene, e.g. rainy and cold.",
+    "start=>#rp-ss-pane-npcs": "Side characters saved for this chat; press Promote to make one a full character.",
+  };
+  window.LMWUI?.hints("state", HELP_STATE, "#rp-modal-root");
 })();

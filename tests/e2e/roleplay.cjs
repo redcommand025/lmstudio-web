@@ -659,6 +659,236 @@ async function signIn(p, email, pw) {
     await p.click("#rp-cv-ok");
     check("Character View hides other characters' thoughts & needs", cvThoughtHidden && cvNeedsHidden, `thoughtHidden=${cvThoughtHidden} needsHidden=${cvNeedsHidden}`);
 
+    // 14b. v2.7.2: every labeled field in the character and group editors has an accessible subtitle
+    {
+      const originalViewport = p.viewport();
+      const sizes = MOBILE ? [[390, 844], [360, 740]] : [[VIEW.width, VIEW.height]];
+      for (const [w, h] of sizes) {
+        if (MOBILE) {
+          await p.setViewport({ ...originalViewport, width: w, height: h });
+          await sleep(250);
+        }
+        for (const kind of ["character", "group"]) {
+          for (const editing of [false, true]) {
+            await p.evaluate((kind, editing) => {
+              const st = window.LMWRoleplay.state;
+              if (kind === "character") window.LMWRoleplay.openCharacterModal(editing ? st.characters[0] : null);
+              else window.LMWRoleplay.openGroupModal(editing ? st.groups[0] : null);
+            }, kind, editing);
+            await p.waitForSelector(kind === "character" ? "#rp-ch-name" : "#rp-grp-name", { visible: true });
+            const res = await p.evaluate((kind) => {
+              const card = document.querySelector("#rp-modal-root .rp-modal-card");
+              const body = card.querySelector(".rp-modal-body");
+              const missing = [], over = [];
+              const hints = [...card.querySelectorAll(".rp-editor-hint")];
+              const visible = (el) => el.getClientRects().length > 0 && getComputedStyle(el).visibility !== "hidden";
+              const controls = [...body.querySelectorAll("input, textarea, select")];
+              for (const c of controls) {
+                const name = c.id || (c.dataset.cid ? "member " + c.dataset.cid : c.dataset.mute ? "mute " + c.dataset.mute : "unnamed");
+                const ids = (c.getAttribute("aria-describedby") || "").split(/\s+/).filter(Boolean);
+                const described = ids.map((id) => document.getElementById(id));
+                const linked = described.filter((d) => d && d.classList.contains("rp-editor-hint"));
+                if (!ids.length || described.some((d) => !d) || !linked.length || !linked.every((d) => d.textContent.trim() && visible(d))) {
+                  missing.push(name);
+                  continue;
+                }
+                if (c.dataset.cid || c.dataset.mute) continue;
+                const label = c.closest("label");
+                const own = c.type === "file" ? [...(c.closest(".rp-editor-section") || c.parentElement).querySelectorAll(".rp-editor-hint")] : label ? [...label.querySelectorAll(".rp-editor-hint")] : linked;
+                if (!own.includes(linked[0])) missing.push(name + " (not under its own title)");
+                const title = c.getAttribute("aria-labelledby") ? document.getElementById(c.getAttribute("aria-labelledby")) : null;
+                if (c.type !== "file") {
+                  if (!title || !title.textContent.trim()) missing.push(name + " (title)");
+                  else if (linked[0].getBoundingClientRect().top < title.getBoundingClientRect().bottom - 2) missing.push(name + " (subtitle position)");
+                }
+              }
+              body.querySelectorAll(".rp-editor-section > strong").forEach((title) => {
+                const d = title.nextElementSibling;
+                if (!d || !d.classList.contains("rp-editor-hint") || !d.textContent.trim()) missing.push("section " + title.textContent);
+              });
+              const cr = card.getBoundingClientRect();
+              for (const el of [card, body, ...controls.filter((c) => c.type !== "file"), ...hints]) {
+                const r = el.getBoundingClientRect();
+                if (r.left < cr.left - 1 || r.right > cr.right + 1) over.push(el.id || el.className || el.tagName);
+                if (el.classList.contains("rp-editor-hint") && el.scrollWidth > el.clientWidth + 1) over.push(el.id + " text");
+              }
+              if (body.scrollWidth > body.clientWidth + 1) over.push("modal body scrolls horizontally");
+              if (document.documentElement.scrollWidth > window.innerWidth + 1) over.push("document scrolls horizontally");
+              const ids = [...card.querySelectorAll("[id]")].map((e) => e.id);
+              const dup = ids.filter((id, i) => ids.indexOf(id) !== i);
+              const expected = kind === "character" ? 15 : 7;
+              return { controls: controls.length, expected, subtitles: hints.filter((d) => d.textContent.trim()).length, missing, over, dup };
+            }, kind);
+            const name = "Editor subtitles " + w + "px: " + (editing ? "edit " : "new ") + kind;
+            check(name + " fields all have subtitles", res.controls >= res.expected && res.subtitles > 0 && res.missing.length === 0 && res.dup.length === 0, JSON.stringify(res));
+            if (MOBILE) check(name + " no horizontal overflow", res.over.length === 0, JSON.stringify(res.over));
+            else check(name + " no horizontal overflow", res.over.length === 0, JSON.stringify(res.over));
+
+            if (editing && (!MOBILE || w === 390)) {
+              await p.evaluate(() => { document.querySelector("#rp-modal-root .rp-modal-body").scrollTop = 0; });
+              await sleep(100);
+              await p.screenshot({ path: path.join(SHOT_DIR, kind + "-editor-" + TAG + "-" + w + "-top.png") });
+              if (kind === "character" && MOBILE) {
+                await p.evaluate(() => { document.getElementById("rp-title-chEx").scrollIntoView({ block: "start" }); });
+                await sleep(100);
+                await p.screenshot({ path: path.join(SHOT_DIR, "character-editor-mobile-390-scrolled.png") });
+              }
+              if (kind === "group" && MOBILE) {
+                await p.evaluate(() => { const b = document.querySelector("#rp-modal-root .rp-modal-body"); b.scrollTop = b.scrollHeight; });
+                await sleep(100);
+                await p.screenshot({ path: path.join(SHOT_DIR, "group-editor-mobile-390-scrolled.png") });
+              }
+            }
+            await p.evaluate(() => document.getElementById("rp-m-close")?.click());
+          }
+        }
+      }
+      if (MOBILE) {
+        await p.setViewport(originalViewport);
+        await sleep(250);
+      }
+    }
+
+    // v2.7.2: help subtitles in the remaining Roleplay panels and app settings
+    {
+      const originalViewport = p.viewport();
+      const widths = MOBILE ? [390, 360] : [VIEW.width];
+      const rpPanels = [
+        ['persona', 'openPersonaModal', null],
+        ['lorebook', 'openLorebookModal', null],
+        ['author\'s note and memory', 'openStoryModal', null],
+        ['prompt and sampler', 'openPromptModal', null],
+        ['natural', 'openNaturalModal', 'settings'],
+        ['relationships', 'openNaturalModal', 'relationships'],
+        ['story', 'openStoryModeModal', 'settings'],
+        ['minds', 'openCharacterSpaceModal', null],
+        ['state', 'openStoryStateModal', 'state'],
+        ['scene header', 'openStoryStateModal', 'scene'],
+      ];
+      const inspect = async (selector) => p.evaluate((selector) => {
+        const root = document.querySelector(selector);
+        if (!root) return { exists: false, missing: [], overflow: [], broken: [] };
+        const missing = [], overflow = [], broken = [];
+        const controls = [...root.querySelectorAll('input:not([type=hidden]),select,textarea')];
+        for (const c of controls) {
+          const ids = (c.getAttribute('aria-describedby') || '').split(/\s+/).filter(Boolean);
+          const ds = ids.map((id) => document.getElementById(id));
+          if (!ds.some((d) => d && (d.classList.contains('help-sub') || d.classList.contains('rp-editor-hint')) && d.textContent.trim())) {
+            missing.push(c.id || c.getAttribute('data-k') || c.getAttribute('data-p') || c.getAttribute('data-lk') || c.className || c.outerHTML.slice(0, 100));
+          }
+        }
+        for (const h of root.querySelectorAll('.help-sub')) {
+          if (!h.textContent.trim()) broken.push(h.id);
+          const r = h.getBoundingClientRect();
+          if (!r.width && !r.height) continue;
+          if (r.left < -1 || r.right > window.innerWidth + 1 || h.scrollWidth > h.clientWidth + 2) overflow.push(h.id + ':' + Math.round(r.left) + '-' + Math.round(r.right));
+        }
+        const body = root.querySelector('.rp-modal-body') || root;
+        if (body.scrollWidth > body.clientWidth + 2 && getComputedStyle(body).overflowX !== 'hidden') overflow.push('container ' + body.scrollWidth + '>' + body.clientWidth);
+        return { exists: true, controls: controls.length, hints: root.querySelectorAll('.help-sub').length, missing, overflow, broken };
+      }, selector);
+      const report = (w, name, res) => {
+        res.missing = [...new Set(res.missing || [])];
+        check('Help subtitles ' + w + 'px: ' + name, res.exists && res.hints > 0 && !res.missing.length && !res.broken.length && !res.overflow.length, JSON.stringify(res));
+      };
+      for (const w of widths) {
+        if (MOBILE) {
+          await p.setViewport({ ...originalViewport, width: w, height: w === 360 ? 740 : 844 });
+          await sleep(200);
+        }
+        await p.evaluate(() => window.LMWRoleplay.openStoryModeModal('settings'));
+        await sleep(150);
+        const viewChanged = await p.evaluate(() => {
+          const v = document.getElementById('rp-sm-view');
+          if (v && v.value !== 'author') { v.value = 'author'; document.getElementById('rp-sm-save').click(); return true; }
+          document.getElementById('rp-m-close')?.click();
+          return false;
+        });
+        if (viewChanged) await sleep(400);
+        for (const [name, fn, arg] of rpPanels) {
+          await p.evaluate((fn, arg) => { window.LMWRoleplay[fn](arg || undefined); }, fn, arg);
+          await sleep(150);
+          if (name === 'lorebook') {
+            const none = await p.evaluate(() => !document.getElementById('rp-e-keys'));
+            if (none) { await p.evaluate(() => document.getElementById('rp-lb-new')?.click()); await p.waitForSelector('#rp-e-keys', { timeout: 10000 }); await sleep(100); }
+          }
+          if (name === 'relationships') {
+            await p.evaluate(() => {
+              if (!document.querySelector('.rp-rel-row')) document.querySelector('#rp-nat-pane-relationships button')?.click();
+            });
+            await sleep(100);
+          }
+          const res = await inspect('#rp-modal-root .rp-modal-card');
+          const subtabs = [];
+          if (name === 'minds') subtabs.push(['data-mtab', ['goals', 'memories', 'beliefs']]);
+          if (name === 'state') subtabs.push(['data-sst', ['scene', 'npcs']]);
+          if (name === 'story') subtabs.push(['data-smt', ['prose', 'needs']]);
+          for (const [attr, tabs] of subtabs) {
+            for (const tab of tabs) {
+              await p.evaluate((attr, tab) => document.querySelector('[' + attr + '="' + tab + '"]')?.click(), attr, tab);
+              await sleep(100);
+              const more = await inspect('#rp-modal-root .rp-modal-card');
+              res.missing.push(...(more.missing || []).map((x) => tab + ':' + x));
+              res.overflow.push(...(more.overflow || []).map((x) => tab + ':' + x));
+              res.broken.push(...(more.broken || []));
+            }
+          }
+          report(w, name, res);
+          if (MOBILE && w === 390 && ['lorebook', 'natural', 'story', 'minds'].includes(name)) {
+            await p.evaluate((name) => { if (name === 'minds') document.querySelector('[data-mtab="needs"]')?.click(); }, name);
+            await sleep(100);
+            if (name === 'lorebook') await p.evaluate(() => document.getElementById('rp-e-keys')?.closest('label')?.scrollIntoView({ block: 'center' }));
+            await p.screenshot({ path: path.join(SHOT_DIR, 'help-' + name + '-mobile-390.png') });
+          }
+          await p.evaluate(() => document.getElementById('rp-m-close')?.click());
+        }
+        for (const [name, open, root, close] of [
+          ['main settings', '#open-settings', '#settings', '#settings-cancel'],
+          ['agent settings', '#open-agent-settings', '#agent-settings', '#agent-settings-close'],
+        ]) {
+          await p.evaluate((open) => document.querySelector(open)?.click(), open);
+          await sleep(500);
+          report(w, name, await inspect(root));
+          if (w === 390 || !MOBILE) await p.screenshot({ path: path.join(SHOT_DIR, 'help-' + name.replace(/ /g, '-') + '-' + TAG + '.png') });
+          await p.evaluate((close) => document.querySelector(close)?.click(), close);
+        }
+        report(w, 'Gallery filters', await inspect('#gallery-filter-panel'));
+        const switchMode = async (mode) => {
+          await p.evaluate((mode) => {
+            document.getElementById('mode-btn')?.click();
+            document.getElementById('mode-opt-' + mode)?.click();
+          }, mode);
+          await sleep(400);
+        };
+        for (const mode of ['comfy', 'video', 'music']) {
+          await switchMode(mode);
+          await p.evaluate(() => document.querySelector('#comfy-strip [data-a="panel"]')?.click());
+          await sleep(500);
+          for (const tab of (mode === 'comfy' ? ['simple', 'conn', 'gpu', 'privacy'] : ['simple'])) {
+            await p.evaluate((tab) => document.querySelector('.cf-panel [data-p="tab"][data-t="' + tab + '"]')?.click(), tab);
+            await sleep(350);
+            report(w, mode + ' settings ' + tab, await inspect('.cf-panel'));
+            if (MOBILE && w === 390 && tab === 'simple' && mode === 'comfy') await p.screenshot({ path: path.join(SHOT_DIR, 'help-comfy-mobile-390.png') });
+          }
+          await p.evaluate(() => document.querySelector('.cf-panel [data-p="close"]')?.click());
+        }
+        await switchMode('roleplay');
+        if (await p.evaluate(() => !!window.LMWLoras?.open)) {
+          await p.evaluate(() => window.LMWLoras.open('library', 'lora'));
+          await sleep(600);
+          report(w, 'LoRA library', await inspect('#lora-page'));
+          await p.evaluate(() => window.LMWLoras.open('create'));
+          await sleep(700);
+          const create = await inspect('#lora-page');
+          if (create.exists && create.controls > 5) report(w, 'Create LoRA', create);
+          await p.evaluate(() => document.querySelector('#lora-page [data-l="close"]')?.click());
+          await p.keyboard.press('Escape');
+          await sleep(150);
+        }
+      }
+      if (MOBILE) { await p.setViewport(originalViewport); await sleep(250); }
+    }
+
     // 14c. v2.7.1 mobile declutter: bars stay on one line, every former toolbar control is reachable in <= 2 taps
     if (MOBILE) {
       for (const [w, h] of [[390, 844], [360, 740]]) {
@@ -731,6 +961,124 @@ async function signIn(p, email, pw) {
       }
       await p.setViewport({ width: VIEW.width, height: VIEW.height, deviceScaleFactor: 2, isMobile: true, hasTouch: true });
       await sleep(300);
+    }
+
+    // 14d. v2.7.2: switching away from Roleplay restores the other modes.
+    {
+      const errorStart = errs.length;
+      const go = async (mode) => {
+        await p.click("#mode-btn");
+        await p.waitForSelector("#mode-opt-" + mode, { visible: true, timeout: 10000 });
+        await p.click("#mode-opt-" + mode);
+        await p.waitForFunction((mode) => document.body.classList.contains("mode-" + mode), { timeout: 10000 }, mode);
+        await sleep(500);
+      };
+      const setInput = async (text) => {
+        await p.click("#input");
+        await p.$eval("#input", (el) => { el.value = ""; });
+        await p.type("#input", text);
+      };
+      const waitText = async (text, timeout = 10000) => {
+        await p.waitForFunction((text) => document.getElementById("messages").innerText.includes(text), { timeout }, text);
+      };
+      const cleanView = () => p.evaluate(() => ({
+        empty: !!document.getElementById("empty"),
+        pane: !!document.querySelector("#messages > .conv-pane"),
+        leftovers: [...document.querySelectorAll("#messages .rp-msg, #messages #rp-typing, #rp-tools-sheet, #rp-modal-root .rp-modal")].length,
+      }));
+      const endRun = async () => {
+        await p.waitForFunction(() => !document.body.classList.contains("run-active"), { timeout: 15000 }).catch(() => {});
+      };
+
+      await go("roleplay");
+      await go("chat");
+      let view = await cleanView();
+      check("Switching Roleplay to Chat restores the chat view", view.empty && view.pane && view.leftovers === 0 &&
+        await p.evaluate(() => !document.getElementById("empty").classList.contains("hidden")), JSON.stringify(view));
+
+      await setInput("Hello from Chat after Roleplay");
+      await p.click("#send");
+      await waitText("Hello from Chat after Roleplay");
+      await endRun();
+      check("Chat can send after leaving Roleplay", await p.evaluate(() => document.getElementById("messages").innerText.includes("Hello from Chat after Roleplay")));
+
+      await p.click("#model-btn");
+      check("Model menu opens after leaving Roleplay", await p.$eval("#model-menu", (el) => !el.classList.contains("hidden")));
+      await p.click("#model-btn");
+      if (MOBILE) {
+        await p.click("#open-sidebar");
+        await sleep(300);
+        check("Sidebar opens after leaving Roleplay", await p.$eval("#sidebar", (el) => el.classList.contains("open")));
+      }
+      await p.click("#new-chat");
+      await sleep(300);
+      check("New chat works after leaving Roleplay", await p.evaluate(() => {
+        const empty = document.getElementById("empty");
+        return !!empty && !empty.classList.contains("hidden") && !document.getElementById("messages").innerText.includes("Hello from Chat after Roleplay");
+      }));
+      if (MOBILE) await p.evaluate(() => { document.getElementById("sidebar").classList.remove("open"); document.getElementById("scrim")?.classList.remove("open"); });
+
+      await go("roleplay");
+      await go("comfy");
+      view = await cleanView();
+      await p.evaluate(() => {
+        const notice = document.getElementById("storage-notice");
+        if (notice && notice.getClientRects().length) notice.querySelector("button")?.click();
+      });
+      await p.click('#comfy-strip [data-a="panel"]');
+      await p.waitForSelector(".cf-panel", { visible: true, timeout: 10000 });
+      await p.click('.cf-panel [data-p="close"]');
+      await setInput("Image after Roleplay");
+      await p.click("#send");
+      await waitText("Image after Roleplay");
+      check("Image controls and generation work after leaving Roleplay", view.leftovers === 0, JSON.stringify(view));
+
+      await go("video");
+      check("Video controls work after leaving Roleplay", await p.evaluate(() => {
+        document.querySelector('#comfy-strip [data-a="panel"]')?.click();
+        const ok = !!document.querySelector(".cf-panel") && !document.querySelector("#messages .rp-msg");
+        document.querySelector('.cf-panel [data-p="close"]')?.click();
+        return ok;
+      }));
+      await go("roleplay");
+      await go("music");
+      check("Music controls work after leaving Roleplay", await p.evaluate(() => {
+        document.querySelector('#comfy-strip [data-a="panel"]')?.click();
+        const ok = !!document.querySelector(".cf-panel") && !document.querySelector("#messages .rp-msg");
+        document.querySelector('.cf-panel [data-p="close"]')?.click();
+        return ok;
+      }));
+      await go("roleplay");
+      await go("st");
+      view = await cleanView();
+      check("SillyTavern view is restored after leaving Roleplay", view.leftovers === 0 && view.empty, JSON.stringify(view));
+
+      await go("roleplay");
+      await p.waitForSelector("#messages .rp-msg", { visible: true, timeout: 10000 });
+      const rpCount = await p.evaluate(() => window.LMWRoleplay.state.messages.length);
+      await setInput("Back in the Roleplay story");
+      await p.click("#send");
+      await p.waitForFunction((n) => window.LMWRoleplay.state.messages.length > n && !window.LMWRoleplay.isGenerating(), { timeout: 15000 }, rpCount);
+      await waitText("Back in the Roleplay story");
+      check("Roleplay can send after switching back", await p.evaluate(() => document.getElementById("messages").innerText.includes("Back in the Roleplay story")));
+
+      await p.evaluate(() => window.LMWRoleplay.openPersonaModal());
+      await p.waitForSelector("#rp-modal-root .rp-modal", { visible: true });
+      await p.evaluate(() => {
+        document.getElementById("mode-btn").click();
+        document.getElementById("mode-opt-agent").click();
+      });
+      await p.waitForFunction(() => document.body.classList.contains("mode-agent"), { timeout: 10000 });
+      await sleep(500);
+      view = await cleanView();
+      check("Leaving Roleplay closes its open dialogs", view.leftovers === 0 && view.empty, JSON.stringify(view));
+      await setInput("Hello from Agent after Roleplay");
+      await p.click("#send");
+      await waitText("Hello from Agent after Roleplay");
+      await endRun();
+      check("Agent can send after leaving Roleplay", true);
+      await go("roleplay");
+      check("Mode switching causes no page errors", errs.length === errorStart, errs.slice(errorStart).join("; "));
     }
 
     // 15. Privacy Lock hides everything immediately

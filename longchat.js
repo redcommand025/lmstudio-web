@@ -582,3 +582,15 @@ window.__startLong = () => {
   // Memory is used by every chat; load it once signed in.
   setTimeout(() => { if (state.user) loadMemories().catch(() => {}); }, 1500);
 };
+
+(() => {
+  // Help subtitles: memory
+  const HELP_MEMORY = {
+    ".ctx-pop input[data-a=mem]": "Turn memory on or off for this conversation only.",
+    "#mem-on": "Include active saved facts in chats and agent tasks.",
+    "before=>#mem-add~~~~#mem-new, #mem-list [data-m=toggle]": "Add a fact to remember across chats; untick a saved fact to stop using it.",
+    ".mem-edit": "Edit this saved fact, then press Save to keep the change.",
+    "after=>#summary-modal h2": "Earlier messages summarized for future requests; discarding it lets them be summarized again.",
+  };
+  window.LMWUI?.hints("memory", HELP_MEMORY, "");
+})();

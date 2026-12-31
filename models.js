@@ -595,3 +595,16 @@ window.__startModels = function () {
   initEffortUI();
   onModelChange();
 };
+
+(() => {
+  // Help subtitles: models
+  const HELP_MODELS = {
+    "#load-skip": "Load this model with these settings next time without opening this dialog.",
+    "#lf-ctx, #lf-ctx-r": "How many tokens the model can consider; more context uses more memory.",
+    "#lf-batch": "Number of input tokens processed together; leave blank for LM Studio's default.",
+    "#lf-fa": "Can reduce memory use and speed up models running on llama.cpp.",
+    "#lf-kv": "Turn off to free GPU memory by storing the attention cache in system RAM.",
+    "#lf-exp": "For Mixture-of-Experts models, set how many experts work on each token.",
+  };
+  window.LMWUI?.hints("models", HELP_MODELS, "");
+})();
