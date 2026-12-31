@@ -14,14 +14,15 @@ const VIEW = MOBILE ? { width: 390, height: 844 } : { width: 1366, height: 860 }
 const SHOT_DIR = process.env.LMW_SHOT_DIR || path.join("/workspace/lmweb-chain-notes");
 const REPO = path.resolve(__dirname, "../..");
 
-const SITE_PORT = MOBILE ? 8699 : 8698;
-const LM_PORT = MOBILE ? 1699 : 1698;
-const COMFY_PORT = MOBILE ? 8599 : 8598;
-const HELPER_PORT = MOBILE ? 8999 : 8998;
+const POFF = Number(process.env.LMW_PORT_OFFSET || 0);
+const SITE_PORT = (MOBILE ? 8699 : 8698) + POFF;
+const LM_PORT = (MOBILE ? 1699 : 1698) + POFF;
+const COMFY_PORT = (MOBILE ? 8599 : 8598) + POFF;
+const HELPER_PORT = (MOBILE ? 8999 : 8998) + POFF;
 const SITE_URL = `http://127.0.0.1:${SITE_PORT}/`;
 const HELPER_URL = `http://127.0.0.1:${HELPER_PORT}`;
 const TOKEN = "rp-e2e-token";
-const lmStats = { active: 0, max: 0, calls: 0, extract: 0, overlaps: [], order: [] };
+const lmStats = { active: 0, max: 0, calls: 0, extract: 0, overlaps: [], order: [], privateCalls: [] };
 
 process.env.SITE = SITE_URL;
 process.env.HELPER = HELPER_URL;
@@ -66,7 +67,7 @@ async function startServers() {
     }
     if (req.url === "/__lmstats") {
       res.writeHead(200, { "Content-Type": "application/json" });
-      return res.end(JSON.stringify({ maxConcurrent: lmStats.max, calls: lmStats.calls, extractionCalls: lmStats.extract, overlaps: lmStats.overlaps, order: lmStats.order, scene: lmStats.scene || {}, templateRejected: lmStats.templateRejected || 0, templateErrors: lmStats.templateErrors || [] }));
+      return res.end(JSON.stringify({ maxConcurrent: lmStats.max, calls: lmStats.calls, extractionCalls: lmStats.extract, overlaps: lmStats.overlaps, order: lmStats.order, scene: lmStats.scene || {}, templateRejected: lmStats.templateRejected || 0, templateErrors: lmStats.templateErrors || [], privateCalls: lmStats.privateCalls }));
     }
     if (req.url === "/v1/chat/completions" && req.method === "POST") {
       lmStats.active++; lmStats.calls++; if (lmStats.active > lmStats.max) lmStats.max = lmStats.active;
@@ -91,8 +92,42 @@ async function startServers() {
         const lastUser = [...(j.messages || [])].reverse().find((m) => m.role === "user")?.content || "";
         {
           const all = sys + "\n" + lastUser;
-          const kind = /compact story-state extractor/i.test(sys) ? "extract" : /judging whether a conversation between characters keeps going/i.test(sys) ? "followup" : /deciding who should speak next/i.test(sys) ? "speaker" : /queuetest/.test(all) ? "reply" : "other";
+          const kind = /compact story-state extractor/i.test(sys) ? "extract" : /judging whether a conversation between characters/i.test(sys) ? "followup" : /deciding who should speak next/i.test(sys) ? "speaker" : /queuetest/.test(all) ? "reply" : "other";
           lmStats.order.push(kind + (lmStats.active > 1 ? "!overlap" : ""));
+        }
+
+        // v2.9.0: Private Character Chat handler (enforces single initial system message & captures isolation)
+        if (/\[Private Character Chat —/i.test(sys)) {
+          const msgs = Array.isArray(j.messages) ? j.messages : [];
+          const nonInitialSys = msgs.some((m, idx) => idx > 0 && m.role === "system");
+          if (nonInitialSys) {
+            res.writeHead(500, { "Content-Type": "application/json" });
+            return res.end(JSON.stringify({ error: "System message must be at the beginning" }));
+          }
+          const nameM = /\[Private Character Chat — (.+?) ONLY\]/i.exec(sys);
+          const who = nameM ? nameM[1].trim() : "Character";
+          const allStr = msgs.map((m) => m.content || "").join("\n");
+          const hasBramCard = /\[Your Character: Bram Ironhand\]/.test(sys);
+          const hasCoraCard = /\[Your Character: Cora Vance\]/.test(sys);
+          const hasOtherThought = /PRIV_THOUGHT_(?!${who.split(' ')[0]})/i.test(allStr);
+          lmStats.privateCalls.push({
+            who,
+            nonInitialSys,
+            hasBramCard,
+            hasCoraCard,
+            hasOtherThought,
+            asstCount: msgs.filter((m) => m.role === "assistant").length,
+          });
+          const shortName = who.split(" ")[0];
+          const replyText = "<thought>PRIV_THOUGHT_" + shortName + ": staying strictly in my own private chat.</thought>\n<reply>" + who + " smiles and pours a cup of tea.</reply>";
+          if (!j.stream) {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            return res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: replyText } }] }));
+          }
+          res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+          res.write("data: " + JSON.stringify({ choices: [{ delta: { content: replyText } }] }) + "\n\n");
+          res.write("data: [DONE]\n\n");
+          return res.end();
         }
 
         // 0. Story Mode v2.7.0 handlers: extraction, proactive action, world event, narrator
@@ -130,17 +165,28 @@ async function startServers() {
           return res.end();
         }
 
-        // v2.8.0 follow-up momentum judgment
-        if (/judging whether a conversation between characters keeps going/i.test(sys)) {
+        // v2.9.0 private-chat pass check
+        if (/deciding whether to jump into the conversation right now or pass/i.test(sys)) {
+          const d = /argue/i.test(lastUser)
+            ? { action: "speak", stake: "high", reason: "mock: directly challenged in argument" }
+            : { action: "pass", stake: "none", reason: "mock: nothing new to add" };
+          res.writeHead(200, { "Content-Type": "application/json" });
+          return res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: JSON.stringify(d) } }] }));
+        }
+
+        // v2.8.0 / v2.9.0 follow-up momentum judgment with per-candidate stakes
+        if (/judging whether a conversation between characters/i.test(sys)) {
           const convLines = lastUser.split("\n").filter((l) => l.includes(":") && !l.startsWith("Characters who") && !l.startsWith("Recent conversation") && !l.startsWith("- "));
           const latestLine = convLines[convLines.length - 1] || "";
           const transcript = convLines.join("\n");
-          let j = { continue: false, momentum: 0.1, next: "", signal: "resolved", reason: "mock: conversation settled" };
+          let j = { continue: false, momentum: 0.1, next: "", signal: "resolved", reason: "mock: conversation settled", candidates: [] };
           const roundNo = Number((/Follow-up round (\d+)/.exec(lastUser) || [])[1] || 1);
-          if (/argue/i.test(transcript) && roundNo <= 4 && !/settles the argument/i.test(latestLine)) {
+          if (/fillertest/i.test(transcript) && roundNo === 1) {
+            j = { continue: true, momentum: 0.78, next: "Cora Vance", signal: "ongoing", reason: "mock: Cora wants to chime in", candidates: [{ name: "Cora Vance", stake: "high", reason: "mock: wants to chime in on log" }] };
+          } else if (/argue/i.test(transcript) && roundNo <= 4 && !/settles the argument/i.test(latestLine)) {
             const lastSpeaker = (latestLine.split(":")[0] || "").trim();
             const next = /Bram/.test(lastSpeaker) ? "Cora Vance" : "Bram Ironhand";
-            j = { continue: true, momentum: 0.85, next, signal: "tension", reason: "mock: argument still open" };
+            j = { continue: true, momentum: 0.85, next, signal: "tension", reason: "mock: argument still open", candidates: [{ name: next, stake: "high", reason: "mock: directly involved in argument" }] };
           }
           res.writeHead(200, { "Content-Type": "application/json" });
           return res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: JSON.stringify(j) } }] }));
@@ -153,7 +199,7 @@ async function startServers() {
           let decision = { speakers: ["Bram Ironhand"], reason: "Default speaker", events: [] };
           if (/quiet rain/i.test(latestLine)) {
             decision = { speakers: [], reason: "Pure atmospheric narration; nobody was addressed", events: [] };
-          } else if (/chaintest|both react/i.test(latestLine)) {
+          } else if (/privchattest|chaintest|both react/i.test(latestLine)) {
             decision = { speakers: ["Bram Ironhand", "Cora Vance"], reason: "Bram reacts first and Cora follows up", events: [] };
           } else if (/stoptest/i.test(latestLine)) {
             decision = { speakers: ["Bram Ironhand", "Lyra Dawn"], reason: "Two-speaker chain for stop test", events: [] };
@@ -252,7 +298,9 @@ async function startServers() {
 
         let reply = "";
         let chunkDelay = 0;
-        if (isCont) {
+        if (/fillertest/i.test(scenarioText) && speaker === "Cora Vance") {
+          reply = "Yeah, sounds good.";
+        } else if (isCont) {
           reply = "And furthermore, the stars aligned over the observatory.";
         } else if (isBram && /starlight reactor/i.test(scenarioText)) {
           // Tests private thought + leading Name: strip + user impersonation cutoff!
@@ -1178,7 +1226,7 @@ await p.tap("#rp-cmd-ac .rp-cmd-ac-row");
       await openRpTool(p, "rp-btn-inspect");
       await p.waitForSelector(".rp-insp-followup", { visible: true, timeout: 8000 });
       const fuInsp = await p.$eval(".rp-insp-followup", (el) => el.textContent.replace(/\s+/g, " "));
-      check("v2.8 Inspector shows momentum and per-character chances for the last follow-up round", /Momentum/.test(fuInsp) && /Chance/.test(fuInsp) && /Decision/.test(fuInsp), fuInsp.slice(0, 300));
+      check("v2.9 Inspector shows momentum, stake, reason, and per-character chances for the last follow-up round", /Momentum/.test(fuInsp) && /Stake/.test(fuInsp) && /Reason/.test(fuInsp) && /Chance/.test(fuInsp) && /Decision/.test(fuInsp), fuInsp.slice(0, 350));
       await p.click("#rp-insp-ok");
       await sleep(200);
 
@@ -1187,11 +1235,31 @@ await p.tap("#rp-cmd-ac .rp-cmd-ac-row");
       await p.waitForSelector("#rp-nat-flow", { visible: true });
       await p.$eval("#rp-nat-flow", (el) => el.scrollIntoView({ block: "center" }));
       const natFu = await p.evaluate(() => ({ on: document.getElementById("rp-nat-fu").checked, flow: document.getElementById("rp-nat-flow").value, cap: document.getElementById("rp-nat-fucap").value, decay: document.getElementById("rp-nat-fudecay").value, hint: !!document.getElementById("rp-hint-natFlow") }));
-      check("v2.8 Natural drawer has Conversation flow slider and advanced knobs", natFu.on && natFu.flow === "50" && natFu.cap === "12" && Number(natFu.decay) === 0.8 && natFu.hint, JSON.stringify(natFu));
+      check("v2.9 Natural drawer has conservative Conversation flow default (35) and advanced knobs", natFu.on && natFu.flow === "35" && natFu.cap === "10" && Number(natFu.decay) === 0.72 && natFu.hint, JSON.stringify(natFu));
       await sleep(200);
       await p.screenshot({ path: path.join(SHOT_DIR, "v280-natural-flow-" + TAG + ".png") });
       await p.click("#rp-nat-cancel");
       await sleep(200);
+
+      // v2.9.0: Mundane line -> only direct responder replies, no filler follow-up chain
+      const beforeMundane = await p.evaluate(() => window.LMWRoleplay.state.messages.length);
+      await typeInto("I'm home.");
+      await p.click("#send");
+      await p.waitForFunction(() => window.LMWRoleplay.state.generating, { timeout: 8000 }).catch(() => {});
+      await p.waitForFunction(() => !window.LMWRoleplay.state.generating, { timeout: 30000 });
+      await sleep(300);
+      const mundaneMsgs = await p.evaluate((n) => window.LMWRoleplay.state.messages.slice(n).map((m) => ({ s: m.speaker_name, r: m.role, fu: !!m.extra?.follow_up })), beforeMundane);
+      check("v2.9 mundane line hands back to user with 0 follow-ups", mundaneMsgs.filter((m) => m.r === "assistant").length === 1 && mundaneMsgs.filter((m) => m.fu).length === 0, JSON.stringify(mundaneMsgs));
+
+      // v2.9.0: Filler follow-up reply is silently discarded (not saved) and ends the chain
+      const beforeFiller = await p.evaluate(() => window.LMWRoleplay.state.messages.length);
+      await typeInto("fillertest: check the log");
+      await p.click("#send");
+      await p.waitForFunction(() => window.LMWRoleplay.state.generating, { timeout: 8000 }).catch(() => {});
+      await p.waitForFunction(() => !window.LMWRoleplay.state.generating, { timeout: 30000 });
+      await sleep(300);
+      const fillerMsgs = await p.evaluate((n) => window.LMWRoleplay.state.messages.slice(n).map((m) => ({ s: m.speaker_name, r: m.role, fu: !!m.extra?.follow_up, c: m.content })), beforeFiller);
+      check("v2.9 filler follow-up reply is silently discarded and not saved", fillerMsgs.filter((m) => m.r === "assistant").length === 1 && !fillerMsgs.some((m) => /Yeah, sounds good/i.test(m.c)), JSON.stringify(fillerMsgs));
 
       // Queue while generating
       const beforeQ = await p.evaluate(() => window.LMWRoleplay.state.messages.length);
@@ -1455,13 +1523,118 @@ await p.tap("#rp-cmd-ac .rp-cmd-ac-row");
       check("v2.8.1 Lucy/Cora prompt did not include an empty prior turn", coraCalls.length >= 1 && coraCalls.every((c) => !c.emptyJenny), JSON.stringify(coraCalls));
     }
 
+    // 14c. Separate Character Chats (v2.9.0)
+    {
+      // Open Group Settings (via ⋯ sheet on mobile, direct button on desktop)
+      if (MOBILE) {
+        await p.click("#rp-btn-more");
+        await p.waitForSelector("#rp-tools-sheet", { visible: true, timeout: 4000 });
+        await p.click('#rp-tools-sheet [data-for="rp-btn-grp-edit"]');
+      } else {
+        await p.click("#rp-btn-grp-edit");
+      }
+      await p.waitForSelector("#rp-grp-sepchats", { visible: true, timeout: 5000 });
+      const sepDefaultOff = await p.evaluate(() => !document.getElementById("rp-grp-sepchats").checked);
+      const sepHintText = await p.evaluate(() => document.getElementById("rp-hint-grpSepChats")?.textContent || "");
+      check("v2.9.0 Separate character chats defaults to OFF with speed-tradeoff help text", sepDefaultOff && /prompt caching|slower/i.test(sepHintText), sepHintText);
+      await p.evaluate(() => document.getElementById("rp-grp-sepchats").scrollIntoView({ block: "center" }));
+      await sleep(150);
+      await p.screenshot({ path: path.join(SHOT_DIR, `priv-group-settings-${TAG}.png`) });
+      await p.click("#rp-grp-sepchats");
+      await p.click("#rp-grp-save");
+      await p.waitForSelector("#rp-private-tabs", { visible: true, timeout: 6000 });
+      const privTabsCount = await p.evaluate(() => document.querySelectorAll("#rp-private-tabs .rp-priv-tab").length);
+      check("v2.9.0 Author-view private chat tabs render after enabling", privTabsCount >= 2, "tabs=" + privTabsCount);
+      await p.screenshot({ path: path.join(SHOT_DIR, `priv-tabs-${TAG}.png`) });
+
+      // Send a group message triggering both Bram and Cora in separate private chats
+      const beforeMsgs = await p.evaluate(() => document.querySelectorAll(".rp-msg").length);
+      await p.type("#input", "privchattest Hello everyone, who wants tea?");
+      await p.click("#send");
+      await p.waitForFunction((n) => document.querySelectorAll(".rp-msg").length >= n + 3 && !document.getElementById("rp-typing"), { timeout: 25000 }, beforeMsgs);
+      await sleep(500);
+
+      const pStats = await fetch(`http://127.0.0.1:${LM_PORT}/__lmstats`).then((r) => r.json());
+      const pCalls = pStats.privateCalls || [];
+      const bramCall = pCalls.find((c) => /Bram/.test(c.who));
+      const coraCall = pCalls.find((c) => /Cora/.test(c.who));
+      check("v2.9.0 mock LM captured isolated private-chat prompts for Bram & Cora with 0 non-initial system msgs",
+        !!bramCall && !!coraCall && pCalls.every((c) => !c.nonInitialSys) && bramCall.hasBramCard && !bramCall.hasCoraCard && coraCall.hasCoraCard && !coraCall.hasBramCard,
+        JSON.stringify(pCalls));
+      check("v2.9.0 max LM concurrency remains 1 with separate character chats", pStats.maxConcurrent === 1, "max=" + pStats.maxConcurrent);
+
+      const mainTextClean = await p.evaluate(() => {
+        const bodies = [...document.querySelectorAll(".rp-msg-body")].slice(-2).map((el) => el.textContent || "");
+        return bodies.length >= 2 && bodies.every((t) => !t.includes("PRIV_THOUGHT_") && !t.includes("<reply>")) && bodies.some((t) => /pours a cup of tea/i.test(t));
+      });
+      check("v2.9.0 main chat displays only clean outward replies (no inner thoughts or <reply> tags)", mainTextClean);
+
+      // Open Bram's private chat tab in Author view
+      await p.click('#rp-private-tabs .rp-priv-tab');
+      await p.waitForSelector("#rp-priv-entries .rp-priv-entry", { visible: true, timeout: 6000 });
+      const viewerOk = await p.evaluate(() => {
+        const txt = document.getElementById("rp-priv-entries")?.textContent || "";
+        return txt.includes("Witnessed") && txt.includes("PRIV_THOUGHT_") && txt.includes("Posted to main chat");
+      });
+      check("v2.9.0 Author-view private chat modal shows witnessed perceptions, private reasoning & posted reply", viewerOk);
+      await p.screenshot({ path: path.join(SHOT_DIR, `priv-viewer-${TAG}.png`) });
+
+      // Open Inspector from Private Chat viewer and verify private chat badge
+      await p.click("#rp-priv-inspect");
+      await p.waitForSelector("#rp-insp-priv-tag", { visible: true, timeout: 5000 });
+      const inspPrivOk = await p.evaluate(() => /Private Chat:/i.test(document.getElementById("rp-insp-priv-tag")?.textContent || ""));
+      check("v2.9.0 Inspector shows Private Chat isolation badge", inspPrivOk);
+      await p.click("#rp-insp-ok");
+      await sleep(200);
+
+      // Whisper to Cora -> only Cora's private chat receives it
+      const beforeW = await p.evaluate(() => document.querySelectorAll(".rp-msg").length);
+      await p.type("#input", "/whisper Cora secret_whisper_42");
+      await p.click("#send");
+      await p.waitForFunction((n) => document.querySelectorAll(".rp-msg").length >= n + 1 && !document.getElementById("rp-typing"), { timeout: 20000 }, beforeW);
+      await sleep(500);
+
+      // Check Cora's private chat has secret_whisper_42 and Bram's does not
+      const whisperIsolation = await p.evaluate(async () => {
+        const tabs = [...document.querySelectorAll("#rp-private-tabs .rp-priv-tab")];
+        const bramTab = tabs.find((t) => /Bram/i.test(t.textContent || ""));
+        const coraTab = tabs.find((t) => /Cora/i.test(t.textContent || ""));
+        if (!bramTab || !coraTab) return { ok: false, reason: "missing tabs" };
+        bramTab.click();
+        await new Promise((r) => setTimeout(r, 150));
+        const bramTxt = document.getElementById("rp-priv-entries")?.textContent || "";
+        document.getElementById("rp-priv-close")?.click();
+        await new Promise((r) => setTimeout(r, 100));
+        coraTab.click();
+        await new Promise((r) => setTimeout(r, 150));
+        const coraTxt = document.getElementById("rp-priv-entries")?.textContent || "";
+        document.getElementById("rp-priv-close")?.click();
+        return { ok: coraTxt.includes("secret_whisper_42") && !bramTxt.includes("secret_whisper_42"), coraHas: coraTxt.includes("secret_whisper_42"), bramHas: bramTxt.includes("secret_whisper_42") };
+      });
+      check("v2.9.0 /whisper reaches only target character's private chat", whisperIsolation.ok, JSON.stringify(whisperIsolation));
+
+      // Switch to Character view -> private chat tabs hidden
+      if (MOBILE) {
+        const sc = await p.$("#rp-scene-header");
+        if (sc) await p.click("#rp-scene-header");
+        await sleep(150);
+      }
+      await p.click("#rp-btn-viewmode");
+      await sleep(300);
+      const hiddenInCharView = await p.evaluate(() => !document.getElementById("rp-private-tabs"));
+      check("v2.9.0 Character view hides private character chat tabs", hiddenInCharView);
+      // Switch back to Author view so Privacy Lock test verifies locking hides them too
+      await p.click("#rp-btn-viewmode");
+      await sleep(300);
+    }
+
     // 15. Privacy Lock hides everything immediately
     await p.evaluate(() => {
       window.LMWComfy = Object.assign(window.LMWComfy || {}, { vaultLocked: () => true });
       window.LMWRoleplay.onVaultChange();
     });
     await p.waitForSelector(".rp-lock-banner", { visible: true, timeout: 5000 });
-    check("Privacy Lock immediately hides Roleplay content & scene header", await p.evaluate(() => !document.querySelector(".rp-msg") && !document.querySelector(".rp-thought") && !document.getElementById("rp-typing") && !document.getElementById("rp-scene-header") && !!document.querySelector(".rp-lock-banner")));
+    check("Privacy Lock immediately hides Roleplay content & scene header", await p.evaluate(() => !document.querySelector(".rp-msg") && !document.querySelector(".rp-thought") && !document.getElementById("rp-typing") && !document.getElementById("rp-scene-header") && !document.getElementById("rp-private-tabs") && !!document.querySelector(".rp-lock-banner")));
 
     const templateStats = await (await fetch("http://127.0.0.1:" + LM_PORT + "/__lmstats")).json();
     check("v2.8.2 strict mock template accepted every roleplay request", templateStats.calls > 0 && templateStats.templateRejected === 0, JSON.stringify(templateStats.templateErrors));

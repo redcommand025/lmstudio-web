@@ -48,12 +48,13 @@ test("autocomplete filters commands and completes character / enum arguments", (
   assert.match(txt.hint, /3 hours/);
 });
 
-test("follow-up defaults: gentle decay, cap 12, on by default", () => {
+test("follow-up defaults: conservative flow 35, lower base chance, cap 10, on by default", () => {
   const n = RP.normalizeNaturalSettings();
   assert.equal(n.followUps, true);
-  assert.equal(n.followUpDecay, 0.8);
-  assert.equal(n.followUpBaseChance, 0.6);
-  assert.equal(n.followUpMaxChain, 12);
+  assert.equal(n.followUpFlow, 35);
+  assert.equal(n.followUpDecay, 0.72);
+  assert.equal(n.followUpBaseChance, 0.42);
+  assert.equal(n.followUpMaxChain, 10);
   assert.equal(n.followUpQueueInterrupts, true);
   const sooner = RP.followUpFlowToKnobs(0), longer = RP.followUpFlowToKnobs(100), mid = RP.followUpFlowToKnobs(50);
   assert.ok(sooner.followUpMaxChain < mid.followUpMaxChain && mid.followUpMaxChain < longer.followUpMaxChain);
@@ -72,8 +73,9 @@ test("addressed character always responds, even with unlucky rolls and prior rep
 
 test("decay lowers chance only when momentum is low; high momentum ignores prior replies", () => {
   const calm = [msg("1", null, "R", "Hi"), msg("2", "b", "Bram", "The soup is warm tonight.")];
-  const fresh = RP.decideFollowUp({ group, candidates: chars, messages: calm, counts: {}, rng: () => 0.5 });
-  const tired = RP.decideFollowUp({ group, candidates: chars, messages: calm, counts: { c: 3, l: 3 }, rng: () => 0.5 });
+  const medJ = { ok: true, continue: true, momentum: 0.48, signal: "new_topic", reason: "topic touches Cora's goal", hasCandidateStakes: true, candidateStakes: { c: { stake: "medium", reason: "Cora cooked the soup" }, l: { stake: "medium", reason: "Lyra brought the spices" } } };
+  const fresh = RP.decideFollowUp({ group, candidates: chars, messages: calm, counts: {}, judgment: medJ, rng: () => 0.5 });
+  const tired = RP.decideFollowUp({ group, candidates: chars, messages: calm, counts: { c: 3, l: 3 }, judgment: medJ, rng: () => 0.5 });
   const pc = (d, id) => d.round.find((r) => r.id === id).probability;
   assert.ok(pc(tired, "c") < pc(fresh, "c"), `${pc(tired, "c")} < ${pc(fresh, "c")}`);
   const tense = [msg("1", null, "R", "Hi"), msg("2", "b", "Bram", "You lied to us! I want the truth!")];
@@ -167,4 +169,67 @@ test("queued messages keep order and drain one at a time", () => {
   assert.equal(r.next.text, "second");
   assert.equal(r.queue.length, 0);
   assert.equal(RP.takeNextQueuedMessage([]).next, null);
+});
+
+test("v2.9.0 mundane line hands back to user with no filler chain", () => {
+  const mundane = [msg("1", null, "Boe", "I'm home."), msg("2", "b", "Bram Ironhand", "Welcome back, Boe.")];
+  const d = RP.decideFollowUp({ group, candidates: chars, messages: mundane, counts: { b: 1 }, chainCount: 1, rng: () => 0.0 });
+  assert.equal(d.continue, false);
+  assert.match(d.reason, /handing back to user/i);
+});
+
+test("v2.9.0 stake gating blocks none/low stake non-addressed candidates and passes medium/high stake", () => {
+  const messages = [msg("1", null, "Boe", "I found a rusted key by the docks."), msg("2", "b", "Bram Ironhand", "Looks old.")];
+  const lowOnly = RP.parseFollowUpJudgment(JSON.stringify({
+    continue: true, momentum: 0.55, next: "Cora Vance", signal: "ongoing", reason: "mild reaction",
+    candidates: [
+      { name: "Cora Vance", stake: "low", reason: "would only nod" },
+      { name: "Lyra Dawn", stake: "none", reason: "no connection" },
+    ],
+  }), chars);
+  const dLow = RP.decideFollowUp({ group, candidates: chars, messages, judgment: lowOnly, rng: () => 0.0 });
+  assert.equal(dLow.continue, false);
+  assert.equal(dLow.round.find((r) => r.id === "c").stake, "low");
+  assert.equal(dLow.round.find((r) => r.id === "c").stakeReason, "would only nod");
+
+  const highStake = RP.parseFollowUpJudgment(JSON.stringify({
+    continue: true, momentum: 0.8, next: "Lyra Dawn", signal: "emotional", reason: "key belongs to Lyra's locker",
+    candidates: [
+      { name: "Cora Vance", stake: "none", reason: "unrelated" },
+      { name: "Lyra Dawn", stake: "high", reason: "recognizes her lost locker key" },
+    ],
+  }), chars);
+  const dHigh = RP.decideFollowUp({ group, candidates: chars, messages, judgment: highStake, rng: () => 0.0 });
+  assert.equal(dHigh.continue, true);
+  assert.equal(dHigh.speakerId, "l");
+  assert.equal(dHigh.round.find((r) => r.id === "l").stake, "high");
+  assert.match(dHigh.round.find((r) => r.id === "l").stakeReason, /locker key/);
+  assert.equal(dHigh.round.find((r) => r.id === "c").probability, 0);
+});
+
+test("v2.9.0 no follow-ups in 1:1 chats", () => {
+  const messages = [msg("1", null, "Boe", "Hey!"), msg("2", "b", "Bram", "Why did you say that?")];
+  const d = RP.decideFollowUp({ group: { members: [{ character_id: "b" }] }, candidates: [chars[0]], messages, rng: () => 0.0 });
+  assert.equal(d.continue, false);
+  assert.match(d.reason, /1:1/);
+});
+
+test("v2.9.0 isFillerFollowUpReply discards acknowledgements, nods, echoes and keeps real replies", () => {
+  assert.equal(RP.isFillerFollowUpReply("Yeah, sounds good.").isFiller, true);
+  assert.equal(RP.isFillerFollowUpReply("*Cora nods quietly.*").isFiller, true);
+  assert.equal(RP.isFillerFollowUpReply("I agree.").isFiller, true);
+  const recent = ["Bram checks the rusted iron key by the harbor lantern."];
+  assert.equal(RP.isFillerFollowUpReply("The rusted iron key by the harbor lantern.", recent).isFiller, true);
+  assert.equal(RP.isFillerFollowUpReply("Wait — that key is from my captain's chest! Where did you find it?", recent).isFiller, false);
+  assert.equal(RP.isFillerFollowUpReply("Hold on, I saw the harbor master drop something near the third pier right before the storm hit.", recent).isFiller, false);
+});
+
+test("v2.9.0 private pass check prompt is template-safe and parser respects pass vs medium/high speak", () => {
+  const p = RP.buildPrivatePassCheckPrompt({ character: chars[1], privateEntries: [{ kind: "perception", content: "[Scene] Boe: I'm home." }], recentMainLine: "Welcome back." });
+  assert.equal(p.messages[0].role, "system");
+  assert.ok(p.messages.slice(1).every((m) => m.role !== "system"));
+  assert.equal(RP.parsePrivatePassDecision('{"action":"pass","stake":"none","reason":"nothing to add"}').speak, false);
+  assert.equal(RP.parsePrivatePassDecision('{"action":"speak","stake":"low","reason":"mild agreement"}').speak, false);
+  assert.equal(RP.parsePrivatePassDecision('{"action":"speak","stake":"high","reason":"touches her secret"}').speak, true);
+  assert.equal(RP.parsePrivatePassDecision("pass").speak, false);
 });

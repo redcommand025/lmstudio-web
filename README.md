@@ -31,6 +31,8 @@ A pure static site (HTML/CSS/JS) hosted on GitHub Pages. The multi-step work run
 
 ### Roleplay mode (v2.5.0 / v2.7.0)
 
+**New in v2.9.0 (Separate character chats):** Roleplay groups have an opt-in **Separate character chats** mode where each character thinks and drafts inside their own isolated private perspective log before posting only their finished outward reply to the main chat. Author view adds private-chat tabs to inspect perceptions, whispers, private reasoning, discarded drafts, and rolling summaries; hidden in Character view and under Privacy Lock.
+
 **New in v2.8.2 (Roleplay compatibility):** Roleplay prompts use one leading system message and alternating user and assistant turns, so models with strict chat templates no longer reject them.
 
 **New in v2.8.1 (Roleplay identity):** group characters keep their own voice: other characters' lines are no longer sent as the speaker's own turns, empty reasoning-only replies are retried or reported instead of saved, and a reply written as another character is regenerated once.

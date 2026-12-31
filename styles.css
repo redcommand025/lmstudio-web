@@ -4645,3 +4645,112 @@ summary > .help-sub { display: block; margin-top: 2px; }
 .rp-fu-table { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 6px; }
 .rp-fu-table th, .rp-fu-table td { text-align: left; padding: 3px 4px; border-bottom: 1px solid var(--border); }
 .rp-queue-indicator { font-size: 11.5px; color: var(--muted, #9aa0b4); padding: 2px 10px 6px; }
+
+/* ---------- Separate Character Chats (v2.9.0) ---------- */
+.rp-private-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px 6px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  border-top: 1px solid var(--border, rgba(255,255,255,.08));
+}
+.rp-private-tabs::-webkit-scrollbar { display: none; }
+.rp-priv-label {
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.rp-priv-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border, rgba(255,255,255,.14));
+  background: var(--bg2, rgba(255,255,255,.04));
+  color: var(--fg);
+  font-size: 12px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+.rp-priv-tab:hover, .rp-priv-tab.active {
+  border-color: var(--accent, #6ea8fe);
+  background: rgba(110,168,254,.14);
+}
+.rp-priv-cnt {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: rgba(255,255,255,.1);
+  color: var(--muted);
+}
+.rp-priv-modal-tabs {
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  padding-bottom: 8px;
+  margin-bottom: 8px;
+  border-bottom: 1px solid var(--border, rgba(255,255,255,.08));
+}
+.rp-priv-summary {
+  padding: 8px 10px;
+  margin-bottom: 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border, rgba(255,255,255,.12));
+  background: rgba(110,168,254,.08);
+  font-size: 12px;
+}
+.rp-priv-entries {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 52vh;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+.rp-priv-entry {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border, rgba(255,255,255,.1));
+  background: var(--bg2, rgba(255,255,255,.03));
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+.rp-priv-entry.whisper {
+  border-color: rgba(245,158,11,.4);
+  background: rgba(245,158,11,.08);
+}
+.rp-priv-entry.note {
+  font-style: italic;
+  color: var(--muted);
+  font-size: 12px;
+}
+.rp-priv-entry-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 5px;
+  font-size: 11px;
+}
+.rp-priv-thought, .rp-priv-draft, .rp-priv-reply, .rp-priv-mems {
+  margin-top: 6px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  font-size: 12px;
+}
+.rp-priv-thought {
+  background: rgba(139,92,246,.1);
+  border-left: 3px solid rgba(139,92,246,.6);
+}
+.rp-priv-draft {
+  background: rgba(245,158,11,.08);
+  border-left: 3px solid rgba(245,158,11,.55);
+}
+.rp-priv-reply {
+  background: rgba(16,185,129,.08);
+  border-left: 3px solid rgba(16,185,129,.55);
+}

@@ -1503,6 +1503,9 @@ export const DEFAULT_NATURAL_SETTINGS = {
   pacingMinMs: 800,
   pacingMaxMs: 2500,
   pacingInOneOnOne: false,
+  separateChats: false,
+  separateChatsDraftRevise: false,
+  separateChatsSummaryBudget: 2400,
 };
 
 export function normalizeNaturalSettings(chatSettings = null, groupSettings = null) {
@@ -1543,6 +1546,9 @@ export function normalizeNaturalSettings(chatSettings = null, groupSettings = nu
     pacingMinMs: minMs,
     pacingMaxMs: maxMs,
     pacingInOneOnOne: !!merged.pacingInOneOnOne,
+    separateChats: !!merged.separateChats,
+    separateChatsDraftRevise: !!merged.separateChatsDraftRevise,
+    separateChatsSummaryBudget: clampInt(merged.separateChatsSummaryBudget, 600, 12000, DEFAULT_NATURAL_SETTINGS.separateChatsSummaryBudget),
     ...normalizeFollowUpSettings(merged),
   };
 }
@@ -3202,23 +3208,23 @@ export function slashAutocomplete(input, { characters = [] } = {}) {
 // =============================================================================
 export const DEFAULT_FOLLOWUP_SETTINGS = {
   followUps: true,
-  followUpBaseChance: 0.6,
-  followUpDecay: 0.8,
+  followUpBaseChance: 0.42,
+  followUpDecay: 0.72,
   followUpAddressedBoost: 0.3,
-  followUpMaxChain: 12,
+  followUpMaxChain: 10,
   followUpQueueInterrupts: true,
-  followUpFlow: 50,
+  followUpFlow: 35,
 };
 
 // Slider 0 (wind down sooner) .. 100 (keep talking longer) -> knobs.
 export function followUpFlowToKnobs(flow) {
   const f = Math.max(0, Math.min(100, Number(flow)));
-  const t = (Number.isFinite(f) ? f : 50) / 100;
+  const t = (Number.isFinite(f) ? f : 35) / 100;
   const lerp = (a, b) => Math.round((a + (b - a) * t) * 100) / 100;
   return {
     followUpFlow: Math.round(t * 100),
-    followUpBaseChance: lerp(0.35, 0.85),
-    followUpDecay: lerp(0.6, 0.95),
+    followUpBaseChance: lerp(0.2, 0.8),
+    followUpDecay: lerp(0.55, 0.92),
     followUpMaxChain: Math.round(6 + 12 * t),
   };
 }
@@ -3270,10 +3276,15 @@ export function heuristicMomentum(text, { addressed = [], repetitive = false } =
   if (addressed.length) return { momentum: 0.85, signal: "direct_address", reason: addressed.map((c) => c.name).join(", ") + " was addressed directly" };
   if (t.includes("?")) return { momentum: 0.8, signal: "open_question", reason: "An open question is waiting for an answer" };
   if (TENSION_RX.test(t)) return { momentum: 0.7, signal: "tension", reason: "Tension or strong emotion in the last reply" };
-  return { momentum: 0.5, signal: "neutral", reason: "Ordinary conversation" };
+  return { momentum: 0.15, signal: "mundane", reason: "No concrete hook or stake; hand back to the user" };
 }
 
-const WIND_DOWN_SIGNALS = new Set(["resolved", "goodbye", "nothing_to_add", "nothing to add", "wind_down", "repetitive"]);
+const WIND_DOWN_SIGNALS = new Set(["resolved", "goodbye", "nothing_to_add", "nothing to add", "wind_down", "repetitive", "mundane"]);
+const VALID_STAKES = new Set(["none", "low", "medium", "high"]);
+const normStake = (s) => {
+  const v = String(s || "").toLowerCase().trim();
+  return VALID_STAKES.has(v) ? v : "none";
+};
 
 export function buildFollowUpPrompt({ candidates = [], messages = [], persona = null, lastSpeakerName = "", counts = {}, round = 1 } = {}) {
   const userName = persona?.name || "User";
@@ -3284,21 +3295,24 @@ export function buildFollowUpPrompt({ candidates = [], messages = [], persona = 
   }).join("\n");
   const lines = candidates.map((c) => "- " + c.name + " (talkativeness " + Number(c.talkativeness ?? 0.5).toFixed(2) + ", replied " + (counts[c.id] || 0) + "x since " + userName + " last spoke)");
   const sys = [
-    "You are a roleplay scene director judging whether a conversation between characters keeps going.",
+    "You are a roleplay scene director judging whether a conversation between characters genuinely needs to continue or should hand back to " + userName + ".",
     "Respond ONLY with one compact JSON object:",
-    '{"continue":true|false,"momentum":0.0-1.0,"next":"Name or empty","signal":"question|direct_address|tension|new_topic|emotional|pending_action|resolved|goodbye|nothing_to_add|repetitive","reason":"brief reason"}',
+    '{"continue":true|false,"momentum":0.0-1.0,"next":"Name or empty","signal":"question|direct_address|tension|new_topic|emotional|pending_action|resolved|goodbye|nothing_to_add|repetitive","reason":"brief reason","candidates":[{"name":"Name","stake":"none|low|medium|high","reason":"concrete reason tied to this character"}]}',
     "Rules:",
-    "- continue=true and high momentum when the last reply leaves an unanswered question, addresses someone, shows disagreement or tension, raises a new topic, lands an emotional beat, or sets up an action.",
-    "- continue=false and low momentum when the exchange is resolved, someone said goodbye, nobody has anything to add, or the characters are repeating themselves.",
-    "- next: the character from the list who would most naturally respond. Never pick " + (lastSpeakerName || "the last speaker") + " unless nobody else fits.",
+    "- Default to handing the turn back to " + userName + " (continue=false, low momentum). Silence is natural.",
+    "- Do NOT have a character respond just to acknowledge, agree, echo, or fill silence. Silence is natural.",
+    "- A non-addressed character may only get medium or high stake if there is a concrete reason tied to them: directly addressed or named, a question aimed at the group they'd answer, the topic touches their goals/secrets/relationships/needs, they disagree or are emotionally affected, or they have genuinely new information.",
+    "- Give stake='none' or 'low' to anyone who would only nod, agree, react mildly, or echo what was already said.",
+    "- continue=true ONLY when at least one candidate has medium or high stake (or was directly addressed).",
+    "- next: the medium/high-stake character who would most naturally respond. Never pick " + (lastSpeakerName || "the last speaker") + " unless nobody else fits.",
     "- Judge the conversation itself; do not write dialogue.",
   ].join("\n");
-  const usr = ["Characters who could respond:", lines.join("\n") || "(none)", "", "Recent conversation:", transcript || "(start)", "", "Follow-up round " + round + ". Does the conversation continue, and who responds? JSON only."].join("\n");
-  return { messages: [{ role: "system", content: sys }, { role: "user", content: usr }], promptPreview: "[SYSTEM]\n" + sys + "\n\n[USER]\n" + usr };
+  const usr = ["Characters who could respond:", lines.join("\n") || "(none)", "", "Recent conversation:", transcript || "(start)", "", "Follow-up round " + round + ". Evaluate each candidate's stake & concrete reason, and whether the conversation continues. JSON only."].join("\n");
+  return { messages: normalizeChatMessages([{ role: "system", content: sys }, { role: "user", content: usr }]), promptPreview: "[SYSTEM]\n" + sys + "\n\n[USER]\n" + usr };
 }
 
 export function parseFollowUpJudgment(rawText, candidates = []) {
-  const cleaned = String(rawText || "").replace(/<think>[\s\S]*?<\/think>/gi, "").replace(/```(?:json)?/gi, "").replace(/```/g, "").trim();
+  const cleaned = String(rawText || "").replace(/<think>[\s\S]*?<\/think>/gi, "").replace(/\x60\x60\x60(?:json)?/gi, "").replace(/\x60\x60\x60/g, "").trim();
   const a = cleaned.indexOf("{"), b = cleaned.lastIndexOf("}");
   let obj = null;
   if (a >= 0 && b > a) {
@@ -3313,18 +3327,34 @@ export function parseFollowUpJudgment(rawText, candidates = []) {
   const signal = String(obj.signal || "").toLowerCase().trim();
   let cont = obj.continue;
   if (typeof cont === "string") cont = !/^(false|no|0|stop|end)$/i.test(cont.trim());
-  if (typeof cont !== "boolean") cont = momentum != null ? momentum >= 0.35 : !WIND_DOWN_SIGNALS.has(signal);
+  if (typeof cont !== "boolean") cont = momentum != null ? momentum >= 0.45 : !WIND_DOWN_SIGNALS.has(signal);
   if (momentum == null) momentum = cont ? (WIND_DOWN_SIGNALS.has(signal) ? 0.3 : 0.65) : 0.15;
   const nextChar = obj.next ? matchCharacterByName(String(obj.next), candidates) : null;
+  const candidateStakes = {};
+  if (Array.isArray(obj.candidates)) {
+    for (const item of obj.candidates) {
+      if (!item || typeof item !== "object" || !item.name) continue;
+      const mc = matchCharacterByName(String(item.name), candidates);
+      if (!mc) continue;
+      candidateStakes[mc.id] = { stake: normStake(item.stake), reason: String(item.reason || "").trim().slice(0, 180) };
+    }
+  } else if (obj.stakes && typeof obj.stakes === "object") {
+    for (const [k, v] of Object.entries(obj.stakes)) {
+      const mc = matchCharacterByName(k, candidates);
+      if (!mc) continue;
+      const st = typeof v === "string" ? normStake(v) : normStake(v?.stake);
+      const rs = typeof v === "object" && v ? String(v.reason || "").trim().slice(0, 180) : "";
+      candidateStakes[mc.id] = { stake: st, reason: rs };
+    }
+  }
   return {
     ok: true, continue: cont, momentum, signal, reason: String(obj.reason || "").trim().slice(0, 200),
     nextId: nextChar?.id || null, nextName: nextChar?.name || "",
+    candidateStakes, hasCandidateStakes: Object.keys(candidateStakes).length > 0,
     newTopic: signal === "new_topic" || obj.new_topic === true, raw: cleaned.slice(0, 400),
   };
 }
 
-// Decide whether someone responds after the latest character reply, and who.
-// candidates: present, unmuted, awake characters [{id,name,talkativeness}] (already filtered).
 export function decideFollowUp({
   group = null, candidates = [], messages = [], settings = null, counts = {}, chainCount = 0,
   judgment = null, rng = Math.random, lastSpeakerId = null, resetDecay = false,
@@ -3335,23 +3365,24 @@ export function decideFollowUp({
   const last = visible[visible.length - 1] || null;
   const lastText = last ? extractThought(activeSwipeText(last)).publicText : "";
   const lastId = lastSpeakerId || (last?.role === "assistant" ? last.speaker_id : null);
-  let pool = candidates.filter((c) => allowSelf || candidates.length <= 1 || c.id !== lastId);
   const out = { continue: false, speakerId: null, speakerName: "", reason: "", momentum: 0, signal: "", source: judgment?.ok ? "model" : "rules", round: [], chainCount, capHit: false, resetDecay: false, counts: { ...counts } };
   if (!nat.followUps) { out.reason = "Follow-up replies are off"; return out; }
+  if (!group || candidates.length < 2) { out.reason = "No follow-ups in 1:1 chats"; return out; }
+  let pool = candidates.filter((c) => allowSelf || candidates.length <= 1 || c.id !== lastId);
   if (!pool.length) { out.reason = "Nobody else can respond"; return out; }
   if (chainCount >= nat.followUpMaxChain) {
     out.capHit = true;
     out.reason = "Reached the limit of " + nat.followUpMaxChain + " replies for this turn; ending after the last complete reply";
-    out.round = pool.map((c) => ({ id: c.id, name: c.name, probability: 0, roll: null, decision: "skipped (limit reached)", addressed: false, timesResponded: counts[c.id] || 0 }));
+    out.round = pool.map((c) => ({ id: c.id, name: c.name, probability: 0, roll: null, stake: "none", stakeReason: "", decision: "skipped (limit reached)", addressed: false, timesResponded: counts[c.id] || 0 }));
     return out;
   }
-
   const addressed = findAddressedCharacters(lastText, pool);
   const recentAsst = visible.filter((m) => m.role === "assistant").slice(-5, -1).map((m) => activeSwipeText(m));
   const rep = detectRepeatedPhrases(lastText, recentAsst, { ngramSize: 3, minHits: 2 });
   const repetitive = !!rep.hasRepetition;
-
   let momentum, signal, mreason, modelWantsStop = false, proposedId = null, newTopic = false;
+  const candidateStakes = (judgment && judgment.ok && judgment.candidateStakes) ? judgment.candidateStakes : {};
+  const hasExplicitStakes = !!(judgment && judgment.ok && judgment.hasCandidateStakes);
   if (judgment && judgment.ok) {
     momentum = judgment.momentum; signal = judgment.signal || ""; mreason = judgment.reason || "";
     modelWantsStop = judgment.continue === false;
@@ -3360,21 +3391,22 @@ export function decideFollowUp({
   } else {
     const h = heuristicMomentum(lastText, { addressed, repetitive });
     momentum = h.momentum; signal = h.signal; mreason = h.reason;
-    modelWantsStop = signal === "resolved";
+    modelWantsStop = signal === "resolved" || signal === "mundane";
   }
   if (repetitive) { momentum = Math.min(momentum, 0.3); signal = signal || "repetitive"; mreason = (mreason ? mreason + "; " : "") + "repeated phrases detected"; }
   out.momentum = Math.round(momentum * 100) / 100;
   out.signal = signal;
   out.repetitive = repetitive;
-
   const mustRespond = addressed.length > 0;
   const hasQuestion = lastText.includes("?");
-  if (!mustRespond && !hasQuestion && (modelWantsStop || momentum < 0.2)) {
-    out.reason = "Conversation winds down: " + (mreason || signal || "low momentum");
-    out.round = pool.map((c) => ({ id: c.id, name: c.name, probability: 0, addressed: false, decision: "wind-down" }));
+  if (!mustRespond && !hasQuestion && (modelWantsStop || momentum < 0.25)) {
+    out.reason = "Handing back to user: " + (mreason || signal || "no concrete reason to jump in");
+    out.round = pool.map((c) => {
+      const si = candidateStakes[c.id];
+      return { id: c.id, name: c.name, probability: 0, addressed: false, stake: si?.stake || "none", stakeReason: si?.reason || mreason || "", decision: "stays quiet (hand back to user)" };
+    });
     return out;
   }
-
   const doReset = resetDecay || newTopic;
   out.resetDecay = doReset;
   const lowMomentum = momentum <= 0.5 || repetitive;
@@ -3383,42 +3415,131 @@ export function decideFollowUp({
     const talk = Number(c.talkativeness ?? 0.5);
     const talkFactor = 0.75 + 0.5 * Math.max(0, Math.min(1, Number.isFinite(talk) ? talk : 0.5));
     const decayPow = lowMomentum ? Math.pow(nat.followUpDecay, times) * (repetitive ? 0.6 : 1) : 1;
-    let p = nat.followUpBaseChance * talkFactor * decayPow;
     const isAddr = addressed.some((a) => a.id === c.id);
-    if (isAddr) p += nat.followUpAddressedBoost;
-    if (momentum >= 0.7) p = Math.max(p, 0.9);
-    else if (momentum >= 0.5) p = Math.max(p, 0.5);
-    if (c.id === proposedId && !lowMomentum) p = Math.max(p, FOLLOWUP_FLOOR);
-    if (isAddr) p = 1;
-    p = Math.max(0, Math.min(1, p));
-    return { id: c.id, name: c.name, probability: Math.round(p * 100) / 100, timesResponded: times, addressed: isAddr, proposed: c.id === proposedId, roll: null, passed: false, decision: "" };
+    const si = candidateStakes[c.id] || null;
+    const stake = isAddr ? "high" : (hasExplicitStakes ? (si ? si.stake : "none") : (momentum >= 0.7 ? "high" : momentum >= 0.5 ? "medium" : "low"));
+    const stakeReason = isAddr ? "directly addressed" : (si?.reason || (c.id === proposedId ? mreason : "") || (stake === "high" || stake === "medium" ? mreason : "no concrete stake"));
+    const stakeEligible = isAddr || stake === "medium" || stake === "high";
+    let p = 0;
+    if (stakeEligible) {
+      p = nat.followUpBaseChance * talkFactor * decayPow;
+      if (isAddr) p += nat.followUpAddressedBoost;
+      if (stake === "high" && momentum >= 0.7) p = Math.max(p, 0.9);
+      else if (stake === "medium" && momentum >= 0.5) p = Math.max(p, 0.45);
+      if (c.id === proposedId && !lowMomentum) p = Math.max(p, FOLLOWUP_FLOOR);
+      if (isAddr) p = 1;
+      p = Math.max(0, Math.min(1, p));
+    }
+    return {
+      id: c.id, name: c.name, probability: Math.round(p * 100) / 100,
+      timesResponded: times, addressed: isAddr, proposed: c.id === proposedId,
+      stake, stakeReason, stakeEligible,
+      roll: null, passed: false, decision: stakeEligible ? "" : "stays quiet (" + stake + " stake)",
+    };
   });
-
   let chosen = null;
   if (mustRespond) {
     chosen = rows.find((r) => r.addressed);
     chosen.passed = true; chosen.decision = "addressed — always responds";
   } else {
-    for (const r of rows) { r.roll = Math.round(rng() * 1000) / 1000; r.passed = r.roll < r.probability; }
-    const passers = rows.filter((r) => r.passed);
+    const eligible = rows.filter((r) => r.stakeEligible);
+    for (const r of eligible) { r.roll = Math.round(rng() * 1000) / 1000; r.passed = r.roll < r.probability; }
+    const passers = eligible.filter((r) => r.passed);
     if (passers.length) {
       const prop = passers.find((r) => r.proposed);
       chosen = prop || passers.slice().sort((a, b) => b.probability - a.probability)[0];
-    } else if (hasQuestion && nat.forceReplyOnQuestion !== false) {
-      chosen = rows.find((r) => r.proposed) || rows.slice().sort((a, b) => b.probability - a.probability)[0];
+    } else if (hasQuestion && nat.forceReplyOnQuestion !== false && eligible.length) {
+      chosen = eligible.find((r) => r.proposed) || eligible.slice().sort((a, b) => b.probability - a.probability)[0];
       chosen.decision = "open question — answered";
       chosen.passed = true;
     }
-    for (const r of rows) if (!r.decision) r.decision = r === chosen ? "responds" : (r.passed ? "passed, not picked" : "did not pass");
+    for (const r of rows) if (!r.decision) r.decision = r === chosen ? ("responds (" + r.stake + " stake)") : (r.passed ? "passed, not picked" : "did not pass");
   }
   out.round = rows;
   out.momentumReason = mreason;
-  if (!chosen) { out.reason = "Nobody picked up the conversation (" + (mreason || signal || "low momentum") + ")"; return out; }
+  if (!chosen) { out.reason = "Nobody had a strong reason to jump in (" + (mreason || signal || "hand back to user") + ")"; return out; }
   out.continue = true;
   out.speakerId = chosen.id;
   out.speakerName = chosen.name;
-  out.reason = (chosen.addressed ? chosen.name + " was addressed directly" : chosen.name + " responds") + (mreason ? " — " + mreason : "");
+  out.chosenStake = chosen.stake;
+  out.chosenReason = chosen.stakeReason;
+  out.reason = (chosen.addressed ? chosen.name + " was addressed directly" : chosen.name + " responds (" + chosen.stake + " stake)") + (chosen.stakeReason && !chosen.addressed ? " — " + chosen.stakeReason : (mreason ? " — " + mreason : ""));
   return out;
+}
+
+const FILLER_ACK_RX = /^(?:(?:yeah|yep|yup|yes|no|nah|nope|ok|okay|sure|alright|all\s+right|right|true|agreed|i\s+agree|makes\s+sense|fair\s+enough|sounds\s+good|good\s+point|got\s+it|understood|noted|fine|thanks|thank\s+you|hmm+|mhmm+|uh-huh|indeed|same|me\s+too|for\s+sure|totally|definitely|exactly|fair|cool|nice|great|welcome\s+back|glad\s+you(?:'re|\s+are)\s+back|good\s+to\s+see\s+you)[\s,!.~-]*){1,3}$/i;
+const FILLER_GESTURE_RX = /^[*_][^\n*_]{1,80}\b(?:nods?|smiles?|shrugs?|agrees?|listens?|stays? quiet|says? nothing|gives? a (?:small |brief )?nod|hummed|hums?|glances?)\b[^\n*_]{0,40}[*_][.!\s]*$/i;
+
+export function isFillerFollowUpReply(candidateText, recentTexts = []) {
+  const pub = extractThought(String(candidateText || "")).publicText.trim();
+  if (!pub) return { isFiller: true, reason: "empty reply" };
+  const words = pub.split(/\s+/).filter(Boolean);
+  if (pub.includes("?")) return { isFiller: false, reason: "" };
+  const strippedQuotes = pub.replace(/^["“'‘]+|["”'’]+$/g, "").trim();
+  if (words.length <= 14 && (FILLER_ACK_RX.test(strippedQuotes) || FILLER_GESTURE_RX.test(pub))) {
+    return { isFiller: true, reason: "short acknowledgement/agreement filler" };
+  }
+  const recent = (Array.isArray(recentTexts) ? recentTexts : []).slice(-3).map((t) => extractThought(String(t || "")).publicText);
+  if (recent.length) {
+    const rep = detectRepeatedPhrases(pub, recent, { ngramSize: 3, minHits: 2 });
+    if (rep.hasRepetition && words.length <= 24) return { isFiller: true, reason: "echoes recent turns" };
+    if (words.length <= 18) {
+      const tokenize = (s) => (String(s || "").toLowerCase().match(/[a-z0-9]{4,}/g) || []);
+      const candToks = tokenize(pub);
+      const recentSet = new Set(recent.flatMap(tokenize));
+      if (candToks.length >= 3) {
+        const overlap = candToks.filter((w) => recentSet.has(w)).length / candToks.length;
+        if (overlap >= 0.72) return { isFiller: true, reason: "low novelty vs recent turns" };
+      }
+    }
+  }
+  return { isFiller: false, reason: "" };
+}
+
+export function buildPrivatePassCheckPrompt({ character, privateEntries = [], privateSummary = "", recentMainLine = "", userName = "User", storyState = null } = {}) {
+  const activeChar = normalizeCharacter(character || {});
+  const recent = (Array.isArray(privateEntries) ? privateEntries.slice(-6) : [])
+    .map((e) => (e.kind === "turn" ? (activeChar.name + ": " + e.content) : String(e.content || "")))
+    .filter(Boolean).join("\n");
+  let goalsLine = "";
+  if (storyState && activeChar.id) {
+    const st = normalizeStoryState(storyState);
+    const sp = ensureCharacterSpace(st, activeChar.id, activeChar);
+    const gs = [...(sp.goals?.shortTerm || []), ...(sp.goals?.longTerm || [])].filter((g) => g.status === "active").map((g) => g.text);
+    if (gs.length) goalsLine = "Your active goals: " + gs.join("; ");
+  }
+  const sys = [
+    "You are " + activeChar.name + " in your private character chat deciding whether to jump into the conversation right now or pass.",
+    "Do NOT speak just to acknowledge, agree, echo, or fill silence. Silence is natural. Default to 'pass' unless you have a concrete personal reason to speak: you were addressed or named, a question was aimed at the group that you'd answer, the topic touches your goals/secrets/relationships/needs, you disagree or are emotionally affected, or you have genuinely new information.",
+    'Respond ONLY with one compact JSON object: {"action":"speak"|"pass","stake":"none"|"low"|"medium"|"high","reason":"brief reason"}',
+  ].join("\n");
+  const usr = [
+    privateSummary ? ("Private summary: " + privateSummary) : "",
+    goalsLine,
+    recent ? ("Your recent private log:\n" + recent) : "",
+    recentMainLine ? ("Latest line you just heard:\n" + recentMainLine) : "",
+    "Should " + activeChar.name + " speak now or pass? JSON only.",
+  ].filter(Boolean).join("\n\n");
+  return { messages: normalizeChatMessages([{ role: "system", content: sys }, { role: "user", content: usr }]) };
+}
+
+export function parsePrivatePassDecision(rawText) {
+  const cleaned = String(rawText || "").replace(/<think>[\s\S]*?<\/think>/gi, "").replace(/\x60\x60\x60(?:json)?/gi, "").replace(/\x60\x60\x60/g, "").trim();
+  const a = cleaned.indexOf("{"), b = cleaned.lastIndexOf("}");
+  if (a >= 0 && b > a) {
+    try {
+      const obj = JSON.parse(cleaned.slice(a, b + 1));
+      const action = String(obj.action || "").toLowerCase().trim();
+      const stake = normStake(obj.stake || (action === "speak" ? "medium" : "none"));
+      const reason = String(obj.reason || "").trim().slice(0, 180);
+      const speak = action === "speak" && (stake === "medium" || stake === "high");
+      return { speak, stake, reason };
+    } catch {}
+  }
+  if (/\bpass\b/i.test(cleaned) && !/\bspeak\b/i.test(cleaned)) {
+    return { speak: false, stake: "none", reason: "passed in private chat" };
+  }
+  return { speak: false, stake: "low", reason: "unclear — defaulting to pass" };
 }
 
 // =============================================================================
@@ -3434,4 +3555,539 @@ export function takeNextQueuedMessage(queue) {
   const q = Array.isArray(queue) ? queue.slice() : [];
   const next = q.shift() || null;
   return { next, queue: q };
+}
+
+// =============================================================================
+// 14. Separate Character Chats (v2.9.0)
+// =============================================================================
+
+export const DEFAULT_PRIVATE_CHAT_SETTINGS = {
+  separateChats: false,
+  separateChatsDraftRevise: false,
+  separateChatsSummaryBudget: 2400,
+};
+
+export function renderPerceptionForCharacter(mainMsg, targetCharId, { userName = "User", charsById = null, presenceStates = null } = {}) {
+  if (!mainMsg || !targetCharId) return { witnessed: false, reason: "invalid" };
+  if (mainMsg.hidden) return { witnessed: false, reason: "hidden" };
+  const isSelf = mainMsg.speaker_id === targetCharId;
+  const whisperTo = mainMsg.extra?.whisper_to || null;
+  if (whisperTo && whisperTo !== targetCharId && !isSelf) {
+    return { witnessed: false, reason: "whisper" };
+  }
+  const msgPerc = mainMsg.extra?.perception && typeof mainMsg.extra.perception === "object"
+    ? mainMsg.extra.perception[targetCharId]
+    : (presenceStates && typeof presenceStates === "object" ? presenceStates[targetCharId] : null);
+  if (!isSelf && msgPerc && msgPerc !== "present" && !mainMsg.is_system && mainMsg.role !== "system") {
+    return { witnessed: false, reason: msgPerc };
+  }
+  const wits = mainMsg.extra?.witnesses;
+  if (!isSelf && Array.isArray(wits) && !wits.includes(targetCharId) && !mainMsg.is_system && mainMsg.role !== "system") {
+    return { witnessed: false, reason: "absent" };
+  }
+
+  const rawText = activeSwipeText(mainMsg);
+  const publicText = visibleReplyText(rawText);
+  if (!publicText && !isSelf) return { witnessed: false, reason: "empty" };
+
+  if (isSelf) {
+    const ownThought = activeSwipeThought(mainMsg) || extractThought(rawText).thought || "";
+    const selfName = mainMsg.speaker_name || charsById?.get?.(targetCharId)?.name || "Character";
+    return {
+      witnessed: true,
+      isSelf: true,
+      kind: "turn",
+      speakerName: selfName,
+      content: publicText,
+      thought: ownThought,
+      extra: { ...(whisperTo ? { whisper: true, whisper_to: whisperTo } : {}) },
+    };
+  }
+
+  const isSys = !!(mainMsg.is_system || mainMsg.role === "system");
+  const speakerName = isSys
+    ? "Scene"
+    : (mainMsg.role === "user"
+      ? (mainMsg.speaker_name || userName)
+      : (mainMsg.speaker_name || (mainMsg.speaker_id && charsById?.get?.(mainMsg.speaker_id)?.name) || "Someone"));
+
+  let content = "";
+  if (whisperTo === targetCharId) {
+    content = "[Whispered to you by " + speakerName + "] " + publicText;
+  } else if (isSys) {
+    content = "[Scene] " + publicText;
+  } else if (mainMsg.role === "user") {
+    content = "[Scene] " + speakerName + ": " + publicText;
+  } else {
+    content = "[Heard] " + speakerName + ": " + publicText;
+  }
+
+  return {
+    witnessed: true,
+    isSelf: false,
+    kind: "perception",
+    speakerName,
+    content,
+    thought: "",
+    extra: { ...(whisperTo === targetCharId ? { whisper: true } : {}), ...(mainMsg.extra?.narrator ? { narrator: true } : {}) },
+  };
+}
+
+export function seedPrivateChatFromHistory(mainMessages = [], targetChar, { userName = "User", charsById = null, presenceStates = null, gapMarker = true } = {}) {
+  const charId = targetChar?.id || targetChar;
+  const entries = [];
+  let seq = 0;
+  let seededUpToSeq = -1;
+  let gapRun = 0;
+  let gapReason = "not present in the scene";
+
+  const flushGap = () => {
+    if (gapRun > 0 && gapMarker) {
+      entries.push({
+        seq: seq++,
+        kind: "note",
+        main_msg_id: null,
+        speaker_name: "Scene",
+        content: "[Note: " + gapRun + " message" + (gapRun === 1 ? "" : "s") + " occurred while you were " + gapReason + ".]",
+        thought: "",
+        drafts: [],
+        recalled_memories: [],
+        extra: { gap: true },
+      });
+    }
+    gapRun = 0;
+    gapReason = "not present in the scene";
+  };
+
+  for (const m of (Array.isArray(mainMessages) ? mainMessages : [])) {
+    if (m.hidden) continue;
+    const msgSeq = Number.isFinite(Number(m.seq)) ? Number(m.seq) : seededUpToSeq + 1;
+    if (msgSeq > seededUpToSeq) seededUpToSeq = msgSeq;
+    const res = renderPerceptionForCharacter(m, charId, { userName, charsById, presenceStates });
+    if (!res.witnessed) {
+      if (res.reason !== "whisper" && res.reason !== "empty" && res.reason !== "hidden") {
+        gapRun++;
+        if (res.reason === "asleep") gapReason = "asleep";
+        else if (res.reason === "unconscious") gapReason = "unconscious";
+        else if (res.reason === "distant") gapReason = "too far away to hear";
+        else gapReason = "not present in the scene";
+      }
+      continue;
+    }
+    flushGap();
+    entries.push({
+      seq: seq++,
+      kind: res.kind,
+      main_msg_id: m.id || null,
+      speaker_name: res.speakerName,
+      content: res.content,
+      thought: res.thought || "",
+      drafts: [],
+      recalled_memories: [],
+      extra: res.extra || {},
+    });
+  }
+  flushGap();
+  return { entries, seededUpToSeq };
+}
+
+export function propagateMainMessageToPrivateChats(mainMsg, members = [], { userName = "User", charsById = null, presenceStates = null, existingByChar = null, skipCharIds = null } = {}) {
+  const skip = skipCharIds instanceof Set ? skipCharIds : new Set(Array.isArray(skipCharIds) ? skipCharIds : []);
+  const byCharId = {};
+  const entries = [];
+  for (const ch of (Array.isArray(members) ? members : [])) {
+    const cid = ch?.id || ch;
+    if (!cid || skip.has(cid)) continue;
+    const existing = existingByChar instanceof Map ? (existingByChar.get(cid) || []) : (existingByChar?.[cid] || []);
+    if (mainMsg?.id && existing.some((e) => e.main_msg_id === mainMsg.id)) continue;
+    const res = renderPerceptionForCharacter(mainMsg, cid, { userName, charsById, presenceStates });
+    if (!res.witnessed || res.isSelf) continue;
+    const nextSeq = existing.length ? (Math.max(...existing.map((e) => Number(e.seq) || 0)) + 1) : 0;
+    const entry = {
+      character_id: cid,
+      seq: nextSeq,
+      kind: res.kind,
+      main_msg_id: mainMsg.id || null,
+      speaker_name: res.speakerName,
+      content: res.content,
+      thought: "",
+      drafts: [],
+      recalled_memories: [],
+      extra: res.extra || {},
+    };
+    byCharId[cid] = entry;
+    entries.push(entry);
+  }
+  return { byCharId, entries };
+}
+
+export function parsePrivateChatReply(rawText, { reasoning = "" } = {}) {
+  const raw = String(rawText || "");
+  const thoughtParts = [];
+  const r = String(reasoning || "").trim();
+  if (r) thoughtParts.push(r);
+
+  const rxThought = /<(think|thought|private)>([\s\S]*?)(?:<\/\1>|$)/gi;
+  let tm;
+  while ((tm = rxThought.exec(raw)) !== null) {
+    const t = String(tm[2] || "").trim();
+    if (t && !thoughtParts.includes(t)) thoughtParts.push(t);
+  }
+  const thought = thoughtParts.join("\n\n").trim();
+
+  // Prefer explicit <reply>...</reply> block (or unclosed <reply>...)
+  const replyClosed = /<reply>([\s\S]*?)<\/reply>/i.exec(raw);
+  const replyOpen = !replyClosed ? /<reply>([\s\S]*)$/i.exec(raw) : null;
+  let reply = "";
+  let usedReplyTag = false;
+  if (replyClosed) {
+    reply = String(replyClosed[1] || "").trim();
+    usedReplyTag = true;
+  } else if (replyOpen) {
+    reply = String(replyOpen[1] || "").trim();
+    usedReplyTag = true;
+  } else {
+    reply = visibleReplyText(raw);
+  }
+  // Strip any nested thought/reply tags that slipped into reply
+  reply = visibleReplyText(reply).replace(/<\/?reply>/gi, "").trim();
+  return { reply, thought, usedReplyTag, raw };
+}
+
+export function normalizePrivateChatMessages(messages = [], opts = {}) {
+  return normalizeChatMessages(messages, opts);
+}
+
+export function buildPrivateChatPrompt({
+  character, group = null, groupMembers = [], persona = null,
+  privateEntries = [], privateSummary = "", privateSummaryUpToSeq = -1,
+  lorebooks = [], timedState = null, authorNote = null, memoryNotes = [],
+  templatePreset = "chat_completion", customTemplate = null, systemPromptOverride = "",
+  maxContext = 8192, maxResponseTokens = 512,
+  naturalSettings = null, presentIds = null, relationships = [], antiRepeatPhrases = [],
+  storyState = null, recalledMemories = [],
+  rng = Math.random, now = new Date(),
+} = {}) {
+  const nat = naturalSettings ? normalizeNaturalSettings(naturalSettings) : normalizeNaturalSettings({ separateChats: true });
+  const tpl = customTemplate || TEMPLATE_PRESETS[templatePreset] || TEMPLATE_PRESETS.chat_completion;
+  const userName = persona?.name || "User";
+  const activeChar = normalizeCharacter(character || {});
+  const presentSet = (nat?.scenePresence && presentIds)
+    ? (presentIds instanceof Set ? presentIds : new Set(presentIds))
+    : null;
+
+  const unsummarized = (Array.isArray(privateEntries) ? privateEntries : [])
+    .filter((e) => !Number.isFinite(Number(privateSummaryUpToSeq)) || privateSummaryUpToSeq < 0 || Number(e.seq) > Number(privateSummaryUpToSeq))
+    .slice()
+    .sort((a, b) => (Number(a.seq) || 0) - (Number(b.seq) || 0));
+
+  // Build pseudo-messages for macro expansion & lorebook evaluation using ONLY this character's private log
+  const pseudoMsgs = unsummarized.map((e) => ({
+    role: e.kind === "turn" ? "assistant" : (e.kind === "note" ? "system" : "user"),
+    content: e.content || "",
+    swipes: [e.content || ""],
+    swipe_id: 0,
+    hidden: false,
+  }));
+
+  const macroCtx = {
+    char: activeChar.name,
+    user: userName,
+    group: groupMembers.length ? groupMembers.map((m) => m.name) : [activeChar.name],
+    messages: pseudoMsgs,
+    rng, now,
+  };
+  const exp = (s) => expandMacros(s || "", macroCtx);
+
+  const sysBase = exp(systemPromptOverride || activeChar.system_prompt || DEFAULT_SYSTEM_PROMPT);
+  const charDesc = [
+    activeChar.description ? "Description: " + exp(activeChar.description) : "",
+    activeChar.personality ? "Personality: " + exp(activeChar.personality) : "",
+  ].filter(Boolean).join("\n");
+  const scenarioText = exp((group?.scenario_override && group.scenario_override.trim()) ? group.scenario_override : activeChar.scenario);
+  const personaText = persona?.description ? (userName + " (" + exp(persona.description) + ")") : "";
+  const mesEx = exp(activeChar.mes_example);
+
+  // Evaluate lorebooks strictly with speakerCharId = activeChar.id and ONLY this character's witnessed entries
+  const lorebookResult = evaluateLorebooks(lorebooks, pseudoMsgs, { timedState, rng, macroCtx, speakerCharId: activeChar.id || null });
+  const byPos = (p) => lorebookResult.activated.filter((a) => a.position === p);
+
+  const parts = [];
+  if (sysBase) parts.push(sysBase);
+  parts.push(
+    "[Private Character Chat — " + activeChar.name + " ONLY]\n" +
+    "You are " + activeChar.name + " and nobody else. This is your private inner chat.\n" +
+    "Outside events arrive as [Scene], [Heard], or [Whispered to you] perceptions of what you personally witnessed.\n" +
+    "Think privately inside <thought>...</thought>, then write ONLY your outward dialogue and visible actions inside <reply>...</reply>.\n" +
+    "Only what is inside <reply>...</reply> is posted to the main scene; your <thought> stays private.\n" +
+    "Never write actions, feelings, or dialogue for " + userName + " or any other character."
+  );
+
+  for (const a of byPos("before_char")) parts.push(a.content);
+  if (charDesc) parts.push("[Your Character: " + activeChar.name + "]\n" + charDesc);
+  if (personaText) parts.push("[User Persona: " + userName + "]\n" + personaText);
+  if (scenarioText) parts.push("[Scenario]\n" + scenarioText);
+  for (const a of byPos("after_char")) parts.push(a.content);
+  if (mesEx) parts.push("[Example Dialogue]\n" + mesEx);
+
+  const presentNames = presentSet
+    ? groupMembers.filter((m) => presentSet.has(m.id)).map((m) => m.name)
+    : groupMembers.map((m) => m.name);
+  const absentNames = presentSet
+    ? groupMembers.filter((m) => !presentSet.has(m.id)).map((m) => m.name)
+    : [];
+
+  if (presentSet && groupMembers.length > 0) {
+    parts.push("[Scene Presence] Present with you: " + (presentNames.join(", ") || activeChar.name) + "."
+      + (absentNames.length ? " Not present: " + absentNames.join(", ") + "." : ""));
+  }
+
+  let relationshipsCount = 0;
+  if (nat?.relationships && relationships.length && activeChar.id) {
+    const charsMap = new Map(groupMembers.map((m) => [m.id, m]));
+    const rel = formatRelationshipsForChar(relationships, activeChar.id, charsMap, userName);
+    if (rel.text) { parts.push(rel.text); relationshipsCount = rel.count; }
+  }
+
+  const storyMeta = {
+    enabled: false, sceneHeader: "", needsGuidance: "", memoriesRecalled: [],
+    beliefsCount: 0, goalsCount: 0, knowledgeCount: 0, proseRulesApplied: false,
+  };
+  if (storyState && typeof storyState === "object") {
+    const st = normalizeStoryState(storyState);
+    storyMeta.enabled = true;
+    if (st.settings.sceneHeader) {
+      const sh = formatSceneHeaderForPrompt(st.scene, presentNames, absentNames, st.presence_states, groupMembers);
+      if (sh) { parts.push(sh); storyMeta.sceneHeader = sh; }
+    }
+    const stateBlock = formatStoryStateForPrompt(st.state, activeChar.id, groupMembers, userName);
+    if (stateBlock) parts.push(stateBlock);
+    if (st.settings.characterSpaces && activeChar.id) {
+      const sp = ensureCharacterSpace(st, activeChar.id, activeChar);
+      const spFmt = formatCharacterSpaceForPrompt({
+        char: activeChar, space: sp, needsConfig: st.needs_config,
+        recalledMemories, storySettings: st.settings,
+      });
+      if (spFmt.text) parts.push(spFmt.text);
+      storyMeta.needsGuidance = spFmt.needsGuidance;
+      storyMeta.memoriesRecalled = spFmt.memoriesRecalled;
+      storyMeta.beliefsCount = spFmt.beliefsCount;
+      storyMeta.goalsCount = spFmt.goalsCount;
+      storyMeta.knowledgeCount = spFmt.knowledgeCount;
+    }
+    if (st.settings.proseRules && String(st.settings.proseRules).trim()) {
+      parts.push("[Prose & Style Rules]\n" + exp(st.settings.proseRules));
+      storyMeta.proseRulesApplied = true;
+    }
+  }
+
+  const lengthHint = nat?.varyLengthByPersonality ? buildLengthHint(activeChar, nat) : "";
+  if (lengthHint) parts.push("[Pacing] " + lengthHint);
+  if (Array.isArray(antiRepeatPhrases) && antiRepeatPhrases.length) {
+    parts.push("[Avoid repeating these recently used phrases: " + antiRepeatPhrases.slice(0, 6).map((p) => '"' + p + '"').join(", ") + "]");
+  }
+
+  const sumBlock = privateSummary && privateSummary.trim()
+    ? "[Earlier in " + activeChar.name + "'s Private Log]\n" + privateSummary.trim()
+    : "";
+  if (sumBlock) parts.push(sumBlock);
+
+  if (Array.isArray(memoryNotes) && memoryNotes.length) {
+    const noteText = memoryNotes.filter((n) => n && n.content).map((n) => "- " + exp(n.content)).join("\n");
+    if (noteText) parts.push("[Memory Notes]\n" + noteText);
+  }
+
+  const storyString = parts.filter(Boolean).join("\n\n");
+  const postHistory = exp(activeChar.post_history_instructions || "");
+
+  const depthInjections = [];
+  if (authorNote && authorNote.content && authorNote.content.trim()) {
+    const anParts = [
+      ...byPos("an_top").map((a) => a.content),
+      exp(authorNote.content),
+      ...byPos("an_bottom").map((a) => a.content),
+    ];
+    depthInjections.push({ depth: Math.max(0, Number(authorNote.depth) || 4), role: authorNote.role || "system", content: anParts.join("\n"), label: "Author's Note" });
+  } else {
+    for (const a of [...byPos("an_top"), ...byPos("an_bottom")]) {
+      depthInjections.push({ depth: 4, role: a.role || "system", content: a.content, label: "WI:" + a.comment });
+    }
+  }
+  if (activeChar.depth_prompt?.prompt && activeChar.depth_prompt.prompt.trim()) {
+    depthInjections.push({
+      depth: Math.max(0, Number(activeChar.depth_prompt.depth) || 4),
+      role: activeChar.depth_prompt.role || "system",
+      content: exp(activeChar.depth_prompt.prompt),
+      label: "Character Depth Prompt",
+    });
+  }
+  for (const a of byPos("at_depth")) {
+    depthInjections.push({ depth: Math.max(0, Number(a.depth) || 4), role: a.role || "system", content: a.content, label: "WI:" + a.comment });
+  }
+
+  const fixedTokens = estTokens(storyString) + estTokens(postHistory)
+    + depthInjections.reduce((s, d) => s + estTokens(d.content) + 4, 0)
+    + Math.max(64, Number(maxResponseTokens) || 512) + 80;
+  const availForChat = Math.max(256, (Number(maxContext) || 8192) - fixedTokens);
+
+  const formattedHistory = unsummarized.map((e, idx) => {
+    if (e.kind === "note") {
+      return { idx, role: "system", content: String(e.content || ""), tokens: estTokens(e.content) + 4 };
+    }
+    if (e.kind === "turn") {
+      const th = e.thought ? "<thought>" + e.thought + "</thought>\n" : "";
+      const c = th + "<reply>" + String(e.content || "") + "</reply>";
+      return { idx, role: "assistant", content: c, tokens: estTokens(c) + 4 };
+    }
+    const c = String(e.content || "");
+    return { idx, role: "user", content: c, tokens: estTokens(c) + 4 };
+  }).filter((x) => x.content.trim());
+
+  let usedTokens = 0;
+  const keepSet = new Set();
+  for (let i = formattedHistory.length - 1; i >= 0; i--) {
+    const fm = formattedHistory[i];
+    if (usedTokens + fm.tokens <= availForChat || keepSet.size === 0) {
+      keepSet.add(fm.idx);
+      usedTokens += fm.tokens;
+    } else break;
+  }
+  const keptHistory = formattedHistory.filter((fm) => keepSet.has(fm.idx));
+  const trimmedCount = formattedHistory.length - keptHistory.length;
+
+  const chatSeq = keptHistory.map((m) => ({ role: m.role, content: m.content }));
+  const sortedDepth = [...depthInjections].sort((a, b) => b.depth - a.depth);
+  for (const inj of sortedDepth) {
+    const pos = Math.max(0, chatSeq.length - inj.depth);
+    chatSeq.splice(pos, 0, { role: inj.role, content: inj.content });
+  }
+
+  const finalMessages = [];
+  if (storyString) finalMessages.push({ role: "system", content: storyString });
+  finalMessages.push(...chatSeq);
+  if (postHistory) finalMessages.push({ role: "system", content: postHistory });
+  finalMessages.push({
+    role: "system",
+    content: "[Private turn for " + activeChar.name + ": think inside <thought>...</thought>, then put ONLY " + activeChar.name + "'s outward reply inside <reply>...</reply>.]",
+  });
+  const normalizedMessages = normalizePrivateChatMessages(finalMessages);
+
+  let formattedText = "";
+  if (tpl.mode === "instruct") {
+    const p = [];
+    for (const m of normalizedMessages) {
+      if (m.role === "system") p.push((tpl.sysPrefix || "") + m.content + (tpl.sysSuffix || ""));
+      else if (m.role === "user") p.push((tpl.userPrefix || "") + m.content + (tpl.userSuffix || ""));
+      else p.push((tpl.asstPrefix || "") + m.content + (tpl.asstSuffix || ""));
+    }
+    p.push(tpl.asstPrefix || "");
+    formattedText = p.join("");
+  } else {
+    formattedText = normalizedMessages.map((m) => "[" + m.role.toUpperCase() + "]\n" + m.content).join("\n\n---\n\n");
+  }
+  const promptTokens = normalizedMessages.reduce((s, m) => s + estTokens(m.content) + 4, 0);
+
+  const stopStrings = nat?.cleanerReplies
+    ? buildStopStrings({
+        userName,
+        otherNames: groupMembers.filter((m) => m.id !== activeChar.id).map((m) => m.name),
+        templateStop: tpl.stop || [],
+        stopAtOtherSpeakers: nat.stopAtOtherSpeakers !== false,
+      })
+    : (tpl.stop || []);
+
+  return {
+    messages: normalizedMessages,
+    formattedText,
+    template: tpl,
+    promptTokens,
+    maxContext,
+    trimmedCount,
+    pinnedKept: 0,
+    lorebookResult,
+    breakdown: {
+      storyTokens: estTokens(storyString),
+      lorebookTokens: lorebookResult.totalTokens,
+      historyTokens: usedTokens,
+      depthInjections: depthInjections.map((d) => ({ label: d.label, depth: d.depth, role: d.role, tokens: estTokens(d.content) })),
+      postHistoryTokens: estTokens(postHistory),
+    },
+    naturalMeta: {
+      enabled: true,
+      speakerId: activeChar.id || null,
+      speakerName: activeChar.name,
+      witnessFilteredCount: 0,
+      thoughtsHiddenCount: 0,
+      relationshipsCount,
+      lengthHint,
+      stopStrings,
+      presentNames,
+      absentNames,
+    },
+    storyMeta,
+    privateChatMeta: {
+      isolated: true,
+      characterId: activeChar.id || null,
+      characterName: activeChar.name,
+      entryCount: unsummarized.length,
+      totalEntries: Array.isArray(privateEntries) ? privateEntries.length : 0,
+      summaryUsed: !!sumBlock,
+    },
+  };
+}
+
+export function buildPrivateDraftRevisePrompt({ character, draftReply = "", draftThought = "", recentPerceptions = [], userName = "User" } = {}) {
+  const name = character?.name || "Character";
+  const recent = (Array.isArray(recentPerceptions) ? recentPerceptions.slice(-4) : [])
+    .map((e) => e.content || "").filter(Boolean).join("\n");
+  return normalizePrivateChatMessages([
+    {
+      role: "system",
+      content: "You are " + name + " reviewing your own draft reply in your private chat before posting it to the main scene. "
+        + "Ensure it stays 100% in " + name + "'s own voice and perspective, never writes actions or dialogue for " + userName + " or other characters, and fits your current mood and goals. "
+        + "Output brief private notes in <thought>...</thought> and your polished outward reply in <reply>...</reply>.",
+    },
+    {
+      role: "user",
+      content: (recent ? "Recent perceptions:\n" + recent + "\n\n" : "")
+        + (draftThought ? "Your earlier thought:\n" + draftThought + "\n\n" : "")
+        + "Your draft reply:\n" + draftReply + "\n\nRevise or keep it and output <thought>...</thought><reply>...</reply>.",
+    },
+  ]);
+}
+
+export function shouldSummarizePrivateChat(entries = [], { summaryUpToSeq = -1, budgetTokens = 2400, keepRecent = 6 } = {}) {
+  const sorted = (Array.isArray(entries) ? entries : [])
+    .filter((e) => !Number.isFinite(Number(summaryUpToSeq)) || summaryUpToSeq < 0 || Number(e.seq) > Number(summaryUpToSeq))
+    .slice()
+    .sort((a, b) => (Number(a.seq) || 0) - (Number(b.seq) || 0));
+  const unsummarizedTokens = sorted.reduce((s, e) => s + estTokens(e.content) + estTokens(e.thought) + 6, 0);
+  const keep = Math.max(2, Number(keepRecent) || 6);
+  const budget = Math.max(400, Number(budgetTokens) || 2400);
+  if (unsummarizedTokens <= budget || sorted.length <= keep) {
+    return { needed: false, slice: [], nextUpToSeq: summaryUpToSeq, unsummarizedTokens };
+  }
+  const slice = sorted.slice(0, sorted.length - keep);
+  const nextUpToSeq = slice.length ? Number(slice[slice.length - 1].seq) : summaryUpToSeq;
+  return { needed: slice.length > 0, slice, nextUpToSeq, unsummarizedTokens };
+}
+
+export function buildPrivateSummaryMessages(existingSummary = "", slice = [], { charName = "Character" } = {}) {
+  const transcript = (Array.isArray(slice) ? slice : []).map((e) => {
+    if (e.kind === "turn") {
+      return charName + (e.thought ? " (thought: " + e.thought.slice(0, 220) + ")" : "") + ": " + e.content;
+    }
+    return String(e.content || "");
+  }).filter(Boolean).join("\n");
+  return normalizePrivateChatMessages([
+    {
+      role: "system",
+      content: "Summarize the following private character log from " + charName + "'s perspective in 4-7 concise sentences. "
+        + "Preserve what " + charName + " personally witnessed, said, thought, learned, or decided. Do not invent facts or include other characters' unshared thoughts.",
+    },
+    {
+      role: "user",
+      content: (existingSummary ? "Existing private summary:\n" + existingSummary + "\n\nNew entries:\n" : "Entries:\n") + transcript,
+    },
+  ]);
 }

@@ -15,7 +15,7 @@
     lastPrompt: null, lastDecision: null,
     typingInfo: null, pacingTimer: null, stopFlag: false,
     streamText: "", streamReasoning: "", streamMsgEl: null,
-    memories: [],
+    memories: [], privateChats: new Map(), openPrivateCharId: null,
     queue: [], drainingQueue: false, followUpInterrupt: false, lastFollowUp: null,
     sideCtrls: new Set(), helperQueue: null, bgPending: false,
   };
@@ -77,6 +77,96 @@
       const { data, error } = await sb.from("rp_character_memories").select("*").eq("chat_id", chatId).order("turn_created", { ascending: false }).limit(400);
       if (!error) S.memories = data || [];
     } catch {}
+  }
+
+  // ---------- Separate Character Chats Helpers (v2.9.0) ----------
+  async function loadPrivateChats(chatId) {
+    S.privateChats = new Map();
+    if (!chatId || !uid() || isLocked()) return;
+    try {
+      const [{ data: metas }, { data: entries }] = await Promise.all([
+        sb.from("rp_private_chats").select("*").eq("chat_id", chatId),
+        sb.from("rp_private_messages").select("*").eq("chat_id", chatId).order("seq", { ascending: true }).limit(1000),
+      ]);
+      if (Array.isArray(metas)) {
+        for (const m of metas) S.privateChats.set(m.character_id, { meta: m, entries: [] });
+      }
+      if (Array.isArray(entries)) {
+        for (const e of entries) {
+          if (!S.privateChats.has(e.character_id)) {
+            S.privateChats.set(e.character_id, { meta: { chat_id: chatId, character_id: e.character_id, summary: "", summary_up_to_seq: -1, seeded_up_to_seq: -1 }, entries: [] });
+          }
+          S.privateChats.get(e.character_id).entries.push(e);
+        }
+      }
+    } catch {}
+  }
+
+  async function seedPrivateChatsForCurrentChat(c = currentChat(), grp = currentGroup()) {
+    if (!c || !grp || !uid() || isLocked()) return;
+    const members = (grp.members || []).map((m) => byId(S.characters, m.character_id)).filter(Boolean);
+    if (!members.length) return;
+    const charsById = new Map(S.characters.map((x) => [x.id, x]));
+    const userName = activePersona()?.name || "User";
+    const presenceStates = getStoryState(c).presence_states || {};
+    const nowIso = new Date().toISOString();
+    for (const ch of members) {
+      const existing = S.privateChats.get(ch.id);
+      if (existing && (existing.entries.length > 0 || (existing.meta && Number(existing.meta.seeded_up_to_seq) >= 0))) continue;
+      const seeded = RP().seedPrivateChatFromHistory(S.messages, ch, { userName, charsById, presenceStates });
+      const meta = {
+        user_id: uid(), chat_id: c.id, character_id: ch.id,
+        summary: "", summary_up_to_seq: -1, seeded_up_to_seq: seeded.seededUpToSeq,
+        created_at: nowIso, updated_at: nowIso,
+      };
+      try {
+        await sb.from("rp_private_chats").upsert(meta, { onConflict: "chat_id,character_id" });
+      } catch {}
+      const rows = seeded.entries.map((se) => ({
+        id: (typeof crypto !== "undefined" && crypto.randomUUID) ? crypto.randomUUID() : ("p-" + ch.id + "-" + se.seq),
+        user_id: uid(), chat_id: c.id, character_id: ch.id,
+        seq: se.seq, kind: se.kind, main_msg_id: se.main_msg_id || null,
+        speaker_name: se.speaker_name || "", content: se.content || "", thought: se.thought || "",
+        drafts: se.drafts || [], recalled_memories: se.recalled_memories || [], extra: se.extra || {},
+        created_at: nowIso,
+      }));
+      if (rows.length) {
+        try { await sb.from("rp_private_messages").insert(rows); } catch {}
+      }
+      S.privateChats.set(ch.id, { meta, entries: rows });
+    }
+    renderBar();
+  }
+
+  function applyPrivateChatEvent(j) {
+    if (!j || (j.chatId && j.chatId !== S.currentChatId)) return;
+    if (Array.isArray(j.entries)) {
+      for (const e of j.entries) {
+        if (!e || !e.character_id) continue;
+        if (!S.privateChats.has(e.character_id)) {
+          S.privateChats.set(e.character_id, { meta: { chat_id: S.currentChatId, character_id: e.character_id, summary: "", summary_up_to_seq: -1 }, entries: [] });
+        }
+        const slot = S.privateChats.get(e.character_id);
+        const dup = slot.entries.some((x) => (e.id && x.id === e.id) || (Number(x.seq) === Number(e.seq) && x.kind === e.kind && x.content === e.content));
+        if (!dup) {
+          slot.entries.push(e);
+          slot.entries.sort((a, b) => (Number(a.seq) || 0) - (Number(b.seq) || 0));
+        }
+      }
+    }
+    if (j.summary && j.summary.character_id) {
+      const cid = j.summary.character_id;
+      if (!S.privateChats.has(cid)) {
+        S.privateChats.set(cid, { meta: { chat_id: S.currentChatId, character_id: cid, summary: "", summary_up_to_seq: -1 }, entries: [] });
+      }
+      const slot = S.privateChats.get(cid);
+      slot.meta.summary = j.summary.summary || "";
+      slot.meta.summary_up_to_seq = j.summary.summary_up_to_seq ?? slot.meta.summary_up_to_seq;
+    }
+    renderBar();
+    if (S.openPrivateCharId && $("#rp-priv-entries")) {
+      renderPrivateChatViewerBody(S.openPrivateCharId);
+    }
   }
 
   async function reloadChatLorebooks() {
@@ -339,9 +429,10 @@
       const { data, error } = await sb.from("rp_messages").select("*").eq("chat_id", chatId).order("seq", { ascending: true }).order("created_at", { ascending: true }).limit(1000);
       if (error) toast("Failed to load messages: " + error.message, true);
       else S.messages = data || [];
-      await loadChatMemories(chatId);
+      await Promise.all([loadChatMemories(chatId), loadPrivateChats(chatId)]);
     } else {
       S.memories = [];
+      S.privateChats = new Map();
     }
     renderAll();
     L.jumpToBottom({ instant: true });
@@ -486,21 +577,40 @@
     const sampler = getSamplerConfig(c);
     const msgs = opts.messagesOverride || S.messages;
     const maxCtx = Number(L.currentModel?.max_context_length) || 8192;
-    const built = RP().buildRoleplayPrompt({
-      character: speakerChar, group: grp, groupMembers, persona, messages: msgs,
-      lorebooks: books, timedState: c?.timed_state || null, authorNote: c?.author_note || null,
-      summary: c?.summary || "", summarySettings: c?.summary_settings || null,
-      memoryNotes: Array.isArray(c?.memory_notes) ? c.memory_notes : [],
-      templatePreset: c?.template_preset || "chat_completion",
-      maxContext: maxCtx, maxResponseTokens: sampler.max_tokens || 512,
-      mode: opts.mode || "normal", impersonateHint: opts.impersonateHint || "",
-      naturalSettings: nat, presentIds, relationships: getRelationships(c),
-      antiRepeatPhrases: opts.antiRepeatPhrases || [],
-      storyState: getStoryState(c),
-      recalledMemories: (speakerChar && getStorySettings(c).characterSpaces)
-        ? RP().recallCharacterMemories(getCharMemories(speakerChar.id), msgs.slice(-4).map((m) => RP().activeSwipeText(m)).join(" "), { currentTurn: getStoryState(c).scene.turnCount }).recalled
-        : [],
-    });
+    const recalled = (speakerChar && getStorySettings(c).characterSpaces)
+      ? RP().recallCharacterMemories(getCharMemories(speakerChar.id), msgs.slice(-4).map((m) => RP().activeSwipeText(m)).join(" "), { currentTurn: getStoryState(c).scene.turnCount }).recalled
+      : [];
+    const usePriv = !!(nat.separateChats && grp && speakerChar && (opts.mode || "normal") === "normal");
+    const privSlot = usePriv ? S.privateChats.get(speakerChar.id) : null;
+    const privEntries = usePriv
+      ? (privSlot?.entries?.length ? privSlot.entries : RP().seedPrivateChatFromHistory(msgs, speakerChar, { userName: persona?.name || "User", charsById: new Map(S.characters.map((x) => [x.id, x])), presenceStates: getStoryState(c).presence_states || {} }).entries)
+      : [];
+    const built = usePriv
+      ? RP().buildPrivateChatPrompt({
+          character: speakerChar, group: grp, groupMembers, persona,
+          privateEntries: privEntries,
+          privateSummary: privSlot?.meta?.summary || "",
+          privateSummaryUpToSeq: privSlot?.meta?.summary_up_to_seq ?? -1,
+          lorebooks: books, timedState: c?.timed_state || null, authorNote: c?.author_note || null,
+          memoryNotes: Array.isArray(c?.memory_notes) ? c.memory_notes : [],
+          templatePreset: c?.template_preset || "chat_completion",
+          maxContext: maxCtx, maxResponseTokens: sampler.max_tokens || 512,
+          naturalSettings: nat, presentIds, relationships: getRelationships(c),
+          antiRepeatPhrases: opts.antiRepeatPhrases || [],
+          storyState: getStoryState(c), recalledMemories: recalled,
+        })
+      : RP().buildRoleplayPrompt({
+          character: speakerChar, group: grp, groupMembers, persona, messages: msgs,
+          lorebooks: books, timedState: c?.timed_state || null, authorNote: c?.author_note || null,
+          summary: c?.summary || "", summarySettings: c?.summary_settings || null,
+          memoryNotes: Array.isArray(c?.memory_notes) ? c.memory_notes : [],
+          templatePreset: c?.template_preset || "chat_completion",
+          maxContext: maxCtx, maxResponseTokens: sampler.max_tokens || 512,
+          mode: opts.mode || "normal", impersonateHint: opts.impersonateHint || "",
+          naturalSettings: nat, presentIds, relationships: getRelationships(c),
+          antiRepeatPhrases: opts.antiRepeatPhrases || [],
+          storyState: getStoryState(c), recalledMemories: recalled,
+        });
     if (!opts.skipSaveLast) S.lastPrompt = built;
     return { built, sampler, nat, groupMembers, presentIds };
   }
@@ -677,6 +787,8 @@
           speakerId: mode === "impersonate" ? null : (speaker?.id || null),
           speakerName: targetName, userName, otherNames, seq,
           naturalSettings: nat,
+          privateChat: !!(nat.separateChats && grp && mode === "normal"),
+          ...(optsWhisperToId ? { whisperToId: optsWhisperToId } : {}),
           ...(presentIds ? { witnesses: presentIds } : {}),
           storyPostTurn: (!swipeMsg && !continueMsg && mode === "normal") ? {
             storyState: getStoryState(c),
@@ -943,6 +1055,8 @@
                 } else if (evType === "rpfollowup") {
           S.lastFollowUp = j;
           if (chat) chat.natural_state = { ...(chat.natural_state || {}), last_followup: j };
+        } else if (evType === "rpprivate") {
+          applyPrivateChatEvent(j);
         } else if (evType === "rpstory") {
           if (chat && j.storyState) {
             const localView = chat.story_state?.settings?.viewMode;
@@ -1067,8 +1181,15 @@
         }
       }
 
-      const repaired = await repairDirectReply({ rawOut, messages: built.messages, sampler: mergedSampler, streamRow, cleanerOpts, speaker: sp, members: groupMembers, nat, model });
-      let finalText = repaired.text, thought = repaired.thought;
+      let directRaw = rawOut;
+      let directThought = "";
+      if (nat.separateChats) {
+        const parsedPriv = RP().parsePrivateChatReply(rawOut);
+        directRaw = parsedPriv.reply;
+        directThought = parsedPriv.thought;
+      }
+      const repaired = await repairDirectReply({ rawOut: directRaw, messages: built.messages, sampler: mergedSampler, streamRow, cleanerOpts, speaker: sp, members: groupMembers, nat, model });
+      let finalText = repaired.text, thought = [directThought, repaired.thought].filter(Boolean).join("\n\n");
       let saveSp = repaired.speaker || sp;
       if (S.streamMsgEl) { S.streamMsgEl.remove(); S.streamMsgEl = null; }
       if (repaired.empty) {
@@ -1080,9 +1201,25 @@
       if (finalText.trim()) {
         const extra = { model };
         if (nat.scenePresence) extra.witnesses = curPresent.slice();
-        if (thought) extra.thoughts = [thought];
+        if (thought && !nat.separateChats) extra.thoughts = [thought];
         if (i === 0 && decision) extra.speaker_decision = { speakers: decision.speakerNames, reason: decision.reason, events: decision.events, mode: decision.mode, fallback: decision.fallback };
-        await insertRpMessage({ role: "assistant", speaker_id: saveSp.id, speaker_name: saveSp.name, content: finalText, extra });
+        if (nat.separateChats) extra.private_chat = true;
+        const savedRow = await insertRpMessage({ role: "assistant", speaker_id: saveSp.id, speaker_name: saveSp.name, content: finalText, extra });
+        if (nat.separateChats && savedRow && uid()) {
+          await seedPrivateChatsForCurrentChat(c, grp);
+          const nowIso = new Date().toISOString();
+          const spSlot = S.privateChats.get(saveSp.id) || { meta: { chat_id: c.id, character_id: saveSp.id, summary: "", summary_up_to_seq: -1 }, entries: [] };
+          const nextSeq = spSlot.entries.length ? (Math.max(...spSlot.entries.map((e) => Number(e.seq) || 0)) + 1) : 0;
+          const turnRow = { user_id: uid(), chat_id: c.id, character_id: saveSp.id, seq: nextSeq, kind: "turn", main_msg_id: savedRow.id, speaker_name: saveSp.name, content: finalText, thought, drafts: [], recalled_memories: [], extra: { model }, created_at: nowIso };
+          spSlot.entries.push(turnRow);
+          S.privateChats.set(saveSp.id, spSlot);
+          const existingByChar = new Map([...S.privateChats.entries()].map(([cid, v]) => [cid, v.entries]));
+          const prop = RP().propagateMainMessageToPrivateChats(savedRow, groupMembers, { userName, charsById, presenceStates: getStoryState(c).presence_states || {}, existingByChar, skipCharIds: [saveSp.id] });
+          const toIns = [turnRow, ...prop.entries.map((pe) => ({ user_id: uid(), chat_id: c.id, character_id: pe.character_id, seq: pe.seq, kind: pe.kind, main_msg_id: pe.main_msg_id, speaker_name: pe.speaker_name, content: pe.content, thought: "", drafts: [], recalled_memories: [], extra: pe.extra || {}, created_at: nowIso }))];
+          for (const pe of prop.entries) { const sl = S.privateChats.get(pe.character_id); if (sl) sl.entries.push(pe); }
+          try { await sb.from("rp_private_messages").insert(toIns); } catch {}
+          renderBar();
+        }
         renderMessages();
         renderTyping();
         L.followIfAtBottom(true);
@@ -1124,6 +1261,7 @@
           content += j.content || ""; reasoning += j.reasoning || "";
           paintStreamRow(streamRow, content, reasoning);
         } else if (evType === "rpmsg") { rpmsg = j; }
+        else if (evType === "rpprivate") { applyPrivateChatEvent(j); }
         else if (evType === "rpstory") {
           const curC = currentChat();
           if (curC && j.storyState) curC.story_state = j.storyState;
@@ -1726,10 +1864,22 @@
         const target = RP().matchCharacterByName(slash.target, chars);
         if (!target) { toast("Whisper target not found: " + slash.target, true); return; }
         if (!slash.text) { toast("Usage: /whisper <character> <message>", true); return; }
-        await insertRpMessage({
+        const wRow = await insertRpMessage({
           role: "user", speaker_name: activePersona().name, content: slash.text,
           extra: { whisper_to: target.id, whisper_to_name: target.name, witnesses: [target.id] },
         });
+        if (wRow && currentGroup() && getNaturalSettings(c, currentGroup()).separateChats && uid()) {
+          await seedPrivateChatsForCurrentChat(c, currentGroup());
+          const existingByChar = new Map([...S.privateChats.entries()].map(([cid, v]) => [cid, v.entries]));
+          const prop = RP().propagateMainMessageToPrivateChats(wRow, chars, { userName: activePersona().name, charsById: new Map(S.characters.map((x) => [x.id, x])), presenceStates: getStoryState(c).presence_states || {}, existingByChar });
+          if (prop.entries.length) {
+            const nowIso = new Date().toISOString();
+            const rows = prop.entries.map((pe) => ({ user_id: uid(), chat_id: c.id, character_id: pe.character_id, seq: pe.seq, kind: pe.kind, main_msg_id: pe.main_msg_id, speaker_name: pe.speaker_name, content: pe.content, thought: "", drafts: [], recalled_memories: [], extra: pe.extra || {}, created_at: nowIso }));
+            for (const rItem of rows) { const sl = S.privateChats.get(rItem.character_id); if (sl) sl.entries.push(rItem); }
+            try { await sb.from("rp_private_messages").insert(rows); } catch {}
+            renderBar();
+          }
+        }
         renderMessages(); L.followIfAtBottom(true);
         await runGeneration({ speakerChar: target, whisperToId: target.id });
         return;
@@ -1917,6 +2067,14 @@
         '  <button type="button" class="rp-pill" id="rp-btn-grp-edit" title="Group settings">⚙ Group</button>',
         '</div>',
       ].join(""));
+      if (!isLocked() && nat.separateChats && getViewMode(c) === "author") {
+        const privTabs = (grp.members || []).map((m) => {
+          const mc = byId(S.characters, m.character_id); if (!mc) return "";
+          const cnt = S.privateChats.get(mc.id)?.entries?.length || 0;
+          return '<button type="button" class="rp-priv-tab" role="tab" data-priv-char="' + esc(mc.id) + '" title="Read ' + esc(mc.name) + '\'s private chat (Author view)"><span class="rp-chip-av">' + avHtml(mc.avatar, mc.name, mc.sealed) + '</span><span>' + esc(mc.name) + '</span>' + (cnt ? '<span class="rp-priv-cnt">' + cnt + '</span>' : "") + '</button>';
+        }).join("");
+        html.push('<div class="rp-private-tabs" id="rp-private-tabs" role="tablist" aria-label="Character private chats"><span class="rp-priv-label">🔒 Private chats</span>' + privTabs + '</div>');
+      }
     }
     if (c && !isLocked()) {
       const st = getStoryState(c);
@@ -1981,6 +2139,7 @@
     $("#rp-btn-scene")?.addEventListener("click", () => generateSceneImage(""));
     $("#rp-btn-auto")?.addEventListener("click", () => { if (S.autoRunning) stopAutoMode(); else startAutoMode(); });
     $("#rp-btn-grp-edit")?.addEventListener("click", () => { if (grp) openGroupModal(grp); });
+    bar.querySelectorAll("[data-priv-char]").forEach((btn) => btn.addEventListener("click", () => openPrivateChatModal(btn.dataset.privChar)));
     bar.querySelectorAll("[data-pres]").forEach((dot) => dot.addEventListener("click", async (e) => {
       e.stopPropagation();
       const id = dot.dataset.pres;
@@ -2203,6 +2362,7 @@
     grpDelay: "Pause between automatic turns in milliseconds, e.g. 3500 equals 3.5 seconds; minimum 800.",
     grpScen: "Replaces every character's scenario with one shared setting; use {{user}} for your persona or leave empty.",
     grpSelf: "Turn on to let the last speaker speak again in rule-based Natural or Random turns.",
+    grpSepChats: "Give each character their own private chat so they think alone and can't slip into another character's voice. Switching chats breaks LM Studio prompt caching (slower first token); older logs are trimmed by summaries.",
     grpMembers: "Tick the characters who belong to this group; untick one to remove them.",
     grpMute: "Mute keeps a character in the group but stops them speaking until you untick it.",
   };
@@ -2411,6 +2571,7 @@
       '</div>',
       '<label class="rp-field">' + edTitle("grpScen", "Group Scenario Override") + '<textarea id="rp-grp-scen"' + edAria("grpScen") + ' rows="2">' + esc(g.scenario_override || "") + '</textarea></label>',
       '<label class="row-check rp-editor-check"><input id="rp-grp-self" type="checkbox" ' + (g.allow_self_response ? "checked" : "") + edAria("grpSelf") + ' /> <span class="rp-editor-checktext">' + edTitle("grpSelf", "Allow character to reply to themselves") + '</span></label>',
+      '<label class="row-check rp-editor-check"><input id="rp-grp-sepchats" type="checkbox" ' + (g.natural_settings?.separateChats ? "checked" : "") + edAria("grpSepChats") + ' /> <span class="rp-editor-checktext">' + edTitle("grpSepChats", "Separate character chats") + '</span></label>',
       '<div class="rp-editor-section" role="group" aria-labelledby="rp-title-grpMembers" aria-describedby="rp-hint-grpMembers rp-hint-grpMute"><strong id="rp-title-grpMembers">Members</strong>' + edHint("grpMembers") + edHint("grpMute") + '<div id="rp-grp-memlist" class="rp-list-box" style="margin-top:4px"></div></div>',
     ].join("");
     const { root, close } = showModal(isNew ? "New Group Chat" : "Edit Group: " + g.name, body, '<span class="spacer"></span><button type="button" class="btn" id="rp-grp-cancel">Cancel</button><button type="button" class="btn primary" id="rp-grp-save">Save Group</button>');
@@ -2425,7 +2586,9 @@
         user_id: uid(), name: $("#rp-grp-name").value.trim() || "Group", members: g.members,
         activation_strategy: $("#rp-grp-strat").value, join_mode: $("#rp-grp-join").value,
         auto_delay_ms: Math.max(800, Number($("#rp-grp-delay").value) || 3500),
-        scenario_override: $("#rp-grp-scen").value, allow_self_response: $("#rp-grp-self").checked, updated_at: now,
+        scenario_override: $("#rp-grp-scen").value, allow_self_response: $("#rp-grp-self").checked,
+        natural_settings: { ...(g.natural_settings && typeof g.natural_settings === "object" ? g.natural_settings : {}), separateChats: $("#rp-grp-sepchats").checked },
+        updated_at: now,
       };
       if (isNew) {
         payload.created_at = now;
@@ -2436,7 +2599,15 @@
       } else {
         const { data, error } = await sb.from("rp_groups").update(payload).eq("id", grp.id).select().single();
         if (error) { toast(error.message, true); return; }
-        Object.assign(grp, data); close(); renderAll(); toast("Group saved");
+        const turnedOnSep = !!(data.natural_settings?.separateChats) && !grp.natural_settings?.separateChats;
+        Object.assign(grp, data);
+        const curC = currentChat();
+        if (curC && curC.group_id === grp.id) {
+          const curNat = getNaturalState(curC).settings || {};
+          await saveNaturalState(curC.id, { settings: { ...curNat, separateChats: !!data.natural_settings?.separateChats } });
+          if (turnedOnSep) await seedPrivateChatsForCurrentChat(curC, grp);
+        }
+        close(); renderAll(); toast("Group saved");
       }
     });
   }
@@ -2813,6 +2984,11 @@
       '    <div class="rp-grid2" style="margin-top:6px"><label>Min delay (ms)<input id="rp-nat-pmin" type="number" min="0" max="15000" step="100" value="' + nat.pacingMinMs + '" /></label><label>Max delay (ms)<input id="rp-nat-pmax" type="number" min="0" max="20000" step="100" value="' + nat.pacingMaxMs + '" /></label></div>',
       chk("rp-nat-p1on1", "Apply pacing delay in 1:1 chats too", nat.pacingInOneOnOne, "off by default"),
       '  </div>',
+      '  <div class="rp-nat-sec"><h4>8. Separate Character Chats</h4>',
+      chk("rp-nat-sepchats", "Separate character chats (per-character private logs)", nat.separateChats, "stronger isolation; slower first token when swapping"),
+      chk("rp-nat-seprevise", "Draft & revise pass before posting", nat.separateChatsDraftRevise, "extra self-review turn; off by default"),
+      '    <div class="rp-grid2" style="margin-top:6px"><label>Private summary budget (tokens)<input id="rp-nat-sepbudget" type="number" min="600" max="12000" step="200" value="' + nat.separateChatsSummaryBudget + '" /></label></div>',
+      '  </div>',
       '</div>',
       '<div id="rp-nat-pane-relationships"' + (initialTab === "relationships" ? "" : " hidden") + '>',
       '  <div class="row-btns" style="margin-bottom:8px"><button type="button" class="btn" id="rp-rel-add">＋ Add Note</button><button type="button" class="btn" id="rp-rel-suggest">✨ Suggest from Chat</button></div>',
@@ -2923,6 +3099,9 @@
         followUpAddressedBoost: Number($("#rp-nat-fuboost").value),
         followUpMaxChain: Number($("#rp-nat-fucap").value),
         followUpQueueInterrupts: $("#rp-nat-fuqueue").checked,
+        separateChats: $("#rp-nat-sepchats").checked,
+        separateChatsDraftRevise: $("#rp-nat-seprevise").checked,
+        separateChatsSummaryBudget: Number($("#rp-nat-sepbudget").value) || 2400,
       });
       const patch = { settings: nextSettings, relationships: rels.filter((r) => r.from_id && r.to_id) };
       if (grp) {
@@ -2932,10 +3111,86 @@
         grp.natural_settings = nextSettings;
       }
       await saveNaturalState(c.id, patch);
+      if (nextSettings.separateChats && grp) await seedPrivateChatsForCurrentChat(c, grp);
       close();
       renderBar();
       toast("Natural conversation settings saved");
     });
+  }
+
+  // ---------- Author-View Private Character Chat Viewer (v2.9.0) ----------
+  function renderPrivateChatViewerBody(charId) {
+    const box = $("#rp-priv-entries");
+    const sumBox = $("#rp-priv-summary-wrap");
+    if (!box) return;
+    const c = currentChat();
+    const ch = byId(S.characters, charId);
+    const slot = S.privateChats.get(charId) || { meta: { summary: "", summary_up_to_seq: -1 }, entries: [] };
+    if (sumBox) {
+      sumBox.innerHTML = slot.meta?.summary
+        ? '<div class="rp-priv-summary"><strong>📜 Rolling Private Summary</strong>' + (slot.meta.summary_up_to_seq >= 0 ? ' <span class="rp-tag">up to #' + (Number(slot.meta.summary_up_to_seq) + 1) + '</span>' : "") + '<div style="margin-top:4px">' + esc(slot.meta.summary) + '</div></div>'
+        : "";
+    }
+    if (!slot.entries.length) {
+      box.innerHTML = '<div class="muted" style="padding:12px;font-size:12px">No private log entries for ' + esc(ch?.name || "this character") + ' yet.' + (S.messages.length ? ' <button type="button" class="btn sm" id="rp-priv-seed-now" style="margin-left:6px">Seed from main chat</button>' : "") + '</div>';
+      $("#rp-priv-seed-now")?.addEventListener("click", async () => {
+        await seedPrivateChatsForCurrentChat(c, currentGroup());
+        renderPrivateChatViewerBody(charId);
+      });
+      return;
+    }
+    box.innerHTML = slot.entries.map((e) => {
+      if (e.kind === "note") {
+        return '<div class="rp-priv-entry note"><span class="rp-tag">Gap</span> ' + esc(e.content) + '</div>';
+      }
+      if (e.kind === "perception") {
+        const isW = !!(e.extra && e.extra.whisper);
+        return '<div class="rp-priv-entry perception' + (isW ? " whisper" : "") + '">' +
+          '<div class="rp-priv-entry-head"><span class="rp-tag' + (isW ? " warn" : "") + '">' + (isW ? "🤫 Whisper" : "👁 Witnessed") + '</span><span class="muted">#' + (Number(e.seq) + 1) + '</span></div>' +
+          '<div class="rp-priv-entry-text">' + esc(e.content) + '</div>' +
+          '</div>';
+      }
+      const drafts = Array.isArray(e.drafts) ? e.drafts : [];
+      const mems = Array.isArray(e.recalled_memories) ? e.recalled_memories : [];
+      return '<div class="rp-priv-entry turn">' +
+        '<div class="rp-priv-entry-head"><span class="rp-tag ok">💬 ' + esc(ch?.name || e.speaker_name || "Character") + '\'s Private Turn</span><span class="muted">#' + (Number(e.seq) + 1) + '</span></div>' +
+        (mems.length ? '<div class="rp-priv-mems"><strong>Recalled memories:</strong> ' + mems.map((m) => '<span class="rp-tag">' + esc(String(m).slice(0, 90)) + '</span>').join(" ") + '</div>' : "") +
+        (e.thought ? '<div class="rp-priv-thought"><strong>💭 Private reasoning</strong><div>' + esc(e.thought) + '</div></div>' : "") +
+        (drafts.length ? drafts.map((d) => '<div class="rp-priv-draft"><strong>📝 Discarded draft' + (d.reason ? " (" + esc(d.reason) + ")" : "") + '</strong><div>' + esc(d.text || "") + '</div></div>').join("") : "") +
+        '<div class="rp-priv-reply"><strong>Posted to main chat</strong><div>' + esc(e.content) + '</div></div>' +
+        '</div>';
+    }).join("");
+    box.scrollTop = box.scrollHeight;
+  }
+
+  function openPrivateChatModal(selectedCharId = null) {
+    const c = currentChat(); if (!c) { toast("Open a Roleplay chat first.", true); return; }
+    if (isLocked()) { toast("Unlock Privacy Lock first.", true); return; }
+    if (getViewMode(c) === "character") { toast("Switch to Author view to read characters' private chats.", true); return; }
+    const grp = currentGroup();
+    const members = grp ? (grp.members || []).map((m) => byId(S.characters, m.character_id)).filter(Boolean) : [];
+    const target = (selectedCharId && byId(S.characters, selectedCharId)) || members[0];
+    if (!target) { toast("No character found.", true); return; }
+    S.openPrivateCharId = target.id;
+    const tabsHtml = members.map((m) =>
+      '<button type="button" class="rp-priv-tab' + (m.id === target.id ? " active" : "") + '" data-switch-priv="' + esc(m.id) + '">' + esc(m.name) + '</button>'
+    ).join("");
+    const body = [
+      '<div class="rp-priv-modal-tabs" role="tablist">' + tabsHtml + '</div>',
+      '<div class="muted" style="font-size:12px;margin-bottom:8px">Read-only private chat for <strong>' + esc(target.name) + '</strong>. Only events ' + esc(target.name) + ' witnessed, their private reasoning, discarded drafts, and posted replies appear here.</div>',
+      '<div id="rp-priv-summary-wrap"></div>',
+      '<div id="rp-priv-entries" class="rp-priv-entries"></div>',
+    ].join("");
+    const { close } = showModal("🔒 Private Chat — " + target.name, body, '<button type="button" class="btn" id="rp-priv-inspect">🔍 Inspect Prompt</button><span class="spacer"></span><button type="button" class="btn primary" id="rp-priv-close">Close</button>');
+    const doneClose = () => { S.openPrivateCharId = null; close(); };
+    $("#rp-priv-close").addEventListener("click", doneClose);
+    $("#rp-priv-inspect").addEventListener("click", () => { doneClose(); openInspectorModal(target.id); });
+    document.querySelectorAll("[data-switch-priv]").forEach((b) => b.addEventListener("click", () => {
+      const nextId = b.dataset.switchPriv;
+      doneClose();
+      openPrivateChatModal(nextId);
+    }));
+    renderPrivateChatViewerBody(target.id);
   }
 
   // ---------- Prompt, Speaker Decision & Lorebook Inspector ----------
@@ -2963,7 +3218,7 @@
       '  <div style="font-size:12px;margin-top:4px"><strong>Momentum:</strong> ' + (fu.momentum != null ? Number(fu.momentum).toFixed(2) : "—") + (fu.signal ? ' <span class="rp-tag">' + esc(fu.signal) + '</span>' : "") + (fu.repetitive ? ' <span class="rp-tag warn">repetitive</span>' : "") + '</div>',
       (fu.momentumReason ? '  <div style="font-size:12px" class="muted"><strong>Why:</strong> ' + esc(fu.momentumReason) + '</div>' : ""),
       '  <div style="font-size:12px"><strong>Result:</strong> ' + esc(fu.continue ? (fu.speakerName + " responds") : "conversation ends") + (fu.reason ? ' <span class="muted">— ' + esc(fu.reason) + '</span>' : "") + '</div>',
-      (Array.isArray(fu.round) && fu.round.length ? '  <table class="rp-fu-table"><thead><tr><th>Character</th><th>Chance</th><th>Roll</th><th>Decision</th></tr></thead><tbody>' + fu.round.map((r) => '<tr><td>' + esc(r.name) + (r.addressed ? " (addressed)" : "") + (r.timesResponded ? ' <span class="muted">×' + r.timesResponded + ' before</span>' : "") + '</td><td>' + Math.round((r.probability || 0) * 100) + '%</td><td>' + (r.roll == null ? "—" : Number(r.roll).toFixed(2)) + '</td><td>' + esc(r.decision || "") + '</td></tr>').join("") + '</tbody></table>' : ""),
+      (Array.isArray(fu.round) && fu.round.length ? '  <table class="rp-fu-table"><thead><tr><th>Character</th><th>Stake</th><th>Reason</th><th>Chance</th><th>Roll</th><th>Decision</th></tr></thead><tbody>' + fu.round.map((r) => '<tr><td>' + esc(r.name) + (r.addressed ? " (addressed)" : "") + (r.timesResponded ? ' <span class="muted">×' + r.timesResponded + ' before</span>' : "") + '</td><td><span class="rp-tag' + ((r.stake === "high" || r.stake === "medium") ? " ok" : "") + '">' + esc(r.stake || "none") + '</span></td><td>' + esc(r.stakeReason || "—") + '</td><td>' + Math.round((r.probability || 0) * 100) + '%</td><td>' + (r.roll == null ? "—" : Number(r.roll).toFixed(2)) + '</td><td>' + esc(r.decision || "") + '</td></tr>').join("") + '</tbody></table>' : ""),
       (Array.isArray(fu.log) && fu.log.length > 1 ? '  <details style="margin-top:4px"><summary style="font-size:11px;cursor:pointer" class="muted">Earlier follow-up rounds</summary>' + fu.log.map((l) => '<div style="font-size:11px">#' + l.roundIndex + " " + esc(l.continue ? l.speakerName : "end") + " · momentum " + esc(String(l.momentum ?? "")) + " · " + esc(l.reason || "") + '</div>').join("") + '</details>' : ""),
       '</div>',
     ].join("") : "";
@@ -2988,6 +3243,7 @@
       decHtml,
       fuHtml,
       '<div class="rp-insp-stats">',
+      (built.privateChatMeta?.isolated ? '  <span class="rp-tag ok" id="rp-insp-priv-tag">🔒 Private Chat: ' + esc(built.privateChatMeta.characterName) + ' (' + built.privateChatMeta.entryCount + ' entries' + (built.privateChatMeta.summaryUsed ? ' · summarized' : '') + ')</span>' : ""),
       '  <span class="rp-tag">Tokens: ' + built.promptTokens + " / " + built.maxContext + '</span>',
       '  <span class="rp-tag ok">Lorebook: ' + wi.activated.length + " active (" + wi.totalTokens + ' tok)</span>',
       (nm.witnessFilteredCount ? '<span class="rp-tag warn">Unwitnessed hidden: ' + nm.witnessFilteredCount + '</span>' : ""),
@@ -3021,7 +3277,7 @@
       })(),
       '<strong style="font-size:13px">Activated Lorebook Entries</strong>',
       '<div class="rp-list-box">' + actHtml + '</div>',
-      '<strong style="font-size:13px">Exact Prompt Sent as ' + esc(targetChar.name) + ' (' + esc(built.template.name) + ')</strong>',
+      '<strong style="font-size:13px">' + (built.privateChatMeta?.isolated ? 'Exact Private-Chat Prompt Sent as ' : 'Exact Prompt Sent as ') + esc(targetChar.name) + ' (' + esc(built.template.name) + ')</strong>',
       '<pre class="rp-pre" id="rp-insp-pre">' + esc(built.formattedText) + '</pre>',
     ].join("");
     const { close } = showModal("Prompt & Naturalness Inspector", body, '<button type="button" class="btn" id="rp-insp-copy">Copy Prompt</button><span class="spacer"></span><button type="button" class="btn primary" id="rp-insp-ok">Close</button>');
@@ -3461,6 +3717,9 @@
     "#rp-nat-fu": "In group chats, after a character finishes, others may respond, and that can repeat until the talk winds down.",
     "#rp-nat-fuqueue": "When on, a message you queue goes in right after the current reply and the characters stop continuing on their own.",
     "#rp-nat-p1on1": "Also delay replies in chats with a single character.",
+    "#rp-nat-sepchats": "Each character gets their own private chat so they work through thoughts alone and can't speak as someone else. Switching chats breaks LM Studio prompt-cache reuse (slower first token); older logs are trimmed by summaries.",
+    "#rp-nat-seprevise": "Have each character privately review and polish their draft before posting to the main scene (adds one extra model call per turn).",
+    "#rp-nat-sepbudget": "Approximate token budget for a character's private chat before older entries roll into a summary (600–12000).",
     "start=>#rp-nat-pane-relationships": "Record each character's personal view of someone else; press Save to keep changes.",
     "#rp-nat-pane-relationships .r-from": "The character who holds this opinion.",
     "#rp-nat-pane-relationships .r-to": "The person this relationship is about; choose your persona or another character.",
