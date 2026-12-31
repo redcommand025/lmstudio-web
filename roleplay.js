@@ -525,6 +525,76 @@
     return String(j?.choices?.[0]?.message?.content || "");
   }
 
+
+  function showEmptyReplyNotice(speaker) {
+    const box = $("#messages");
+    if (!box || !S.active) return;
+    const old = document.getElementById("rp-empty-reply");
+    if (old) old.remove();
+    const row = document.createElement("div");
+    row.id = "rp-empty-reply";
+    row.className = "rp-msg system";
+    row.setAttribute("role", "alert");
+    const name = speaker?.name || "Character";
+    row.innerHTML = '<div class="rp-msg-main"><div class="rp-msg-body">' + esc(name) + ' returned an empty reply (only reasoning, no visible text). It was not saved.</div><button type="button" class="btn small" id="rp-empty-retry">Retry</button></div>';
+    box.appendChild(row);
+    row.querySelector("#rp-empty-retry").addEventListener("click", () => {
+      row.remove();
+      runGeneration(speaker ? { speakerChar: speaker } : {}).catch(() => {});
+    });
+    L.followIfAtBottom(true);
+  }
+
+  async function repairDirectReply({ rawOut, messages, sampler, streamRow, cleanerOpts, speaker, members, nat, model }) {
+    const clean = (raw) => {
+      let text = raw || "", thought = "";
+      const exThink = String(raw || "");
+      if (cleanerOpts.enabled) {
+        const cleaned = RP().cleanReplyText(raw, { ...cleanerOpts, trimIncomplete: nat.trimIncomplete !== false });
+        text = cleaned.text; thought = cleaned.thought;
+      } else if (nat.perCharKnowledge && nat.privateThoughts) {
+        const ex = RP().extractThought(raw);
+        text = ex.publicText; thought = ex.thought;
+      }
+      // Keep reasoning prefix out of the visible check.
+      const visibleSource = text;
+      return { text, thought, empty: RP().isEmptyVisibleReply(visibleSource), raw };
+    };
+    let cur = clean(rawOut);
+    let usedMessages = messages;
+    if (cur.empty && !S.stopFlag) {
+      const baseMax = Number(sampler?.max_tokens) > 0 ? Number(sampler.max_tokens) : 512;
+      const retrySampler = { ...sampler, max_tokens: Math.min(4096, Math.max(baseMax + 512, Math.round(baseMax * 2))) };
+      paintStreamRow(streamRow, "Retrying empty reply…", "");
+      const retryOut = await streamDirectLm(model, messages, retrySampler, streamRow, cleanerOpts);
+      const c2 = clean(retryOut);
+      if (!c2.empty) { rawOut = retryOut; cur = c2; }
+    }
+    if (!cur.empty && nat.identityCheck !== false && speaker && members && members.length > 1 && !S.stopFlag) {
+      const others = members.filter((m) => m.id !== speaker.id).map((m) => m.name);
+      const bleed = RP().detectIdentityBleed(cur.text, { speakerName: speaker.name, otherNames: others });
+      if (bleed.bleed) {
+        paintStreamRow(streamRow, "Regenerating as " + speaker.name + "…", "");
+        const retryMsgs = RP().identityRetryMessages(messages, speaker.name, bleed.otherName);
+        const retryOut = await streamDirectLm(model, retryMsgs, sampler, streamRow, cleanerOpts);
+        const c2 = clean(retryOut);
+        if (!c2.empty) {
+          const again = RP().detectIdentityBleed(c2.text, { speakerName: speaker.name, otherNames: others });
+          if (!again.bleed) { rawOut = retryOut; cur = c2; }
+        }
+      }
+    }
+    let saveSp = speaker;
+    if (!cur.empty && speaker && members && members.length > 1 && cleanerOpts.enabled) {
+      const cleaned = RP().cleanReplyText(cur.text, { ...cleanerOpts, trimIncomplete: false });
+      if (cleaned.leadingOtherName) {
+        const rr = RP().rerouteLeadingOtherSpeaker(cleaned, { speaker, members });
+        if (rr.rerouted) { saveSp = rr.speaker; cur.text = rr.text; }
+      }
+    }
+    return { text: cur.text, thought: cur.thought, empty: cur.empty, speaker: saveSp };
+  }
+
   async function runGeneration({ speakerChar = null, mode = "normal", swipeMsg = null, continueMsg = null, impersonateHint = "", whisperToId = null, allowProactive = false } = {}) {
     const optsWhisperToId = whisperToId;
     const c = currentChat();
@@ -648,7 +718,15 @@
           ? { enabled: true, speakerName: targetName, userName, otherNames, stopAtOtherSpeakers: nat.stopAtOtherSpeakers !== false, stripLeadingName: nat.stripLeadingName !== false }
           : { enabled: false };
         const rawOut = await streamDirectLm(model, built.messages, mergedSampler, streamRow, cleanerOpts);
-        if (cleanerOpts.enabled) {
+        if (mode !== "impersonate" && !swipeMsg && !continueMsg) {
+          const repaired = await repairDirectReply({ rawOut, messages: built.messages, sampler: mergedSampler, streamRow, cleanerOpts, speaker, members: grp ? groupMembers : [], nat, model });
+          finalText = repaired.text; finalThought = repaired.thought;
+          if (repaired.speaker) speaker = repaired.speaker;
+          if (repaired.empty) {
+            showEmptyReplyNotice(speaker);
+            finalText = "";
+          }
+        } else if (cleanerOpts.enabled) {
           const cleaned = RP().cleanReplyText(rawOut, { ...cleanerOpts, trimIncomplete: nat.trimIncomplete !== false });
           finalText = cleaned.text; finalThought = cleaned.thought;
         } else if (nat.perCharKnowledge && nat.privateThoughts && mode !== "impersonate") {
@@ -680,7 +758,7 @@
           await insertRpMessage({
             role: mode === "impersonate" ? "user" : "assistant",
             speaker_id: mode === "impersonate" ? null : (speaker?.id || null),
-            speaker_name: targetName, content: finalText, extra,
+            speaker_name: mode === "impersonate" ? targetName : (speaker?.name || targetName), content: finalText, extra,
           });
         }
       }
@@ -877,6 +955,9 @@
             toast("NPC saved to lorebook: " + j.createdNpcs.map((n) => n.name).join(", "));
           }
           renderBar();
+        } else if (evType === "rpempty") {
+          const sp = j.speakerId ? byId(S.characters, j.speakerId) : null;
+          showEmptyReplyNotice(sp || (j.speakerName ? { name: j.speakerName, id: j.speakerId } : null));
         } else if (evType === "error") {
           errMsg = j.message || "Generation error";
         } else if (evType === "end") {
@@ -986,13 +1067,13 @@
         }
       }
 
-      let finalText = rawOut, thought = "";
-      if (cleanerOpts.enabled) {
-        const cleaned = RP().cleanReplyText(rawOut, { ...cleanerOpts, trimIncomplete: nat.trimIncomplete !== false });
-        finalText = cleaned.text; thought = cleaned.thought;
-      } else if (nat.perCharKnowledge && nat.privateThoughts) {
-        const ex = RP().extractThought(rawOut);
-        finalText = ex.publicText; thought = ex.thought;
+      const repaired = await repairDirectReply({ rawOut, messages: built.messages, sampler: mergedSampler, streamRow, cleanerOpts, speaker: sp, members: groupMembers, nat, model });
+      let finalText = repaired.text, thought = repaired.thought;
+      let saveSp = repaired.speaker || sp;
+      if (S.streamMsgEl) { S.streamMsgEl.remove(); S.streamMsgEl = null; }
+      if (repaired.empty) {
+        showEmptyReplyNotice(sp);
+        continue;
       }
 
       if (S.streamMsgEl) { S.streamMsgEl.remove(); S.streamMsgEl = null; }
@@ -1001,7 +1082,7 @@
         if (nat.scenePresence) extra.witnesses = curPresent.slice();
         if (thought) extra.thoughts = [thought];
         if (i === 0 && decision) extra.speaker_decision = { speakers: decision.speakerNames, reason: decision.reason, events: decision.events, mode: decision.mode, fallback: decision.fallback };
-        await insertRpMessage({ role: "assistant", speaker_id: sp.id, speaker_name: sp.name, content: finalText, extra });
+        await insertRpMessage({ role: "assistant", speaker_id: saveSp.id, speaker_name: saveSp.name, content: finalText, extra });
         renderMessages();
         renderTyping();
         L.followIfAtBottom(true);
@@ -1303,20 +1384,21 @@
         }
       }
       if (S.stopFlag) break;
-      let finalText = rawOut, thought = "";
-      if (cleanerOpts.enabled) {
-        const cleaned = RP().cleanReplyText(rawOut, { ...cleanerOpts, trimIncomplete: nat.trimIncomplete !== false });
-        finalText = cleaned.text; thought = cleaned.thought;
-      } else if (nat.perCharKnowledge && nat.privateThoughts) {
-        const ex = RP().extractThought(rawOut);
-        finalText = ex.publicText; thought = ex.thought;
+      const membersNow = (grp.members || []).map((m) => byId(S.characters, m.character_id)).filter(Boolean);
+      const repaired = await repairDirectReply({ rawOut, messages: built.messages, sampler: mergedSampler, streamRow, cleanerOpts, speaker: sp, members: membersNow, nat, model });
+      let finalText = repaired.text, thought = repaired.thought;
+      let saveSp = repaired.speaker || sp;
+      if (S.streamMsgEl) { S.streamMsgEl.remove(); S.streamMsgEl = null; }
+      if (repaired.empty) {
+        showEmptyReplyNotice(sp);
+        break;
       }
       if (S.streamMsgEl) { S.streamMsgEl.remove(); S.streamMsgEl = null; }
       if (!finalText.trim()) break;
       const extra = { model, follow_up: { round, momentum: dec.momentum, reason: dec.reason } };
       if (nat.scenePresence) extra.witnesses = curPresent.slice();
       if (thought) extra.thoughts = [thought];
-      await insertRpMessage({ role: "assistant", speaker_id: sp.id, speaker_name: sp.name, content: finalText, extra });
+      await insertRpMessage({ role: "assistant", speaker_id: saveSp.id, speaker_name: saveSp.name, content: finalText, extra });
       renderMessages(); renderTyping(); L.followIfAtBottom(true);
       counts[sp.id] = (counts[sp.id] || 0) + 1;
       chainCount++;
@@ -2699,6 +2781,7 @@
       chk("rp-nat-trim", "Trim incomplete trailing sentences", nat.trimIncomplete),
       chk("rp-nat-strip", "Strip leading Name: prefix", nat.stripLeadingName),
       chk("rp-nat-dedup", "De-duplicate repeated phrases", nat.dedupPhrases, "retries once if n-grams repeat"),
+      chk("rp-nat-identity", "Regenerate replies written as another character", nat.identityCheck !== false, "retries once if a reply is narrated as someone else"),
       chk("rp-nat-len", "Vary reply length by personality & talkativeness", nat.varyLengthByPersonality),
       '  </div>',
       '  <div class="rp-nat-sec"><h4>6. Typing & Pacing</h4>',
@@ -2803,6 +2886,7 @@
         trimIncomplete: $("#rp-nat-trim").checked,
         stripLeadingName: $("#rp-nat-strip").checked,
         dedupPhrases: $("#rp-nat-dedup").checked,
+        identityCheck: $("#rp-nat-identity").checked,
         varyLengthByPersonality: $("#rp-nat-len").checked,
         typingAndPacing: $("#rp-nat-pace").checked,
         pacingMinMs: Number($("#rp-nat-pmin").value),
@@ -3344,6 +3428,7 @@
     "#rp-nat-trim": "Remove an unfinished sentence at the end of a generated reply.",
     "#rp-nat-strip": "Remove a leading speaker label, such as Bram: from the character's reply.",
     "#rp-nat-dedup": "Try regenerating once if the reply repeats phrases used recently.",
+    "#rp-nat-identity": "If a group reply is written as another character, regenerate it once with a stronger reminder of who is speaking.",
     "#rp-nat-len": "Ask quiet characters for shorter replies and talkative characters for longer ones.",
     "#rp-nat-pace": "Show who is typing and pause briefly between consecutive group replies.",
     "#rp-nat-pmin": "Shortest pause between group replies, in milliseconds; 1000 equals one second.",

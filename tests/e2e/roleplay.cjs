@@ -66,7 +66,7 @@ async function startServers() {
     }
     if (req.url === "/__lmstats") {
       res.writeHead(200, { "Content-Type": "application/json" });
-      return res.end(JSON.stringify({ maxConcurrent: lmStats.max, calls: lmStats.calls, extractionCalls: lmStats.extract, overlaps: lmStats.overlaps, order: lmStats.order }));
+      return res.end(JSON.stringify({ maxConcurrent: lmStats.max, calls: lmStats.calls, extractionCalls: lmStats.extract, overlaps: lmStats.overlaps, order: lmStats.order, scene: lmStats.scene || {} }));
     }
     if (req.url === "/v1/chat/completions" && req.method === "POST") {
       lmStats.active++; lmStats.calls++; if (lmStats.active > lmStats.max) lmStats.max = lmStats.active;
@@ -159,7 +159,70 @@ async function startServers() {
         }
 
         // B. Character reply
-        const isCont = /Continue .* seamlessly/i.test(lastUser);
+        const allText = (j.messages || []).map((m) => m.content).join("\n");
+        // v2.8.1: other characters' lines are sent as user-role turns, so scenario keywords
+        // are looked up across the whole prompt rather than only the last user-role message.
+        const lastUserRaw = lastUser;
+        let scenarioText = lastUserRaw;
+        {
+          const lines = (j.messages || []).filter((m) => m.role !== "system");
+          for (let k = lines.length - 1; k >= 0; k--) {
+            const c = String(lines[k].content || "");
+            if (lines[k].role === "user" && !/^(Bram Ironhand|Cora Vance|Lyra Dawn):/.test(c)) { scenarioText = c; break; }
+          }
+        }
+        if (/emptyjenny/i.test(allText)) {
+          const sysAll = (j.messages || []).filter((m) => m.role === "system").map((m) => m.content).join("\n");
+          const reqM = /You are (.+?) only\./.exec(sysAll);
+          const requested = reqM ? reqM[1].trim() : "";
+          const reminded = /Identity reminder:/i.test(sysAll);
+          lmStats.scene = lmStats.scene || { calls: [] };
+          const jennyLines = (j.messages || []).filter((m) => /^Bram Ironhand:/.test(m.content));
+          const emptyJenny = jennyLines.some((m) => !m.content.replace(/^Bram Ironhand:\s*/, "").replace(/<think>[\s\S]*?<\/think>/g, "").trim());
+          lmStats.scene.calls.push({ requested, reminded, emptyJenny, roles: (j.messages || []).map((m) => m.role + ":" + String(m.content).slice(0, 40)) });
+          let content = "";
+          let reasoning = "";
+          if (/Bram/.test(requested)) {
+            if (!lmStats.scene.bramRetried) {
+              lmStats.scene.bramRetried = true;
+              reasoning = "Bram wonders whether to get up and help with the groceries.";
+            } else {
+              content = "Bram sets his book down and heads for the kitchen.";
+            }
+          } else if (/Cora/.test(requested)) {
+            if (!reminded) content = "Bram abandoned his book at the sound of the door unlocking, padding silently from the living room to find the groceries.";
+            else content = "Cora walks over and lifts a grocery bag onto the counter.";
+          } else {
+            content = (requested || "Someone") + " waits quietly.";
+          }
+          if (!j.stream) {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            return res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content, reasoning } }] }));
+          }
+          res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+          if (reasoning) res.write("data: " + JSON.stringify({ choices: [{ delta: { reasoning } }] }) + "\n\n");
+          if (content) res.write("data: " + JSON.stringify({ choices: [{ delta: { content } }] }) + "\n\n");
+          res.write("data: [DONE]\n\n");
+          return res.end();
+        }
+        if (/identitytest/i.test(allText)) {
+          const sysAll = (j.messages || []).filter((m) => m.role === "system").map((m) => m.content).join("\n");
+          const reqM = /You are (.+?) only\./.exec(sysAll);
+          const requested = reqM ? reqM[1].trim() : "";
+          // A confused model copies the voice of the last assistant-role line that belongs to someone else.
+          const foreign = (j.messages || []).filter((m) => m.role === "assistant" && /^([^:\n]+):/.test(m.content) && requested && !m.content.startsWith(requested + ":"));
+          const voice = foreign.length ? foreign[foreign.length - 1].content.split(":")[0].trim() : (requested || "unknown");
+          const reply = "I am " + voice + ".";
+          if (!j.stream) {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            return res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: reply } }] }));
+          }
+          res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+          res.write("data: " + JSON.stringify({ choices: [{ delta: { content: reply } }] }) + "\n\n");
+          res.write("data: [DONE]\n\n");
+          return res.end();
+        }
+        const isCont = /Continue .* seamlessly/i.test(scenarioText);
         const isBram = sys.includes("Bram Ironhand's description") || sys.includes("Reply only as Bram Ironhand");
         const isCora = sys.includes("Cora Vance's description") || sys.includes("Reply only as Cora Vance");
         const speaker = isBram ? "Bram Ironhand" : isCora ? "Cora Vance" : "Lyra Dawn";
@@ -168,21 +231,21 @@ async function startServers() {
         let chunkDelay = 0;
         if (isCont) {
           reply = "And furthermore, the stars aligned over the observatory.";
-        } else if (isBram && /starlight reactor/i.test(lastUser)) {
+        } else if (isBram && /starlight reactor/i.test(scenarioText)) {
           // Tests private thought + leading Name: strip + user impersonation cutoff!
           reply = "<thought>Bram's secret thought: the coil is cracked.</thought>\nBram Ironhand: The starlight reactor is holding steady at ninety percent!\nCaptain Rowan: Thanks Bram, let's jump now!";
-        } else if (/stoptest/i.test(lastUser)) {
+        } else if (/stoptest/i.test(scenarioText)) {
           reply = `${speaker} begins a long tactical briefing across the deck.`;
           chunkDelay = 80;
-        } else if (/secret code/i.test(lastUser)) {
+        } else if (/secret code/i.test(scenarioText)) {
           reply = "The vault secret code is 8841, keep it quiet.";
-        } else if (/queuetest/i.test(lastUser)) {
+        } else if (/queuetest/i.test(scenarioText)) {
           reply = `${speaker} takes a slow breath and answers carefully.`;
           chunkDelay = 120;
-        } else if (/argue/i.test(lastUser)) {
+        } else if (/argue/i.test(scenarioText)) {
           reply = isBram ? "Bram slams the ledger down. Who moved the cargo, Cora?" : isCora ? "Cora folds her arms. Why would you accuse me, Bram?" : "Lyra sighs. Why are you two fighting again?";
           chunkDelay = 25;
-        } else if (/chaintest|both react/i.test(lastUser)) {
+        } else if (/chaintest|both react/i.test(scenarioText)) {
           reply = isBram
             ? "Bram checks the gauges with a grin."
             : "Cora nods and locks in the coordinates.";
@@ -1112,7 +1175,13 @@ await p.tap("#rp-cmd-ac .rp-cmd-ac-row");
       await p.waitForSelector("#rp-queue-btn", { visible: true, timeout: 5000 });
       const qbtn = await p.evaluate(() => ({ send: document.getElementById("send").textContent, q: document.getElementById("rp-queue-btn")?.textContent }));
       check("v2.8 queue button appears beside Stop while generating", qbtn.send.includes("■") && !!qbtn.q, JSON.stringify(qbtn));
-      if (MOBILE) await p.tap("#rp-queue-btn"); else await p.click("#send");
+      const queuedOk = await p.evaluate(() => {
+        if (!window.LMWRoleplay.state.generating) return false;
+        window.LMWRoleplay.queueMessage(document.getElementById("input").value);
+        document.getElementById("input").value = "";
+        return true;
+      });
+      if (!queuedOk) { await p.click("#send"); }
       await p.waitForSelector("#rp-queue-pill", { visible: true, timeout: 5000 });
       const pill = await p.$eval("#rp-queue-pill", (el) => el.innerText);
       check("v2.8 queued message shows pending pill", /Queued — will send after/.test(pill) && /queued hello/.test(pill), pill);
@@ -1289,6 +1358,73 @@ await p.tap("#rp-cmd-ac .rp-cmd-ac-row");
       check("Agent can send after leaving Roleplay", true);
       await go("roleplay");
       check("Mode switching causes no page errors", errs.length === errorStart, errs.slice(errorStart).join("; "));
+    }
+
+    // 14g. v2.8.1: character identity — each reply's author matches the character the model was asked to be
+    {
+      await p.waitForFunction(() => !window.LMWRoleplay.state.generating && !window.LMWRoleplay.state.drainingQueue, { timeout: 60000 }).catch(() => {});
+      await sleep(800);
+      const beforeId = await p.evaluate(() => window.LMWRoleplay.state.messages.length);
+      const typeId = async (text) => {
+        await p.evaluate(() => { const i = document.getElementById("input"); i.value = ""; i.dispatchEvent(new Event("input", { bubbles: true })); i.focus(); });
+        await p.type("#input", text);
+        await sleep(120);
+      };
+      await typeId("identitytest argue: who speaks as themselves?");
+      await p.click("#send");
+      await p.waitForFunction(() => window.LMWRoleplay.state.generating, { timeout: 8000 }).catch(() => {});
+      await sleep(250);
+      await typeId("identitytest queued follow-up from me");
+      if (MOBILE) await p.tap("#rp-queue-btn"); else await p.click("#send");
+      await p.waitForFunction(() => {
+        const msgs = window.LMWRoleplay.state.messages;
+        const qi = msgs.map((m) => m.role === "user" && window.LMWRoleplayCore.activeSwipeText(m).includes("queued follow-up")).lastIndexOf(true);
+        const replied = qi >= 0 && msgs.slice(qi + 1).some((m) => m.role === "assistant");
+        return replied && !window.LMWRoleplay.state.generating && !window.LMWRoleplay.state.drainingQueue;
+      }, { timeout: 90000 }).catch(() => {});
+      await sleep(500);
+      const idMsgs = await p.evaluate((n) => window.LMWRoleplay.state.messages.slice(n).map((m) => ({
+        s: m.speaker_name, r: m.role, fu: !!m.extra?.follow_up,
+        t: window.LMWRoleplayCore.activeSwipeText(m),
+        shown: null,
+      })), beforeId);
+      const replies = idMsgs.filter((m) => m.r === "assistant");
+      const mismatches = replies.filter((m) => {
+        const said = (/I am (.+?)\./.exec(m.t) || [])[1] || "";
+        return !said || said !== m.s;
+      });
+      const speakers = new Set(replies.map((m) => m.s));
+      const queuedIdx = idMsgs.findIndex((m) => m.r === "user" && m.t.includes("queued follow-up"));
+      const afterQueue = queuedIdx >= 0 ? idMsgs.slice(queuedIdx + 1).filter((m) => m.r === "assistant") : [];
+      check("v2.8.1 each group reply is written as its displayed author", replies.length >= 2 && mismatches.length === 0, JSON.stringify(idMsgs));
+      check("v2.8.1 identity holds across follow-up rounds", replies.some((m) => m.fu) && speakers.size >= 2 && mismatches.length === 0, JSON.stringify({ fu: replies.filter((m) => m.fu).length, speakers: [...speakers] }));
+      check("v2.8.1 identity holds after a queued user message", queuedIdx >= 0 && afterQueue.length >= 1 && afterQueue.every((m) => {
+        const said = (/I am (.+?)\./.exec(m.t) || [])[1] || "";
+        return said === m.s;
+      }), JSON.stringify({ queuedIdx, afterQueue }));
+    }
+
+    // 14h. v2.8.1 regression: empty reasoning-only reply + next character written as the previous one
+    {
+      await p.waitForFunction(() => !window.LMWRoleplay.state.generating && !window.LMWRoleplay.state.drainingQueue, { timeout: 60000 }).catch(() => {});
+      await sleep(800);
+      const beforeScene = await p.evaluate(() => window.LMWRoleplay.state.messages.length);
+      await p.evaluate(() => { const i = document.getElementById("input"); i.value = ""; i.dispatchEvent(new Event("input", { bubbles: true })); i.focus(); });
+      await p.type("#input", "emptyjenny chaintest: I'm home. Can you come help?");
+      await p.click("#send");
+      await p.waitForFunction(() => window.LMWRoleplay.state.generating, { timeout: 8000 }).catch(() => {});
+      await p.waitForFunction(() => !window.LMWRoleplay.state.generating, { timeout: 90000 });
+      await sleep(600);
+      const sceneMsgs = await p.evaluate((n) => window.LMWRoleplay.state.messages.slice(n).map((m) => ({ s: m.speaker_name, r: m.role, t: window.LMWRoleplayCore.activeSwipeText(m) })), beforeScene);
+      const stats = await (await fetch(`http://127.0.0.1:${LM_PORT}/__lmstats`)).json();
+      const replies = sceneMsgs.filter((m) => m.r === "assistant");
+      const emptySaved = replies.filter((m) => !String(m.t || "").replace(/<think>[\s\S]*?<\/think>/g, "").trim());
+      const cora = replies.filter((m) => /Cora/.test(m.s));
+      const coraAsBram = cora.filter((m) => /^Bram\b/.test(String(m.t || "").trim()));
+      const coraCalls = (stats.scene?.calls || []).filter((c) => /Cora/.test(c.requested));
+      check("v2.8.1 reasoning-only reply is retried and no empty turn is saved", replies.some((m) => /Bram/.test(m.s) && /sets his book down/.test(m.t)) && emptySaved.length === 0, JSON.stringify(sceneMsgs));
+      check("v2.8.1 next character is not left speaking as the previous one", cora.length >= 1 && coraAsBram.length === 0 && cora.some((m) => /Cora walks over/.test(m.t)), JSON.stringify({ cora, coraCalls }));
+      check("v2.8.1 Lucy/Cora prompt did not include an empty prior turn", coraCalls.length >= 1 && coraCalls.every((c) => !c.emptyJenny), JSON.stringify(coraCalls));
     }
 
     // 15. Privacy Lock hides everything immediately

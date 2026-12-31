@@ -1064,6 +1064,78 @@ export class RunEngine {
     return { content, reasoning, usage, err };
   }
 
+
+  // v2.8.1: a reply with no visible text (reasoning only) is retried once with more room and
+  // reasoning off. A reply narrated as another character is regenerated once with a stronger
+  // identity reminder. Empty replies are never saved.
+  _rpCleanReply(res, cleanerOpts, nat, speaker, members) {
+    let rawContent = res?.content || "";
+    let thought = "";
+    let saveSp = speaker;
+    if (cleanerOpts?.enabled && rawContent) {
+      const cleaned = RP.cleanReplyText(rawContent, { ...cleanerOpts, trimIncomplete: nat?.trimIncomplete !== false });
+      rawContent = cleaned.text;
+      thought = cleaned.thought;
+    } else if (rawContent && nat?.perCharKnowledge && nat?.privateThoughts) {
+      const ex = RP.extractThought(rawContent);
+      rawContent = ex.publicText;
+      thought = ex.thought;
+    }
+    const reasoning = res?.reasoning || "";
+    const full = (reasoning ? "<think>" + reasoning + "</think>\n\n" : "") + String(rawContent || "").trim();
+    return { rawContent, thought, full, saveSp, empty: RP.isEmptyVisibleReply(rawContent) };
+  }
+
+  async _rpRepairReply(r, res, { messages, sampler, cleanerOpts, speaker, members = [], nat, emitExtra = {} }) {
+    let cur = this._rpCleanReply(res, cleanerOpts, nat, speaker, members);
+    if (cur.empty && !r.stopRequested && !res?.err) {
+      const baseMax = Number(sampler?.max_tokens) > 0 ? Number(sampler.max_tokens) : 512;
+      const retrySampler = { ...sampler, max_tokens: Math.min(4096, Math.max(baseMax + 512, Math.round(baseMax * 2))) };
+      const prevEffort = r.effort;
+      r.effort = { ...(prevEffort && typeof prevEffort === "object" ? prevEffort : {}), level: "off", reasoning_effort: "none" };
+      this._emit(r, "rpretry", { speakerId: speaker?.id || null, reason: "Empty reply — retrying with more room" });
+      r.partial = { content: "", reasoning: "" };
+      try {
+        const retry = await this._streamRoleplayOnce(r, messages, retrySampler, cleanerOpts, emitExtra);
+        if (!r.stopRequested && !retry.err) {
+          const c2 = this._rpCleanReply(retry, cleanerOpts, nat, speaker, members);
+          if (!c2.empty) { res = retry; cur = c2; }
+        }
+      } finally {
+        r.effort = prevEffort;
+      }
+    }
+    if (!cur.empty && nat?.identityCheck !== false && speaker && members.length > 1 && !r.stopRequested) {
+      const others = members.filter((m) => m.id !== speaker.id).map((m) => m.name);
+      const bleed = RP.detectIdentityBleed(cur.rawContent, { speakerName: speaker.name, otherNames: others });
+      if (bleed.bleed) {
+        this._emit(r, "rpretry", { speakerId: speaker.id, reason: "Reply looked like " + bleed.otherName + " — regenerating as " + speaker.name });
+        r.partial = { content: "", reasoning: "" };
+        const retryMsgs = RP.identityRetryMessages(messages, speaker.name, bleed.otherName);
+        const retry = await this._streamRoleplayOnce(r, retryMsgs, sampler, cleanerOpts, emitExtra);
+        if (!r.stopRequested && !retry.err) {
+          const c2 = this._rpCleanReply(retry, cleanerOpts, nat, speaker, members);
+          if (!c2.empty) {
+            const again = RP.detectIdentityBleed(c2.rawContent, { speakerName: speaker.name, otherNames: others });
+            if (!again.bleed || c2.empty === false) {
+              // Prefer the regenerated reply when it is in the right voice; otherwise keep it only if the first was worse.
+              if (!again.bleed) { res = retry; cur = c2; }
+            }
+          }
+        }
+      }
+    }
+    // If the kept reply still opens with another member's name label, attribute it to that member.
+    if (!cur.empty && speaker && members.length > 1 && cleanerOpts?.enabled) {
+      const cleaned = RP.cleanReplyText(cur.rawContent, { ...cleanerOpts, trimIncomplete: false });
+      if (cleaned.leadingOtherName) {
+        const rr = RP.rerouteLeadingOtherSpeaker(cleaned, { speaker, members });
+        if (rr.rerouted) { cur.saveSp = rr.speaker; cur.rawContent = rr.text; cur.full = (res?.reasoning ? "<think>" + res.reasoning + "</think>\n\n" : "") + rr.text; }
+      }
+    }
+    return { res, ...cur };
+  }
+
   async _runRoleplay(r) {
     await this._rpAcquire(r, "reply");
     if (r.stopRequested) { this._rpRelease(r); return this._finish(r, "stopped"); }
@@ -1096,10 +1168,22 @@ export class RunEngine {
         }
       : { enabled: false };
 
-    const res = await this._streamRoleplayOnce(r, msgs, s, cleanerOpts);
+    let res = await this._streamRoleplayOnce(r, msgs, s, cleanerOpts);
     let rawContent = res.content;
     let thought = "";
-    if (cleanerOpts.enabled && rawContent) {
+    let saveSpeakerId = rp.speakerId || null;
+    let saveSpeakerName = rp.speakerName || "";
+    let emptyVisible = false;
+    if (rp.role !== "user" && !rp.ephemeral && !rp.swipeMsgId && !rp.continueMsgId) {
+      const members = Array.isArray(rp.storyPostTurn?.characters) ? rp.storyPostTurn.characters.map((c) => RP.normalizeCharacter(c)) : [];
+      const speaker = { id: saveSpeakerId, name: saveSpeakerName };
+      const repaired = await this._rpRepairReply(r, res, { messages: msgs, sampler: s, cleanerOpts, speaker, members, nat: nat || {} });
+      res = repaired.res;
+      rawContent = repaired.rawContent;
+      thought = repaired.thought;
+      if (repaired.saveSp?.id) { saveSpeakerId = repaired.saveSp.id; saveSpeakerName = repaired.saveSp.name; }
+      emptyVisible = repaired.empty;
+    } else if (cleanerOpts.enabled && rawContent) {
       const cleaned = RP.cleanReplyText(rawContent, {
         ...cleanerOpts,
         trimIncomplete: nat.trimIncomplete !== false,
@@ -1113,6 +1197,10 @@ export class RunEngine {
     }
 
     const full = (res.reasoning ? "<think>" + res.reasoning + "</think>\n\n" : "") + rawContent.trim();
+    if (emptyVisible) {
+      this._emit(r, "rpempty", { speakerId: saveSpeakerId, speakerName: saveSpeakerName, message: (saveSpeakerName || "Character") + " returned an empty reply. Retry?" });
+      return this._finish(r, r.stopRequested ? "stopped" : "done");
+    }
     const witnesses = Array.isArray(rp.witnesses) ? rp.witnesses : null;
     if (full.trim() && !rp.ephemeral) {
       this._stage(r, "reviewing", { reviewText: "Saving reply…" });
@@ -1145,7 +1233,7 @@ export class RunEngine {
         const row = {
           id: msgId, user_id: r.userId, chat_id: r.convId,
           role: rp.role === "user" ? "user" : "assistant",
-          speaker_id: rp.speakerId || null, speaker_name: String(rp.speakerName || ""),
+          speaker_id: saveSpeakerId, speaker_name: String(saveSpeakerName || ""),
           swipes: [full], swipe_id: 0, hidden: false, pinned: false, is_system: false,
           extra, seq: Number.isFinite(Number(rp.seq)) ? Number(rp.seq) : 0,
           created_at: nowIso, updated_at: nowIso,
@@ -1592,20 +1680,17 @@ export class RunEngine {
         }
       }
 
-      let rawContent = res.content;
-      let thought = "";
-      if (cleanerOpts.enabled && rawContent) {
-        const cleaned = RP.cleanReplyText(rawContent, { ...cleanerOpts, trimIncomplete: nat.trimIncomplete !== false });
-        rawContent = cleaned.text;
-        thought = cleaned.thought;
-      } else if (rawContent && nat.perCharKnowledge && nat.privateThoughts) {
-        const ex = RP.extractThought(rawContent);
-        rawContent = ex.publicText;
-        thought = ex.thought;
+      const repaired = await this._rpRepairReply(r, res, { messages: built.messages, sampler: mergedSampler, cleanerOpts, speaker: sp, members: activeGroupMembers, nat, emitExtra: { speakerId: sp.id, turnIndex: i } });
+      if (r.stopRequested) return this._finish(r, "stopped");
+      res = repaired.res;
+      let rawContent = repaired.rawContent;
+      let thought = repaired.thought;
+      let saveSp = repaired.saveSp;
+      const full = repaired.full;
+      if (repaired.empty) {
+        this._emit(r, "rpempty", { speakerId: sp.id, speakerName: sp.name, message: sp.name + " returned an empty reply. Retry?" });
+        continue;
       }
-
-      const full = (res.reasoning ? "<think>" + res.reasoning + "</think>\n\n" : "") + rawContent.trim();
-      if (!full.trim()) continue;
 
       const nowIso = new Date().toISOString();
       const msgId = crypto.randomUUID();
@@ -1618,13 +1703,13 @@ export class RunEngine {
       if (i === 0 && decision) extra.speaker_decision = { speakers: decision.speakerNames, reason: decision.reason, events: decision.events, mode: decision.mode, fallback: decision.fallback };
       const row = {
         id: msgId, user_id: r.userId, chat_id: r.convId,
-        role: "assistant", speaker_id: sp.id, speaker_name: sp.name,
+        role: "assistant", speaker_id: saveSp.id, speaker_name: saveSp.name,
         swipes: [full], swipe_id: 0, hidden: false, pinned: false, is_system: false,
         extra, seq: nextSeq++, created_at: nowIso, updated_at: nowIso,
       };
       r.pendingRpSave.push({ method: "POST", id: msgId, body: row });
       await this._flush(r);
-      this._emit(r, "rpmsg", { id: msgId, mode: "new", row, content: full, extra, speaker_id: sp.id, speaker_name: sp.name, turnIndex: i });
+      this._emit(r, "rpmsg", { id: msgId, mode: "new", row, content: full, extra, speaker_id: saveSp.id, speaker_name: saveSp.name, turnIndex: i });
       turnMessages.push(row);
       prevReplyText = rawContent;
       if (!r.stopRequested && storyState) {
@@ -1828,17 +1913,18 @@ export class RunEngine {
           if (!retryRes.err && retryRes.content.trim()) res = retryRes;
         }
       }
-      let rawContent = res.content;
-      let thought = "";
-      if (cleanerOpts.enabled && rawContent) {
-        const cleaned = RP.cleanReplyText(rawContent, { ...cleanerOpts, trimIncomplete: nat.trimIncomplete !== false });
-        rawContent = cleaned.text; thought = cleaned.thought;
-      } else if (rawContent && nat.perCharKnowledge && nat.privateThoughts) {
-        const ex = RP.extractThought(rawContent);
-        rawContent = ex.publicText; thought = ex.thought;
+      const repaired = await this._rpRepairReply(r, res, { messages: built.messages, sampler: mergedSampler, cleanerOpts, speaker: sp, members: activeGroupMembers, nat, emitExtra: { speakerId: sp.id, turnIndex: round } });
+      if (r.stopRequested) break;
+      res = repaired.res;
+      let rawContent = repaired.rawContent;
+      let thought = repaired.thought;
+      let saveSp = repaired.saveSp;
+      if (repaired.empty) {
+        this._emit(r, "rpempty", { speakerId: sp.id, speakerName: sp.name, message: sp.name + " returned an empty reply. Retry?" });
+        break;
       }
-      const full = (res.reasoning ? "<think>" + res.reasoning + "</think>\n\n" : "") + rawContent.trim();
-      if (!full.trim()) break;
+      const full = repaired.full;
+      if (repaired.empty) break;
       const nowIso = new Date().toISOString();
       const msgId = crypto.randomUUID();
       const extra = { model: r.model, follow_up: { round, momentum: dec.momentum, reason: dec.reason } };
@@ -1849,15 +1935,15 @@ export class RunEngine {
       if (thought) extra.thoughts = [thought];
       const row = {
         id: msgId, user_id: r.userId, chat_id: r.convId,
-        role: "assistant", speaker_id: sp.id, speaker_name: sp.name,
+        role: "assistant", speaker_id: saveSp.id, speaker_name: saveSp.name,
         swipes: [full], swipe_id: 0, hidden: false, pinned: false, is_system: false,
         extra, seq: nextSeq++, created_at: nowIso, updated_at: nowIso,
       };
       r.pendingRpSave.push({ method: "POST", id: msgId, body: row });
       await this._flush(r);
-      this._emit(r, "rpmsg", { id: msgId, mode: "new", row, content: full, extra, speaker_id: sp.id, speaker_name: sp.name, turnIndex: round });
+      this._emit(r, "rpmsg", { id: msgId, mode: "new", row, content: full, extra, speaker_id: saveSp.id, speaker_name: saveSp.name, turnIndex: round });
       turnMessages.push(row);
-      counts[sp.id] = (counts[sp.id] || 0) + 1;
+      counts[saveSp.id] = (counts[saveSp.id] || 0) + 1;
       chainCount++;
       if (!r.stopRequested && storyState) {
         await this._rpStorySlot(r, { storyState, turnMessages, allChars: activeGroupMembers, presentIds, userName, allowProactive: !!plan.allowProactive, allowWorldEvent: !!plan.allowWorldEvent, nextSeq });

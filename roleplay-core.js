@@ -792,6 +792,77 @@ function parseExampleBlocks(mesExample) {
   return mesExample.split(/<START>/i).map((b) => b.trim()).filter(Boolean).map((b) => "[Example dialogue]\n" + b).join("\n\n");
 }
 
+
+function historySpeakerName(m, groupMembers = []) {
+  const stored = String(m?.speaker_name || "").trim();
+  if (stored) return stored;
+  if (m?.speaker_id) {
+    const found = (groupMembers || []).find((c) => c.id === m.speaker_id);
+    if (found?.name) return found.name;
+  }
+  // Unknown speaker: do not pretend it was the current character.
+  return "";
+}
+
+function isOwnHistoryMessage(m, activeChar) {
+  if (!m || !activeChar) return false;
+  if (m.speaker_id && activeChar.id) return m.speaker_id === activeChar.id;
+  const stored = String(m.speaker_name || "").trim().toLowerCase();
+  const mine = String(activeChar.name || "").trim().toLowerCase();
+  return !!stored && !!mine && stored === mine;
+}
+
+
+// Visible story text: reasoning (<think>) and private <thought> blocks are not the reply.
+export function visibleReplyText(text) {
+  let s = String(text || "");
+  s = s.replace(/<think>[\s\S]*?(<\/think>|$)/gi, "");
+  s = s.replace(/<(thought|private)>[\s\S]*?(<\/\1>|$)/gi, "");
+  s = s.replace(/<\/?(think|thought|private)>/gi, "");
+  return s.trim();
+}
+
+export function isEmptyVisibleReply(text) {
+  const v = visibleReplyText(text);
+  if (!v) return true;
+  // A dangling speaker label with nothing after it is not a reply.
+  if (/^[\p{L}\p{N} ._'’-]{1,40}:\s*$/u.test(v)) return true;
+  return false;
+}
+
+// True when the reply is narrated as another present character: it opens with that
+// character's name as the acting subject ("Jenny abandoned her book...") or uses
+// third-person "she/he" right after that name, and the speaker's own name is absent
+// from the opening.
+export function detectIdentityBleed(text, { speakerName = "", otherNames = [] } = {}) {
+  const v = visibleReplyText(text).replace(/^[*_\s"“]+/, "");
+  if (!v) return { bleed: false, otherName: "" };
+  const speaker = String(speakerName || "").trim();
+  const firstChunk = v.slice(0, 220);
+  const others = (otherNames || []).map((n) => String(n || "").trim()).filter(Boolean).sort((a, b) => b.length - a.length);
+  for (const name of others) {
+    const esc = escapeRegex(name);
+    const first = escapeRegex(name.split(/\s+/)[0]);
+    const label = new RegExp("^(?:\\*{1,2}|\\[)?(?:" + esc + "|" + first + ")(?:\\*{1,2}|\\])?\\s*:", "i");
+    if (label.test(v)) return { bleed: true, otherName: name, kind: "label" };
+    const subj = new RegExp("^(?:" + esc + "|" + first + ")\\b(?!['’]s)", "i");
+    const after = v.slice((subj.exec(v) || [""])[0].length);
+    if (subj.test(v) && !/^\s*[,!?]/.test(after)) {
+      const own = speaker ? new RegExp("\\b" + escapeRegex(speaker.split(/\s+/)[0]) + "\\b", "i").test(firstChunk) : false;
+      if (!own) return { bleed: true, otherName: name, kind: "subject" };
+    }
+  }
+  return { bleed: false, otherName: "" };
+}
+
+export function identityRetryMessages(messages, speakerName, otherName = "") {
+  const who = String(speakerName || "Character");
+  const extra = "[Identity reminder: You are " + who + " and nobody else. Write " + who + "'s own next reply, from " + who + "'s point of view."
+    + (otherName ? " Do not write " + otherName + "'s actions or dialogue as if you were " + otherName + "." : "")
+    + " If you mention " + (otherName || "another character") + ", do it as " + who + " observing them.]";
+  return [...(messages || []), { role: "system", content: extra }];
+}
+
 export function buildRoleplayPrompt({
   character, group = null, groupMembers = [], persona = null, messages = [], lorebooks = [],
   timedState = null, authorNote = null, summary = "", summarySettings = null, memoryNotes = [],
@@ -895,10 +966,12 @@ export function buildRoleplayPrompt({
       lengthHint = buildLengthHint(activeChar, nat);
       if (lengthHint) naturalGuidance.push("[Response style: " + lengthHint + "]");
     }
-    if (nat.cleanerReplies && nat.stopAtOtherSpeakers && mode !== "impersonate") {
-      const others = isGroup ? groupMembers.filter((m) => m.id !== activeChar.id).map((m) => m.name) : [];
-      const noSpeakFor = [userName, ...others].filter(Boolean).join(", ");
-      naturalGuidance.push("[Speaker discipline: Write ONLY as " + activeChar.name + ". Never write dialogue, actions, or lines for " + noSpeakFor + ".]");
+    if (isGroup && mode !== "impersonate") {
+      const others = groupMembers.filter((m) => m.id !== activeChar.id).map((m) => m.name).filter(Boolean);
+      const noSpeakFor = [...others, userName].filter(Boolean).join(", ");
+      naturalGuidance.push("[Identity: You are " + activeChar.name + " only. Write only " + activeChar.name + "'s next reply. Never write as " + noSpeakFor + ". Lines in the chat that start with another name were written by that person, not by you.]");
+    } else if (nat && nat.cleanerReplies && nat.stopAtOtherSpeakers && mode !== "impersonate") {
+      naturalGuidance.push("[Speaker discipline: Write ONLY as " + activeChar.name + ". Never write dialogue, actions, or lines for " + userName + ".]");
     }
     if (Array.isArray(antiRepeatPhrases) && antiRepeatPhrases.length) {
       naturalGuidance.push("[Avoid repeating these recently used phrases: " + antiRepeatPhrases.map((p) => '"' + p + '"').join(", ") + ".]");
@@ -1022,10 +1095,11 @@ export function buildRoleplayPrompt({
       return { idx, id: null, role: "system", content: m.content, pinned: false, tokens: estTokens(m.content) + 4 };
     }
     const rawSwipe = activeSwipeText(m);
+    if (m.role === "assistant" && !m.is_system && !visibleReplyText(rawSwipe)) return null;
     const parsed = extractThought(rawSwipe);
     const storedThought = activeSwipeThought(m);
     const thought = storedThought || parsed.thought;
-    const isOwnMsg = m.role === "assistant" && activeChar.id && m.speaker_id === activeChar.id;
+    const isOwnMsg = m.role === "assistant" && isOwnHistoryMessage(m, activeChar);
     let bodyText = parsed.publicText;
     if (nat?.perCharKnowledge && nat?.privateThoughts && thought) {
       if (isOwnMsg && mode !== "impersonate") {
@@ -1037,14 +1111,22 @@ export function buildRoleplayPrompt({
       // Even when perCharKnowledge is off, keep raw text clean of other chars' thoughts if stored separately
       bodyText = parsed.publicText;
     }
-    const speaker = m.role === "user" ? userName : (m.speaker_name || activeChar.name);
+    const speaker = m.role === "user" ? userName : historySpeakerName(m, groupMembers);
     const prefixed = (isGroup && m.role !== "system" && speaker && !bodyText.startsWith(speaker + ":")) ? speaker + ": " + bodyText : bodyText;
+    // Group chat identity: only the current speaker's own past lines are "assistant" turns.
+    // Other characters' lines are sent as "user" turns (still name-prefixed) so the model does not
+    // treat them as its own previous output and continue in that character's voice.
+    let histRole;
+    if (m.is_system || m.role === "system") histRole = "system";
+    else if (m.role === "user") histRole = "user";
+    else if (isGroup && mode !== "impersonate" && !isOwnMsg) histRole = "user";
+    else histRole = "assistant";
     return {
       idx, id: m.id,
-      role: m.is_system || m.role === "system" ? "system" : (m.role === "user" ? "user" : "assistant"),
+      role: histRole,
       content: prefixed, pinned: !!m.pinned, tokens: estTokens(prefixed) + 4,
     };
-  });
+  }).filter(Boolean);
 
   let usedTokens = 0;
   const keepSet = new Set();
@@ -1071,6 +1153,9 @@ export function buildRoleplayPrompt({
   if (storyString) finalMessages.push({ role: "system", content: storyString });
   finalMessages.push(...chatSeq);
   if (postHistory) finalMessages.push({ role: "system", content: postHistory });
+  if (isGroup && mode !== "impersonate") {
+    finalMessages.push({ role: "system", content: "[Now write " + activeChar.name + "'s next reply, as " + activeChar.name + " only. Do not write as anyone else.]" });
+  }
   if (mode === "continue") {
     finalMessages.push({ role: "user", content: "Continue " + activeChar.name + "'s last response seamlessly from where it stopped without repeating previous text." });
   } else if (mode === "impersonate") {
@@ -1288,6 +1373,7 @@ export const DEFAULT_NATURAL_SETTINGS = {
   stopAtOtherSpeakers: true,
   trimIncomplete: true,
   stripLeadingName: true,
+  identityCheck: true,
   dedupPhrases: true,
   varyLengthByPersonality: true,
   typingAndPacing: true,
@@ -1327,6 +1413,7 @@ export function normalizeNaturalSettings(chatSettings = null, groupSettings = nu
     stopAtOtherSpeakers: merged.stopAtOtherSpeakers !== false,
     trimIncomplete: merged.trimIncomplete !== false,
     stripLeadingName: merged.stripLeadingName !== false,
+    identityCheck: merged.identityCheck !== false,
     dedupPhrases: merged.dedupPhrases !== false,
     varyLengthByPersonality: merged.varyLengthByPersonality !== false,
     typingAndPacing: merged.typingAndPacing !== false,
@@ -1366,26 +1453,36 @@ export function matchCharacterByName(query, chars = []) {
     const first = (c.name || "").trim().toLowerCase().split(/\s+/)[0];
     if (first && first === q) return c;
   }
-  // 3. Prefix match
-  for (const c of chars) {
-    const n = (c.name || "").trim().toLowerCase();
-    if (q.length >= 2 && (n.startsWith(q) || q.startsWith(n))) return c;
+  // 3. Prefix match — only when exactly one character matches, so shared prefixes
+  // (Ann / Anna, Mira / Mirabel) are not assigned to whichever member is listed first.
+  if (q.length >= 2) {
+    const prefixHits = chars.filter((c) => {
+      const n = (c.name || "").trim().toLowerCase();
+      return n && (n.startsWith(q) || q.startsWith(n));
+    });
+    if (prefixHits.length === 1) return prefixHits[0];
+    if (prefixHits.length > 1) return null;
   }
-  // 4. Word/substring match
-  for (const c of chars) {
-    const n = (c.name || "").trim().toLowerCase();
-    if (q.length >= 3 && n.includes(q)) return c;
+  // 4. Word/substring match — unique only
+  if (q.length >= 3) {
+    const subHits = chars.filter((c) => {
+      const n = (c.name || "").trim().toLowerCase();
+      return n && n.includes(q);
+    });
+    if (subHits.length === 1) return subHits[0];
+    if (subHits.length > 1) return null;
   }
-  // 5. Fuzzy Levenshtein <= 2 for names >= 4 chars
+  // 5. Fuzzy Levenshtein <= 2 for names >= 4 chars; ties are ambiguous
   if (q.length >= 4) {
-    let best = null, bestDist = 3;
+    let best = null, bestDist = 3, ties = 0;
     for (const c of chars) {
       const full = (c.name || "").trim().toLowerCase();
       const first = full.split(/\s+/)[0] || full;
       const d = Math.min(levenshtein(q, full), levenshtein(q, first));
-      if (d < bestDist) { bestDist = d; best = c; }
+      if (d < bestDist) { bestDist = d; best = c; ties = 1; }
+      else if (d === bestDist && best && c !== best) ties++;
     }
-    if (best) return best;
+    if (best && ties === 1) return best;
   }
   return null;
 }
@@ -1912,7 +2009,38 @@ export function cleanReplyText(rawText, {
     }
   }
 
-  return { text: text.trim(), thought, cut, trimmed, strippedPrefix };
+  // 4. If the model began with another character's name label, it wrote that character's line.
+  // Report who, and drop the label so the caller can attribute the reply to its real author.
+  let leadingOtherName = "";
+  if (stopAtOtherSpeakers && text.trim()) {
+    const lead = matchLeadingNameLabel(text, otherNames || []);
+    if (lead) {
+      leadingOtherName = lead.name;
+      text = text.slice(lead.end);
+    }
+  }
+
+  return { text: text.trim(), thought, cut, trimmed, strippedPrefix, leadingOtherName };
+}
+
+function matchLeadingNameLabel(text, names = []) {
+  const src = String(text || "");
+  const sorted = [...names].map((n) => String(n || "").trim()).filter(Boolean).sort((a, b) => b.length - a.length);
+  for (const name of sorted) {
+    const re = new RegExp("^\\s*(?:\\*{1,2}|\\[)?" + escapeRegex(name) + "(?:\\*{1,2}|\\])?\\s*:\\s*", "i");
+    const m = re.exec(src);
+    if (m) return { name, end: m.index + m[0].length };
+  }
+  return null;
+}
+
+// If a group reply opens with another member's "Name:" label, attribute it to that member.
+export function rerouteLeadingOtherSpeaker(cleaned, { speaker, members = [] } = {}) {
+  const other = cleaned && cleaned.leadingOtherName;
+  if (!other || !speaker) return { speaker, text: cleaned ? cleaned.text : "", rerouted: false };
+  const target = (members || []).find((m) => String(m.name || "").trim().toLowerCase() === String(other).trim().toLowerCase());
+  if (!target || target.id === speaker.id) return { speaker, text: cleaned.text, rerouted: false };
+  return { speaker: target, text: cleaned.text, rerouted: true };
 }
 
 const DEDUP_STOPWORDS = new Set([

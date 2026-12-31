@@ -4,6 +4,14 @@ All notable changes to [LM Studio Web](README.md). Newest first.
 
 Entries from 1.6.1 to 1.7.42 are the detailed release notes that used to live in the README, kept word for word. Earlier versions had no separate release notes: the next part keeps the feature descriptions the old README carried for them (also word for word), and the last part lists every commit from the git history.
 
+## 2.8.1: Group characters keep their own identity; empty replies are retried
+
+- **Characters no longer answer as each other:** in group chats, only the current speaker's own earlier lines are sent to the model as assistant turns. Other characters' lines are sent as user turns and still start with that character's name, so the model no longer treats them as its own previous writing. Every group prompt also says "You are <name> only. Write only <name>'s next reply. Never write as <others>." and ends with a reminder to write that character's next reply. This applies to Chat Completion and the instruct templates, in both Swap and Join-all card modes, in the browser and in the helper.
+- **Unknown speakers:** a past reply with no stored speaker name is no longer labeled as the current character.
+- **Empty replies:** a reply that contains only reasoning or a private thought (for example a collapsed "Thought process" with no text) is retried once with more room and reasoning turned off. If it is still empty, it is not saved and does not count as that character speaking; a notice with a Retry button is shown instead. Earlier empty turns are also left out of later prompts, so the next character does not continue from a dangling name.
+- **Written as someone else:** if a group reply opens by narrating another present character as the subject, or starts with another character's "Name:" label, it is regenerated once with a stronger identity reminder. This check can be turned off in the Natural drawer ("Regenerate replies written as another character"). If a reply still starts with another character's name label after that, it is attributed to that character.
+- **Similar names:** speaker-name matching no longer maps an ambiguous prefix such as "An" to the first of "Ann" and "Anna".
+
 ## 2.8.0: Command autocomplete, character follow-up conversations, queued messages
 
 - **Slash-command autocomplete:** typing `/` at the start of the Roleplay composer opens a compact list of every command with its syntax and a short description. The list filters as you type. After a command is picked, the popup shows the syntax for the current argument and suggests character names (and `all` where supported) or the allowed values. On desktop, arrow keys move and Tab or Enter accepts while the popup is open; Esc closes it. On phones, Enter still inserts a new line and tapping a row accepts it. The popup sits above the storage notice so taps reach it on devices without storage.
