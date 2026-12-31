@@ -4519,3 +4519,77 @@ body.mode-roleplay .rp-bar { display: flex; }
 .rp-msg-badge.proactive { background: rgba(245,158,11,0.22); color: #fde68a; }
 .rp-msg-badge.event { background: rgba(239,68,68,0.2); color: #fecaca; }
 .rp-msg-badge.scene { background: rgba(20,184,166,0.2); color: #99f6e4; }
+
+/* ---------- Mobile declutter (v2.7.1) ---------- */
+.rp-more-btn, .rp-msg-more, .rp-tools-sheet { display: none; }
+@media (max-width: 820px) {
+  /* Roleplay: one compact title row with a single ⋯ tools button */
+  body.mode-roleplay .rp-bar { padding: 4px 8px 6px; gap: 4px; }
+  .rp-bar > .rp-bar-row:first-child { flex-wrap: nowrap; gap: 6px; }
+  .rp-bar > .rp-bar-row:first-child .rp-bar-title { flex: 1; min-width: 0; }
+  .rp-bar > .rp-bar-row:first-child .rp-bar-title span { max-width: 100%; }
+  .rp-bar-tools { display: none; }
+  .rp-more-btn { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 42px; height: 40px; border-radius: 10px; border: 1px solid var(--border); background: var(--panel-2); color: var(--text); font-size: 22px; line-height: 1; cursor: pointer; }
+  .rp-more-btn[aria-expanded="true"] { border-color: var(--accent); }
+
+  /* Group members: one horizontally scrollable row, Auto stays visible */
+  .rp-bar-row:has(> .rp-members) { flex-wrap: nowrap; gap: 6px; }
+  .rp-members { flex: 1; min-width: 0; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; -webkit-overflow-scrolling: touch; }
+  .rp-members::-webkit-scrollbar { display: none; }
+  .rp-member-chip { flex: none; min-height: 40px; padding: 4px 8px; }
+  .rp-pres-dot { min-width: 28px; min-height: 32px; display: inline-flex; align-items: center; justify-content: center; }
+  #rp-btn-auto { flex: none; min-height: 40px; }
+  #rp-btn-grp-edit { display: none; }
+
+  /* Scene header: one compact row, tap to expand its actions */
+  .rp-scene-header { flex-wrap: nowrap; margin-top: 0; padding: 2px 6px 2px 8px; min-height: 40px; cursor: pointer; }
+  .rp-scene-meta { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; flex: 1; }
+  .rp-scene-meta::-webkit-scrollbar { display: none; }
+  .rp-scene-chip { flex: none; max-width: 180px; }
+  .rp-scene-header:not(.rp-sc-open) .rp-scene-acts { display: none; }
+  .rp-scene-header::after { content: "▾"; color: var(--muted); font-size: 12px; flex: none; padding: 0 4px; }
+  .rp-scene-header.rp-sc-open { flex-wrap: wrap; }
+  .rp-scene-header.rp-sc-open::after { content: "▴"; }
+  .rp-scene-header.rp-sc-open .rp-scene-meta { flex-wrap: wrap; flex-basis: calc(100% - 28px); }
+  .rp-scene-header.rp-sc-open .rp-scene-acts { order: 3; flex-basis: 100%; padding: 2px 0 4px; }
+  .rp-scene-header.rp-sc-open::after { order: 2; }
+  .rp-mini-pill { min-height: 40px; padding: 4px 12px; font-size: 12.5px; }
+
+  /* Tools bottom sheet */
+  .rp-tools-sheet { display: block; position: fixed; inset: 0; z-index: 75; }
+  .rp-sheet-scrim { position: absolute; inset: 0; background: rgba(6, 7, 10, 0.6); }
+  .rp-sheet { position: absolute; left: 0; right: 0; bottom: 0; background: var(--panel); border-top: 1px solid var(--border); border-radius: 18px 18px 0 0; padding: 6px 14px calc(16px + env(safe-area-inset-bottom)); max-height: 85dvh; overflow-y: auto; box-shadow: 0 -16px 40px #000a; }
+  .rp-sheet-grip { width: 40px; height: 4px; border-radius: 2px; background: #ffffff30; margin: 4px auto 6px; }
+  .rp-sheet-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+  .rp-sheet-head h2 { margin: 0; font-size: 16px; }
+  .rp-sheet-head .icon-btn { width: 42px; height: 42px; }
+  .rp-sheet-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .rp-sheet-item { min-height: 48px; padding: 8px 12px; text-align: left; border-radius: 12px; border: 1px solid var(--border); background: var(--panel-2); color: var(--text); font-size: 14px; cursor: pointer; }
+
+  /* Message actions: swipes + one ⋯ ; the rest open inline */
+  .rp-msg-foot .rp-act:not(.rp-msg-more) { display: none; }
+  .rp-msg.rp-acts-open .rp-msg-foot .rp-act:not(.rp-msg-more) { display: inline-flex; }
+  .rp-msg-more { display: inline-flex; align-items: center; justify-content: center; min-width: 40px; min-height: 36px; font-size: 18px; }
+  .rp-msg.rp-acts-open .rp-msg-more { border-color: var(--accent); color: var(--text); }
+  .rp-act { min-height: 40px; padding: 4px 10px; }
+  .rp-msg-more { min-height: 40px; }
+  .rp-swipes button { min-width: 36px; min-height: 36px; }
+
+  /* Roleplay drawers become full-height bottom sheets */
+  .rp-modal { padding: 0; place-items: end stretch; }
+  .rp-modal-card { max-width: none; height: calc(100dvh - max(8px, env(safe-area-inset-top))); max-height: none; border-radius: 18px 18px 0 0; border-bottom: 0; }
+  .rp-modal-head { padding: 10px 14px; }
+  .rp-modal-head .icon-btn { width: 42px; height: 42px; }
+  .rp-modal-body { padding: 12px 14px; }
+  .rp-modal-foot { padding: 10px 14px calc(10px + env(safe-area-inset-bottom)); }
+
+  /* App header: slimmer token row */
+  #ctx-meter, #ctx-meter.ctx-meter { min-height: 18px; padding: 0 2px; }
+  .topbar-tools { padding: 2px 0 4px; gap: 6px; }
+  .fine { display: none; }
+
+  /* The no-storage notice sits above the page but under the open sidebar and its backdrop. */
+  .storage-notice { z-index: 46; }
+  .rp-swipes button { min-width: 40px; min-height: 40px; }
+  .rp-pres-dot { min-width: 36px; min-height: 40px; }
+}

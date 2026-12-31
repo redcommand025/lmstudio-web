@@ -4,6 +4,15 @@ All notable changes to [LM Studio Web](README.md). Newest first.
 
 Entries from 1.6.1 to 1.7.42 are the detailed release notes that used to live in the README, kept word for word. Earlier versions had no separate release notes: the next part keeps the feature descriptions the old README carried for them (also word for word), and the last part lists every commit from the git history.
 
+## 2.7.1: Declutter mobile mode
+
+- **Roleplay on phones:** the toolbar pills (User, Lorebooks, Story, Story Mode, Minds, State, Natural, Prompt, Inspect, Scene) and Group settings move behind one ⋯ button that opens a bottom sheet. Member chips stay on one sideways-scrolling row with Auto, and the scene header is one compact row that expands on tap to show Author/Character view, +1h, and edit.
+- **Message actions:** Edit, Branch, Continue, Pin, Hide, scene image, and Delete sit behind a per-message ⋯ on mobile. Swipes stay visible.
+- **Drawers:** Roleplay panels open as full-height bottom sheets with a clear close button.
+- **All modes on mobile:** the "Enter for a new line…" hint under the composer is hidden, and the token meter row is slimmer. The no-storage notice no longer covers the open sidebar.
+- **Fix:** refreshing the model list while Roleplay is showing no longer raises a "Cannot set properties of null" banner, because Roleplay replaces the empty-state hint.
+- Desktop layout is unchanged. Nothing was removed; every control stays reachable within two taps.
+
 ## 2.7.0: Story Mode & Private Character Minds in Roleplay mode
 
 - **Narrator mode (off by default):** optional narrator voice writes each turn as third-person story prose weaving setting, actions, and dialogue while treating the user's message as their character's action and never leaking private thoughts or unslipped secrets.

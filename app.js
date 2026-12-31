@@ -2602,7 +2602,8 @@ function startApp() {
     $("#model-name").textContent = m ? m.name : key || "Select a model";
     const dot = $("#model-dot");
     dot.className = "dot " + (!key ? "" : state.busyModels.has(key) ? "amber" : m?.loaded ? "green" : m?.loaded === false ? "" : "green");
-    $("#empty-hint").textContent = key ? `Chatting with ${m ? m.name : key}.` : "Pick a model above and start chatting.";
+    const hint = $("#empty-hint"); // Roleplay replaces the empty state, so the hint may be absent.
+    if (hint) hint.textContent = key ? `Chatting with ${m ? m.name : key}.` : "Pick a model above and start chatting.";
     renderCtx();
     window.LMWModels?.onModelChange();
     if (persist && key && key !== state.settings.default_model) saveSettings({ default_model: key }).catch(() => {});

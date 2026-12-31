@@ -31,6 +31,8 @@ A pure static site (HTML/CSS/JS) hosted on GitHub Pages. The multi-step work run
 
 ### Roleplay mode (v2.5.0 / v2.7.0)
 
+**New in v2.7.1 (mobile declutter):** on phones, Roleplay tools and Group settings live behind one ⋯ button, member chips and the scene header stay on one row, and message actions tuck behind a per-message ⋯. Drawers are full-height bottom sheets. The composer hint is hidden on mobile.
+
 **New in v2.7.0 (Natural group conversations):** Model-chosen speaker (`Natural (smart)`, default), chained multi-speaker or zero-speaker turns, scene presence tracking (top-bar toggles, `/enter` & `/leave`, auto-detection), per-character witness filtering, private `<thought>` blocks, editable relationship notes, streaming impersonation cutoffs & n-gram repetition guard, and typing indicators with human-like group pacing. All six work together (including in rig helper background runs) and are toggleable in the `✨ Natural` drawer.
 - 📖 Native SillyTavern-inspired **Roleplay** mode in the mode picker, lazy-loaded on demand so Chat stays fast on slow connections.
 - 🎭 **Character Cards (V2 & V3):** full character manager with PNG (`chara`/`ccv3`) and JSON import/export, embedded `character_book` lorebooks, alternate greetings, `<START>` example dialogue, depth prompts, talkativeness, and compressed avatars.

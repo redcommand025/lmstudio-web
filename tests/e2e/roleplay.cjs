@@ -200,6 +200,18 @@ async function startServers() {
   return { lmSrv, tmp };
 }
 
+// v2.7.1: on mobile the toolbar buttons sit behind the ⋯ Story tools sheet; open them the way a user would.
+async function openRpTool(p, id) {
+  const hidden = await p.evaluate((id) => { const el = document.getElementById(id); return !el || el.getClientRects().length === 0; }, id);
+  if (hidden) {
+    await p.click("#rp-btn-more");
+    await p.waitForSelector('#rp-tools-sheet [data-for="' + id + '"]', { visible: true });
+    await p.click('#rp-tools-sheet [data-for="' + id + '"]');
+  } else {
+    await p.click("#" + id);
+  }
+}
+
 async function signIn(p, email, pw) {
   await p.goto(SITE_URL + "?nosw", { waitUntil: "networkidle2" });
   await p.waitForSelector("#auth-email", { visible: true, timeout: 15000 });
@@ -293,7 +305,7 @@ async function signIn(p, email, pw) {
     check("Branch forked new chat cleanly", true);
 
     // 5. Lorebook creation + Persona + Author's Note + Summary
-    await p.click("#rp-btn-lore");
+    await openRpTool(p, "rp-btn-lore");
     await p.waitForSelector("#rp-lb-new", { visible: true });
     await p.click("#rp-lb-new");
     await p.waitForSelector("#rp-e-com", { visible: true });
@@ -307,7 +319,7 @@ async function signIn(p, email, pw) {
     await p.click("#rp-lb-done");
     await sleep(200);
 
-    await p.click("#rp-btn-persona");
+    await openRpTool(p, "rp-btn-persona");
     await p.waitForSelector("#rp-p-name", { visible: true });
     await p.evaluate(() => {
       document.getElementById("rp-p-name").value = "Captain Rowan";
@@ -319,7 +331,7 @@ async function signIn(p, email, pw) {
     await p.click("#rp-m-close");
     check("Persona switched to Captain Rowan", true);
 
-    await p.click("#rp-btn-story");
+    await openRpTool(p, "rp-btn-story");
     await p.waitForSelector("#rp-an-txt", { visible: true });
     await p.evaluate(() => {
       document.getElementById("rp-an-txt").value = "Keep the tone mysterious and cinematic.";
@@ -646,6 +658,80 @@ async function signIn(p, email, pw) {
     const cvNeedsHidden = await p.evaluate(() => !document.querySelector(".rp-need-row") && !!document.getElementById("rp-charview-notice"));
     await p.click("#rp-cv-ok");
     check("Character View hides other characters' thoughts & needs", cvThoughtHidden && cvNeedsHidden, `thoughtHidden=${cvThoughtHidden} needsHidden=${cvNeedsHidden}`);
+
+    // 14c. v2.7.1 mobile declutter: bars stay on one line, every former toolbar control is reachable in <= 2 taps
+    if (MOBILE) {
+      for (const [w, h] of [[390, 844], [360, 740]]) {
+        await p.setViewport({ width: w, height: h, deviceScaleFactor: 2, isMobile: true, hasTouch: true });
+        await sleep(400);
+        const lay = await p.evaluate(() => {
+          const vis = (el) => el && el.getClientRects().length > 0 && getComputedStyle(el).visibility !== "hidden";
+          const rows = [...document.querySelectorAll("#rp-bar .rp-bar-row, #rp-scene-header")].filter(vis);
+          const wrapped = rows.filter((r) => {
+            const kids = [...r.children].filter(vis);
+            if (kids.length < 2) return false;
+            const tops = kids.map((k) => k.getBoundingClientRect().top + k.getBoundingClientRect().height / 2);
+            return Math.max(...tops) - Math.min(...tops) > 12;
+          }).map((r) => r.className || r.id);
+          const over = rows.filter((r) => r.scrollWidth > r.clientWidth + 1 && getComputedStyle(r).overflowX !== "auto" && !r.querySelector(".rp-members, .rp-scene-meta")).map((r) => r.className || r.id);
+          const bar = document.getElementById("rp-bar").getBoundingClientRect();
+          const more = document.getElementById("rp-btn-more");
+          const mr = more?.getBoundingClientRect();
+          return {
+            wrapped, over, docOverflow: document.documentElement.scrollWidth > window.innerWidth + 1,
+            toolsHidden: !vis(document.querySelector(".rp-bar-tools")), moreVisible: vis(more),
+            moreTap: mr ? Math.min(mr.width, mr.height) : 0,
+            chromeBottom: Math.round(bar.bottom),
+            chipsScroll: (() => { const m = document.querySelector(".rp-members"); return m ? getComputedStyle(m).overflowX : "none"; })(),
+            msgActsHidden: [...document.querySelectorAll(".rp-msg .rp-act:not(.rp-msg-more)")].every((b) => !vis(b)),
+          };
+        });
+        check("Declutter " + w + "x" + h + ": Roleplay rows do not wrap", lay.wrapped.length === 0, JSON.stringify(lay.wrapped));
+        check("Declutter " + w + "x" + h + ": no horizontal overflow", lay.over.length === 0 && !lay.docOverflow, JSON.stringify(lay));
+        check("Declutter " + w + "x" + h + ": toolbar collapsed behind ⋯ (>=40px tap target)", lay.toolsHidden && lay.moreVisible && lay.moreTap >= 40, JSON.stringify(lay));
+        check("Declutter " + w + "x" + h + ": member chips scroll sideways", lay.chipsScroll === "auto", lay.chipsScroll);
+        check("Declutter " + w + "x" + h + ": message actions tucked behind ⋯", lay.msgActsHidden);
+        check("Declutter " + w + "x" + h + ": header + Roleplay bars use under 40% of the screen", lay.chromeBottom < h * 0.4, "bottom=" + lay.chromeBottom + " of " + h);
+        const ids = ["rp-btn-persona", "rp-btn-lore", "rp-btn-story", "rp-btn-storymode", "rp-btn-minds", "rp-btn-state", "rp-btn-natural", "rp-btn-prompt", "rp-btn-inspect", "rp-btn-scene", "rp-btn-grp-edit"];
+        const missing = [];
+        for (const id of ids) {
+          await p.click("#rp-btn-more");
+          const sel = '#rp-tools-sheet [data-for="' + id + '"]';
+          const ok = await p.waitForSelector(sel, { visible: true, timeout: 3000 }).then(() => true).catch(() => false);
+          if (!ok) { missing.push(id); await p.keyboard.press("Escape"); continue; }
+          const tap = await p.$eval(sel, (b) => Math.min(b.getBoundingClientRect().width, b.getBoundingClientRect().height));
+          if (tap < 40) missing.push(id + " small");
+          if (id === "rp-btn-scene") { await p.evaluate(() => document.querySelector("#rp-tools-sheet [data-close]")?.click()); await sleep(200); continue; }
+          await p.click(sel);
+          await sleep(600);
+          const opened = await p.evaluate(() => !!document.querySelector(".rp-modal:not(.hidden) .rp-modal-card") && !document.getElementById("rp-tools-sheet"));
+          if (!opened) missing.push(id + " no panel");
+          await p.evaluate(() => { document.querySelector(".rp-modal:not(.hidden) #rp-m-close")?.click(); });
+          await sleep(300);
+        }
+        check("Declutter " + w + "x" + h + ": all 11 toolbar controls reachable via ⋯ in 2 taps", missing.length === 0, missing.join(", "));
+        await p.evaluate(() => { const b = [...document.querySelectorAll(".rp-msg .rp-msg-more")].pop(); b?.scrollIntoView({ block: "center" }); b?.click(); });
+        await sleep(200);
+        const actsShown = await p.evaluate(() => { const r = [...document.querySelectorAll(".rp-msg.rp-acts-open")].pop(); return !!r && [...r.querySelectorAll(".rp-act[data-act=edit], .rp-act[data-act=branch], .rp-act[data-act=del]")].every((b) => b.getClientRects().length > 0); });
+        check("Declutter " + w + "x" + h + ": message ⋯ reveals Edit / Branch / Delete", actsShown);
+        await p.evaluate(() => { document.querySelectorAll(".rp-msg.rp-acts-open .rp-msg-more").forEach((b) => b.click()); });
+        await p.evaluate(() => document.getElementById("rp-scene-header")?.click());
+        await sleep(200);
+        const scOpen = await p.evaluate(() => ["rp-btn-viewmode", "rp-btn-skip1h", "rp-btn-sc-edit"].every((id) => document.getElementById(id)?.getClientRects().length > 0));
+        check("Declutter " + w + "x" + h + ": tapping the scene header reveals Author, +1h and edit", scOpen);
+        await p.screenshot({ path: path.join(SHOT_DIR, "declutter-" + w + "x" + h + "-scene-open.png") });
+        await p.evaluate(() => document.getElementById("rp-scene-header")?.click());
+        await p.evaluate(() => document.getElementById("open-sidebar").click());
+        await sleep(600);
+        const sbTop = await p.evaluate(() => { const s = document.getElementById("sidebar"); const sb = s.getBoundingClientRect(); const el = document.elementFromPoint(sb.left + sb.width / 2, window.innerHeight - 30); const chain = []; let n = el; while (n && chain.length < 5) { chain.push(n.tagName + (n.id ? "#" + n.id : "") + (typeof n.className === "string" && n.className ? "." + n.className.trim().replace(/\s+/g, ".") : "")); n = n.parentElement; } return { open: s.classList.contains("open"), hit: el ? (el.id || String(el.className)) : "none", chain, notice: !document.getElementById("storage-notice")?.classList.contains("hidden"), sb: [sb.left, sb.top, sb.width, sb.height, sb.bottom], ok: !!el?.closest("#sidebar") }; });
+        check("Declutter " + w + "x" + h + ": sidebar stays above the composer", sbTop.ok, JSON.stringify(sbTop));
+        await p.evaluate(() => document.querySelector("#close-sidebar")?.click());
+        await sleep(400);
+        await p.evaluate(() => document.getElementById("sidebar")?.classList.remove("open"));
+      }
+      await p.setViewport({ width: VIEW.width, height: VIEW.height, deviceScaleFactor: 2, isMobile: true, hasTouch: true });
+      await sleep(300);
+    }
 
     // 15. Privacy Lock hides everything immediately
     await p.evaluate(() => {

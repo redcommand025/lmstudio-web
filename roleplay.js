@@ -1394,6 +1394,37 @@
     }
   }
 
+  // Mobile (v2.7.1): the secondary Roleplay tools live behind one ⋯ button that opens a bottom sheet.
+  // Each sheet item forwards to the original toolbar button, so every control stays reachable.
+  function closeToolsSheet() {
+    $("#rp-tools-sheet")?.remove();
+    $("#rp-btn-more")?.setAttribute("aria-expanded", "false");
+  }
+  function openToolsSheet() {
+    if ($("#rp-tools-sheet")) { closeToolsSheet(); return; }
+    if (isLocked()) return;
+    const bar = $("#rp-bar"); if (!bar) return;
+    const src = [...bar.querySelectorAll(".rp-bar-tools .rp-pill, #rp-btn-grp-edit")];
+    const wrap = document.createElement("div");
+    wrap.id = "rp-tools-sheet";
+    wrap.className = "rp-tools-sheet";
+    wrap.innerHTML = '<div class="rp-sheet-scrim" data-close="1"></div>' +
+      '<div class="rp-sheet" role="dialog" aria-modal="true" aria-label="Story tools">' +
+      '<div class="rp-sheet-grip" aria-hidden="true"></div>' +
+      '<div class="rp-sheet-head"><h2>Story tools</h2><button type="button" class="icon-btn" data-close="1" aria-label="Close">✕</button></div>' +
+      '<div class="rp-sheet-grid">' + src.map((b) => '<button type="button" class="rp-sheet-item" data-for="' + esc(b.id) + '">' + esc(b.textContent.trim()) + '</button>').join("") + '</div>' +
+      '</div>';
+    wrap.addEventListener("click", (e) => {
+      if (e.target.closest("[data-close]")) { closeToolsSheet(); return; }
+      const it = e.target.closest(".rp-sheet-item"); if (!it) return;
+      closeToolsSheet();
+      document.getElementById(it.dataset.for)?.click();
+    });
+    document.body.appendChild(wrap);
+    $("#rp-btn-more")?.setAttribute("aria-expanded", "true");
+  }
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeToolsSheet(); });
+
   function renderBar() {
     const bar = $("#rp-bar"); if (!bar) return;
     const c = currentChat(); const ch = currentChar(); const grp = currentGroup(); const pers = activePersona();
@@ -1414,6 +1445,7 @@
       '    <button type="button" class="rp-pill" id="rp-btn-inspect" title="Prompt & Lorebook Inspector">🔍 Inspect' + (wiCount ? " (" + wiCount + ")" : "") + '</button>',
       '    <button type="button" class="rp-pill" id="rp-btn-scene" title="Generate scene image with ComfyUI">🎨 Scene</button>',
       '  </div>',
+      '  <button type="button" class="rp-more-btn" id="rp-btn-more" aria-label="Story tools" aria-haspopup="dialog" aria-expanded="false" title="Story tools">⋯</button>',
       '</div>',
     ];
     if (grp) {
@@ -1467,6 +1499,16 @@
       }
     }
     bar.innerHTML = html.join("");
+    $("#rp-btn-more")?.addEventListener("click", openToolsSheet);
+    const scHead = $("#rp-scene-header");
+    scHead?.addEventListener("click", (e) => {
+      if (e.target.closest("button")) return;
+      if (!window.matchMedia("(max-width: 820px)").matches) return;
+      const open = scHead.classList.toggle("rp-sc-open");
+      S.sceneOpen = open;
+      scHead.setAttribute("aria-expanded", open ? "true" : "false");
+    });
+    if (scHead && S.sceneOpen) scHead.classList.add("rp-sc-open");
     $("#rp-btn-storymode")?.addEventListener("click", () => openStoryModeModal("settings"));
     $("#rp-btn-minds")?.addEventListener("click", () => openCharacterSpaceModal(null));
     $("#rp-btn-state")?.addEventListener("click", () => openStoryStateModal());
@@ -1580,10 +1622,16 @@
         '    <button type="button" class="rp-act" data-act="hide">' + (m.hidden ? "Unhide" : "Hide") + '</button>' +
         '    <button type="button" class="rp-act" data-act="scene" title="Generate scene image">🎨</button>' +
         '    <button type="button" class="rp-act" data-act="del" title="Delete message">🗑</button>' +
+        '    <button type="button" class="rp-act rp-msg-more" data-act="more" aria-label="Message actions" aria-expanded="false" title="Message actions">⋯</button>' +
         '  </div>' +
         '</div>';
       row.addEventListener("click", (e) => {
         const btn = e.target.closest("button[data-act]"); if (!btn) return;
+        if (btn.dataset.act === "more") {
+          const open = row.classList.toggle("rp-acts-open");
+          btn.setAttribute("aria-expanded", open ? "true" : "false");
+          return;
+        }
         handleMsgAction(m, btn.dataset.act);
       });
       box.appendChild(row);
@@ -2728,7 +2776,7 @@
     newChat,
     isGenerating: () => S.generating || S.autoRunning,
     canTriggerTurn: () => !!currentChat(),
-    onVaultChange: () => { if (S.active) renderAll(); },
+    onVaultChange: () => { closeToolsSheet(); if (S.active) renderAll(); },
     state: S,
     openCharacterModal, openGroupModal, openPersonaModal, openLorebookModal, openStoryModal, openPromptModal, openInspectorModal, openNaturalModal, openStoryModeModal, openCharacterSpaceModal, openStoryStateModal, generateSceneImage, performTimeSkip, triggerWorldEvent,
   };
