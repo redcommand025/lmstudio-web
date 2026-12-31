@@ -16,6 +16,8 @@
     typingInfo: null, pacingTimer: null, stopFlag: false,
     streamText: "", streamReasoning: "", streamMsgEl: null,
     memories: [],
+    queue: [], drainingQueue: false, followUpInterrupt: false, lastFollowUp: null,
+    sideCtrls: new Set(), helperQueue: null, bgPending: false,
   };
 
   const uid = () => state.user?.id || null;
@@ -512,9 +514,12 @@
 
   async function callSimpleLm(model, messages, { maxTokens = 140, temperature = 0.2 } = {}) {
     const ctrl = new AbortController();
-    S.abortCtrl = ctrl;
+    S.sideCtrls.add(ctrl);
+    S.abortCtrl = S.abortCtrl || null;
     const body = { model, messages, stream: false, temperature, max_tokens: maxTokens };
-    const res = await rigFetch("/v1/chat/completions", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal: ctrl.signal });
+    let res;
+    try { res = await rigFetch("/v1/chat/completions", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal: ctrl.signal }); }
+    finally { S.sideCtrls.delete(ctrl); }
     if (!res.ok) throw new Error("LM HTTP " + res.status);
     const j = await res.json();
     return String(j?.choices?.[0]?.message?.content || "");
@@ -697,7 +702,11 @@
       renderMessages();
       renderBar();
       updateSend();
+      renderQueuePill();
       L.followIfAtBottom(true);
+      scheduleStoryRefresh(c.id);
+      if (!S.drainingQueue && !S.stopFlag && S.queue.length && currentGroup()) setTimeout(() => { drainQueue().catch(() => {}); }, 0);
+      else if (!S.drainingQueue && !S.stopFlag && S.queue.length) setTimeout(() => { drainQueue().catch(() => {}); }, 0);
     }
   }
 
@@ -752,6 +761,12 @@
         await consumeRoleplayTurnRun(runId, c);
       } else {
         await runGroupTurnDirect({ c, grp, nat, model, charsById, forceSpeaker, sampler, persona, userName, presentIds, relationships });
+        if (!S.stopFlag && nat.followUps && !getStoryState(c).settings.narratorMode && S.messages.some((m) => m.role === "assistant" && m.speaker_id && m.chat_id === c.id)) {
+          const lastUserIdx = S.messages.map((m) => m.role).lastIndexOf("user");
+          if (S.messages.slice(lastUserIdx + 1).some((m) => m.role === "assistant" && m.speaker_id)) {
+            await runFollowUpsDirect({ c, grp, nat, model, sampler, persona, userName, presentIds: [...getPresentIds(grp, c)] });
+          }
+        }
       }
 
       const lastAsst = [...S.messages].reverse().find((m) => m.role === "assistant" && m.speaker_id);
@@ -773,7 +788,10 @@
       renderMessages();
       renderBar();
       updateSend();
+      renderQueuePill();
       L.followIfAtBottom(true);
+      scheduleStoryRefresh(c.id);
+      if (!S.drainingQueue && !S.stopFlag && S.queue.length) setTimeout(() => { drainQueue().catch(() => {}); }, 0);
     }
   }
 
@@ -841,8 +859,18 @@
           renderMessages();
           renderTyping();
           L.followIfAtBottom(true);
+        } else if (evType === "rpqueue") {
+          S.helperQueue = j;
+          renderQueueIndicator();
+                } else if (evType === "rpfollowup") {
+          S.lastFollowUp = j;
+          if (chat) chat.natural_state = { ...(chat.natural_state || {}), last_followup: j };
         } else if (evType === "rpstory") {
-          if (chat && j.storyState) chat.story_state = j.storyState;
+          if (chat && j.storyState) {
+            const localView = chat.story_state?.settings?.viewMode;
+            chat.story_state = j.storyState;
+            if (localView && chat.story_state.settings) chat.story_state = { ...chat.story_state, settings: { ...chat.story_state.settings, viewMode: localView } };
+          }
           if (Array.isArray(j.newMemories) && j.newMemories.length && chat) loadChatMemories(chat.id).catch(() => {});
           if (Array.isArray(j.createdNpcs) && j.createdNpcs.length) {
             reloadChatLorebooks().catch(() => {});
@@ -1089,6 +1117,8 @@
     hideTyping();
     if (S.activeRunId) rigApi("/api/runs/" + encodeURIComponent(S.activeRunId) + "/stop", { method: "POST" }).catch(() => {});
     if (S.abortCtrl) { try { S.abortCtrl.abort(); } catch {} }
+    for (const c of S.sideCtrls) { try { c.abort(); } catch {} }
+    S.sideCtrls.clear();
   }
   // ---------- Auto Mode for Group Chats ----------
   function startAutoMode() {
@@ -1181,8 +1211,320 @@
     }
   }
 
+  // ---------- v2.8.0: follow-up replies in the direct browser path ----------
+  function followUpCandidatesDirect(grp, c, nat, presentIds) {
+    const states = getStoryState(c).presence_states || {};
+    const present = new Set(presentIds);
+    return (grp.members || [])
+      .filter((m) => !m.muted && byId(S.characters, m.character_id) && (!nat.scenePresence || present.has(m.character_id)))
+      .filter((m) => (states[m.character_id] || "present") === "present")
+      .map((m) => { const ch = byId(S.characters, m.character_id); return { id: ch.id, name: ch.name, talkativeness: Number(m.talkativeness ?? ch.talkativeness ?? 0.5) }; });
+  }
+  function followUpCountsSinceUser(messages) {
+    const counts = {}; let chain = 0;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i];
+      if (m.hidden) continue;
+      if (m.role === "user") break;
+      if (m.role === "assistant" && m.speaker_id) { counts[m.speaker_id] = (counts[m.speaker_id] || 0) + 1; chain++; }
+    }
+    return { counts, chain };
+  }
+  async function runFollowUpsDirect({ c, grp, nat, model, sampler, persona, userName, presentIds }) {
+    const { counts, chain } = followUpCountsSinceUser(S.messages);
+    let chainCount = chain;
+    let resetNext = false;
+    let round = 0;
+    const log = [];
+    const strategy = grp.activation_strategy || "natural_smart";
+    const useSmart = strategy === "natural_smart" || (strategy === "natural" && nat.smartSpeaker);
+    const save = async (info) => {
+      S.lastFollowUp = info;
+      log.push({ roundIndex: info.roundIndex, speakerName: info.speakerName, continue: info.continue, momentum: info.momentum, reason: info.reason });
+      try { await saveNaturalState(c.id, { last_followup: { ...info, log: log.slice(-12) } }); } catch {}
+    };
+    while (!S.stopFlag) {
+      if (S.followUpInterrupt && nat.followUpQueueInterrupts) {
+        await save({ continue: false, reason: "Your queued message goes next", interrupted: true, round: [], at: new Date().toISOString() });
+        break;
+      }
+      round++;
+      let curPresent = presentIds.slice();
+      const candidates = followUpCandidatesDirect(grp, c, nat, curPresent);
+      const lastMsg = [...S.messages].reverse().find((m) => !m.hidden) || null;
+      const lastSpeakerId = lastMsg?.role === "assistant" ? lastMsg.speaker_id : null;
+      let judgment = null;
+      if (useSmart && candidates.length) {
+        if (nat.typingAndPacing) showTyping({ label: "Seeing who responds…" });
+        const fp = RP().buildFollowUpPrompt({ candidates, messages: S.messages, persona, lastSpeakerName: byId(S.characters, lastSpeakerId)?.name || "", counts, round });
+        try {
+          const raw = await callSimpleLm(model, fp.messages, { maxTokens: 120, temperature: 0.3 });
+          judgment = RP().parseFollowUpJudgment(raw, candidates);
+        } catch { judgment = null; }
+        if (S.stopFlag) break;
+      }
+      const dec = RP().decideFollowUp({ group: grp, candidates, messages: S.messages, settings: nat, counts, chainCount, judgment, lastSpeakerId, resetDecay: resetNext });
+      resetNext = false;
+      if (dec.resetDecay) for (const k of Object.keys(counts)) delete counts[k];
+      await save({ ...dec, judgment: judgment?.ok ? { momentum: judgment.momentum, signal: judgment.signal, reason: judgment.reason, next: judgment.nextName, continue: judgment.continue } : null, roundIndex: round, chainCount, cap: nat.followUpMaxChain, at: new Date().toISOString() });
+      if (!dec.continue) { hideTyping(); break; }
+      const sp = byId(S.characters, dec.speakerId);
+      if (!sp) break;
+      if (nat.typingAndPacing) {
+        const delayMs = RP().computePacingDelay(lastMsg ? RP().activeSwipeText(lastMsg) : "", nat, { isGroup: true });
+        S.speakingCharId = sp.id; renderBar();
+        showTyping({ speakerId: sp.id, speakerName: sp.name, avatar: sp.avatar || "" });
+        if (delayMs > 0) await sleepPacing(delayMs);
+        if (S.stopFlag) break;
+      }
+      S.speakingCharId = sp.id; renderBar();
+      if (nat.typingAndPacing) showTyping({ speakerId: sp.id, speakerName: sp.name, avatar: sp.avatar || "" });
+      let { built, groupMembers } = buildPromptForSpeaker(sp, { mode: "normal" });
+      const otherNames = groupMembers.filter((m) => m.id !== sp.id).map((m) => m.name);
+      const mergedSampler = { ...sampler, stop: [...(Array.isArray(sampler.stop) ? sampler.stop : []), ...(built.naturalMeta?.stopStrings || [])].slice(0, 8) };
+      const cleanerOpts = nat.cleanerReplies
+        ? { enabled: true, speakerName: sp.name, userName, otherNames, stopAtOtherSpeakers: nat.stopAtOtherSpeakers !== false, stripLeadingName: nat.stripLeadingName !== false }
+        : { enabled: false };
+      const streamRow = createStreamingRow(sp.name, sp.avatar || "", false);
+      if (S.active) $("#messages").appendChild(streamRow);
+      S.streamMsgEl = streamRow;
+      renderTyping();
+      L.followIfAtBottom(true);
+      let rawOut = await streamDirectLm(model, built.messages, mergedSampler, streamRow, cleanerOpts);
+      if (S.stopFlag) break;
+      if (nat.cleanerReplies && nat.dedupPhrases && rawOut) {
+        const recentAsst = S.messages.filter((m) => m.role === "assistant" && !m.hidden).slice(-6).map((m) => RP().activeSwipeText(m));
+        const rep = RP().detectRepeatedPhrases(rawOut, recentAsst);
+        if (rep.hasRepetition && rep.phrases.length) {
+          ({ built } = buildPromptForSpeaker(sp, { mode: "normal", antiRepeatPhrases: rep.phrases }));
+          paintStreamRow(streamRow, "Rephrasing…", "");
+          const retryOut = await streamDirectLm(model, built.messages, mergedSampler, streamRow, cleanerOpts);
+          if (retryOut && retryOut.trim()) rawOut = retryOut;
+        }
+      }
+      if (S.stopFlag) break;
+      let finalText = rawOut, thought = "";
+      if (cleanerOpts.enabled) {
+        const cleaned = RP().cleanReplyText(rawOut, { ...cleanerOpts, trimIncomplete: nat.trimIncomplete !== false });
+        finalText = cleaned.text; thought = cleaned.thought;
+      } else if (nat.perCharKnowledge && nat.privateThoughts) {
+        const ex = RP().extractThought(rawOut);
+        finalText = ex.publicText; thought = ex.thought;
+      }
+      if (S.streamMsgEl) { S.streamMsgEl.remove(); S.streamMsgEl = null; }
+      if (!finalText.trim()) break;
+      const extra = { model, follow_up: { round, momentum: dec.momentum, reason: dec.reason } };
+      if (nat.scenePresence) extra.witnesses = curPresent.slice();
+      if (thought) extra.thoughts = [thought];
+      await insertRpMessage({ role: "assistant", speaker_id: sp.id, speaker_name: sp.name, content: finalText, extra });
+      renderMessages(); renderTyping(); L.followIfAtBottom(true);
+      counts[sp.id] = (counts[sp.id] || 0) + 1;
+      chainCount++;
+    }
+  }
+
+  // ---------- v2.8.0: queued user messages ----------
+  // Stop keeps queued text: it stays visible in the queue pill (Edit puts it back in the composer).
+  function queueBusy() { return S.generating || S.drainingQueue; }
+  function renderQueuePill() {
+    let pill = $("#rp-queue-pill");
+    const show = S.active && !isLocked() && S.queue.length > 0;
+    if (!show) { if (pill) pill.remove(); return; }
+    if (!pill) {
+      pill = document.createElement("div");
+      pill.id = "rp-queue-pill";
+      pill.className = "rp-queue-pill";
+      pill.setAttribute("role", "status");
+      const wrap = $(".composer-wrap");
+      wrap.insertBefore(pill, $("#composer"));
+    }
+    const first = S.queue[0];
+    const who = S.speakingCharId ? (byId(S.characters, S.speakingCharId)?.name || "this reply") : "this reply";
+    const more = S.queue.length > 1 ? " (+" + (S.queue.length - 1) + " more)" : "";
+    pill.innerHTML = '<span class="rp-queue-text">Queued — will send after ' + esc(who) + ' finishes' + more + ': <em>' + esc(first.text.length > 80 ? first.text.slice(0, 80) + "…" : first.text) + '</em>' + (S.queue.length > 1 ? S.queue.slice(1).map((q, i) => '<br><span class="rp-queue-more">' + (i + 2) + '. <em>' + esc(q.text.length > 80 ? q.text.slice(0, 80) + "…" : q.text) + '</em></span>').join("") : "") + '</span>' +
+      '<button type="button" class="rp-queue-btn" data-q="edit" title="Edit queued message">Edit</button>' +
+      '<button type="button" class="rp-queue-btn" data-q="cancel" title="Cancel queued message" aria-label="Cancel queued message">✕</button>';
+    pill.querySelector('[data-q="edit"]').addEventListener("click", () => {
+      const item = S.queue.shift();
+      const inp = $("#input");
+      inp.value = item.text + (inp.value.trim() ? "\n" + inp.value : "");
+      autosize(); updateSend(); renderQueuePill(); inp.focus();
+    });
+    pill.querySelector('[data-q="cancel"]').addEventListener("click", () => { S.queue.shift(); renderQueuePill(); updateSend(); });
+  }
+  function queueUserMessage(text) {
+    S.queue = RP().enqueueUserMessage(S.queue, text);
+    const nat = getNaturalSettings();
+    if (nat.followUpQueueInterrupts) {
+      S.followUpInterrupt = true;
+      if (S.activeRunId) rigApi("/api/runs/" + encodeURIComponent(S.activeRunId) + "/followup-stop", { method: "POST" }).catch(() => {});
+    }
+    renderQueuePill();
+    updateSend();
+  }
+  async function drainQueue() {
+    if (S.drainingQueue || S.stopFlag || !S.queue.length) return;
+    S.drainingQueue = true;
+    try {
+      while (S.queue.length && !S.stopFlag && S.active) {
+        const { next, queue } = RP().takeNextQueuedMessage(S.queue);
+        S.queue = queue;
+        S.followUpInterrupt = false;
+        renderQueuePill();
+        if (!next) break;
+        await submit(next.text, { fromQueue: true });
+      }
+    } finally {
+      S.drainingQueue = false;
+      S.followUpInterrupt = false;
+      renderQueuePill();
+      updateSend();
+    }
+  }
+
+  // ---------- v2.8.0: slash-command autocomplete ----------
+  const AC = { open: false, items: [], index: 0, info: null, el: null };
+  function acChars() {
+    const c = currentChat();
+    return getChatCharacters(c, currentGroup()).map((ch) => ({ id: ch.id, name: ch.name }));
+  }
+  function closeAutocomplete() {
+    AC.open = false; AC.items = []; AC.info = null;
+    if (AC.el) AC.el.remove();
+    AC.el = null;
+    $(".composer-wrap")?.classList.remove("rp-ac-open");
+  }
+  function updateAutocomplete() {
+    const inp = $("#input");
+    if (!S.active || isLocked() || !inp || state.mode !== "roleplay") return closeAutocomplete();
+    const info = RP().slashAutocomplete(inp.value, { characters: acChars() });
+    if (!info || !info.open) return closeAutocomplete();
+    AC.info = info;
+    AC.items = info.items || [];
+    if (AC.index >= AC.items.length) AC.index = 0;
+    if (!AC.el) {
+      AC.el = document.createElement("div");
+      AC.el.id = "rp-cmd-ac";
+      AC.el.className = "rp-cmd-ac";
+      AC.el.setAttribute("role", "listbox");
+      $(".composer-wrap").appendChild(AC.el);
+    }
+    $(".composer-wrap")?.classList.add("rp-ac-open");
+    const head = info.mode === "args"
+      ? '<div class="rp-cmd-ac-head"><code>' + esc(info.syntax) + '</code><span>' + esc(info.hint || info.desc || "") + '</span></div>'
+      : '<div class="rp-cmd-ac-head"><span>Commands — tap one to use it</span></div>';
+    AC.el.innerHTML = head + AC.items.map((it, i) =>
+      '<div class="rp-cmd-ac-row' + (i === AC.index ? " on" : "") + '" role="option" data-i="' + i + '" aria-selected="' + (i === AC.index) + '">' +
+      (it.kind === "command"
+        ? '<code class="rp-cmd-ac-syn">' + esc(it.syntax) + '</code><span class="rp-cmd-ac-desc">' + esc(it.desc) + '</span>'
+        : '<code class="rp-cmd-ac-syn">' + esc(it.label) + '</code><span class="rp-cmd-ac-desc">' + esc(it.desc) + '</span>') +
+      '</div>').join("");
+    AC.el.querySelectorAll(".rp-cmd-ac-row").forEach((row) => {
+      const pick = (e) => { e.preventDefault(); if (Date.now() - (AC.lastPick || 0) < 120) return; AC.lastPick = Date.now(); acceptAutocomplete(Number(row.dataset.i)); };
+        row.addEventListener("pointerdown", pick);
+        // Some touch browsers deliver taps without pointerdown; accept on touchend/click too (accept is idempotent per open popup).
+        row.addEventListener("touchend", (e) => { if (AC.open && row.isConnected) pick(e); });
+        row.addEventListener("click", (e) => { if (AC.open && row.isConnected) pick(e); });
+    });
+    AC.open = true;
+    positionAutocomplete();
+  }
+  function positionAutocomplete() {
+    if (!AC.el) return;
+    const wrap = $(".composer-wrap");
+    const comp = $("#composer");
+    AC.el.style.bottom = (wrap.getBoundingClientRect().bottom - comp.getBoundingClientRect().top + 6) + "px";
+  }
+  function acceptAutocomplete(i = AC.index) {
+    const it = AC.items[i];
+    const inp = $("#input");
+    if (!it) {
+      // No list rows (free-text argument): just close.
+      closeAutocomplete();
+      return false;
+    }
+    inp.value = it.insert;
+    autosize();
+    AC.index = 0;
+    updateAutocomplete();
+    // After accepting a command with no arguments, close.
+    if (it.kind === "command" && !it.insert.endsWith(" ")) closeAutocomplete();
+    inp.focus();
+    try { inp.setSelectionRange(inp.value.length, inp.value.length); } catch {}
+    updateSend();
+    return true;
+  }
+  function autocompleteKey(e) {
+    if (!AC.open || state.mode !== "roleplay") return false;
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      if (!AC.items.length) return false;
+      e.preventDefault();
+      AC.index = (AC.index + (e.key === "ArrowDown" ? 1 : -1) + AC.items.length) % AC.items.length;
+      updateAutocomplete();
+      AC.el?.querySelector(".rp-cmd-ac-row.on")?.scrollIntoView({ block: "nearest" });
+      return true;
+    }
+    if (e.key === "Escape") { e.preventDefault(); closeAutocomplete(); return true; }
+    if (e.key === "Tab" && AC.items.length) { e.preventDefault(); acceptAutocomplete(); return true; }
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing && AC.items.length) {
+      // Touch devices keep Enter as newline unless a hardware keyboard is used; accept only on non-touch.
+      if (isTouchLike()) return false;
+      e.preventDefault();
+      acceptAutocomplete();
+      return true;
+    }
+    return false;
+  }
+  function isTouchLike() {
+    try { if (navigator.userAgentData?.mobile) return true; } catch {}
+    const ua = navigator.userAgent || "";
+    return /Android|iPhone|iPad|iPod|Mobile|Silk|Kindle/i.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1) || matchMedia("(pointer: coarse)").matches;
+  }
+  function installAutocomplete() {
+    const inp = $("#input");
+    if (!inp || inp.dataset.rpAc) return;
+    inp.dataset.rpAc = "1";
+    inp.addEventListener("input", () => { AC.index = 0; updateAutocomplete(); });
+    inp.addEventListener("keydown", (e) => { if (autocompleteKey(e)) e.stopImmediatePropagation(); }, true);
+    inp.addEventListener("blur", () => { setTimeout(() => { if (document.activeElement !== inp) closeAutocomplete(); }, 150); });
+  }
+
+  // ---------- v2.8.0: per-chat serialized jobs (direct path mirrors the helper scheduler) ----------
+  function renderQueueIndicator() {
+    let el = $("#rp-queue-indicator");
+    const parts = [];
+    if (S.queue.length) parts.push("your message");
+    const hq = S.helperQueue;
+    if (hq && Array.isArray(hq.next)) for (const n of hq.next) if (n !== "current reply") parts.push(n === "story update" ? "story update" : n);
+    if (S.bgPending && !(hq && hq.storyUpdatePending)) parts.push("story update");
+    const show = S.active && !isLocked() && (parts.length > 0 || (hq && hq.busy === "story update")) && (S.generating || S.bgPending || (hq && hq.storyUpdatePending));
+    if (!show) { if (el) el.remove(); return; }
+    if (!el) {
+      el = document.createElement("div");
+      el.id = "rp-queue-indicator";
+      el.className = "rp-queue-indicator";
+      const box = $("#messages");
+      if (!box) return;
+      box.appendChild(el);
+    } else if (el.parentElement && el.nextSibling) el.parentElement.appendChild(el);
+    if (hq && hq.busy === "story update") el.textContent = "Updating story…" + (parts.length ? " then " + parts.join(" · then ") : "");
+    else el.textContent = "Next: " + parts.join(" · then ");
+  }
+  async function refreshStoryStateFromDb(chatId) {
+    try {
+      const { data } = await sb.from("rp_chats").select("story_state").eq("id", chatId).maybeSingle();
+      const c = byId(S.chats, chatId);
+      if (c && data && data.story_state) { const lv = c.story_state?.settings?.viewMode; c.story_state = data.story_state; if (lv && c.story_state.settings) c.story_state = { ...c.story_state, settings: { ...c.story_state.settings, viewMode: lv } }; if (S.active && S.currentChatId === chatId) renderBar(); }
+    } catch {}
+  }
+  function scheduleStoryRefresh(chatId) {
+    // The helper runs the story update shortly after the reply run ends; refresh the chat's story state afterwards.
+    for (const ms of [2500, 8000, 20000]) setTimeout(() => { if (!S.generating) { refreshStoryStateFromDb(chatId); loadChatMemories(chatId).catch(() => {}); } }, ms);
+  }
+
   // ---------- Submit & Slash Commands ----------
-  async function submit(rawText) {
+  async function submit(rawText, { fromQueue = false } = {}) {
+    if (!fromQueue && queueBusy() && String(rawText || "").trim()) { queueUserMessage(rawText); return; }
     const c = currentChat();
     if (!c) { toast("Pick or create a character first.", true); return; }
     const text = String(rawText || "").trim();
@@ -1717,6 +2059,12 @@
 
   // ---------- Character & Group Editor Hints ----------
   const RP_EDITOR_HINTS = {
+    natFlow: "Slide left to let character conversations wind down sooner, or right to keep them talking longer.",
+    natFuBase: "Chance (0–1) that a character joins in when the conversation has normal momentum; default 0.6.",
+    natFuDecay: "When momentum is low or talk repeats, each earlier reply by a character multiplies their chance by this; default 0.8.",
+    natFuBoost: "Extra chance for a character who was named in the last reply; a directly addressed character always responds.",
+    natFuCap: "Hard limit on character replies after your last message; the conversation ends after a complete reply. Default 12.",
+
     chHeader: "Define a character the AI will play, or import one from a SillyTavern card.",
     chAvatar: "Picture shown beside their messages; upload any image and it will be resized automatically.",
     chTransferNew: "Import a PNG or JSON card to create a separate character and open a new chat.",
@@ -2322,6 +2670,16 @@
       chk("rp-nat-noreply", "Allow no reply when natural", nat.allowNoReply, "e.g. pure narration with nobody addressed"),
       chk("rp-nat-forceq", "Never leave direct questions unanswered", nat.forceReplyOnQuestion, "forces at least 1 speaker on questions"),
       '  </div>',
+      '  <div class="rp-nat-sec"><h4>7. Conversation Flow</h4>',
+      chk("rp-nat-fu", "Characters keep talking after a reply", nat.followUps, "after each group reply, others may respond; repeats until the conversation winds down"),
+      '    <label class="rp-flow-label">Conversation flow <output id="rp-nat-flow-out">' + nat.followUpFlow + '</output><input id="rp-nat-flow" aria-describedby="rp-hint-natFlow" type="range" min="0" max="100" step="5" value="' + nat.followUpFlow + '" /></label>',
+      '    <div class="rp-flow-ends"><span>Wind down sooner</span><span>Keep talking longer</span></div>' + edHint("natFlow"),
+      '    <details class="rp-flow-adv"><summary>Advanced</summary>',
+      '    <div class="rp-grid2" style="margin-top:6px"><label>' + edTitle("natFuBase", "Base chance") + '<input id="rp-nat-fubase" type="number" min="0" max="1" step="0.05" value="' + nat.followUpBaseChance + '"' + edAria("natFuBase") + ' /></label><label>' + edTitle("natFuDecay", "Decay per earlier reply") + '<input id="rp-nat-fudecay" type="number" min="0.1" max="1" step="0.05" value="' + nat.followUpDecay + '"' + edAria("natFuDecay") + ' /></label></div>',
+      '    <div class="rp-grid2" style="margin-top:6px"><label>' + edTitle("natFuBoost", "Addressed boost") + '<input id="rp-nat-fuboost" type="number" min="0" max="1" step="0.05" value="' + nat.followUpAddressedBoost + '"' + edAria("natFuBoost") + ' /></label><label>' + edTitle("natFuCap", "Max replies per turn") + '<input id="rp-nat-fucap" type="number" min="1" max="30" value="' + nat.followUpMaxChain + '"' + edAria("natFuCap") + ' /></label></div>',
+      chk("rp-nat-fuqueue", "Queued message interrupts the conversation", nat.followUpQueueInterrupts, "your queued message goes next once the current reply finishes"),
+      '    </details>',
+      '  </div>',
       '  <div class="rp-nat-sec"><h4>3. Scene Presence</h4>',
       chk("rp-nat-pres-on", "Track who is present in the scene", nat.scenePresence, "absent characters stay quiet"),
       chk("rp-nat-pres-auto", "Auto-detect enter / leave events", nat.autoDetectPresence, "speaker chooser updates presence from story"),
@@ -2417,6 +2775,13 @@
       finally { btn.disabled = false; btn.textContent = "✨ Suggest from Chat"; }
     });
     $("#rp-nat-cancel").addEventListener("click", close);
+    $("#rp-nat-flow")?.addEventListener("input", (e) => {
+      const k = RP().followUpFlowToKnobs(e.target.value);
+      $("#rp-nat-flow-out").textContent = String(k.followUpFlow);
+      $("#rp-nat-fubase").value = String(k.followUpBaseChance);
+      $("#rp-nat-fudecay").value = String(k.followUpDecay);
+      $("#rp-nat-fucap").value = String(k.followUpMaxChain);
+    });
     $("#rp-nat-save").addEventListener("click", async () => {
       const nextSettings = RP().normalizeNaturalSettings({
         smartSpeaker: $("#rp-nat-smart").checked,
@@ -2443,6 +2808,13 @@
         pacingMinMs: Number($("#rp-nat-pmin").value),
         pacingMaxMs: Number($("#rp-nat-pmax").value),
         pacingInOneOnOne: $("#rp-nat-p1on1").checked,
+        followUps: $("#rp-nat-fu").checked,
+        followUpFlow: Number($("#rp-nat-flow").value),
+        followUpBaseChance: Number($("#rp-nat-fubase").value),
+        followUpDecay: Number($("#rp-nat-fudecay").value),
+        followUpAddressedBoost: Number($("#rp-nat-fuboost").value),
+        followUpMaxChain: Number($("#rp-nat-fucap").value),
+        followUpQueueInterrupts: $("#rp-nat-fuqueue").checked,
       });
       const patch = { settings: nextSettings, relationships: rels.filter((r) => r.from_id && r.to_id) };
       if (grp) {
@@ -2476,6 +2848,17 @@
         members.map((m) => '<option value="' + esc(m.id) + '"' + (m.id === targetChar.id ? " selected" : "") + '>' + esc(m.name) + '</option>').join("") +
         '</select></label>'
       : "";
+    const fu = S.lastFollowUp || getNaturalState(c).last_followup || null;
+    const fuHtml = fu ? [
+      '<div class="rp-insp-dec rp-insp-followup">',
+      '  <div class="rp-insp-dec-head"><strong>Follow-up Round' + (fu.roundIndex ? " " + fu.roundIndex : "") + '</strong> <span class="rp-tag">' + esc(fu.source === "model" ? "model momentum" : "rules") + '</span>' + (fu.capHit ? ' <span class="rp-tag warn">cap reached</span>' : "") + (fu.interrupted ? ' <span class="rp-tag warn">queued message</span>' : "") + '</div>',
+      '  <div style="font-size:12px;margin-top:4px"><strong>Momentum:</strong> ' + (fu.momentum != null ? Number(fu.momentum).toFixed(2) : "—") + (fu.signal ? ' <span class="rp-tag">' + esc(fu.signal) + '</span>' : "") + (fu.repetitive ? ' <span class="rp-tag warn">repetitive</span>' : "") + '</div>',
+      (fu.momentumReason ? '  <div style="font-size:12px" class="muted"><strong>Why:</strong> ' + esc(fu.momentumReason) + '</div>' : ""),
+      '  <div style="font-size:12px"><strong>Result:</strong> ' + esc(fu.continue ? (fu.speakerName + " responds") : "conversation ends") + (fu.reason ? ' <span class="muted">— ' + esc(fu.reason) + '</span>' : "") + '</div>',
+      (Array.isArray(fu.round) && fu.round.length ? '  <table class="rp-fu-table"><thead><tr><th>Character</th><th>Chance</th><th>Roll</th><th>Decision</th></tr></thead><tbody>' + fu.round.map((r) => '<tr><td>' + esc(r.name) + (r.addressed ? " (addressed)" : "") + (r.timesResponded ? ' <span class="muted">×' + r.timesResponded + ' before</span>' : "") + '</td><td>' + Math.round((r.probability || 0) * 100) + '%</td><td>' + (r.roll == null ? "—" : Number(r.roll).toFixed(2)) + '</td><td>' + esc(r.decision || "") + '</td></tr>').join("") + '</tbody></table>' : ""),
+      (Array.isArray(fu.log) && fu.log.length > 1 ? '  <details style="margin-top:4px"><summary style="font-size:11px;cursor:pointer" class="muted">Earlier follow-up rounds</summary>' + fu.log.map((l) => '<div style="font-size:11px">#' + l.roundIndex + " " + esc(l.continue ? l.speakerName : "end") + " · momentum " + esc(String(l.momentum ?? "")) + " · " + esc(l.reason || "") + '</div>').join("") + '</details>' : ""),
+      '</div>',
+    ].join("") : "";
     const decHtml = dec ? [
       '<div class="rp-insp-dec">',
       '  <div class="rp-insp-dec-head"><strong>Speaker Decision</strong>' +
@@ -2495,6 +2878,7 @@
     const body = [
       charPicker,
       decHtml,
+      fuHtml,
       '<div class="rp-insp-stats">',
       '  <span class="rp-tag">Tokens: ' + built.promptTokens + " / " + built.maxContext + '</span>',
       '  <span class="rp-tag ok">Lorebook: ' + wi.activated.length + " active (" + wi.totalTokens + ' tok)</span>',
@@ -2825,6 +3209,7 @@
     activate: async () => {
       S.active = true;
       ensureDom();
+      installAutocomplete();
       await loadAll();
       if (!S.active) return;
       renderAll();
@@ -2834,7 +3219,11 @@
     deactivate: () => {
       stopAutoMode();
       closeToolsSheet();
+      closeAutocomplete();
+      S.queue = [];
       S.active = false;
+      renderQueuePill();
+      $("#rp-queue-btn")?.remove();
       const modals = $("#rp-modal-root");
       if (modals) modals.replaceChildren();
       const box = $("#messages");
@@ -2851,7 +3240,11 @@
     newChat,
     isGenerating: () => S.generating || S.autoRunning,
     canTriggerTurn: () => !!currentChat(),
-    onVaultChange: () => { closeToolsSheet(); if (S.active) renderAll(); },
+    onVaultChange: () => { closeToolsSheet(); closeAutocomplete(); renderQueuePill(); if (S.active) renderAll(); },
+    queueMessage: (text) => queueUserMessage(text),
+    isQueueBusy: () => queueBusy(),
+    queuedCount: () => S.queue.length,
+    autocompleteOpen: () => AC.open,
     state: S,
     openCharacterModal, openGroupModal, openPersonaModal, openLorebookModal, openStoryModal, openPromptModal, openInspectorModal, openNaturalModal, openStoryModeModal, openCharacterSpaceModal, openStoryStateModal, generateSceneImage, performTimeSkip, triggerWorldEvent,
   };
@@ -2955,6 +3348,9 @@
     "#rp-nat-pace": "Show who is typing and pause briefly between consecutive group replies.",
     "#rp-nat-pmin": "Shortest pause between group replies, in milliseconds; 1000 equals one second.",
     "#rp-nat-pmax": "Longest pause between group replies; longer replies wait closer to this limit.",
+    "after=>.rp-nat-sec > h4~~7.": "Lets characters keep talking to each other after a reply, guided by how much the conversation still has going.",
+    "#rp-nat-fu": "In group chats, after a character finishes, others may respond, and that can repeat until the talk winds down.",
+    "#rp-nat-fuqueue": "When on, a message you queue goes in right after the current reply and the characters stop continuing on their own.",
     "#rp-nat-p1on1": "Also delay replies in chats with a single character.",
     "start=>#rp-nat-pane-relationships": "Record each character's personal view of someone else; press Save to keep changes.",
     "#rp-nat-pane-relationships .r-from": "The character who holds this opinion.",

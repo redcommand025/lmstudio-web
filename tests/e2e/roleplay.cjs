@@ -11,7 +11,7 @@ const { check, sleep, admin } = L;
 const MOBILE = process.argv[2] === "mobile";
 const TAG = MOBILE ? "mobile" : "desktop";
 const VIEW = MOBILE ? { width: 390, height: 844 } : { width: 1366, height: 860 };
-const SHOT_DIR = process.env.LMW_SHOT_DIR || path.join("/workspace/lmweb-story-notes");
+const SHOT_DIR = process.env.LMW_SHOT_DIR || path.join("/workspace/lmweb-chain-notes");
 const REPO = path.resolve(__dirname, "../..");
 
 const SITE_PORT = MOBILE ? 8699 : 8698;
@@ -21,6 +21,7 @@ const HELPER_PORT = MOBILE ? 8999 : 8998;
 const SITE_URL = `http://127.0.0.1:${SITE_PORT}/`;
 const HELPER_URL = `http://127.0.0.1:${HELPER_PORT}`;
 const TOKEN = "rp-e2e-token";
+const lmStats = { active: 0, max: 0, calls: 0, extract: 0, overlaps: [], order: [] };
 
 process.env.SITE = SITE_URL;
 process.env.HELPER = HELPER_URL;
@@ -63,15 +64,28 @@ async function startServers() {
       res.writeHead(200, { "Content-Type": "application/json" });
       return res.end(JSON.stringify({ data: [{ id: "openai/gpt-oss-20b", state: "loaded", max_context_length: 8192 }] }));
     }
+    if (req.url === "/__lmstats") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({ maxConcurrent: lmStats.max, calls: lmStats.calls, extractionCalls: lmStats.extract, overlaps: lmStats.overlaps, order: lmStats.order }));
+    }
     if (req.url === "/v1/chat/completions" && req.method === "POST") {
+      lmStats.active++; lmStats.calls++; if (lmStats.active > lmStats.max) lmStats.max = lmStats.active;
+      let lmDone = false; const lmEnd = () => { if (!lmDone) { lmDone = true; lmStats.active--; } };
+      res.on("close", lmEnd); res.on("finish", lmEnd);
       let raw = ""; req.on("data", (c) => (raw += c));
       req.on("end", async () => {
         const j = JSON.parse(raw || "{}");
         const sys = (j.messages || []).find((m) => m.role === "system")?.content || "";
         const lastUser = [...(j.messages || [])].reverse().find((m) => m.role === "user")?.content || "";
+        {
+          const all = sys + "\n" + lastUser;
+          const kind = /compact story-state extractor/i.test(sys) ? "extract" : /judging whether a conversation between characters keeps going/i.test(sys) ? "followup" : /deciding who should speak next/i.test(sys) ? "speaker" : /queuetest/.test(all) ? "reply" : "other";
+          lmStats.order.push(kind + (lmStats.active > 1 ? "!overlap" : ""));
+        }
 
         // 0. Story Mode v2.7.0 handlers: extraction, proactive action, world event, narrator
         if (/compact story-state extractor/i.test(sys)) {
+          lmStats.extract++;
           let ex = {};
           if (/lietest/i.test(lastUser)) {
             ex = {
@@ -102,6 +116,22 @@ async function startServers() {
           res.write("data: " + JSON.stringify({ choices: [{ delta: { content: prose } }] }) + "\n\n");
           res.write("data: [DONE]\n\n");
           return res.end();
+        }
+
+        // v2.8.0 follow-up momentum judgment
+        if (/judging whether a conversation between characters keeps going/i.test(sys)) {
+          const convLines = lastUser.split("\n").filter((l) => l.includes(":") && !l.startsWith("Characters who") && !l.startsWith("Recent conversation") && !l.startsWith("- "));
+          const latestLine = convLines[convLines.length - 1] || "";
+          const transcript = convLines.join("\n");
+          let j = { continue: false, momentum: 0.1, next: "", signal: "resolved", reason: "mock: conversation settled" };
+          const roundNo = Number((/Follow-up round (\d+)/.exec(lastUser) || [])[1] || 1);
+          if (/argue/i.test(transcript) && roundNo <= 4 && !/settles the argument/i.test(latestLine)) {
+            const lastSpeaker = (latestLine.split(":")[0] || "").trim();
+            const next = /Bram/.test(lastSpeaker) ? "Cora Vance" : "Bram Ironhand";
+            j = { continue: true, momentum: 0.85, next, signal: "tension", reason: "mock: argument still open" };
+          }
+          res.writeHead(200, { "Content-Type": "application/json" });
+          return res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: JSON.stringify(j) } }] }));
         }
 
         // A. Speaker-decision call
@@ -146,6 +176,12 @@ async function startServers() {
           chunkDelay = 80;
         } else if (/secret code/i.test(lastUser)) {
           reply = "The vault secret code is 8841, keep it quiet.";
+        } else if (/queuetest/i.test(lastUser)) {
+          reply = `${speaker} takes a slow breath and answers carefully.`;
+          chunkDelay = 120;
+        } else if (/argue/i.test(lastUser)) {
+          reply = isBram ? "Bram slams the ledger down. Who moved the cargo, Cora?" : isCora ? "Cora folds her arms. Why would you accuse me, Bram?" : "Lyra sighs. Why are you two fighting again?";
+          chunkDelay = 25;
         } else if (/chaintest|both react/i.test(lastUser)) {
           reply = isBram
             ? "Bram checks the gauges with a grin."
@@ -961,6 +997,180 @@ async function signIn(p, email, pw) {
       }
       await p.setViewport({ width: VIEW.width, height: VIEW.height, deviceScaleFactor: 2, isMobile: true, hasTouch: true });
       await sleep(300);
+    }
+
+    // 14e. v2.8.0: slash-command autocomplete, follow-up conversations, queued messages
+    {
+      const typeInto = async (text) => {
+        await p.evaluate(() => { const i = document.getElementById("input"); i.value = ""; i.dispatchEvent(new Event("input", { bubbles: true })); i.focus(); });
+        await p.type("#input", text);
+        await sleep(120);
+      };
+      // Make sure narrator mode is off and Cora is back in the scene.
+      await p.evaluate(() => window.LMWRoleplay.openStoryModeModal());
+      await p.waitForSelector("#rp-sm-narrator", { visible: true });
+      if (await p.$eval("#rp-sm-narrator", (el) => el.checked)) await p.click("#rp-sm-narrator");
+      await p.click("#rp-sm-save");
+      await p.waitForFunction(() => !document.getElementById("rp-sm-save"), { timeout: 10000 });
+      await typeInto("/enter Cora");
+      await p.click("#send");
+      await sleep(500);
+
+      await typeInto("/");
+      await p.waitForSelector("#rp-cmd-ac", { visible: true, timeout: 5000 });
+      const acAll = await p.evaluate(() => {
+        const rows = [...document.querySelectorAll("#rp-cmd-ac .rp-cmd-ac-row")];
+        const ac = document.getElementById("rp-cmd-ac").getBoundingClientRect();
+        const send = document.getElementById("send").getBoundingClientRect();
+        return { n: rows.length, minH: Math.min(...rows.map((r) => r.getBoundingClientRect().height)), syntax: rows.map((r) => r.querySelector("code").textContent), overlapSend: !(ac.right <= send.left || ac.left >= send.right || ac.bottom <= send.top || ac.top >= send.bottom), overflow: document.documentElement.scrollWidth > window.innerWidth, acRight: ac.right, vw: window.innerWidth };
+      });
+      check("v2.8 '/' opens command popup listing every command with syntax", acAll.n === 18 && acAll.syntax.includes("/whisper <char> <text>") && acAll.syntax.includes("/state <char> <present|absent|asleep|unconscious|distant>"), JSON.stringify(acAll).slice(0, 400));
+      check("v2.8 command rows are >=40px, popup avoids the send button, no overflow", acAll.minH >= 40 && !acAll.overlapSend && !acAll.overflow && acAll.acRight <= acAll.vw, JSON.stringify(acAll).slice(0, 300));
+      if (MOBILE) await p.screenshot({ path: path.join(SHOT_DIR, "v280-autocomplete-mobile.png") });
+      else await p.screenshot({ path: path.join(SHOT_DIR, "v280-autocomplete-desktop.png") });
+      await p.type("#input", "wh");
+      await sleep(120);
+      const filtered = await p.evaluate(() => [...document.querySelectorAll("#rp-cmd-ac .rp-cmd-ac-syn")].map((e) => e.textContent));
+      check("v2.8 typing filters commands (/wh -> /whisper)", filtered.length === 1 && filtered[0].startsWith("/whisper"), JSON.stringify(filtered));
+      if (MOBILE) {
+        await p.keyboard.press("Enter");
+        await sleep(100);
+        const v = await p.$eval("#input", (el) => el.value);
+        check("v2.8 mobile Enter keeps newline behaviour while popup open (tap accepts)", v.includes("\n"), JSON.stringify(v));
+        await typeInto("/wh");
+        await p.waitForSelector("#rp-cmd-ac .rp-cmd-ac-row", { visible: true });
+await p.tap("#rp-cmd-ac .rp-cmd-ac-row");
+        await sleep(200);
+      } else {
+        await p.keyboard.press("ArrowDown");
+        await p.keyboard.press("Enter");
+      }
+      await sleep(150);
+      const accepted = await p.$eval("#input", (el) => el.value);
+      const argRows = await p.evaluate(() => ({ open: !!document.getElementById("rp-cmd-ac"), rows: [...document.querySelectorAll("#rp-cmd-ac .rp-cmd-ac-syn")].map((e) => e.textContent), head: document.querySelector("#rp-cmd-ac .rp-cmd-ac-head")?.textContent || "" }));
+      check("v2.8 accepting /whisper inserts it and offers character names", accepted === "/whisper " && argRows.open && argRows.rows.includes("Cora Vance") && /whisper <char> <text>/.test(argRows.head), JSON.stringify({ accepted, ...argRows }));
+      if (MOBILE) await p.tap('#rp-cmd-ac .rp-cmd-ac-row:nth-child(3)');
+      else { await p.keyboard.press("Tab"); }
+      await sleep(150);
+      const afterChar = await p.$eval("#input", (el) => el.value);
+      check("v2.8 character argument completes to a member name", /^\/whisper "?[A-Z]/.test(afterChar) && afterChar.length > 9, JSON.stringify(afterChar));
+      await p.keyboard.press("Escape");
+      await sleep(100);
+      await typeInto("/");
+      await p.waitForSelector("#rp-cmd-ac", { visible: true });
+      await p.keyboard.press("Escape");
+      await sleep(100);
+      check("v2.8 Esc closes the command popup", !(await p.$("#rp-cmd-ac")));
+      await typeInto("");
+      if (MOBILE) {
+        await p.type("#input", "line one");
+        await p.keyboard.press("Enter");
+        await p.type("#input", "line two");
+        const v = await p.$eval("#input", (el) => el.value);
+        check("v2.8 mobile Enter still inserts a newline when popup is closed", v === "line one\nline two", JSON.stringify(v));
+        await typeInto("");
+      }
+
+      // Follow-up chain: argument continues without user input, then ends.
+      const beforeArg = await p.evaluate(() => window.LMWRoleplay.state.messages.length);
+      await typeInto("argue: who moved the cargo?");
+      await p.click("#send");
+      await p.waitForFunction(() => window.LMWRoleplay.state.generating, { timeout: 8000 }).catch(() => {});
+      await p.waitForFunction(() => !window.LMWRoleplay.state.generating, { timeout: 60000 });
+      await sleep(300);
+      const argMsgs = await p.evaluate((n) => window.LMWRoleplay.state.messages.slice(n).map((m) => ({ s: m.speaker_name, r: m.role, fu: !!m.extra?.follow_up })), beforeArg);
+      const fuCount = argMsgs.filter((m) => m.fu).length;
+      const fuSpeakers = new Set(argMsgs.filter((m) => m.r === "assistant").map((m) => m.s));
+      check("v2.8 follow-up chain: 2+ characters talk without user input", fuCount >= 2 && fuSpeakers.size >= 2, JSON.stringify(argMsgs));
+      check("v2.8 follow-up chain ends on its own", !(await p.evaluate(() => window.LMWRoleplay.state.generating)) && fuCount < 12, "followUps=" + fuCount);
+
+      await openRpTool(p, "rp-btn-inspect");
+      await p.waitForSelector(".rp-insp-followup", { visible: true, timeout: 8000 });
+      const fuInsp = await p.$eval(".rp-insp-followup", (el) => el.textContent.replace(/\s+/g, " "));
+      check("v2.8 Inspector shows momentum and per-character chances for the last follow-up round", /Momentum/.test(fuInsp) && /Chance/.test(fuInsp) && /Decision/.test(fuInsp), fuInsp.slice(0, 300));
+      await p.click("#rp-insp-ok");
+      await sleep(200);
+
+      // Natural settings
+      await openRpTool(p, "rp-btn-natural");
+      await p.waitForSelector("#rp-nat-flow", { visible: true });
+      await p.$eval("#rp-nat-flow", (el) => el.scrollIntoView({ block: "center" }));
+      const natFu = await p.evaluate(() => ({ on: document.getElementById("rp-nat-fu").checked, flow: document.getElementById("rp-nat-flow").value, cap: document.getElementById("rp-nat-fucap").value, decay: document.getElementById("rp-nat-fudecay").value, hint: !!document.getElementById("rp-hint-natFlow") }));
+      check("v2.8 Natural drawer has Conversation flow slider and advanced knobs", natFu.on && natFu.flow === "50" && natFu.cap === "12" && Number(natFu.decay) === 0.8 && natFu.hint, JSON.stringify(natFu));
+      await sleep(200);
+      await p.screenshot({ path: path.join(SHOT_DIR, "v280-natural-flow-" + TAG + ".png") });
+      await p.click("#rp-nat-cancel");
+      await sleep(200);
+
+      // Queue while generating
+      const beforeQ = await p.evaluate(() => window.LMWRoleplay.state.messages.length);
+      await typeInto("argue queuetest: slow reply please");
+      await p.click("#send");
+      await p.waitForFunction(() => window.LMWRoleplay.state.generating, { timeout: 8000 });
+      await sleep(300);
+      await typeInto("queued hello from me");
+      await p.waitForSelector("#rp-queue-btn", { visible: true, timeout: 5000 });
+      const qbtn = await p.evaluate(() => ({ send: document.getElementById("send").textContent, q: document.getElementById("rp-queue-btn")?.textContent }));
+      check("v2.8 queue button appears beside Stop while generating", qbtn.send.includes("■") && !!qbtn.q, JSON.stringify(qbtn));
+      if (MOBILE) await p.tap("#rp-queue-btn"); else await p.click("#send");
+      await p.waitForSelector("#rp-queue-pill", { visible: true, timeout: 5000 });
+      const pill = await p.$eval("#rp-queue-pill", (el) => el.innerText);
+      check("v2.8 queued message shows pending pill", /Queued — will send after/.test(pill) && /queued hello/.test(pill), pill);
+      if (MOBILE) await p.screenshot({ path: path.join(SHOT_DIR, "v280-queued-pill-mobile.png") });
+      await p.waitForFunction(() => !window.LMWRoleplay.state.generating && !window.LMWRoleplay.state.drainingQueue, { timeout: 60000 });
+      await sleep(400);
+      const qMsgs = await p.evaluate((n) => window.LMWRoleplay.state.messages.slice(n).map((m) => ({ s: m.speaker_name, r: m.role, t: window.LMWRoleplayCore.activeSwipeText(m).slice(0, 40), fu: !!m.extra?.follow_up })), beforeQ);
+      const qi = qMsgs.findIndex((m) => m.r === "user" && m.t.includes("queued hello"));
+      const fuBeforeQueue = qMsgs.slice(0, qi).filter((m) => m.fu).length;
+      check("v2.8 queued message posts right after the current reply and cancels follow-ups", qi >= 2 && fuBeforeQueue === 0 && !(await p.$("#rp-queue-pill")), JSON.stringify(qMsgs));
+
+      // Stop keeps queued text
+      await typeInto("argue queuetest: another slow one");
+      await p.click("#send");
+      await p.waitForFunction(() => window.LMWRoleplay.state.generating, { timeout: 8000 });
+      await sleep(300);
+      await typeInto("keep me queued");
+      await p.evaluate(() => window.LMWRoleplay.queueMessage(document.getElementById("input").value));
+      await p.evaluate(() => { document.getElementById("input").value = ""; });
+      await p.click("#send");
+      await p.waitForFunction(() => !window.LMWRoleplay.state.generating, { timeout: 20000 });
+      await sleep(800);
+      const kept = await p.evaluate(() => ({ q: window.LMWRoleplay.state.queue.map((x) => x.text), pill: document.getElementById("rp-queue-pill")?.innerText || "", posted: window.LMWRoleplay.state.messages.some((m) => m.role === "user" && window.LMWRoleplayCore.activeSwipeText(m).includes("keep me queued")) }));
+      check("v2.8 Stop keeps the queued text", kept.q.includes("keep me queued") && /keep me queued/.test(kept.pill) && !kept.posted, JSON.stringify(kept));
+      await p.click('#rp-queue-pill [data-q="cancel"]');
+      await sleep(200);
+    }
+
+    // 14f. v2.8.0: serialized per-chat jobs — story updates run after the chain, never overlapping replies
+    {
+      const stats = async () => (await fetch(`http://127.0.0.1:${LM_PORT}/__lmstats`)).json();
+      await sleep(4000);
+      const st = await stats();
+      check("v2.8 story update ran after the conversation settled", st.extractionCalls >= 1, JSON.stringify(st));
+      check("v2.8 LM requests never overlap (max concurrency 1)", st.maxConcurrent === 1, JSON.stringify(st));
+      {
+        const ord = st.order || [];
+        // Between two character replies of the argument chain there must be a story update when one is due.
+        let between = 0, pairs = 0;
+        for (let i = 0; i < ord.length; i++) {
+          if (ord[i] !== "reply" && ord[i] !== "other") continue;
+        }
+        const idxExtract = ord.map((k, i) => (k === "extract" ? i : -1)).filter((i) => i >= 0);
+        const idxFollow = ord.map((k, i) => (k === "followup" ? i : -1)).filter((i) => i >= 0);
+        const extractBetweenFollowups = idxFollow.some((f, n) => n > 0 && idxExtract.some((e) => e > idxFollow[n - 1] && e < f));
+        check("v2.8 due story update runs between chained replies", extractBetweenFollowups, JSON.stringify(ord));
+      }
+      // Next user message still gets a reply after story updates (stuck-chain regression)
+      const before = await p.evaluate(() => window.LMWRoleplay.state.messages.length);
+      await p.evaluate(() => { const i = document.getElementById("input"); i.value = ""; i.focus(); });
+      await p.type("#input", "Is everyone still with me?");
+      await p.click("#send");
+      await p.waitForFunction((n) => window.LMWRoleplay.state.messages.slice(n).some((m) => m.role === "assistant"), { timeout: 30000 }, before).catch(() => {});
+      await p.waitForFunction(() => !window.LMWRoleplay.state.generating, { timeout: 30000 }).catch(() => {});
+      const replied = await p.evaluate((n) => window.LMWRoleplay.state.messages.slice(n).some((m) => m.role === "assistant"), before);
+      check("v2.8 regression: characters keep replying on later turns (no stuck chain)", replied && !(await p.evaluate(() => window.LMWRoleplay.state.generating)));
+      const st2 = await stats();
+      check("v2.8 LM requests still never overlap after later turns", st2.maxConcurrent === 1, JSON.stringify(st2));
     }
 
     // 14d. v2.7.2: switching away from Roleplay restores the other modes.

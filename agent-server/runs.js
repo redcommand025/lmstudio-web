@@ -589,12 +589,31 @@ export class RunEngine {
     r.subs.add(fn);
     return () => r.subs.delete(fn);
   }
+  // v2.8.0: a queued user message asks the follow-up chain to end after the current reply.
+  interruptFollowUps(id) {
+    const r = this.get(id);
+    if (!r || r.kind !== "roleplay") return false;
+    r.rpFollowupInterrupt = true;
+    return true;
+  }
+
   stop(id) {
     const r = this.runs.get(id);
     if (!r || !ACTIVE.has(r.status)) return false;
     r.stopRequested = true;
     for (const [, res] of r.approvals) res({ ok: false, stopped: true });
     r.ctrl?.abort();
+    if (r.kind === "roleplay" && r.convId && this.rpSched) {
+      const s = this.rpSched.get(String(r.convId));
+      if (s) {
+        // Drop queued chain turns waiting behind this one; keep story updates for a later slot.
+        const keep = [];
+        for (const w of s.waiters) { if (w.r !== r) { w.r.stopRequested = true; w.resolve(); } }
+        s.waiters = keep;
+        if (r.bgSlotJob) { r.bgSlotJob.cancelled = true; try { r.bgSlotJob.ctrl?.abort(); } catch {} }
+        if (s.bgRunning) { s.bgRunning.cancelled = true; try { s.bgRunning.ctrl?.abort(); } catch {} if (!s.bg) s.bg = s.bgRunning.payload; }
+      }
+    }
     try { this.hooks?.onStopRun?.(id); } catch {}
     return true;
   }
@@ -722,6 +741,7 @@ export class RunEngine {
   }
   async _finish(r, status) {
     if (!ACTIVE.has(r.status)) return;
+    if (r.kind === "roleplay") this._rpRelease(r);
     this._stopStageTick(r);
     this._flushDelta(r);
     r.partial = null;
@@ -828,6 +848,123 @@ export class RunEngine {
   activeCount() { let n = 0; for (const r of this.runs.values()) if (ACTIVE.has(r.status)) n++; return n; }
   // Runs that are waiting on LM Studio (a run that is making an image isn't, so the GPU can be handed to ComfyUI).
   lmActiveCount() { let n = 0; for (const r of this.runs.values()) if (ACTIVE.has(r.status) && !r.imaging) n++; return n; }
+  // ---------- v2.8.0: per-chat serialized job scheduler ----------
+  // One LM job at a time per chat. Reply runs hold the chat slot from start to finish; story updates
+  // (extraction, memories, goals, proactive actions, world events) run afterwards in their own slot with
+  // their own AbortController, never overlapping or aborting a reply.
+  _rpSched(convId) {
+    if (!this.rpSched) this.rpSched = new Map();
+    const key = String(convId || "");
+    let s = this.rpSched.get(key);
+    if (!s) {
+      s = { convId: key, activeRun: null, waiters: [], bg: null, bgRunning: null, bgTimer: null, lmActive: 0, maxLmActive: 0, log: [] };
+      this.rpSched.set(key, s);
+    }
+    return s;
+  }
+
+  _rpQueueState(s) {
+    const next = [];
+    if (s.activeRun) next.push("current reply");
+    for (const w of s.waiters) next.push(w.label || "reply");
+    if (s.bg || s.bgRunning) next.push("story update");
+    return { busy: s.bgRunning ? "story update" : s.activeRun ? "reply" : null, next, storyUpdatePending: !!(s.bg || s.bgRunning) };
+  }
+
+  async _rpAcquire(r, label = "reply") {
+    if (!r.convId || r.kind !== "roleplay") return;
+    const s = this._rpSched(r.convId);
+    r.rpSlot = s;
+    if (s.bgRunning) {
+      // Let a running story update finish quickly; if it doesn't, cancel only that job and reschedule it.
+      const bg = s.bgRunning;
+      this._emit(r, "rpqueue", { ...this._rpQueueState(s), waitingFor: "story update" });
+      const finished = await Promise.race([bg.done.then(() => true), new Promise((res) => setTimeout(() => res(false), this.rpBgGraceMs ?? 6000))]);
+      if (!finished && s.bgRunning === bg) {
+        bg.cancelled = true;
+        try { bg.ctrl?.abort(); } catch {}
+        await Promise.race([bg.done, new Promise((res) => setTimeout(res, 2000))]);
+        if (!s.bg) s.bg = bg.payload;
+      }
+    }
+    if (s.bg && !s.bgRunning && !(s.activeRun && s.activeRun !== r)) {
+      // A deferred story update is due: run it before this new reply or queued user message.
+      if (s.bgTimer) { clearTimeout(s.bgTimer); s.bgTimer = null; }
+      await this._rpRunBg(s).catch(() => {});
+    }
+    if (s.activeRun && s.activeRun !== r) {
+      await new Promise((resolve) => { s.waiters.push({ r, resolve, label }); this._emit(r, "rpqueue", this._rpQueueState(s)); });
+    }
+    s.activeRun = r;
+    this._emit(r, "rpqueue", this._rpQueueState(s));
+  }
+
+  _rpRelease(r) {
+    const s = r.rpSlot;
+    if (!s || s.activeRun !== r) return;
+    s.activeRun = null;
+    const w = s.waiters.shift();
+    if (w) { s.activeRun = w.r; w.resolve(); return; }
+    this._rpScheduleBg(s);
+  }
+
+  _rpScheduleBg(s, delayMs = this.rpBgIdleMs ?? 1200) {
+    if (!s.bg || s.bgRunning || s.activeRun || s.waiters.length) return;
+    if (s.bgTimer) clearTimeout(s.bgTimer);
+    s.bgTimer = setTimeout(() => { s.bgTimer = null; this._rpRunBg(s).catch((e) => this.log.warn?.("[runs] story update failed: " + (e.message || e))); }, delayMs);
+  }
+
+  _rpDeferStoryUpdate(r, payload) {
+    if (!r.convId) return;
+    const s = this._rpSched(r.convId);
+    // Batch: keep the newest snapshot but remember the earliest pending turn data.
+    s.bg = { ...payload, r, queuedAt: Date.now(), tries: s.bg?.tries || 0 };
+    this._emit(r, "rpqueue", this._rpQueueState(s));
+  }
+
+  async _rpRunBg(s) {
+    if (!s.bg || s.activeRun || s.waiters.length || s.bgRunning) return;
+    const payload = s.bg;
+    s.bg = null;
+    const base = payload.r;
+    const ctrl = new AbortController();
+    const job = { ctrl, payload, done: null, cancelled: false };
+    let resolveDone;
+    job.done = new Promise((res) => { resolveDone = res; });
+    s.bgRunning = job;
+    // A stand-in run so the story update never touches the reply run's controller or stop flag.
+    const jr = {
+      id: base.id + "-bg", kind: "roleplay", convId: base.convId, userId: base.userId, model: base.model,
+      stopRequested: false, ctrl: null, bgJob: job, pendingRpSave: [], pendingSave: [], subs: new Set(), seq: 0, events: [], bytes: 0,
+      vaultSecret: base.vaultSecret,
+    };
+    const timer = setTimeout(() => { job.cancelled = true; ctrl.abort(); }, this.rpBgTimeoutMs ?? 60000);
+    try {
+      const fresh = await this._rpLoadStoryState(base);
+      await this._runStoryPostTurn(jr, { ...payload.args, storyState: fresh || payload.args.storyState });
+      if (job.cancelled) throw Object.assign(new Error("story update cancelled"), { cancelled: true });
+      s.log.push({ job: "story update", ok: true, at: Date.now() });
+    } catch (e) {
+      payload.tries = (payload.tries || 0) + 1;
+      s.log.push({ job: "story update", ok: false, why: String(e.message || e), at: Date.now() });
+      if (payload.tries <= 3 && !s.bg) s.bg = payload; // retry quietly in a later slot
+    } finally {
+      clearTimeout(timer);
+      s.bgRunning = null;
+      resolveDone();
+      this._rpScheduleBg(s, 500);
+    }
+  }
+
+  async _rpLoadStoryState(r) {
+    try {
+      if (!r.userId || !r.convId) return null;
+      const res = await this._rest(r.userId, "GET", "rp_chats?id=eq." + encodeURIComponent(r.convId) + "&select=story_state");
+      const rows = await res.json();
+      return rows?.[0]?.story_state || null;
+    } catch { return null; }
+  }
+
   // ---------- roleplay (v2.6.0 — natural group conversations) ----------
   async _sleepInterruptible(r, ms) {
     const end = Date.now() + Math.max(0, Number(ms) || 0);
@@ -838,7 +975,8 @@ export class RunEngine {
 
   async _lmSimpleCall(r, messages, { maxTokens = 140, temperature = 0.2, timeoutMs = 15000 } = {}) {
     const ctrl = new AbortController();
-    r.ctrl = ctrl;
+    if (r.bgJob) { r.bgJob.ctrl = ctrl; if (r.bgJob.cancelled) ctrl.abort(); }
+    else r.ctrl = ctrl;
     if (r.stopRequested) ctrl.abort();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     const headers = { "Content-Type": "application/json" };
@@ -853,7 +991,8 @@ export class RunEngine {
       return String(j?.choices?.[0]?.message?.content || "");
     } finally {
       clearTimeout(timer);
-      if (r.ctrl === ctrl) r.ctrl = null;
+      if (r.bgJob) { if (r.bgJob.ctrl === ctrl) r.bgJob.ctrl = null; }
+      else if (r.ctrl === ctrl) r.ctrl = null;
     }
   }
 
@@ -926,6 +1065,8 @@ export class RunEngine {
   }
 
   async _runRoleplay(r) {
+    await this._rpAcquire(r, "reply");
+    if (r.stopRequested) { this._rpRelease(r); return this._finish(r, "stopped"); }
     await this._gpuReady(r);
     const o = r.opts || {};
     const rp = o.rp && typeof o.rp === "object" ? o.rp : {};
@@ -1026,7 +1167,7 @@ export class RunEngine {
       const sp = rp.storyPostTurn;
       const latestTurnMsgs = Array.isArray(sp.messages) ? sp.messages.slice() : [];
       if (full.trim()) latestTurnMsgs.push({ role: "assistant", speaker_id: rp.speakerId || null, speaker_name: rp.speakerName || "Character", swipes: [full], swipe_id: 0, extra: {} });
-      await this._runStoryPostTurn(r, {
+      await this._rpStorySlot(r, {
         storyState: sp.storyState,
         turnMessages: latestTurnMsgs,
         allChars: Array.isArray(sp.characters) ? sp.characters.map((c) => RP.normalizeCharacter(c)) : [],
@@ -1219,7 +1360,12 @@ export class RunEngine {
       }
     }
 
-    // Persist updated story_state to rp_chats and emit rpstory SSE
+    // Persist updated story_state to rp_chats and emit rpstory SSE.
+    // Keep view-mode / UI settings the user changed while this update was running.
+    const latestUi = await this._rpLoadStoryState(r);
+    if (latestUi && latestUi.settings && typeof latestUi.settings === "object") {
+      st.settings = { ...(st.settings || {}), viewMode: latestUi.settings.viewMode || st.settings?.viewMode };
+    }
     await this._patchConv(r, { story_state: st, updated_at: new Date().toISOString() });
     this._emit(r, "rpstory", { storyState: st, newMemories, createdNpcs });
     return { storyState: st, nextSeq };
@@ -1240,7 +1386,7 @@ export class RunEngine {
     const lorebooks = Array.isArray(plan.lorebooks) ? plan.lorebooks : [];
     const relationships = Array.isArray(plan.relationships) ? plan.relationships : [];
     let nextSeq = Number.isFinite(Number(plan.nextSeq)) ? Number(plan.nextSeq) : turnMessages.length;
-    const storyState = plan.storyState ? RP.normalizeStoryState(plan.storyState) : null;
+    let storyState = plan.storyState ? RP.normalizeStoryState(plan.storyState) : null;
     const memoriesByChar = plan.memoriesByChar && typeof plan.memoriesByChar === "object" ? plan.memoriesByChar : {};
     const presenceStates = storyState?.presence_states || {};
     const effectiveWitnesses = RP.computeWitnessesForMessage({ presentIds, presenceStates, allMemberIds });
@@ -1285,7 +1431,7 @@ export class RunEngine {
       if (built.lorebookResult?.nextTimedState) {
         await this._patchConv(r, { timed_state: built.lorebookResult.nextTimedState, updated_at: new Date().toISOString() });
       }
-      await this._runStoryPostTurn(r, {
+      await this._rpStorySlot(r, {
         storyState, turnMessages, allChars: activeGroupMembers, presentIds, userName,
         allowProactive: !!plan.allowProactive, allowWorldEvent: !!plan.allowWorldEvent, nextSeq,
       });
@@ -1481,6 +1627,11 @@ export class RunEngine {
       this._emit(r, "rpmsg", { id: msgId, mode: "new", row, content: full, extra, speaker_id: sp.id, speaker_name: sp.name, turnIndex: i });
       turnMessages.push(row);
       prevReplyText = rawContent;
+      if (!r.stopRequested && storyState) {
+        await this._rpStorySlot(r, { storyState, turnMessages, allChars: activeGroupMembers, presentIds, userName, allowProactive: !!plan.allowProactive, allowWorldEvent: !!plan.allowWorldEvent, nextSeq });
+        const freshMid = await this._rpLoadStoryState(r);
+        if (freshMid) { storyState = RP.normalizeStoryState(freshMid);  }
+      }
     }
 
     if (timedState) {
@@ -1492,14 +1643,231 @@ export class RunEngine {
       this._stage(r, "error", { message: why });
       return this._finish(r, "error");
     }
-    if (!r.stopRequested && storyState) {
-      await this._runStoryPostTurn(r, {
-        storyState, turnMessages, allChars: activeGroupMembers, presentIds, userName,
-        allowProactive: !!plan.allowProactive, allowWorldEvent: !!plan.allowWorldEvent, nextSeq,
+    // v2.8.0: follow-up rounds — other characters may keep the conversation going.
+    if (!r.stopRequested && nat.followUps && turnMessages.some((m) => m.role === "assistant" && m.speaker_id)) {
+      const fu = await this._runFollowUpChain(r, {
+        group, charsById, nat, sampler, plan, storyState, persona, userName, turnMessages, presentIds, nextSeq, timedState,
+        savedNaturalState: nextNaturalState,
       });
+      nextSeq = fu.nextSeq;
+      timedState = fu.timedState || timedState;
     }
     return this._finish(r, r.stopRequested ? "stopped" : "done");
   }
+  // Priority slot: a due story update runs right after the reply that made it due, before the next
+  // chained reply or queued user message. Own AbortController + timeout; failure never breaks replies.
+  async _rpStorySlot(r, args) {
+    if (!args || !args.storyState || r.stopRequested) return null;
+    const s = r.convId ? this._rpSched(r.convId) : null;
+    const ctrl = new AbortController();
+    const job = { ctrl, cancelled: false, payload: { args, r } };
+    job.done = new Promise((res) => { job.finish = res; });
+    r.bgSlotJob = job;
+    const jr = {
+      id: r.id + "-bg", kind: "roleplay", convId: r.convId, userId: r.userId, model: r.model,
+      stopRequested: false, ctrl: null, bgJob: job, pendingRpSave: [], pendingSave: [], subs: new Set(), seq: 0, events: [], bytes: 0,
+      vaultSecret: r.vaultSecret,
+    };
+    if (s) { s.bgRunning = job; s.bgPhase = "running"; }
+    this._emit(r, "rpqueue", { busy: "story update", next: ["Updating story…"], storyUpdatePending: true });
+    this._emit(r, "rptyping", { speakerId: null, speakerName: "", label: "Updating story…", delayMs: 0 });
+    const timeoutMs = this.rpBgTimeoutMs ?? 60000;
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; job.cancelled = true; try { ctrl.abort(); } catch {} }, timeoutMs);
+    let result = null;
+    try {
+      const fresh = await this._rpLoadStoryState(r);
+      const base = fresh ? RP.normalizeStoryState(fresh) : args.storyState;
+      result = await this._runStoryPostTurn(jr, { ...args, storyState: base });
+      if (timedOut) throw new Error("story update timed out");
+      // Forward saved rows (proactive actions, world events) and the new state to the watching browser.
+      for (const ev of jr.events) {
+        if (ev.type === "rpmsg" || ev.type === "rpstory") this._emit(r, ev.type, ev.data);
+      }
+      if (s) { s.bg = null; s.log.push({ job: "story update", ok: true, at: Date.now() }); }
+    } catch (e) {
+      if (s) {
+        s.bg = { args, r, queuedAt: Date.now(), tries: (s.bg?.tries || 0) };
+        s.log.push({ job: "story update", ok: false, why: String(e.message || e), at: Date.now() });
+      }
+      this.log.warn?.(`[runs] story update deferred: ${e.message || e}`);
+    } finally {
+      clearTimeout(timer);
+      if (s) { s.bgRunning = null; s.bgPhase = null; }
+      if (r.bgSlotJob === job) r.bgSlotJob = null;
+      job.finish();
+      this._emit(r, "rpqueue", s ? this._rpQueueState(s) : { busy: null, next: [] });
+    }
+    return result;
+  }
+
+  // ---------- v2.8.0: follow-up replies (characters keep talking, momentum-driven) ----------
+  _followUpCandidates(group, charsById, presentIds, storyState, nat) {
+    const members = Array.isArray(group?.members) ? group.members : [];
+    const present = new Set(nat.scenePresence ? presentIds : members.map((m) => m.character_id));
+    const states = storyState?.presence_states || {};
+    return members
+      .filter((m) => !m.muted && charsById.has(m.character_id) && present.has(m.character_id))
+      .filter((m) => (states[m.character_id] || "present") === "present")
+      .map((m) => { const c = charsById.get(m.character_id); return { id: c.id, name: c.name, talkativeness: Number(m.talkativeness ?? c.talkativeness ?? 0.5) }; });
+  }
+
+  // Replies since the user's last message (decay counters + chain length).
+  _followUpCountsSinceUser(messages) {
+    const counts = {};
+    let chain = 0;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i];
+      if (m.hidden) continue;
+      if (m.role === "user") break;
+      if (m.role === "assistant" && m.speaker_id) { counts[m.speaker_id] = (counts[m.speaker_id] || 0) + 1; chain++; }
+    }
+    return { counts, chain };
+  }
+
+  async _runFollowUpChain(r, ctx) {
+    const { group, charsById, nat, sampler, plan, persona, userName, turnMessages } = ctx;
+    let storyState = ctx.storyState;
+    let presentIds = ctx.presentIds;
+    let nextSeq = ctx.nextSeq;
+    let timedState = ctx.timedState;
+    const allMemberIds = (Array.isArray(group?.members) ? group.members : []).filter((m) => !m.muted && charsById.has(m.character_id)).map((m) => m.character_id);
+    const activeGroupMembers = allMemberIds.map((id) => charsById.get(id)).filter(Boolean);
+    const presenceStates = storyState?.presence_states || {};
+    const memoriesByChar = plan.memoriesByChar && typeof plan.memoriesByChar === "object" ? plan.memoriesByChar : {};
+    const strategy = group?.activation_strategy || "natural_smart";
+    const useSmart = strategy === "natural_smart" || (strategy === "natural" && nat.smartSpeaker);
+    const log = [];
+    const { counts, chain } = this._followUpCountsSinceUser(turnMessages);
+    let chainCount = chain;
+    let resetNext = false;
+    let round = 0;
+    const persist = async (last) => {
+      const base = plan.naturalState && typeof plan.naturalState === "object" ? plan.naturalState : {};
+      // plan.naturalState may be stale; keep the decision saved earlier by re-reading isn't possible, so merge onto last_decision from ctx.
+      await this._patchConv(r, { natural_state: { ...base, ...(ctx.savedNaturalState || {}), present_ids: presentIds, last_followup: { ...last, log: log.slice(-12) } }, updated_at: new Date().toISOString() });
+    };
+    while (true) {
+      if (r.stopRequested) break;
+      if (r.rpFollowupInterrupt && nat.followUpQueueInterrupts) {
+        const info = { continue: false, reason: "Your queued message goes next", interrupted: true, round: [], at: new Date().toISOString() };
+        this._emit(r, "rpfollowup", info);
+        await persist(info);
+        break;
+      }
+      if (!nat.followUps) break;
+      round++;
+      const candidates = this._followUpCandidates(group, charsById, presentIds, storyState, nat);
+      const lastMsg = [...turnMessages].reverse().find((m) => !m.hidden) || null;
+      const lastSpeakerId = lastMsg?.role === "assistant" ? lastMsg.speaker_id : null;
+      let judgment = null;
+      if (useSmart && candidates.length) {
+        const fp = RP.buildFollowUpPrompt({ candidates, messages: turnMessages, persona, lastSpeakerName: charsById.get(lastSpeakerId)?.name || "", counts, round });
+        this._emit(r, "rptyping", { speakerId: null, speakerName: "", label: "Seeing who responds…", delayMs: 0 });
+        try {
+          const raw = await this._lmSimpleCall(r, fp.messages, { maxTokens: 120, temperature: 0.3, timeoutMs: 15000 });
+          judgment = RP.parseFollowUpJudgment(raw, candidates);
+        } catch { judgment = null; }
+        if (r.stopRequested) break;
+      }
+      const dec = RP.decideFollowUp({ group, candidates, messages: turnMessages, settings: nat, counts, chainCount, judgment, lastSpeakerId, resetDecay: resetNext });
+      resetNext = false;
+      if (dec.resetDecay) for (const k of Object.keys(counts)) delete counts[k];
+      const info = { ...dec, judgment: judgment?.ok ? { momentum: judgment.momentum, signal: judgment.signal, reason: judgment.reason, next: judgment.nextName, continue: judgment.continue } : null, roundIndex: round, chainCount, cap: nat.followUpMaxChain, at: new Date().toISOString() };
+      log.push({ roundIndex: round, speakerName: dec.speakerName, continue: dec.continue, momentum: dec.momentum, reason: dec.reason });
+      this._emit(r, "rpfollowup", info);
+      await persist(info);
+      if (!dec.continue) { this._emit(r, "rptyping", { speakerId: null, speakerName: "", label: "", done: true }); break; }
+      const sp = charsById.get(dec.speakerId);
+      if (!sp) break;
+
+      if (nat.typingAndPacing) {
+        const prev = lastMsg ? RP.activeSwipeText(lastMsg) : "";
+        const delayMs = RP.computePacingDelay(prev, nat, { isGroup: true });
+        this._emit(r, "rptyping", { speakerId: sp.id, speakerName: sp.name, avatar: sp.avatar || "", delayMs, index: round, total: 0 });
+        if (delayMs > 0) await this._sleepInterruptible(r, delayMs);
+        if (r.stopRequested) break;
+      }
+      const otherNames = activeGroupMembers.filter((m) => m.id !== sp.id).map((m) => m.name);
+      const recentQuery = turnMessages.slice(-4).map((m) => RP.activeSwipeText(m)).join(" ");
+      const charMems = Array.isArray(memoriesByChar[sp.id]) ? memoriesByChar[sp.id] : [];
+      const recalled = storyState?.settings?.characterSpaces
+        ? RP.recallCharacterMemories(charMems, recentQuery, { currentTurn: storyState.scene?.turnCount || 0 }).recalled
+        : [];
+      const buildForSpeaker = (antiRepeatPhrases = []) => RP.buildRoleplayPrompt({
+        character: sp, group, groupMembers: activeGroupMembers, persona, messages: turnMessages,
+        lorebooks: Array.isArray(plan.lorebooks) ? plan.lorebooks : [], timedState, authorNote: plan.authorNote || null,
+        summary: plan.summary || "", summarySettings: plan.summarySettings || null,
+        memoryNotes: Array.isArray(plan.memoryNotes) ? plan.memoryNotes : [],
+        templatePreset: plan.templatePreset || "chat_completion",
+        maxContext: Number(plan.maxContext) || 8192, maxResponseTokens: Number(sampler?.max_tokens) || 512,
+        mode: "normal", naturalSettings: nat, presentIds: nat.scenePresence ? presentIds : null,
+        relationships: Array.isArray(plan.relationships) ? plan.relationships : [], antiRepeatPhrases, storyState, recalledMemories: recalled,
+      });
+      let built = buildForSpeaker([]);
+      timedState = built.lorebookResult?.nextTimedState || timedState;
+      const mergedSampler = { ...sampler, stop: [...(Array.isArray(sampler?.stop) ? sampler.stop : []), ...(built.naturalMeta?.stopStrings || [])].slice(0, 8) };
+      const cleanerOpts = nat.cleanerReplies
+        ? { enabled: true, speakerName: sp.name, userName, otherNames, stopAtOtherSpeakers: nat.stopAtOtherSpeakers !== false, stripLeadingName: nat.stripLeadingName !== false }
+        : { enabled: false };
+      this._emit(r, "rpturn", { index: round, total: 0, speakerId: sp.id, speakerName: sp.name, avatar: sp.avatar || "", followUp: true });
+      this._emit(r, "rptyping", { speakerId: sp.id, speakerName: sp.name, avatar: sp.avatar || "", delayMs: 0 });
+      r.partial = { content: "", reasoning: "" };
+      let res = await this._streamRoleplayOnce(r, built.messages, mergedSampler, cleanerOpts, { speakerId: sp.id, turnIndex: round });
+      if (r.stopRequested) break;
+      if (res.err) break;
+      if (nat.cleanerReplies && nat.dedupPhrases && res.content) {
+        const recentAsst = turnMessages.filter((m) => m.role === "assistant" && !m.hidden).slice(-6).map((m) => RP.activeSwipeText(m));
+        const rep = RP.detectRepeatedPhrases(res.content, recentAsst);
+        if (rep.hasRepetition && rep.phrases.length) {
+          built = buildForSpeaker(rep.phrases);
+          this._emit(r, "rpretry", { index: round, speakerId: sp.id, reason: "Avoiding repeated phrases", phrases: rep.phrases });
+          r.partial = { content: "", reasoning: "" };
+          const retryRes = await this._streamRoleplayOnce(r, built.messages, mergedSampler, cleanerOpts, { speakerId: sp.id, turnIndex: round });
+          if (r.stopRequested) break;
+          if (!retryRes.err && retryRes.content.trim()) res = retryRes;
+        }
+      }
+      let rawContent = res.content;
+      let thought = "";
+      if (cleanerOpts.enabled && rawContent) {
+        const cleaned = RP.cleanReplyText(rawContent, { ...cleanerOpts, trimIncomplete: nat.trimIncomplete !== false });
+        rawContent = cleaned.text; thought = cleaned.thought;
+      } else if (rawContent && nat.perCharKnowledge && nat.privateThoughts) {
+        const ex = RP.extractThought(rawContent);
+        rawContent = ex.publicText; thought = ex.thought;
+      }
+      const full = (res.reasoning ? "<think>" + res.reasoning + "</think>\n\n" : "") + rawContent.trim();
+      if (!full.trim()) break;
+      const nowIso = new Date().toISOString();
+      const msgId = crypto.randomUUID();
+      const extra = { model: r.model, follow_up: { round, momentum: dec.momentum, reason: dec.reason } };
+      if (nat.scenePresence || storyState?.settings?.perceptionLimits) {
+        extra.witnesses = RP.computeWitnessesForMessage({ presentIds, presenceStates, allMemberIds });
+        if (Object.keys(presenceStates).length) extra.perception = { ...presenceStates };
+      }
+      if (thought) extra.thoughts = [thought];
+      const row = {
+        id: msgId, user_id: r.userId, chat_id: r.convId,
+        role: "assistant", speaker_id: sp.id, speaker_name: sp.name,
+        swipes: [full], swipe_id: 0, hidden: false, pinned: false, is_system: false,
+        extra, seq: nextSeq++, created_at: nowIso, updated_at: nowIso,
+      };
+      r.pendingRpSave.push({ method: "POST", id: msgId, body: row });
+      await this._flush(r);
+      this._emit(r, "rpmsg", { id: msgId, mode: "new", row, content: full, extra, speaker_id: sp.id, speaker_name: sp.name, turnIndex: round });
+      turnMessages.push(row);
+      counts[sp.id] = (counts[sp.id] || 0) + 1;
+      chainCount++;
+      if (!r.stopRequested && storyState) {
+        await this._rpStorySlot(r, { storyState, turnMessages, allChars: activeGroupMembers, presentIds, userName, allowProactive: !!plan.allowProactive, allowWorldEvent: !!plan.allowWorldEvent, nextSeq });
+        const freshMid = await this._rpLoadStoryState(r);
+        if (freshMid) { storyState = RP.normalizeStoryState(freshMid); if (ctx) ctx.storyState = storyState; }
+      }
+    }
+    return { nextSeq, timedState, presentIds };
+  }
+
   async _runChat(r) {
     await this._gpuReady(r);
     const o = r.opts;

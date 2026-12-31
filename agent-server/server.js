@@ -42,7 +42,7 @@ import { makeLoraCreate } from "./loracreate.js";
 import * as DS from "./dataset-core.js";
 import { makeKeepAwake } from "./keepawake.js";
 
-const VERSION = "2.7.2";
+const VERSION = "2.8.0";
 // 1.6.3: which code is this? A stale npx cache can keep running an older helper. npx github:… unpacks the repo tarball,
 // whose package.json has no commit, so the commit is stamped here on each release (and read from git when run from a clone).
 const RELEASE_COMMIT = "";
@@ -893,7 +893,7 @@ const server = http.createServer(async (req, res) => {
       });
       return res.end(outBuf);
     }
-    const rm = p.match(/^\/api\/runs\/([\w-]{8,64})(\/events|\/stop|\/approve|\/synced)?$/);
+    const rm = p.match(/^\/api\/runs\/([\w-]{8,64})(\/events|\/stop|\/approve|\/synced|\/followup-stop)?$/);
     if (rm) {
       const id = rm[1], act = rm[2] || "";
       if (!act && req.method === "GET") {
@@ -905,6 +905,7 @@ const server = http.createServer(async (req, res) => {
         return runEvents(req, res, cors, id, Number.isFinite(after) ? after : 0, url.searchParams.get("lite") === "1");
       }
       if (act === "/stop" && req.method === "POST") return send(res, 200, { ok: runEngine.stop(id) }, cors);
+      if (act === "/followup-stop" && req.method === "POST") return send(res, 200, { ok: runEngine.interruptFollowUps(id) }, cors);
       if (act === "/approve" && req.method === "POST") {
         const b = await readJson(req);
         return send(res, 200, { ok: runEngine.approve(id, String(b.callId || ""), !!b.ok, !!b.always) }, cors);

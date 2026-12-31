@@ -1259,7 +1259,7 @@ export function parseSlashCommand(input) {
     const sp = /^(\S+)(?:\s+(\S+))?/.exec(arg);
     return { cmd: "state", target: sp ? sp[1] : "", state: (sp?.[2] || "present").toLowerCase(), arg };
   }
-  if (["sys", "narrate", "continue", "impersonate", "roll", "gen", "memory", "skip", "time", "location", "weather", "scene", "event"].includes(cmd)) return { cmd, arg };
+  if (slashCommandByName(cmd) && !["as", "enter", "leave", "whisper", "state"].includes(cmd)) return { cmd, arg };
   return { cmd, arg, unknown: true };
 }
 
@@ -1333,6 +1333,7 @@ export function normalizeNaturalSettings(chatSettings = null, groupSettings = nu
     pacingMinMs: minMs,
     pacingMaxMs: maxMs,
     pacingInOneOnOne: !!merged.pacingInOneOnOne,
+    ...normalizeFollowUpSettings(merged),
   };
 }
 
@@ -2832,4 +2833,354 @@ export function buildWorldEventPrompt({ scene = {}, state = {}, recentMessages =
 export function filterForViewMode(viewMode = "author", { characterId = null, space = null, thought = "", memories = [] } = {}) {
   if (viewMode !== "character") return { showThought: !!thought, thought, showSpace: true, space, memories };
   return { showThought: false, thought: "", showSpace: false, space: null, memories: [] };
+}
+
+// =============================================================================
+// 11. Slash-Command Registry & Autocomplete (v2.8.0)
+//     Single source of truth for the parser's known commands and the composer popup.
+// =============================================================================
+export const SLASH_COMMANDS = [
+  { cmd: "sys", syntax: "/sys <text>", desc: "Post a system note into the story without a reply.", args: [{ name: "text", kind: "text", hint: "The note to post", example: "The lights flicker." }] },
+  { cmd: "narrate", syntax: "/narrate <text>", desc: "Post narration into the story without a reply.", args: [{ name: "text", kind: "text", hint: "Narration text", example: "Night falls over the harbor." }] },
+  { cmd: "as", syntax: "/as <char> [text]", desc: "Make a character speak next; optional text is posted as your line first.", args: [{ name: "char", kind: "char", hint: "Character who speaks next" }, { name: "text", kind: "text", optional: true, hint: "Optional line to post first" }] },
+  { cmd: "continue", syntax: "/continue", desc: "Make the last character reply longer.", args: [] },
+  { cmd: "impersonate", syntax: "/impersonate [hint]", desc: "Write your own character's next line for you.", args: [{ name: "hint", kind: "text", optional: true, hint: "Optional hint for what you do or say" }] },
+  { cmd: "roll", syntax: "/roll <dice>", desc: "Roll dice and post the result.", args: [{ name: "dice", kind: "text", optional: true, hint: "Dice expression", example: "2d6+3 (default 1d20)" }] },
+  { cmd: "gen", syntax: "/gen [prompt]", desc: "Generate a scene image for the story.", args: [{ name: "prompt", kind: "text", optional: true, hint: "Optional image prompt" }] },
+  { cmd: "memory", syntax: "/memory [add <note>|list|clear]", desc: "Show, add, or clear this chat's memory notes.", args: [{ name: "action", kind: "enum", optional: true, options: ["add", "list", "clear"], hint: "add <note>, list, or clear" }] },
+  { cmd: "enter", syntax: "/enter <char|all>", desc: "Bring a group member (or everyone) into the scene.", args: [{ name: "char", kind: "char", all: true, hint: "Group member, or all" }] },
+  { cmd: "leave", syntax: "/leave <char|all>", desc: "Mark a group member (or everyone) as absent.", args: [{ name: "char", kind: "char", all: true, hint: "Group member, or all" }] },
+  { cmd: "whisper", syntax: "/whisper <char> <text>", desc: "Whisper to one character; only they hear it and reply.", args: [{ name: "char", kind: "char", hint: "Who hears the whisper" }, { name: "text", kind: "text", hint: "What you whisper" }] },
+  { cmd: "state", syntax: "/state <char> <present|absent|asleep|unconscious|distant>", desc: "Set whether a character can notice what happens.", args: [{ name: "char", kind: "char", hint: "Character to change" }, { name: "state", kind: "enum", options: PERCEPTION_STATES.slice(), hint: "Perception state" }] },
+  { cmd: "skip", syntax: "/skip <duration>", desc: "Skip time ahead; needs shift with the time that passes.", args: [{ name: "duration", kind: "text", optional: true, hint: "How long to skip", example: "3 hours (default 1 hour)" }] },
+  { cmd: "time", syntax: "/time <time of day>", desc: "Set the time shown in the scene header.", args: [{ name: "time", kind: "text", hint: "Time of day", example: "dusk" }] },
+  { cmd: "location", syntax: "/location <place>", desc: "Set the place shown in the scene header.", args: [{ name: "place", kind: "text", hint: "Place name", example: "Silver Comet bridge" }] },
+  { cmd: "weather", syntax: "/weather [weather]", desc: "Set the weather shown in the scene header.", args: [{ name: "weather", kind: "text", optional: true, hint: "Weather", example: "light rain" }] },
+  { cmd: "scene", syntax: "/scene <location> | <time> | <weather>", desc: "Start a new scene with a scene-break marker.", args: [{ name: "scene", kind: "text", optional: true, hint: "location | time | weather", example: "Harbor | night | fog" }] },
+  { cmd: "event", syntax: "/event [hint]", desc: "Bring in a world event, optionally guided by a hint.", args: [{ name: "hint", kind: "text", optional: true, hint: "Optional hint", example: "a stranger arrives" }] },
+];
+
+export function slashCommandByName(name) {
+  const n = String(name || "").toLowerCase();
+  return SLASH_COMMANDS.find((c) => c.cmd === n) || null;
+}
+
+export function slashCommandHelpText() {
+  return SLASH_COMMANDS.map((c) => c.syntax + " — " + c.desc).join("\n");
+}
+
+// Split the argument text into tokens, keeping quoted names ("Bram Ironhand") together.
+function slashTokens(rest) {
+  const toks = [];
+  const re = /"([^"]*)"?|(\S+)/g;
+  let m;
+  while ((m = re.exec(rest))) {
+    const quoted = m[1] !== undefined;
+    const start = m.index;
+    toks.push({ text: quoted ? m[1] : m[2], quoted, start, end: start + m[0].length });
+  }
+  return toks;
+}
+
+function quoteName(name) {
+  return /\s/.test(name) ? '"' + name + '"' : name;
+}
+
+// Returns what the composer popup should show for the current input, or null when it should be closed.
+// characters: [{ id, name }] candidates for <char> arguments.
+export function slashAutocomplete(input, { characters = [] } = {}) {
+  const raw = String(input ?? "");
+  if (!raw.startsWith("/") || raw.includes("\n")) return null;
+  const m = /^\/([a-zA-Z0-9_-]*)([\s\S]*)$/.exec(raw);
+  if (!m) return null;
+  const typed = m[1].toLowerCase();
+  const rest = m[2];
+  if (!rest.length) {
+    const starts = SLASH_COMMANDS.filter((c) => c.cmd.startsWith(typed));
+    const contains = SLASH_COMMANDS.filter((c) => !c.cmd.startsWith(typed) && c.cmd.includes(typed));
+    const list = typed ? starts.concat(contains) : starts;
+    return {
+      open: list.length > 0, mode: "commands", command: null, argIndex: -1,
+      items: list.map((c) => ({ kind: "command", cmd: c.cmd, label: "/" + c.cmd, syntax: c.syntax, desc: c.desc, insert: "/" + c.cmd + (c.args.length ? " " : "") })),
+    };
+  }
+  const def = slashCommandByName(typed);
+  if (!def) return null;
+  const toks = slashTokens(rest);
+  const endsSpace = /\s$/.test(rest);
+  const argIdx = endsSpace ? toks.length : Math.max(0, toks.length - 1);
+  const partial = !endsSpace && toks.length ? toks[toks.length - 1] : null;
+  const arg = def.args[Math.min(argIdx, Math.max(0, def.args.length - 1))] || null;
+  const base = { open: true, mode: "args", command: def, argIndex: argIdx, syntax: def.syntax, desc: def.desc, items: [] };
+  if (!arg || argIdx >= def.args.length || arg.kind === "text") {
+    base.currentArg = arg && argIdx < def.args.length ? arg : null;
+    base.hint = arg && argIdx < def.args.length
+      ? "<" + arg.name + ">: " + (arg.hint || "") + (arg.example ? " — e.g. " + arg.example : "")
+      : def.syntax;
+    return base;
+  }
+  base.currentArg = arg;
+  const prefix = partial ? partial.text.toLowerCase() : "";
+  const replaceFrom = partial ? 1 + typed.length + partial.start : raw.length;
+  const tail = argIdx + 1 < def.args.length && !def.args[argIdx + 1].optional ? " " : (argIdx + 1 < def.args.length ? " " : "");
+  if (arg.kind === "char") {
+    const names = characters.map((c) => (typeof c === "string" ? c : c?.name)).filter(Boolean);
+    if (arg.all) names.push("all");
+    const seen = new Set();
+    for (const n of names) {
+      const key = n.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const first = key.split(/\s+/)[0];
+      if (prefix && !(key.startsWith(prefix) || first.startsWith(prefix) || key.includes(prefix))) continue;
+      base.items.push({ kind: "char", label: n, syntax: "", desc: n === "all" ? "Everyone in the group" : "Character", insert: raw.slice(0, replaceFrom) + quoteName(n) + tail });
+    }
+    base.hint = "<" + arg.name + ">: " + (arg.hint || "character name");
+  } else if (arg.kind === "enum") {
+    for (const o of arg.options || []) {
+      if (prefix && !o.startsWith(prefix)) continue;
+      base.items.push({ kind: "enum", label: o, syntax: "", desc: arg.name, insert: raw.slice(0, replaceFrom) + o + tail });
+    }
+    base.hint = "<" + arg.name + ">: " + (arg.options || []).join(" | ");
+  }
+  return base;
+}
+
+// =============================================================================
+// 12. Conversation Flow: decaying follow-up replies (v2.8.0)
+// =============================================================================
+export const DEFAULT_FOLLOWUP_SETTINGS = {
+  followUps: true,
+  followUpBaseChance: 0.6,
+  followUpDecay: 0.8,
+  followUpAddressedBoost: 0.3,
+  followUpMaxChain: 12,
+  followUpQueueInterrupts: true,
+  followUpFlow: 50,
+};
+
+// Slider 0 (wind down sooner) .. 100 (keep talking longer) -> knobs.
+export function followUpFlowToKnobs(flow) {
+  const f = Math.max(0, Math.min(100, Number(flow)));
+  const t = (Number.isFinite(f) ? f : 50) / 100;
+  const lerp = (a, b) => Math.round((a + (b - a) * t) * 100) / 100;
+  return {
+    followUpFlow: Math.round(t * 100),
+    followUpBaseChance: lerp(0.35, 0.85),
+    followUpDecay: lerp(0.6, 0.95),
+    followUpMaxChain: Math.round(6 + 12 * t),
+  };
+}
+
+export function normalizeFollowUpSettings(merged) {
+  const D = DEFAULT_FOLLOWUP_SETTINGS;
+  const num = (v, lo, hi, fb) => { const n = Number(v); return Number.isFinite(n) ? Math.max(lo, Math.min(hi, n)) : fb; };
+  return {
+    followUps: merged.followUps !== false,
+    followUpBaseChance: num(merged.followUpBaseChance, 0, 1, D.followUpBaseChance),
+    followUpDecay: num(merged.followUpDecay, 0.1, 1, D.followUpDecay),
+    followUpAddressedBoost: num(merged.followUpAddressedBoost, 0, 1, D.followUpAddressedBoost),
+    followUpMaxChain: Math.round(num(merged.followUpMaxChain, 1, 30, D.followUpMaxChain)),
+    followUpQueueInterrupts: merged.followUpQueueInterrupts !== false,
+    followUpFlow: Math.round(num(merged.followUpFlow, 0, 100, D.followUpFlow)),
+  };
+}
+
+const FOLLOWUP_FLOOR = 0.3;
+
+function nameRegex(c) {
+  const name = String(c?.name || "").trim();
+  if (!name) return null;
+  const first = name.split(/\s+/)[0];
+  const alts = [name];
+  if (first && first.length >= 2 && first !== name) alts.push(first);
+  return new RegExp("(^|[^\\p{L}\\p{N}])(" + alts.map(escapeRegex).join("|") + ")(?=$|[^\\p{L}\\p{N}])", "iu");
+}
+
+function mentionsChar(text, c) {
+  const re = nameRegex(c);
+  return !!re && re.test(String(text || ""));
+}
+
+// Characters directly addressed in a reply: named anywhere, or "you" is not resolvable so ignored.
+export function findAddressedCharacters(text, chars = []) {
+  const pub = extractThought(String(text || "")).publicText;
+  return chars.filter((c) => mentionsChar(pub, c));
+}
+
+const RESOLVED_RX = /\b(good ?bye|good ?night|farewell|see you|see ya|that's settled|that is settled|it's settled|agreed|deal|nothing more to say|end of discussion|let's move on|lets move on|we're done|we are done|so be it|fine,? then)\b/i;
+const TENSION_RX = /\b(liar|lying|traitor|betray\w*|idiot|fool|shut up|how dare|damn|angry|furious|never|won't|refuse|accuse\w*|blame|fight|coward|thief|stole|stolen)\b|!/i;
+
+export function heuristicMomentum(text, { addressed = [], repetitive = false } = {}) {
+  const t = extractThought(String(text || "")).publicText;
+  if (repetitive) return { momentum: 0.2, signal: "repetitive", reason: "The talk is repeating itself" };
+  if (RESOLVED_RX.test(t) && !t.includes("?")) return { momentum: 0.1, signal: "resolved", reason: "The exchange sounds resolved" };
+  if (addressed.length && t.includes("?")) return { momentum: 0.95, signal: "question", reason: "A question was aimed at " + addressed.map((c) => c.name).join(", ") };
+  if (addressed.length) return { momentum: 0.85, signal: "direct_address", reason: addressed.map((c) => c.name).join(", ") + " was addressed directly" };
+  if (t.includes("?")) return { momentum: 0.8, signal: "open_question", reason: "An open question is waiting for an answer" };
+  if (TENSION_RX.test(t)) return { momentum: 0.7, signal: "tension", reason: "Tension or strong emotion in the last reply" };
+  return { momentum: 0.5, signal: "neutral", reason: "Ordinary conversation" };
+}
+
+const WIND_DOWN_SIGNALS = new Set(["resolved", "goodbye", "nothing_to_add", "nothing to add", "wind_down", "repetitive"]);
+
+export function buildFollowUpPrompt({ candidates = [], messages = [], persona = null, lastSpeakerName = "", counts = {}, round = 1 } = {}) {
+  const userName = persona?.name || "User";
+  const visible = messages.filter((m) => !m.hidden).slice(-10);
+  const transcript = visible.map((m) => {
+    const sp = m.role === "user" ? userName : (m.speaker_name || (m.is_system ? "Narrator" : "Character"));
+    return sp + ": " + extractThought(activeSwipeText(m)).publicText.replace(/\s+/g, " ").trim().slice(0, 300);
+  }).join("\n");
+  const lines = candidates.map((c) => "- " + c.name + " (talkativeness " + Number(c.talkativeness ?? 0.5).toFixed(2) + ", replied " + (counts[c.id] || 0) + "x since " + userName + " last spoke)");
+  const sys = [
+    "You are a roleplay scene director judging whether a conversation between characters keeps going.",
+    "Respond ONLY with one compact JSON object:",
+    '{"continue":true|false,"momentum":0.0-1.0,"next":"Name or empty","signal":"question|direct_address|tension|new_topic|emotional|pending_action|resolved|goodbye|nothing_to_add|repetitive","reason":"brief reason"}',
+    "Rules:",
+    "- continue=true and high momentum when the last reply leaves an unanswered question, addresses someone, shows disagreement or tension, raises a new topic, lands an emotional beat, or sets up an action.",
+    "- continue=false and low momentum when the exchange is resolved, someone said goodbye, nobody has anything to add, or the characters are repeating themselves.",
+    "- next: the character from the list who would most naturally respond. Never pick " + (lastSpeakerName || "the last speaker") + " unless nobody else fits.",
+    "- Judge the conversation itself; do not write dialogue.",
+  ].join("\n");
+  const usr = ["Characters who could respond:", lines.join("\n") || "(none)", "", "Recent conversation:", transcript || "(start)", "", "Follow-up round " + round + ". Does the conversation continue, and who responds? JSON only."].join("\n");
+  return { messages: [{ role: "system", content: sys }, { role: "user", content: usr }], promptPreview: "[SYSTEM]\n" + sys + "\n\n[USER]\n" + usr };
+}
+
+export function parseFollowUpJudgment(rawText, candidates = []) {
+  const cleaned = String(rawText || "").replace(/<think>[\s\S]*?<\/think>/gi, "").replace(/```(?:json)?/gi, "").replace(/```/g, "").trim();
+  const a = cleaned.indexOf("{"), b = cleaned.lastIndexOf("}");
+  let obj = null;
+  if (a >= 0 && b > a) {
+    try { obj = JSON.parse(cleaned.slice(a, b + 1)); } catch {
+      try { obj = JSON.parse(cleaned.slice(a, b + 1).replace(/,\s*([}\]])/g, "$1").replace(/'([^']*)'/g, '"$1"')); } catch {}
+    }
+  }
+  if (!obj || typeof obj !== "object") return { ok: false, raw: cleaned.slice(0, 400) };
+  let momentum = Number(obj.momentum);
+  if (!Number.isFinite(momentum)) momentum = null;
+  else { if (momentum > 1) momentum = momentum / (momentum > 10 ? 100 : 10); momentum = Math.max(0, Math.min(1, momentum)); }
+  const signal = String(obj.signal || "").toLowerCase().trim();
+  let cont = obj.continue;
+  if (typeof cont === "string") cont = !/^(false|no|0|stop|end)$/i.test(cont.trim());
+  if (typeof cont !== "boolean") cont = momentum != null ? momentum >= 0.35 : !WIND_DOWN_SIGNALS.has(signal);
+  if (momentum == null) momentum = cont ? (WIND_DOWN_SIGNALS.has(signal) ? 0.3 : 0.65) : 0.15;
+  const nextChar = obj.next ? matchCharacterByName(String(obj.next), candidates) : null;
+  return {
+    ok: true, continue: cont, momentum, signal, reason: String(obj.reason || "").trim().slice(0, 200),
+    nextId: nextChar?.id || null, nextName: nextChar?.name || "",
+    newTopic: signal === "new_topic" || obj.new_topic === true, raw: cleaned.slice(0, 400),
+  };
+}
+
+// Decide whether someone responds after the latest character reply, and who.
+// candidates: present, unmuted, awake characters [{id,name,talkativeness}] (already filtered).
+export function decideFollowUp({
+  group = null, candidates = [], messages = [], settings = null, counts = {}, chainCount = 0,
+  judgment = null, rng = Math.random, lastSpeakerId = null, resetDecay = false,
+} = {}) {
+  const nat = { ...DEFAULT_FOLLOWUP_SETTINGS, ...(settings || {}) };
+  const allowSelf = !!group?.allow_self_response;
+  const visible = messages.filter((m) => !m.hidden);
+  const last = visible[visible.length - 1] || null;
+  const lastText = last ? extractThought(activeSwipeText(last)).publicText : "";
+  const lastId = lastSpeakerId || (last?.role === "assistant" ? last.speaker_id : null);
+  let pool = candidates.filter((c) => allowSelf || candidates.length <= 1 || c.id !== lastId);
+  const out = { continue: false, speakerId: null, speakerName: "", reason: "", momentum: 0, signal: "", source: judgment?.ok ? "model" : "rules", round: [], chainCount, capHit: false, resetDecay: false, counts: { ...counts } };
+  if (!nat.followUps) { out.reason = "Follow-up replies are off"; return out; }
+  if (!pool.length) { out.reason = "Nobody else can respond"; return out; }
+  if (chainCount >= nat.followUpMaxChain) {
+    out.capHit = true;
+    out.reason = "Reached the limit of " + nat.followUpMaxChain + " replies for this turn; ending after the last complete reply";
+    out.round = pool.map((c) => ({ id: c.id, name: c.name, probability: 0, roll: null, decision: "skipped (limit reached)", addressed: false, timesResponded: counts[c.id] || 0 }));
+    return out;
+  }
+
+  const addressed = findAddressedCharacters(lastText, pool);
+  const recentAsst = visible.filter((m) => m.role === "assistant").slice(-5, -1).map((m) => activeSwipeText(m));
+  const rep = detectRepeatedPhrases(lastText, recentAsst, { ngramSize: 3, minHits: 2 });
+  const repetitive = !!rep.hasRepetition;
+
+  let momentum, signal, mreason, modelWantsStop = false, proposedId = null, newTopic = false;
+  if (judgment && judgment.ok) {
+    momentum = judgment.momentum; signal = judgment.signal || ""; mreason = judgment.reason || "";
+    modelWantsStop = judgment.continue === false;
+    proposedId = judgment.nextId && pool.some((c) => c.id === judgment.nextId) ? judgment.nextId : null;
+    newTopic = !!judgment.newTopic;
+  } else {
+    const h = heuristicMomentum(lastText, { addressed, repetitive });
+    momentum = h.momentum; signal = h.signal; mreason = h.reason;
+    modelWantsStop = signal === "resolved";
+  }
+  if (repetitive) { momentum = Math.min(momentum, 0.3); signal = signal || "repetitive"; mreason = (mreason ? mreason + "; " : "") + "repeated phrases detected"; }
+  out.momentum = Math.round(momentum * 100) / 100;
+  out.signal = signal;
+  out.repetitive = repetitive;
+
+  const mustRespond = addressed.length > 0;
+  const hasQuestion = lastText.includes("?");
+  if (!mustRespond && !hasQuestion && (modelWantsStop || momentum < 0.2)) {
+    out.reason = "Conversation winds down: " + (mreason || signal || "low momentum");
+    out.round = pool.map((c) => ({ id: c.id, name: c.name, probability: 0, addressed: false, decision: "wind-down" }));
+    return out;
+  }
+
+  const doReset = resetDecay || newTopic;
+  out.resetDecay = doReset;
+  const lowMomentum = momentum <= 0.5 || repetitive;
+  const rows = pool.map((c) => {
+    const times = doReset ? 0 : (counts[c.id] || 0);
+    const talk = Number(c.talkativeness ?? 0.5);
+    const talkFactor = 0.75 + 0.5 * Math.max(0, Math.min(1, Number.isFinite(talk) ? talk : 0.5));
+    const decayPow = lowMomentum ? Math.pow(nat.followUpDecay, times) * (repetitive ? 0.6 : 1) : 1;
+    let p = nat.followUpBaseChance * talkFactor * decayPow;
+    const isAddr = addressed.some((a) => a.id === c.id);
+    if (isAddr) p += nat.followUpAddressedBoost;
+    if (momentum >= 0.7) p = Math.max(p, 0.9);
+    else if (momentum >= 0.5) p = Math.max(p, 0.5);
+    if (c.id === proposedId && !lowMomentum) p = Math.max(p, FOLLOWUP_FLOOR);
+    if (isAddr) p = 1;
+    p = Math.max(0, Math.min(1, p));
+    return { id: c.id, name: c.name, probability: Math.round(p * 100) / 100, timesResponded: times, addressed: isAddr, proposed: c.id === proposedId, roll: null, passed: false, decision: "" };
+  });
+
+  let chosen = null;
+  if (mustRespond) {
+    chosen = rows.find((r) => r.addressed);
+    chosen.passed = true; chosen.decision = "addressed — always responds";
+  } else {
+    for (const r of rows) { r.roll = Math.round(rng() * 1000) / 1000; r.passed = r.roll < r.probability; }
+    const passers = rows.filter((r) => r.passed);
+    if (passers.length) {
+      const prop = passers.find((r) => r.proposed);
+      chosen = prop || passers.slice().sort((a, b) => b.probability - a.probability)[0];
+    } else if (hasQuestion && nat.forceReplyOnQuestion !== false) {
+      chosen = rows.find((r) => r.proposed) || rows.slice().sort((a, b) => b.probability - a.probability)[0];
+      chosen.decision = "open question — answered";
+      chosen.passed = true;
+    }
+    for (const r of rows) if (!r.decision) r.decision = r === chosen ? "responds" : (r.passed ? "passed, not picked" : "did not pass");
+  }
+  out.round = rows;
+  out.momentumReason = mreason;
+  if (!chosen) { out.reason = "Nobody picked up the conversation (" + (mreason || signal || "low momentum") + ")"; return out; }
+  out.continue = true;
+  out.speakerId = chosen.id;
+  out.speakerName = chosen.name;
+  out.reason = (chosen.addressed ? chosen.name + " was addressed directly" : chosen.name + " responds") + (mreason ? " — " + mreason : "");
+  return out;
+}
+
+// =============================================================================
+// 13. Queued user messages (v2.8.0)
+// =============================================================================
+export function enqueueUserMessage(queue, text) {
+  const t = String(text || "").trim();
+  const q = Array.isArray(queue) ? queue.slice() : [];
+  if (t) q.push({ id: "q" + (q.length + 1) + "-" + Math.random().toString(36).slice(2, 8), text: t });
+  return q;
+}
+export function takeNextQueuedMessage(queue) {
+  const q = Array.isArray(queue) ? queue.slice() : [];
+  const next = q.shift() || null;
+  return { next, queue: q };
 }

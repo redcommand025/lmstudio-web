@@ -2270,11 +2270,30 @@ function startApp() {
   });
   // An imported ComfyUI workflow without a prompt input (e.g. an upscaler) runs with the message box empty (1.7.42).
   const comfyPromptless = () => { try { return !!window.LMWComfy?.promptless?.(); } catch { return false; } };
+  // v2.8.0: while Roleplay characters are talking, a separate ⏳ button queues the typed message; ■ still stops.
+  function syncRoleplayQueueButton(gen) {
+    let qb = document.getElementById("rp-queue-btn");
+    const want = state.mode === "roleplay" && gen && !!input.value.trim();
+    if (!want) { if (qb) qb.remove(); return; }
+    if (!qb) {
+      qb = document.createElement("button");
+      qb.id = "rp-queue-btn"; qb.type = "button"; qb.className = "send rp-queue-send";
+      qb.textContent = "⏳"; qb.title = "Queue — sends after the current reply finishes"; qb.setAttribute("aria-label", "Queue message");
+      qb.addEventListener("click", () => {
+        const t = input.value.trim();
+        if (!t || !window.LMWRoleplay?.queueMessage) return;
+        input.value = ""; autosize(); window.LMWRoleplay.queueMessage(t); updateSend();
+      });
+      const sendBtn = $("#send");
+      sendBtn.parentNode.insertBefore(qb, sendBtn);
+    }
+  }
   function updateSend() {
     const btn = $("#send");
     document.body.classList.toggle("run-active", isActive(currentRun()));
+    if (state.mode !== "roleplay") document.getElementById("rp-queue-btn")?.remove();
     if (isActive(currentRun()) && !(isComfyMode() && (input.value.trim() || comfyPromptless()))) { btn.textContent = "■"; btn.classList.add("stop"); btn.disabled = false; btn.title = "Stop"; }
-    else if (state.mode === "roleplay") { const gen = !!window.LMWRoleplay?.isGenerating?.(); btn.textContent = gen ? "■" : "↑"; btn.classList.toggle("stop", gen); btn.disabled = !gen && !input.value.trim() && !window.LMWRoleplay?.canTriggerTurn?.(); btn.title = gen ? "Stop" : (input.value.trim() ? "Send" : "Next character turn"); }
+    else if (state.mode === "roleplay") { const gen = !!window.LMWRoleplay?.isGenerating?.(); btn.textContent = gen ? "■" : "↑"; btn.classList.toggle("stop", gen); btn.disabled = !gen && !input.value.trim() && !window.LMWRoleplay?.canTriggerTurn?.(); btn.title = gen ? "Stop" : (input.value.trim() ? "Send" : "Next character turn"); syncRoleplayQueueButton(gen); }
     else if (isComfyMode()) { const ic = state.mode === "music" ? "🎵" : state.mode === "video" ? "🎬" : "🎨"; btn.textContent = ic; btn.classList.remove("stop"); btn.disabled = !input.value.trim() && !comfyPromptless(); btn.title = state.mode === "music" ? "Generate song" : state.mode === "video" ? "Generate video" : "Generate"; input.placeholder = comfyPromptless() ? `No prompt needed for this workflow: press ${ic} to run it` : state.mode === "music" ? "Describe the song or music style you want…" : state.mode === "video" ? "Describe the video you want…" : "Describe the image you want…"; }
     else { btn.textContent = "↑"; btn.classList.remove("stop"); btn.disabled = !input.value.trim() && !pendingAttachments.length; btn.title = "Send"; }
     syncAttachButton();
@@ -2299,7 +2318,11 @@ function startApp() {
     if (isActive(cur) && !(isComfyMode() && (input.value.trim() || comfyPromptless()))) { cur.stop(); return; }
     const text = input.value.trim();
     if (state.mode === "roleplay") {
-      if (window.LMWRoleplay?.isGenerating?.()) { window.LMWRoleplay.stop(); return; }
+      if (window.LMWRoleplay?.isGenerating?.()) {
+        // v2.8.0: text typed while characters talk is queued, not lost; empty send still stops.
+        if (text && window.LMWRoleplay.queueMessage) { input.value = ""; autosize(); window.LMWRoleplay.queueMessage(text); updateSend(); return; }
+        window.LMWRoleplay.stop(); return;
+      }
       input.value = ""; autosize();
       return window.LMWRoleplay?.submit?.(text);
     }
