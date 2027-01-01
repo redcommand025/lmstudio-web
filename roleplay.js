@@ -1145,6 +1145,11 @@
             toast("NPC saved to lorebook: " + j.createdNpcs.map((n) => n.name).join(", "));
           }
           renderBar();
+        } else if (evType === "rpsilent") {
+          hideTyping();
+          if (getStoryState(chat).settings.viewMode === "author" && j.speakerName && j.thought) {
+            toast("💭 " + j.speakerName + " (silent thought): " + String(j.thought).slice(0, 120));
+          }
         } else if (evType === "rpempty") {
           const sp = j.speakerId ? byId(S.characters, j.speakerId) : null;
           showEmptyReplyNotice(sp || (j.speakerName ? { name: j.speakerName, id: j.speakerId } : null));
@@ -1369,6 +1374,13 @@
             toast("NPC saved to lorebook: " + j.createdNpcs.map((n) => n.name).join(", "));
           }
           renderBar();
+        }
+        else if (evType === "rpsilent") {
+          hideTyping();
+          const curC = currentChat();
+          if (curC && getStoryState(curC).settings.viewMode === "author" && j.speakerName && j.thought) {
+            toast("💭 " + j.speakerName + " (silent thought): " + String(j.thought).slice(0, 120));
+          }
         }
         else if (evType === "error") { errMsg = j.message || "Generation error"; }
         else if (evType === "end") { sawEnd = true; if (errMsg) throw new Error(errMsg); return { content: (reasoning ? "<think>" + reasoning + "</think>\n\n" : "") + content, rpmsg }; }
@@ -3544,25 +3556,57 @@
           const tone = item.group === "resource" ? (pct <= 25 ? "crit" : pct <= 50 ? "warn" : "good") : (pct >= 75 ? "crit" : pct >= 50 ? "warn" : "calm");
           return '<div class="rp-need-row" data-need="' + esc(item.key) + '"><div class="rp-need-head"><span class="rp-need-name">' + esc(item.label) + '</span><span class="rp-need-val">' + val + "/" + item.max + '</span></div><div class="rp-need-track"><div class="rp-need-fill ' + tone + '" style="width:' + pct + '%"></div></div><input type="range" class="rp-need-slider" min="' + item.min + '" max="' + item.max + '" value="' + val + '" /></div>';
         };
+        const inn = sp.inner || {};
+        const opLines = Object.entries(inn.opinions || {}).filter(([k, v]) => k && v);
+        const thLines = Array.isArray(inn.thoughtStream) ? inn.thoughtStream : [];
+        const joinCsv = (arr) => (Array.isArray(arr) ? arr : []).join("; ");
+        const splitCsv = (val, max) => String(val || "").split(";").map((x) => x.trim()).filter(Boolean).slice(0, max);
         box.innerHTML = [
           '<div class="rp-grid2" style="margin-bottom:8px">',
-          '  <label><span>Mood</span><input id="rp-mind-mood" value="' + esc(sp.mood || "neutral") + '" /></label>',
+          '  <label><span>Natural temperament</span><input id="rp-mind-baseline" placeholder="Derived from card…" value="' + esc(inn.baseline || "") + '" /></label>',
           '  <label><span>Perception</span><select id="rp-mind-perc">' + RP().PERCEPTION_STATES.map((p) => '<option value="' + p + '"' + (perc === p ? " selected" : "") + '>' + p + '</option>').join("") + '</select></label>',
           '</div>',
           '<div class="rp-grid2" style="margin-bottom:8px">',
-          '  <label><span>Why they feel this way</span><input id="rp-mind-cause" placeholder="Cause of current mood…" value="' + esc(sp.inner?.moodCause || "") + '" /></label>',
-          '  <label><span>Wants right now</span><input id="rp-mind-want" placeholder="Immediate want…" value="' + esc(sp.inner?.wantNow || "") + '" /></label>',
+          '  <label><span>Mood</span><input id="rp-mind-mood" value="' + esc(sp.mood || inn.baseline || "neutral") + '" /></label>',
+          '  <label><span>Emotional intensity (1–5)</span><input id="rp-mind-intensity" type="number" min="1" max="5" value="' + (Number(inn.intensity) || 2) + '" /></label>',
           '</div>',
-          '<label style="margin-bottom:8px"><span>Holding back / hiding</span><input id="rp-mind-hiding" placeholder="What they are guarding right now…" value="' + esc(sp.inner?.hiding || "") + '" /></label>',
+          '<div class="rp-grid2" style="margin-bottom:8px">',
+          '  <label><span>Why they feel this way</span><input id="rp-mind-cause" placeholder="Cause of current mood…" value="' + esc(inn.moodCause || "") + '" /></label>',
+          '  <label><span>Lingering aftertaste</span><input id="rp-mind-lingering" placeholder="Emotional echo from earlier…" value="' + esc(inn.lingering || "") + '" /></label>',
+          '</div>',
+          '<div class="rp-grid2" style="margin-bottom:8px">',
+          '  <label><span>Wants right now</span><input id="rp-mind-want" placeholder="Immediate want…" value="' + esc(inn.wantNow || "") + '" /></label>',
+          '  <label><span>Holding back / hiding</span><input id="rp-mind-hiding" placeholder="What they are guarding…" value="' + esc(inn.hiding || "") + '" /></label>',
+          '</div>',
+          '<div class="rp-grid2" style="margin-bottom:8px">',
+          '  <label><span>Worries (; separated)</span><input id="rp-mind-worries" placeholder="Current worries…" value="' + esc(joinCsv(inn.worries)) + '" /></label>',
+          '  <label><span>Hopes (; separated)</span><input id="rp-mind-hopes" placeholder="Current hopes…" value="' + esc(joinCsv(inn.hopes)) + '" /></label>',
+          '</div>',
+          '<div class="rp-grid2" style="margin-bottom:8px">',
+          '  <label><span>Fears (; separated)</span><input id="rp-mind-fears" placeholder="Underlying fears…" value="' + esc(joinCsv(inn.fears)) + '" /></label>',
+          '  <label><span>Desires (; separated)</span><input id="rp-mind-desires" placeholder="Personal desires…" value="' + esc(joinCsv(inn.desires)) + '" /></label>',
+          '</div>',
+          '<label style="margin-bottom:8px"><span>Personal plans (; separated)</span><input id="rp-mind-plans" placeholder="Private agendas or next moves…" value="' + esc(joinCsv(inn.plans)) + '" /></label>',
+          opLines.length ? '<div class="small muted" style="margin:0 0 8px"><strong>Feelings about others:</strong> ' + opLines.map(([k, v]) => esc(k) + ' — ' + esc(v)).join(' · ') + '</div>' : '',
+          thLines.length ? '<div class="small muted" style="margin:0 0 8px"><strong>Recent private thoughts:</strong><br>' + thLines.slice(-4).map((t) => (t.silent ? '💭 [silent] ' : '• ') + esc(t.text)).join('<br>') + '</div>' : '',
           '<label class="rp-check-inline" style="margin-bottom:8px"><input id="rp-mind-mana" type="checkbox"' + (sp.manaEnabled ? " checked" : "") + ' /><span>Mana applicable to ' + esc(ch.name) + '</span></label>',
           '<div class="rp-needs-group" data-group="resource"><div class="rp-need-grp-hdr">Resources (higher = better)</div>' + resCfg.map(barHtml).join("") + '</div>',
           '<div class="rp-need-sep"></div>',
           '<div class="rp-needs-group" data-group="need"><div class="rp-need-grp-hdr">Needs (higher = worse)</div>' + needCfg.map(barHtml).join("") + '</div>',
         ].join("");
-        $("#rp-mind-mood")?.addEventListener("change", async (e) => { sp.mood = e.target.value.trim() || "neutral"; sp.inner = { ...(sp.inner || {}), mood: sp.mood }; await saveStoryState(c.id, (s) => ({ ...s, spaces: { ...s.spaces, [ch.id]: sp } })); });
-        $("#rp-mind-cause")?.addEventListener("change", async (e) => { sp.inner = { ...(sp.inner || {}), moodCause: e.target.value.trim() }; await saveStoryState(c.id, (s) => ({ ...s, spaces: { ...s.spaces, [ch.id]: sp } })); });
-        $("#rp-mind-want")?.addEventListener("change", async (e) => { sp.inner = { ...(sp.inner || {}), wantNow: e.target.value.trim() }; await saveStoryState(c.id, (s) => ({ ...s, spaces: { ...s.spaces, [ch.id]: sp } })); });
-        $("#rp-mind-hiding")?.addEventListener("change", async (e) => { sp.inner = { ...(sp.inner || {}), hiding: e.target.value.trim() }; await saveStoryState(c.id, (s) => ({ ...s, spaces: { ...s.spaces, [ch.id]: sp } })); });
+        const saveInn = async (patch) => { sp.inner = { ...(sp.inner || {}), ...patch }; await saveStoryState(c.id, (s) => ({ ...s, spaces: { ...s.spaces, [ch.id]: sp } })); };
+        $("#rp-mind-baseline")?.addEventListener("change", (e) => saveInn({ baseline: e.target.value.trim() }));
+        $("#rp-mind-mood")?.addEventListener("change", async (e) => { sp.mood = e.target.value.trim() || sp.inner?.baseline || "neutral"; await saveInn({ mood: sp.mood, moodTurns: 0 }); });
+        $("#rp-mind-intensity")?.addEventListener("change", (e) => saveInn({ intensity: Math.max(1, Math.min(5, Number(e.target.value) || 2)) }));
+        $("#rp-mind-cause")?.addEventListener("change", (e) => saveInn({ moodCause: e.target.value.trim() }));
+        $("#rp-mind-lingering")?.addEventListener("change", (e) => saveInn({ lingering: e.target.value.trim(), lingeringTurns: e.target.value.trim() ? 3 : 0 }));
+        $("#rp-mind-want")?.addEventListener("change", (e) => saveInn({ wantNow: e.target.value.trim() }));
+        $("#rp-mind-hiding")?.addEventListener("change", (e) => saveInn({ hiding: e.target.value.trim() }));
+        $("#rp-mind-worries")?.addEventListener("change", (e) => saveInn({ worries: splitCsv(e.target.value, 3) }));
+        $("#rp-mind-hopes")?.addEventListener("change", (e) => saveInn({ hopes: splitCsv(e.target.value, 3) }));
+        $("#rp-mind-fears")?.addEventListener("change", (e) => saveInn({ fears: splitCsv(e.target.value, 2) }));
+        $("#rp-mind-desires")?.addEventListener("change", (e) => saveInn({ desires: splitCsv(e.target.value, 3) }));
+        $("#rp-mind-plans")?.addEventListener("change", (e) => saveInn({ plans: splitCsv(e.target.value, 3) }));
         $("#rp-mind-perc")?.addEventListener("change", async (e) => { await setCharacterPerception(ch.id, e.target.value); toast(ch.name + " perception: " + e.target.value); });
         $("#rp-mind-mana")?.addEventListener("change", async (e) => { sp.manaEnabled = e.target.checked; sp.needs = RP().initCharacterNeeds(curSt.settings.needsConfig, sp.needs, { manaEnabled: sp.manaEnabled }); await saveStoryState(c.id, (s) => ({ ...s, spaces: { ...s.spaces, [ch.id]: sp } })); renderMindBody(); });
         box.querySelectorAll(".rp-need-row").forEach((row) => { const k = row.dataset.need; row.querySelector(".rp-need-slider")?.addEventListener("change", async (e) => { sp.needs[k] = Number(e.target.value); await saveStoryState(c.id, (s) => ({ ...s, spaces: { ...s.spaces, [ch.id]: sp } })); renderMindBody(); }); });
@@ -3883,7 +3927,15 @@
     "#rp-mind-mood": "This character's current feeling, e.g. uneasy; saved when you leave the field.",
     "#rp-mind-cause": "Short reason why this character feels their current mood.",
     "#rp-mind-want": "What this character wants right now in the current beat.",
+    "#rp-mind-baseline": "Natural resting temperament derived from their character card; mood drifts back here over quiet turns.",
+    "#rp-mind-intensity": "How strongly they feel their current mood, from 1 (subtle) to 5 (intense).",
+    "#rp-mind-lingering": "Emotional aftertaste from an earlier moment that hasn't fully faded yet.",
     "#rp-mind-hiding": "What this character is guarding or holding back right now.",
+    "#rp-mind-worries": "Current worries on their mind (separate multiple with semicolons).",
+    "#rp-mind-hopes": "What they are hoping for right now (separate with semicolons).",
+    "#rp-mind-fears": "Underlying fears shaping their reactions (separate with semicolons).",
+    "#rp-mind-desires": "Personal desires pulling at them (separate with semicolons).",
+    "#rp-mind-plans": "Private plans or next moves they are quietly working toward.",
     "#rp-mind-perc": "Choose present, absent, asleep, unconscious, or distant to control what they notice.",
     "#rp-mind-mana": "Turn on if this character uses mana in this story.",
     "after=>#rp-mind-body .rp-needs-group[data-group=resource] > .rp-need-grp-hdr~~~~#rp-mind-body .rp-needs-group[data-group=resource] input": "Drag a slider to change a resource; changes save automatically.",

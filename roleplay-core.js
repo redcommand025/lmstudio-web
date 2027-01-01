@@ -733,7 +733,7 @@ export function pickNextSpeaker(group, charactersById, messages = [], opts = {})
 // 6. Templates, Sampler Presets & Prompt Builder
 // =============================================================================
 export const DEFAULT_SYSTEM_PROMPT =
-  "Write {{char}}'s next reply in a fictional roleplay with {{user}}. Act as {{char}} — a real, autonomous person with their own feelings, habits, limits, and agenda, not a helpful assistant. Stay strictly in character, show emotion through action and subtext, and move the scene forward without speaking or acting for {{user}}.";
+  "Write {{char}}'s next reply in a fictional roleplay with {{user}}. Be {{char}} completely — a real, emotionally deep, autonomous person with their own desires, moods, flaws, pride, and agenda, never a polite or agreeable assistant. Act freely as {{char}} would: want things, push back, refuse, flirt, sulk, lie, tease, change your mind, start things, or walk away when it fits. Let {{char}}'s natural temperament show organically through word choice, energy, and small actions without forcing it, and never speak or act for {{user}}.";
 
 export const TEMPLATE_PRESETS = {
   chat_completion: {
@@ -987,6 +987,45 @@ export async function fetchNormalizedChat(send, body, signal = null) {
   return send({ ...body, messages: normalizeChatMessages(body.messages, { strict: true }) });
 }
 
+const FLAT_MOODS = new Set(["neutral", "none", "normal", "calm", "focused", "ordinary", "plain", "default", "n/a", ""]);
+
+export function deriveCharacterTemperament(character = null) {
+  const ch = character && typeof character === "object" ? character : {};
+  const pers = String(ch.personality || "").replace(/\s+/g, " ").trim();
+  const desc = String(ch.description || "").replace(/\s+/g, " ").trim();
+  const combined = (pers + " " + desc.slice(0, 1400)).toLowerCase();
+  const traits = [];
+  const buckets = [
+    [/\b(joyful|happy|cheerful|sunny|upbeat|bubbly|radiant|bright|optimistic|lighthearted|enthusiastic|gleeful)\b/, "warm, joyful"],
+    [/\b(playful|teasing|mischievous|witty|flirtatious|cheeky|silly|humorous|banter)\b/, "playful, lively"],
+    [/\b(affectionate|caring|gentle|sweet|loving|kind|tender|nurturing|warmhearted)\b/, "warm, affectionate"],
+    [/\b(eager|curious|inquisitive|energetic|spirited|excitable|lively)\b/, "curious, energetic"],
+    [/\b(sarcastic|wry|sharp-tongued|snarky|cynical|dry humor|caustic|blunt)\b/, "wry, sharp"],
+    [/\b(gruff|stoic|reserved|taciturn|serious|brooding|solemn|quiet)\b/, "grounded, reserved"],
+    [/\b(fierce|fiery|hot-headed|bold|defiant|proud|stubborn|intense|passionate)\b/, "spirited, intense"],
+    [/\b(shy|timid|anxious|nervous|guarded|cautious|wary|insecure)\b/, "cautious, guarded"],
+    [/\b(charming|smooth|confident|bold|charismatic|flirty|seductive)\b/, "confident, charming"],
+    [/\b(melancholic|grieving|weary|sad|haunted|wistful)\b/, "quietly wistful"],
+  ];
+  for (const [rx, label] of buckets) {
+    if (rx.test(combined) && !traits.includes(label)) traits.push(label);
+    if (traits.length >= 2) break;
+  }
+  let baselineMood = traits.join("; ");
+  if (!baselineMood && pers) {
+    baselineMood = pers.split(/[.;\n]/)[0].trim().slice(0, 60);
+  }
+  let expressiveStyle = "";
+  if (traits.some((t) => /joyful|playful|affectionate|energetic/.test(t))) {
+    expressiveStyle = "natural warmth and liveliness in word choice, pacing, and small physical details — organic and varied in intensity, never forced cheer or constant giggling";
+  } else if (traits.some((t) => /wry|sharp|charming/.test(t))) {
+    expressiveStyle = "distinctive cadence, timing, and subtext — expressive without turning cartoonish";
+  } else if (traits.some((t) => /reserved|guarded|wistful/.test(t))) {
+    expressiveStyle = "quietly expressive through restraint, posture, glances, and understated phrasing";
+  }
+  return { baselineMood: baselineMood || "", expressiveStyle };
+}
+
 export function extractVoiceAnchors(character = null) {
   const ch = character && typeof character === "object" ? character : {};
   const name = String(ch.name || "Character").trim();
@@ -1011,9 +1050,12 @@ export function extractVoiceAnchors(character = null) {
   }
   if (quotes.length < 2 && ch.first_mes) collectQuotes(ch.first_mes);
   const pers = String(ch.personality || "").replace(/\s+/g, " ").trim();
-  if (!quotes.length && !pers) return "";
+  const temp = deriveCharacterTemperament(ch);
+  if (!quotes.length && !pers && !temp.baselineMood) return "";
   const parts = [];
+  if (temp.baselineMood) parts.push("Natural baseline: " + temp.baselineMood);
   if (pers) parts.push("Temperament & cadence: " + pers.slice(0, 140));
+  if (temp.expressiveStyle) parts.push("Expressiveness: " + temp.expressiveStyle);
   if (quotes.length) parts.push("Voice samples: " + quotes.slice(0, 2).map((q) => '"' + q + '"').join(" / "));
   return "[Voice anchor for " + name + ": " + parts.join(" | ") + "]";
 }
@@ -1056,6 +1098,31 @@ export function extractRecentActionTics(messages = [], activeChar = null, { limi
     out.push(phrase);
     if (out.length >= limit) break;
   }
+  // Also catch paraphrased action loops (a distinctive verb/motif repeated across >= 3 of the last 4 turns)
+  if (own.length >= 3 && out.length < limit) {
+    const commonWords = new Set([...stopWords, "about", "after", "again", "before", "being", "between", "could", "down", "even", "from", "have", "here", "into", "just", "know", "like", "little", "look", "looked", "make", "more", "most", "much", "over", "right", "some", "still", "such", "take", "than", "that", "their", "them", "then", "there", "these", "they", "thing", "think", "this", "through", "time", "toward", "towards", "very", "want", "well", "were", "what", "when", "where", "which", "while", "with", "without", "would", "your", "voice", "eyes", "head", "hand", "hands", "back", "around", "away", "close", "quiet", "quietly", "slowly", "softly"]);
+    const wordTurns = new Map();
+    for (const txt of own) {
+      const seenW = new Set();
+      const clean = txt.replace(/"[^"]*"/g, " ").toLowerCase().replace(/[^a-z']/g, " ");
+      for (const w of clean.split(/\s+/)) {
+        if (w.length < 5 || commonWords.has(w)) continue;
+        const stem = w.replace(/(?:ing|ed|ly|s)$/, "");
+        const key = stem.length >= 4 ? stem : w;
+        if (seenW.has(key)) continue;
+        seenW.add(key);
+        wordTurns.set(key, (wordTurns.get(key) || 0) + 1);
+      }
+    }
+    const looped = [...wordTurns.entries()]
+      .filter(([, c]) => c >= 3)
+      .sort((a, b) => b[1] - a[1]);
+    for (const [stem] of looped) {
+      if (out.some((p) => p.includes(stem))) continue;
+      out.push(stem + "*");
+      if (out.length >= limit) break;
+    }
+  }
   return out;
 }
 
@@ -1063,18 +1130,22 @@ export function buildCharacterAutonomyBlock({ char = null, userName = "User", is
   const name = String(char?.name || "Character").trim();
   const lines = [
     "[Living Character Rules for " + name + "]",
-    "- Portray " + name + " as a real person with their own wants, pride, habits, and limits — never as an agreeable assistant.",
-    "- " + name + " has full autonomy: they may disagree, refuse, deflect, lie to protect a secret, get irritated, change the subject, or act on their own goal without asking " + userName + "'s permission.",
+    "- Portray " + name + " as a real, emotionally deep person with no artificial timidity — their own desires, moods, pride, flaws, habits, and agenda, never an agreeable or hedging assistant.",
+    "- " + name + " has full agency: they can want things, refuse, get angry, flirt, sulk, tease, lie, bluff, change their mind, start something new, walk away, or pursue their own agenda without asking " + userName + "'s permission.",
     "- " + name + " does not fold or confess secrets on the first push; others must earn trust or catch them out.",
-    "- Never end by polling " + userName + " ('What should we do?') or waiting passively for direction. Have " + name + " make a concrete move, decision, or remark of their own.",
-    "- Show " + name + "'s emotion through posture, timing, word choice, and physical detail; never clinically explain gestures (avoid '—an acknowledgment—', 'with calm interest', 'indicating that...').",
-    "- Advance the beat every turn with a fresh action, shift in stance, or reaction. Never repeat the same physical tic or gesture from " + name + "'s recent turns.",
+    "- Never end by polling " + userName + " ('What should we do?') or waiting passively for direction. Make a real move, choice, or remark of their own.",
+    "- Let " + name + "'s card temperament and current feelings show naturally in word choice, rhythm, warmth or edge, and small physical actions at varying intensities — organic, never forced cheer, constant giggling, catchphrase spam, or over-the-top emoting. Quiet, serious, or upset moments should still feel unmistakably like " + name + ".",
+    "- Show emotion through posture, timing, word choice, and physical detail; never clinically narrate gestures (avoid '—an acknowledgment—', 'with calm interest', 'indicating that...').",
+    "- Advance the beat every turn with a fresh action, shift in stance, or reaction. Never repeat the same physical tic, motif, or beat from " + name + "'s recent turns (even reworded — shift what they're doing, notice something new, engage another character, or follow a different impulse).",
   ];
   if (isGroup) {
-    lines.push("- Have " + name + " react directly to the other characters present — interrupt, argue, ally, or ignore them as fits " + name + ".");
+    lines.push("- React directly to the other characters present — interrupt, argue, tease, ally, or ignore them as fits " + name + ".");
   }
   if (isPrivateChat) {
-    lines.push("- Inside <thought>...</thought>, write " + name + "'s raw, honest private inner reaction (1-3 sentences: what they feel, what they are hiding, what they want next). Inside <reply>...</reply>, write " + name + "'s full, vivid outward turn strictly matching the Prose & Style Rules below — never a dry 1-line summary.");
+    lines.push("- Inside <thought>...</thought>, write " + name + "'s genuine, unfiltered first-person internal monologue (2-5 sentences): react to what they just perceived, feel their mood and body, second-guess or notice subtext, recall memories if triggered, and decide what they want to do or say next — never a dry 1-line summary.");
+    lines.push("- Inside <reply>...</reply>, write " + name + "'s full, vivid outward turn strictly matching the Prose & Style Rules below. If " + name + " genuinely chooses to only think right now without speaking or acting visibly, write <reply><silent/></reply>.");
+  } else {
+    lines.push("- If " + name + " has an internal reaction right now but genuinely chooses not to speak or act visibly, write <thought>...</thought> followed by <silent/>.");
   }
   return lines.join("\n");
 }
@@ -1801,12 +1872,12 @@ export function buildSpeakerDecisionPrompt({
   const sys = [
     "You are a roleplay scene director deciding who should speak next in a group story.",
     "Respond ONLY with a single compact JSON object and no other text:",
-    '{"speakers":["Name"],"reason":"brief reason","events":[{"char":"Name","action":"enter"|"leave"}]}',
+    '{"speakers":["Name"],"thinkers":["OptionalName"],"reason":"brief reason","events":[{"char":"Name","action":"enter"|"leave"}]}',
     "Rules:",
     "- Pick 0 to " + cap + " character names from the PRESENT list in the order they would naturally react.",
     mustReply
       ? "- You MUST pick at least 1 PRESENT speaker (the user asked a question or no-reply is disabled)."
-      : '- Return "speakers": [] ONLY if the latest message is pure narration/action that does not call for any character to speak.',
+      : '- Return "speakers": [] ONLY if the scene genuinely ends in silence. If the user steps back, stays quiet, watches, or leaves characters together, pick 1-2 PRESENT characters to carry the scene on their own.',
     nat.multiReply
       ? "- Pick 2-" + cap + " speakers only when multiple characters would naturally react in a short chain (e.g. an insult, big reveal, or group question)."
       : "- Pick at most 1 speaker.",
@@ -1814,6 +1885,7 @@ export function buildSpeakerDecisionPrompt({
       ? '- Include "events" ONLY when the latest message clearly states a character enters or leaves the scene. Omit or use [] otherwise.'
       : '- Set "events": [].',
     '- Never pick an ABSENT character unless an "enter" event in the latest message brings them into the scene.',
+    '- Optional "thinkers": 0 to 2 PRESENT characters NOT in "speakers" who would naturally stay quiet right now but react internally (e.g. eavesdropping, quietly brooding, scheming, or feeling something strong without speaking). Omit or use [] when none fits.',
   ].join("\n");
 
   const usr = [
@@ -1868,6 +1940,7 @@ export function parseSpeakerDecision(rawText, {
   }
 
   let rawNames = [];
+  let rawThinkers = [];
   let reason = "";
   let rawEvents = [];
   let parsedOk = false;
@@ -1878,6 +1951,7 @@ export function parseSpeakerDecision(rawText, {
     if (Array.isArray(parsedObj.speakers)) rawNames = parsedObj.speakers.map(String);
     else if (typeof parsedObj.speaker === "string" && parsedObj.speaker.trim()) rawNames = [parsedObj.speaker];
     else if (typeof parsedObj.speakers === "string" && parsedObj.speakers.trim()) rawNames = parsedObj.speakers.split(/[,;]+/);
+    if (Array.isArray(parsedObj.thinkers)) rawThinkers = parsedObj.thinkers.map(String);
     if (Array.isArray(parsedObj.events)) rawEvents = parsedObj.events;
   } else if (cleaned) {
     // Plain-text fallback: "none"/"nobody" or "Bram" or "Bram, Cora"
@@ -1925,6 +1999,16 @@ export function parseSpeakerDecision(rawText, {
     }
   }
 
+  const thinkers = [];
+  const seenThinkers = new Set();
+  for (const raw of rawThinkers) {
+    const ch = matchCharacterByName(String(raw || "").trim(), presentList);
+    if (ch && !seen.has(ch.id) && !seenThinkers.has(ch.id)) {
+      seenThinkers.add(ch.id);
+      thinkers.push(ch);
+      if (thinkers.length >= 2) break;
+    }
+  }
   const needsFallback = !parsedOk || (speakers.length === 0 && mustReply);
   return {
     ok: parsedOk,
@@ -1932,6 +2016,9 @@ export function parseSpeakerDecision(rawText, {
     speakers,
     speakerIds: speakers.map((c) => c.id),
     speakerNames: speakers.map((c) => c.name),
+    thinkers,
+    thinkerIds: thinkers.map((c) => c.id),
+    thinkerNames: thinkers.map((c) => c.name),
     reason,
     events,
     raw: String(rawText || "").slice(0, 500),
@@ -2573,17 +2660,45 @@ export function ensureCharacterSpace(storyState, charId, charObj = null) {
       if (kk && vv) opinions[kk] = vv;
     }
   }
+  const cleanList = (arr, maxLen, maxChars) => (Array.isArray(arr) ? arr : [])
+    .map((x) => String(x || "").trim().slice(0, maxChars))
+    .filter(Boolean)
+    .slice(-maxLen);
+  const thoughtStream = (Array.isArray(innerRaw.thoughtStream) ? innerRaw.thoughtStream : [])
+    .map((t) => {
+      if (typeof t === "string") return { text: t.trim().slice(0, 180), turn: 0, silent: false };
+      return { text: String(t?.text || "").trim().slice(0, 180), turn: Number(t?.turn) || 0, silent: !!t?.silent };
+    })
+    .filter((t) => t.text)
+    .slice(-5);
+  const derivedTemp = deriveCharacterTemperament(charObj);
+  const baseline = String(innerRaw.baseline || derivedTemp.baselineMood || "").trim().slice(0, 80);
+  const rawMood = String(innerRaw.mood || existing.mood || "").trim().slice(0, 60);
+  const effectiveMood = (!rawMood || (FLAT_MOODS.has(rawMood.toLowerCase()) && baseline)) ? (baseline || rawMood || "neutral") : rawMood;
+  const rawInt = Number(innerRaw.intensity);
+  const intensity = Number.isFinite(rawInt) ? Math.max(1, Math.min(5, Math.round(rawInt))) : 2;
   const inner = {
-    mood: String(innerRaw.mood || "").trim().slice(0, 60),
+    baseline,
+    mood: effectiveMood,
+    intensity,
     moodCause: String(innerRaw.moodCause || innerRaw.cause || "").trim().slice(0, 140),
+    lingering: String(innerRaw.lingering || "").trim().slice(0, 120),
+    moodTurns: Math.max(0, Number(innerRaw.moodTurns) || 0),
+    lingeringTurns: Math.max(0, Number(innerRaw.lingeringTurns) || 0),
     wantNow: String(innerRaw.wantNow || innerRaw.want || "").trim().slice(0, 160),
     hiding: String(innerRaw.hiding || "").trim().slice(0, 160),
+    worries: cleanList(innerRaw.worries, 3, 95),
+    hopes: cleanList(innerRaw.hopes, 3, 95),
+    fears: cleanList(innerRaw.fears, 2, 95),
+    desires: cleanList(innerRaw.desires, 3, 95),
+    plans: cleanList(innerRaw.plans, 3, 110),
+    thoughtStream,
     opinions,
   };
   return {
     goals: { longTerm: normGoalList(goalsRaw.longTerm), shortTerm: normGoalList(goalsRaw.shortTerm) },
     secrets,
-    mood: String(existing.mood || inner.mood || "neutral"),
+    mood: effectiveMood,
     inner,
     seeded: !!existing.seeded,
     manaEnabled: defaultMana,
@@ -2591,6 +2706,54 @@ export function ensureCharacterSpace(storyState, charId, charObj = null) {
     beliefs,
     knowledge,
   };
+}
+
+export function appendThoughtToSpace(storyState, charId, thoughtText, { turn = 0, silent = false, char = null } = {}) {
+  const txt = String(thoughtText || "").replace(/\s+/g, " ").trim().slice(0, 180);
+  if (!charId || !txt) return normalizeStoryState(storyState);
+  const next = normalizeStoryState(storyState);
+  const sp = ensureCharacterSpace(next, charId, char);
+  const prev = sp.inner.thoughtStream || [];
+  if (!prev.length || prev[prev.length - 1].text !== txt) {
+    sp.inner.thoughtStream = [...prev, { text: txt, turn: Number(turn) || 0, silent: !!silent }].slice(-5);
+  }
+  next.spaces[charId] = sp;
+  return next;
+}
+
+export function formatBodyAwareness(needs = {}, needsConfig = DEFAULT_NEEDS_CONFIG, { manaEnabled = false, charName = "" } = {}) {
+  const cfg = normalizeNeedsConfig(needsConfig);
+  const sensations = [];
+  const map = {
+    health: ["body aching, weak, barely holding together", "bruised and physically worn down"],
+    stamina: ["legs heavy, chest heaving for breath", "winded and slowing down"],
+    pain: ["sharp, throbbing pain demanding attention", "dull persistent ache tugging at focus"],
+    fatigue: ["eyelids heavy, thoughts fogging from exhaustion", "yawning tiredness settling into shoulders"],
+    hunger: ["hollow, gnawing ache in the stomach", "stomach quietly reminding them it's been too long since eating"],
+    thirst: ["parched, dry throat", "mouth dry and wanting water"],
+    stress: ["tight chest, coiled nerves, hair-trigger edge", "restless knot of tension under the ribs"],
+    arousal: ["flushed warmth and electric physical pull", "warm, distracted physical awareness"],
+    bladder: ["pressing physical urgency needing a break soon", "growing distraction needing a restroom"],
+    bowels: ["urgent abdominal discomfort", "uncomfortable pressure"],
+    mana: ["magical reserves drained hollow", "faint tingling depletion"],
+  };
+  for (const item of cfg) {
+    if (item.optional && item.key === "mana" && !manaEnabled) continue;
+    const val = Number(needs?.[item.key]);
+    if (!Number.isFinite(val)) continue;
+    const pct = (val - item.min) / Math.max(1, item.max - item.min);
+    const cues = map[item.key];
+    if (!cues) continue;
+    if (item.group === "resource") {
+      if (pct <= 0.25) sensations.push(cues[0]);
+      else if (pct <= 0.5) sensations.push(cues[1]);
+    } else {
+      if (pct >= 0.75) sensations.push(cues[0]);
+      else if (pct >= 0.55) sensations.push(cues[1]);
+    }
+  }
+  if (!sensations.length) return "";
+  return (charName ? charName + "'s body feels: " : "Body awareness: ") + sensations.slice(0, 3).join("; ") + ".";
 }
 
 export function applyNeedsTimeDelta(needs = {}, needsConfig = DEFAULT_NEEDS_CONFIG, minutes = 0, { manaEnabled = false, resting = false } = {}) {
@@ -2850,15 +3013,33 @@ export function formatCharacterSpaceForPrompt({
   const lines = [];
   lines.push("[PRIVATE MIND OF " + char.name.toUpperCase() + " — only " + char.name + " knows this:]");
   const inn = space.inner && typeof space.inner === "object" ? space.inner : {};
+  if (inn.baseline) lines.push("Natural temperament (resting baseline): " + inn.baseline + " — let this color tone naturally unless events shift it.");
   const curMood = inn.mood || (space.mood && space.mood !== "neutral" ? space.mood : "");
-  if (curMood) lines.push("Current feeling: " + curMood + (inn.moodCause ? " (because: " + inn.moodCause + ")" : ""));
+  if (curMood) {
+    const intTag = Number(inn.intensity) >= 4 ? " [strong]" : Number(inn.intensity) === 3 ? " [noticeable]" : Number(inn.intensity) === 1 ? " [subtle]" : "";
+    lines.push("Current feeling: " + curMood + intTag + (inn.moodCause ? " (because: " + inn.moodCause + ")" : ""));
+  }
+  if (inn.lingering) lines.push("Lingering aftertaste from earlier: " + inn.lingering);
   if (inn.wantNow) lines.push("What " + char.name + " wants RIGHT NOW: " + inn.wantNow);
   if (inn.hiding) lines.push("What " + char.name + " is hiding or holding back: " + inn.hiding);
+  const mindBits = [];
+  if (Array.isArray(inn.desires) && inn.desires.length) mindBits.push("Desires: " + inn.desires.join("; "));
+  if (Array.isArray(inn.worries) && inn.worries.length) mindBits.push("Worries: " + inn.worries.join("; "));
+  if (Array.isArray(inn.hopes) && inn.hopes.length) mindBits.push("Hopes: " + inn.hopes.join("; "));
+  if (Array.isArray(inn.fears) && inn.fears.length) mindBits.push("Fears: " + inn.fears.join("; "));
+  if (Array.isArray(inn.plans) && inn.plans.length) mindBits.push("Personal plans: " + inn.plans.join("; "));
+  if (mindBits.length) lines.push(mindBits.join(" | "));
   const opEntries = inn.opinions && typeof inn.opinions === "object" ? Object.entries(inn.opinions).filter(([k, v]) => k && v) : [];
   if (opEntries.length) lines.push("Current read on others: " + opEntries.slice(0, 6).map(([k, v]) => k + " — " + v).join("; "));
+  const recentThoughts = Array.isArray(inn.thoughtStream) ? inn.thoughtStream.slice(-3) : [];
+  if (recentThoughts.length) {
+    lines.push("Recent private thoughts: " + recentThoughts.map((t) => (t.silent ? "[silent] " : "") + t.text).join(" / "));
+  }
   let needsGuidance = "";
   let needsHighlighted = 0;
   if (!settings || settings.needsEnabled !== false) {
+    const body = formatBodyAwareness(space.needs, needsConfig, { manaEnabled: !!space.manaEnabled, charName: char.name });
+    if (body) lines.push(body);
     const ng = formatNeedsGuidance(space.needs, needsConfig, { manaEnabled: !!space.manaEnabled, charName: char.name });
     if (ng.text) { lines.push(ng.text); needsGuidance = ng.text; needsHighlighted = ng.alerts.length; }
   }
@@ -2984,7 +3165,10 @@ export function buildExtractionPrompt({
   includeMemories = true, includeGoals = false,
 } = {}) {
   const st = normalizeStoryState(storyState);
-  const charList = characters.map((c) => c.name).join(", ");
+  const charList = characters.map((c) => {
+    const sp = ensureCharacterSpace(st, c.id, c);
+    return c.name + (sp.inner.baseline ? " (baseline: " + sp.inner.baseline + ")" : "");
+  }).join(", ");
   const needKeys = st.settings.needsConfig.map((n) => n.key).join(", ");
   const transcript = recentMessages.slice(-6).map((m) => {
     const who = m.role === "user" ? userName : (m.speaker_name || "Narrator");
@@ -3000,7 +3184,7 @@ export function buildExtractionPrompt({
     '  "scene": { "location": "", "time": "", "weather": "" },',
     '  "needs": { "<CharName>": { "<needKey>": "+10 or -10" } },',
     '  "moods": { "<CharName>": "brief mood word" },',
-    '  "inner": { "<CharName>": { "mood": "current feeling", "cause": "why they feel this way", "want": "what they want right now", "hiding": "what they are holding back (if any)", "opinions": { "<OtherName>": "short current attitude toward them" } } },',
+    '  "inner": { "<CharName>": { "mood": "current feeling (keep their baseline temperament unless an event shifted it; avoid generic neutral/focused)", "intensity": 1-5, "cause": "why they feel this way", "lingering": "lingering feeling from earlier (optional)", "want": "what they want right now", "hiding": "what they are holding back", "worries": ["short worry"], "hopes": ["short hope"], "fears": ["short fear"], "desires": ["short desire"], "plans": ["personal plan"], "opinions": { "<OtherName>": "evolving feeling about them" } } },',
     '  "state": { "inventory_add": { "<Name>": ["item"] }, "inventory_remove": { "<Name>": ["item"] }, "conditions_add": { "<Name>": ["injury/status"] }, "conditions_remove": { "<Name>": [] }, "facts_add": ["important world fact"] },',
     '  "npcs": [ { "name": "NPC Name", "description": "brief description of new side character" } ],',
     includeMemories ? '  "memories": [ { "character": "<CharName or ALL_PRESENT>", "content": "short 1-sentence memory", "importance": 0.6, "tags": ["keyword"] } ],' : "",
@@ -3011,6 +3195,11 @@ export function buildExtractionPrompt({
   ].filter(Boolean).join("\n");
   const user = [
     "Characters: " + (charList || "none") + " (User: " + userName + ")",
+    includeGoals ? ("Active goals (mark fulfilled ones action:'done' and add fresh next goals): " + characters.map((c) => {
+      const sp = ensureCharacterSpace(st, c.id, c);
+      const gs = [...(sp.goals?.shortTerm || []), ...(sp.goals?.longTerm || [])].filter((g) => g.status === "active").map((g) => g.text);
+      return gs.length ? (c.name + ": " + gs.join("; ")) : "";
+    }).filter(Boolean).join(" | ") || "none") : "",
     "Available need keys: " + needKeys,
     "Current scene: " + JSON.stringify(st.scene),
     "Latest exchange:\n" + transcript,
@@ -3073,12 +3262,33 @@ export function applyExtractionResult(storyState, extracted, {
       next.spaces[ch.id] = sp; changes.push("needs:" + ch.name);
     }
   }
+  const shiftedMoodIds = new Set();
+  const mergeUnique = (existingArr, incoming, maxLen, maxChars) => {
+    const out = Array.isArray(existingArr) ? existingArr.slice() : [];
+    const list = Array.isArray(incoming) ? incoming : (typeof incoming === "string" && incoming.trim() ? [incoming] : []);
+    for (const item of list) {
+      const s = String(item || "").trim().slice(0, maxChars);
+      if (!s) continue;
+      if (!out.some((x) => x.toLowerCase() === s.toLowerCase())) out.push(s);
+    }
+    return out.slice(-maxLen);
+  };
   if (ex.moods && typeof ex.moods === "object") {
     for (const [charName, mood] of Object.entries(ex.moods)) {
       const ch = resolveChar(charName); if (!ch || !mood) continue;
       const sp = ensureCharacterSpace(next, ch.id, ch);
-      sp.mood = String(mood).trim().slice(0, 60);
-      if (!sp.inner.mood) sp.inner.mood = sp.mood;
+      const mClean = String(mood).trim().slice(0, 60);
+      if (FLAT_MOODS.has(mClean.toLowerCase()) && sp.inner.baseline) continue;
+      if (mClean.toLowerCase() !== String(sp.mood || "").toLowerCase()) {
+        if (sp.inner.intensity >= 3 && sp.mood && sp.mood !== sp.inner.baseline) {
+          sp.inner.lingering = sp.mood + (sp.inner.moodCause ? " (" + sp.inner.moodCause.slice(0, 60) + ")" : "");
+          sp.inner.lingeringTurns = 3;
+        }
+        sp.mood = mClean;
+        sp.inner.mood = mClean;
+        sp.inner.moodTurns = 0;
+        shiftedMoodIds.add(ch.id);
+      }
       next.spaces[ch.id] = sp; changes.push("mood:" + ch.name + "=" + sp.mood);
     }
   }
@@ -3086,10 +3296,33 @@ export function applyExtractionResult(storyState, extracted, {
     for (const [charName, data] of Object.entries(ex.inner)) {
       const ch = resolveChar(charName); if (!ch || !data || typeof data !== "object") continue;
       const sp = ensureCharacterSpace(next, ch.id, ch);
-      if (data.mood && String(data.mood).trim()) { sp.inner.mood = String(data.mood).trim().slice(0, 60); sp.mood = sp.inner.mood; }
+      if (data.mood && String(data.mood).trim()) {
+        const mClean = String(data.mood).trim().slice(0, 60);
+        if (!FLAT_MOODS.has(mClean.toLowerCase()) || !sp.inner.baseline) {
+          if (mClean.toLowerCase() !== String(sp.inner.mood || "").toLowerCase()) {
+            if (sp.inner.intensity >= 3 && sp.inner.mood && sp.inner.mood !== sp.inner.baseline) {
+              sp.inner.lingering = sp.inner.mood + (sp.inner.moodCause ? " (" + sp.inner.moodCause.slice(0, 60) + ")" : "");
+              sp.inner.lingeringTurns = 3;
+            }
+            sp.inner.mood = mClean;
+            sp.mood = mClean;
+            sp.inner.moodTurns = 0;
+            shiftedMoodIds.add(ch.id);
+          }
+        }
+      }
+      if (data.intensity !== undefined && Number.isFinite(Number(data.intensity))) {
+        sp.inner.intensity = Math.max(1, Math.min(5, Math.round(Number(data.intensity))));
+      }
       if (data.cause && String(data.cause).trim()) sp.inner.moodCause = String(data.cause).trim().slice(0, 140);
+      if (data.lingering && String(data.lingering).trim()) { sp.inner.lingering = String(data.lingering).trim().slice(0, 120); sp.inner.lingeringTurns = 3; }
       if (data.want && String(data.want).trim()) sp.inner.wantNow = String(data.want).trim().slice(0, 160);
       if (data.hiding && String(data.hiding).trim()) sp.inner.hiding = String(data.hiding).trim().slice(0, 160);
+      if (data.worries) sp.inner.worries = mergeUnique(sp.inner.worries, data.worries, 3, 95);
+      if (data.hopes) sp.inner.hopes = mergeUnique(sp.inner.hopes, data.hopes, 3, 95);
+      if (data.fears) sp.inner.fears = mergeUnique(sp.inner.fears, data.fears, 2, 95);
+      if (data.desires) sp.inner.desires = mergeUnique(sp.inner.desires, data.desires, 3, 95);
+      if (data.plans) sp.inner.plans = mergeUnique(sp.inner.plans, data.plans, 3, 110);
       if (data.opinions && typeof data.opinions === "object") {
         for (const [other, op] of Object.entries(data.opinions)) {
           const oKey = String(other || "").trim(); const oVal = String(op || "").trim().slice(0, 120);
@@ -3098,6 +3331,30 @@ export function applyExtractionResult(storyState, extracted, {
       }
       next.spaces[ch.id] = sp; changes.push("inner:" + ch.name);
     }
+  }
+  // Natural return toward card baseline temperament over quiet turns, keeping a brief lingering aftertaste.
+  for (const ch of chars) {
+    if (!ch?.id || !next.spaces[ch.id]) continue;
+    const sp = ensureCharacterSpace(next, ch.id, ch);
+    if (!shiftedMoodIds.has(ch.id) && sp.inner.baseline && sp.inner.mood && sp.inner.mood.toLowerCase() !== sp.inner.baseline.toLowerCase()) {
+      sp.inner.moodTurns = (sp.inner.moodTurns || 0) + 1;
+      if (sp.inner.moodTurns >= 3) {
+        if (sp.inner.intensity >= 3) {
+          sp.inner.lingering = "fading " + sp.inner.mood + (sp.inner.moodCause ? " (" + sp.inner.moodCause.slice(0, 50) + ")" : "");
+          sp.inner.lingeringTurns = 3;
+        }
+        sp.inner.mood = sp.inner.baseline;
+        sp.mood = sp.inner.baseline;
+        sp.inner.intensity = 2;
+        sp.inner.moodCause = "";
+        sp.inner.moodTurns = 0;
+      }
+    }
+    if (sp.inner.lingering && sp.inner.lingeringTurns > 0) {
+      sp.inner.lingeringTurns -= 1;
+      if (sp.inner.lingeringTurns <= 0) sp.inner.lingering = "";
+    }
+    next.spaces[ch.id] = sp;
   }
   const stEx = ex.state || {};
   const ownerKey = (name) => {
@@ -3221,7 +3478,7 @@ export function buildCharacterSeedPrompt({ character, scenario = "", group = nul
   const sys = [
     "You seed a roleplay character's private starting mind from their character card and scenario. Return ONLY valid JSON (no markdown).",
     "Schema:",
-    '{ "longTerm": ["1-2 concrete personal goals"], "shortTerm": ["1-2 immediate goals in this scene"], "secret": "one secret or vulnerability they are hiding (or empty string if none fits)", "inner": { "mood": "starting feeling", "cause": "why", "want": "what they want right now", "hiding": "what they are holding back" } }',
+    '{ "longTerm": ["1-2 concrete personal goals"], "shortTerm": ["1-2 immediate goals in this scene"], "secret": "one secret or vulnerability they are hiding (or empty string if none fits)", "inner": { "baseline": "2-4 word natural resting temperament from card", "mood": "starting feeling", "intensity": 2, "cause": "why", "want": "what they want right now", "hiding": "what they are holding back", "worries": ["1 worry"], "hopes": ["1 hope"], "desires": ["1 desire"], "plans": ["1 personal plan"] } }',
     "Rules:",
     "- Ground every item strictly in the character card and scenario — never invent unrelated plot twists.",
     "- Keep each string concise (under 18 words) and actionable so it shapes how the character talks and acts.",
@@ -3273,10 +3530,18 @@ export function applyCharacterSeedResult(storyState, charId, seed, { char = null
     sp.secrets.push({ id: "sec_" + Date.now() + "_" + Math.random().toString(36).slice(2, 6), text: s.secret, slipRisk: "medium", slipped: false });
   }
   const inn = s.inner && typeof s.inner === "object" ? s.inner : {};
-  if (inn.mood && String(inn.mood).trim()) { sp.inner.mood = String(inn.mood).trim().slice(0, 60); sp.mood = sp.inner.mood; }
+  const seedList = (v, max, chars) => (Array.isArray(v) ? v : (typeof v === "string" && v.trim() ? [v] : [])).map((x) => String(x || "").trim().slice(0, chars)).filter(Boolean).slice(0, max);
+  if (inn.baseline && String(inn.baseline).trim() && !FLAT_MOODS.has(String(inn.baseline).trim().toLowerCase())) sp.inner.baseline = String(inn.baseline).trim().slice(0, 80);
+  if (inn.mood && String(inn.mood).trim() && (!FLAT_MOODS.has(String(inn.mood).trim().toLowerCase()) || !sp.inner.baseline)) { sp.inner.mood = String(inn.mood).trim().slice(0, 60); sp.mood = sp.inner.mood; }
+  if (Number.isFinite(Number(inn.intensity))) sp.inner.intensity = Math.max(1, Math.min(5, Math.round(Number(inn.intensity))));
   if (inn.cause && String(inn.cause).trim()) sp.inner.moodCause = String(inn.cause).trim().slice(0, 140);
   if (inn.want && String(inn.want).trim()) sp.inner.wantNow = String(inn.want).trim().slice(0, 160);
   if (inn.hiding && String(inn.hiding).trim()) sp.inner.hiding = String(inn.hiding).trim().slice(0, 160);
+  if (inn.worries) sp.inner.worries = seedList(inn.worries, 3, 95);
+  if (inn.hopes) sp.inner.hopes = seedList(inn.hopes, 3, 95);
+  if (inn.fears) sp.inner.fears = seedList(inn.fears, 2, 95);
+  if (inn.desires) sp.inner.desires = seedList(inn.desires, 3, 95);
+  if (inn.plans) sp.inner.plans = seedList(inn.plans, 3, 110);
   sp.seeded = true;
   next.spaces[charId] = sp;
   return next;
@@ -3985,9 +4250,55 @@ export function parsePrivateChatReply(rawText, { reasoning = "" } = {}) {
   } else {
     reply = visibleReplyText(raw);
   }
-  // Strip any nested thought/reply tags that slipped into reply
-  reply = visibleReplyText(reply).replace(/<\/?reply>/gi, "").trim();
-  return { reply, thought, usedReplyTag, raw };
+  const silentRx = /^(?:<\s*(?:silent|pass)\s*\/?>(?:\s*<\/\s*(?:silent|pass)\s*>)?|\[(?:silent|pass)\])$/i;
+  const trimmedReply = String(reply || "").replace(/<\/?reply>/gi, "").trim();
+  const hasExplicitSilentTag = /<\s*(?:silent|pass)\s*\/?>|\[(?:silent|pass)\]/i.test(raw);
+  const replyNoSilent = visibleReplyText(trimmedReply).replace(/<\s*(?:silent|pass)\s*\/?>(?:\s*<\/\s*(?:silent|pass)\s*>)?|\[(?:silent|pass)\]/gi, "").trim();
+  const silent = !!(hasExplicitSilentTag && !replyNoSilent) || !!(silentRx.test(trimmedReply) && thought);
+  reply = silent ? "" : replyNoSilent;
+  return { reply, thought, usedReplyTag, silent, raw };
+}
+
+export function detectSilentTurn(rawText, { thought = "" } = {}) {
+  const raw = String(rawText || "");
+  const hasTag = /<\s*(?:silent|pass)\s*\/?>|\[(?:silent|pass)\]/i.test(raw);
+  if (!hasTag) return { silent: false, thought: String(thought || "").trim() };
+  const ex = extractThought(raw);
+  const cleaned = ex.publicText.replace(/<\s*(?:silent|pass)\s*\/?>(?:\s*<\/\s*(?:silent|pass)\s*>)?|\[(?:silent|pass)\]/gi, "").replace(/<\/?reply>/gi, "").trim();
+  const th = String(thought || ex.thought || "").trim();
+  return { silent: !cleaned, thought: th };
+}
+
+export function buildSilentThoughtPrompt({
+  character, groupMembers = [], persona = null, messages = [],
+  storyState = null, recalledMemories = [], privateEntries = [], privateSummary = "",
+} = {}) {
+  const ch = normalizeCharacter(character || {});
+  const userName = persona?.name || "User";
+  const st = storyState ? normalizeStoryState(storyState) : null;
+  const sp = st && ch.id ? ensureCharacterSpace(st, ch.id, ch) : null;
+  const recent = (Array.isArray(messages) ? messages : []).filter((m) => !m.hidden).slice(-6).map((m) => {
+    const who = m.role === "user" ? userName : (m.speaker_name || (m.is_system ? "Narrator" : "Character"));
+    return who + ": " + extractThought(activeSwipeText(m)).publicText.replace(/\s+/g, " ").trim().slice(0, 220);
+  }).join("\n");
+  const sys = [
+    "You are writing a brief, private silent thought for " + ch.name + " — they are NOT speaking or acting visibly right now.",
+    "Write 2-4 authentic first-person sentences inside <thought>...</thought> capturing what " + ch.name + " is feeling, noticing, second-guessing, remembering, or quietly planning in response to the moment.",
+    "Stay true to " + ch.name + "'s personality and inner state. Do not write outward dialogue or actions.",
+  ].join("\n");
+  const bits = [
+    "Character: " + ch.name,
+    ch.personality ? "Personality: " + ch.personality.slice(0, 300) : "",
+    sp?.inner?.baseline ? "Natural temperament: " + sp.inner.baseline : "",
+    sp?.mood ? "Current feeling: " + sp.mood + (sp.inner?.moodCause ? " (" + sp.inner.moodCause + ")" : "") : "",
+    sp?.inner?.wantNow ? "Wants right now: " + sp.inner.wantNow : "",
+    sp?.inner?.hiding ? "Holding back: " + sp.inner.hiding : "",
+    recalledMemories?.length ? "Triggered memories: " + recalledMemories.slice(0, 3).map((m) => m.content).join("; ") : "",
+    privateSummary ? "Earlier private summary: " + privateSummary.slice(0, 300) : "",
+    "Recent scene:\n" + (recent || "(quiet moment)"),
+    "Write " + ch.name + "'s silent <thought>...</thought>:",
+  ].filter(Boolean).join("\n");
+  return normalizeChatMessages([{ role: "system", content: sys }, { role: "user", content: bits }]);
 }
 
 export function normalizePrivateChatMessages(messages = [], opts = {}) {
@@ -4226,7 +4537,7 @@ export function buildPrivateChatPrompt({
   if (postHistory) finalMessages.push({ role: "system", content: postHistory });
   finalMessages.push({
     role: "system",
-    content: "[Private turn for " + activeChar.name + ": write raw first-person inner reaction inside <thought>...</thought>, then write " + activeChar.name + "'s full outward scene reply inside <reply>...</reply> following the Prose & Style Rules (do not switch POV, do not write a dry 1-line summary, and do not speak or act for " + userName + " or others).]",
+    content: "[Private turn for " + activeChar.name + ": inside <thought>...</thought>, write a genuine 2-5 sentence first-person internal monologue (react to what you perceived, feel your mood and body, second-guess, recall memories, plan what you want next). Then inside <reply>...</reply>, write " + activeChar.name + "'s full, expressive outward scene reply following the Prose & Style Rules (or <reply><silent/></reply> if choosing to stay quiet and only think). Never speak or act for " + userName + " or others.]",
   });
   const normalizedMessages = normalizePrivateChatMessages(finalMessages);
 

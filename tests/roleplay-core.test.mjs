@@ -757,3 +757,87 @@ test("v2.10.0: inner state, voice anchors, autonomy rules, action-tic anti-repea
   assert.ok(!noAuto.messages[0].content.includes("[Living Character Rules for Mara]"), "autonomy omitted when off");
   assert.ok(RP.SAMPLER_PRESETS.living && RP.SAMPLER_PRESETS.living.repeat_penalty >= 1.12);
 });
+
+test("v2.11.0: card-derived temperament, baseline mood return, expansive Mind, body awareness, and silent turns", () => {
+  const jenny = {
+    id: "j1",
+    name: "Jenny",
+    description: "Jenny is warm, joyful, and affectionate, quick to laugh and light up a room.",
+    personality: "Cheerful, sunny, playful, warmhearted",
+    mes_example: '{{user}}: Hey\n{{char}}: "Hey yourself! Coffee is already on."',
+  };
+  const temp = RP.deriveCharacterTemperament(jenny);
+  assert.match(temp.baselineMood, /joyful|warm/i, "derives joyful baseline");
+  assert.match(temp.expressiveStyle, /never forced/i, "natural non-forced guidance");
+
+  // Space defaults to baseline, not flat neutral
+  let st = RP.normalizeStoryState({ settings: { characterSpaces: true, needsEnabled: true } });
+  let sp = RP.ensureCharacterSpace(st, jenny.id, jenny);
+  assert.equal(sp.mood, temp.baselineMood);
+  assert.equal(sp.inner.baseline, temp.baselineMood);
+
+  // Flat mood ("focused"/"neutral") from extractor does NOT override joyful baseline
+  const exFlat = RP.parseExtractionResult(JSON.stringify({
+    moods: { Jenny: "focused" },
+    inner: { Jenny: { mood: "neutral", want: "finish cooking", worries: ["soup might burn"], hopes: ["everyone enjoys dinner"], desires: ["a quiet evening together"], plans: ["serve soup with fresh bread"] } },
+  }));
+  st = RP.applyExtractionResult(st, exFlat, { chars: [jenny], presentIds: [jenny.id], turnCount: 1 }).storyState;
+  sp = RP.ensureCharacterSpace(st, jenny.id, jenny);
+  assert.equal(sp.mood, temp.baselineMood, "flat mood must not overwrite joyful baseline");
+  assert.deepEqual(sp.inner.worries, ["soup might burn"]);
+  assert.deepEqual(sp.inner.hopes, ["everyone enjoys dinner"]);
+  assert.deepEqual(sp.inner.desires, ["a quiet evening together"]);
+  assert.deepEqual(sp.inner.plans, ["serve soup with fresh bread"]);
+
+  // Real emotional shift (upset, intensity 4) DOES override, then drifts back to baseline after 3 quiet turns leaving a lingering aftertaste
+  const exUpset = RP.parseExtractionResult(JSON.stringify({
+    inner: { Jenny: { mood: "hurt", intensity: 4, cause: "harsh words at the table" } },
+  }));
+  st = RP.applyExtractionResult(st, exUpset, { chars: [jenny], presentIds: [jenny.id], turnCount: 2 }).storyState;
+  assert.equal(RP.ensureCharacterSpace(st, jenny.id, jenny).mood, "hurt");
+  const exQuiet = RP.parseExtractionResult("{}");
+  st = RP.applyExtractionResult(st, exQuiet, { chars: [jenny], presentIds: [jenny.id], turnCount: 3 }).storyState;
+  st = RP.applyExtractionResult(st, exQuiet, { chars: [jenny], presentIds: [jenny.id], turnCount: 4 }).storyState;
+  st = RP.applyExtractionResult(st, exQuiet, { chars: [jenny], presentIds: [jenny.id], turnCount: 5 }).storyState;
+  sp = RP.ensureCharacterSpace(st, jenny.id, jenny);
+  assert.equal(sp.mood, temp.baselineMood, "mood returns to card baseline after quiet turns");
+  assert.match(sp.inner.lingering, /hurt/i, "lingering aftertaste preserved");
+
+  // Thought stream + body awareness + prompt formatting
+  st = RP.appendThoughtToSpace(st, jenny.id, "That stung more than I let on, even if they didn't mean it.", { turn: 5, silent: true, char: jenny });
+  sp = RP.ensureCharacterSpace(st, jenny.id, jenny);
+  sp.needs.hunger = 80;
+  sp.needs.fatigue = 78;
+  const fmt = RP.formatCharacterSpaceForPrompt({ char: jenny, space: sp, needsConfig: st.settings.needsConfig, settings: st.settings });
+  assert.match(fmt.text, /Natural temperament/i);
+  assert.match(fmt.text, /Lingering aftertaste/i);
+  assert.match(fmt.text, /Worries:/i);
+  assert.match(fmt.text, /Personal plans:/i);
+  assert.match(fmt.text, /body feels:/i);
+  assert.match(fmt.text, /\[silent\] That stung/i);
+
+  // First-class silent turns (private chat + shared mode) vs accidental empty reply
+  const privSilent = RP.parsePrivateChatReply("<thought>I'll keep quiet and watch.</thought>\n<reply><silent/></reply>");
+  assert.equal(privSilent.silent, true);
+  assert.equal(privSilent.reply, "");
+  assert.match(privSilent.thought, /keep quiet/);
+
+  const privEmptyAccidental = RP.parsePrivateChatReply("<thought>Just thinking...</thought>");
+  assert.equal(privEmptyAccidental.silent, false);
+
+  const sharedSilent = RP.detectSilentTurn("<thought>Better not interrupt them yet.</thought>\n<silent/>");
+  assert.equal(sharedSilent.silent, true);
+  assert.match(sharedSilent.thought, /Better not interrupt/);
+
+  // Speaker decision thinkers
+  const lucy = { id: "l1", name: "Lucy", description: "Curious" };
+  const dec = RP.parseSpeakerDecision(
+    JSON.stringify({ speakers: ["Jenny"], thinkers: ["Lucy", "Jenny"], reason: "Jenny answers while Lucy broods" }),
+    { presentChars: [jenny, lucy], allChars: [jenny, lucy] }
+  );
+  assert.deepEqual(dec.speakerNames, ["Jenny"]);
+  assert.deepEqual(dec.thinkerNames, ["Lucy"], "thinkers excludes active speakers");
+
+  const thPrompt = RP.buildSilentThoughtPrompt({ character: lucy, persona: { name: "Boe" }, messages: [], storyState: st });
+  assert.ok(thPrompt.length >= 2 && thPrompt[0].role === "system");
+});

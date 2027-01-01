@@ -1127,13 +1127,16 @@ export class RunEngine {
       const parsed = RP.parsePrivateChatReply(rawContent, { reasoning: res?.reasoning || "" });
       rawContent = parsed.reply;
       thought = parsed.thought;
+      if (parsed.silent) {
+        return { rawContent: "", thought, full: "", saveSp, silent: true, empty: false };
+      }
       if (cleanerOpts?.enabled && rawContent) {
         const cleaned = RP.cleanReplyText(rawContent, { ...cleanerOpts, trimIncomplete: nat?.trimIncomplete !== false });
         rawContent = cleaned.text;
         if (cleaned.thought && !thought.includes(cleaned.thought)) thought = [thought, cleaned.thought].filter(Boolean).join("\n\n");
       }
       const full = String(rawContent || "").trim();
-      return { rawContent, thought, full, saveSp, empty: RP.isEmptyVisibleReply(rawContent) };
+      return { rawContent, thought, full, saveSp, silent: false, empty: RP.isEmptyVisibleReply(rawContent) };
     }
     if (cleanerOpts?.enabled && rawContent) {
       const cleaned = RP.cleanReplyText(rawContent, { ...cleanerOpts, trimIncomplete: nat?.trimIncomplete !== false });
@@ -1144,19 +1147,24 @@ export class RunEngine {
       rawContent = ex.publicText;
       thought = ex.thought;
     }
+    const silentChk = RP.detectSilentTurn(res?.content || "", { thought: thought || res?.reasoning || "" });
+    if (silentChk.silent) {
+      return { rawContent: "", thought: silentChk.thought || thought || res?.reasoning || "", full: "", saveSp, silent: true, empty: false };
+    }
     const reasoning = res?.reasoning || "";
     const full = (reasoning ? "<think>" + reasoning + "</think>\n\n" : "") + String(rawContent || "").trim();
-    return { rawContent, thought, full, saveSp, empty: RP.isEmptyVisibleReply(rawContent) };
+    return { rawContent, thought, full, saveSp, silent: false, empty: RP.isEmptyVisibleReply(rawContent) };
   }
 
   async _rpRepairReply(r, res, { messages, sampler, cleanerOpts, speaker, members = [], nat, emitExtra = {}, isPrivateChat = false }) {
     const drafts = [];
     let cur = this._rpCleanReply(res, cleanerOpts, nat, speaker, members, { isPrivateChat });
+    if (cur.silent) return { res, ...cur, drafts };
     if (cur.empty && !r.stopRequested && !res?.err) {
       const baseMax = Number(sampler?.max_tokens) > 0 ? Number(sampler.max_tokens) : 512;
       const retrySampler = { ...sampler, max_tokens: Math.min(4096, Math.max(baseMax + 512, Math.round(baseMax * 2))) };
       const prevEffort = r.effort;
-      r.effort = { ...(prevEffort && typeof prevEffort === "object" ? prevEffort : {}), level: "off", reasoning_effort: "none" };
+      r.effort = { ...(prevEffort && typeof prevEffort === "object" ? prevEffort : {}), level: "off", reasoning_effort: "none", soft_off: true };
       this._emit(r, "rpretry", { speakerId: speaker?.id || null, reason: "Empty reply — retrying with more room" });
       r.partial = { content: "", reasoning: "" };
       try {
@@ -1370,6 +1378,52 @@ export class RunEngine {
     }
   }
 
+  // v2.11.0: record an intentional thought-only (silent) turn into the character's private mind & private chat
+  // without posting dialogue to rp_messages or triggering empty-reply retries.
+  async _rpRecordSilentThought(r, { speaker, thought = "", storyState = null, privMap = null, usePrivateChats = false, reason = "" } = {}) {
+    const th = String(thought || "").trim();
+    if (!speaker || !th) return storyState;
+    let nextStory = storyState;
+    if (storyState && typeof storyState === "object") {
+      nextStory = RP.appendThoughtToSpace(storyState, speaker.id, th, { turn: storyState.scene?.turnCount || 0, silent: true, char: speaker });
+      if (r.userId && r.convId) {
+        try {
+          await this._rest(r.userId, "PATCH", "rp_chats?id=eq." + encodeURIComponent(r.convId), { story_state: nextStory, updated_at: new Date().toISOString() }, "return=minimal");
+          this._emit(r, "rpstory", { storyState: nextStory });
+        } catch {}
+      }
+    }
+    if (usePrivateChats && privMap) {
+      const nowIso = new Date().toISOString();
+      let spSlot = privMap.get(speaker.id);
+      if (!spSlot) {
+        spSlot = {
+          meta: { id: crypto.randomUUID(), user_id: r.userId, chat_id: r.convId, character_id: speaker.id, summary: "", summary_up_to_seq: -1, seeded_up_to_seq: -1, created_at: nowIso, updated_at: nowIso },
+          entries: [],
+        };
+        privMap.set(speaker.id, spSlot);
+      }
+      const nextSeq = spSlot.entries.length ? (Math.max(...spSlot.entries.map((e) => Number(e.seq) || 0)) + 1) : 0;
+      const thoughtRow = {
+        id: crypto.randomUUID(), user_id: r.userId, chat_id: r.convId, character_id: speaker.id,
+        seq: nextSeq, kind: "turn", main_msg_id: null,
+        speaker_name: speaker.name, content: "", thought: th,
+        drafts: [], recalled_memories: [],
+        extra: { model: r.model, silent: true, ...(reason ? { reason } : {}) },
+        created_at: nowIso,
+      };
+      spSlot.entries.push(thoughtRow);
+      if (r.userId && r.convId) {
+        try {
+          await this._rest(r.userId, "POST", "rp_private_messages?on_conflict=id", [thoughtRow], "resolution=ignore-duplicates,return=minimal");
+        } catch {}
+      }
+      this._emit(r, "rpprivate", { chatId: r.convId, entries: [thoughtRow] });
+    }
+    this._emit(r, "rpsilent", { speakerId: speaker.id, speakerName: speaker.name, thought: th, reason: reason || "" });
+    return nextStory;
+  }
+
   async _runRoleplay(r) {
     await this._rpAcquire(r, "reply");
     if (r.stopRequested) { this._rpRelease(r); return this._finish(r, "stopped"); }
@@ -1435,6 +1489,14 @@ export class RunEngine {
       rawContent = repaired.rawContent;
       thought = repaired.thought;
       if (repaired.saveSp?.id) { saveSpeakerId = repaired.saveSp.id; saveSpeakerName = repaired.saveSp.name; }
+      if (repaired.silent) {
+        if (rp.storyPostTurn?.storyState && thought) {
+          rp.storyPostTurn.storyState = await this._rpRecordSilentThought(r, { speaker, thought, storyState: rp.storyPostTurn.storyState });
+        } else if (thought) {
+          this._emit(r, "rpsilent", { speakerId: saveSpeakerId, speakerName: saveSpeakerName, thought });
+        }
+        return this._finish(r, r.stopRequested ? "stopped" : "done");
+      }
       emptyVisible = repaired.empty;
     } else if (cleanerOpts.enabled && rawContent) {
       const cleaned = RP.cleanReplyText(rawContent, {
@@ -1813,6 +1875,7 @@ export class RunEngine {
 
     // Step 1: Decide speaker(s) (smart LM call or forced/fallback)
     let speakers = [];
+    let thinkers = [];
     let decision = null;
     const strategy = group?.activation_strategy || "natural_smart";
     const useSmart = !plan.forceSpeakerId && (strategy === "natural_smart" || (strategy === "natural" && nat.smartSpeaker));
@@ -1861,8 +1924,10 @@ export class RunEngine {
         };
       } else {
         speakers = parsed.speakers;
+        thinkers = Array.isArray(parsed.thinkers) ? parsed.thinkers.slice(0, 2) : [];
         decision = {
           mode: "smart", speakerIds: parsed.speakerIds, speakerNames: parsed.speakerNames,
+          thinkerIds: thinkers.map((c) => c.id), thinkerNames: thinkers.map((c) => c.name),
           reason: parsed.reason || "", events: parsed.events || [],
           raw: parsed.raw || "", promptPreview: decPrompt.promptPreview, fallback: false, presentIds,
           at: new Date().toISOString(),
@@ -1995,6 +2060,14 @@ export class RunEngine {
       let saveSp = repaired.saveSp;
       let full = repaired.full;
       const turnDrafts = Array.isArray(repaired.drafts) ? repaired.drafts.slice() : [];
+      if (repaired.silent) {
+        storyState = await this._rpRecordSilentThought(r, { speaker: sp, thought, storyState, privMap, usePrivateChats, reason: "chose to think silently" });
+        continue;
+      }
+      if (repaired.silent) {
+        storyState = await this._rpRecordSilentThought(r, { speaker: sp, thought, storyState, privMap, usePrivateChats, reason: "chose to think silently" });
+        continue;
+      }
       if (repaired.empty) {
         this._emit(r, "rpempty", { speakerId: sp.id, speakerName: sp.name, message: sp.name + " returned an empty reply. Retry?" });
         continue;
@@ -2044,10 +2117,38 @@ export class RunEngine {
         });
         await this._rpMaybeSummarizePrivateChat(r, privMap, { speaker: saveSp, nat });
       }
-      if (!r.stopRequested && storyState) {
+      if (thought && storyState && saveSp?.id) {
+        storyState = RP.appendThoughtToSpace(storyState, saveSp.id, thought, { turn: storyState.scene?.turnCount || 0, silent: false, char: saveSp });
+      }
+      if (!r.stopRequested && storyState && i === speakers.length - 1) {
         await this._rpStorySlot(r, { storyState, turnMessages, allChars: activeGroupMembers, presentIds, userName, allowProactive: !!plan.allowProactive, allowWorldEvent: !!plan.allowWorldEvent, nextSeq });
         const freshMid = await this._rpLoadStoryState(r);
-        if (freshMid) { storyState = RP.normalizeStoryState(freshMid);  }
+        if (freshMid) { storyState = RP.normalizeStoryState(freshMid); }
+      }
+    }
+
+    // v2.11.0: low-priority, capped silent thought beats for non-speaking thinkers (never blocks speakers, never triggers follow-ups)
+    if (!r.stopRequested && thinkers.length && storyState) {
+      for (const thChar of thinkers.slice(0, 2)) {
+        if (r.stopRequested) break;
+        try {
+          const privSlot = usePrivateChats ? privMap?.get(thChar.id) : null;
+          const charMems = memoriesByChar[thChar.id] || [];
+          const recentQuery = turnMessages.slice(-4).map((m) => RP.extractThought(RP.activeSwipeText(m)).publicText).join(" ");
+          const recalled = storyState?.settings?.characterSpaces
+            ? RP.recallCharacterMemories(charMems, recentQuery, { currentTurn: storyState.scene?.turnCount || 0 }).recalled
+            : [];
+          const thMsgs = RP.buildSilentThoughtPrompt({
+            character: thChar, groupMembers: activeGroupMembers, persona, messages: turnMessages,
+            storyState, recalledMemories: recalled, privateEntries: privSlot?.entries || [], privateSummary: privSlot?.meta?.summary || "",
+          });
+          const rawTh = await this._lmSimpleCall(r, thMsgs, { maxTokens: 180, temperature: 0.75, timeoutMs: 25000, noThink: true });
+          const ex = RP.extractThought(rawTh);
+          const cleanTh = (ex.thought || ex.publicText || "").replace(/<\/?(?:thought|think|silent|pass)\s*\/?>/gi, "").trim();
+          if (cleanTh) {
+            storyState = await this._rpRecordSilentThought(r, { speaker: thChar, thought: cleanTh, storyState, privMap, usePrivateChats, reason: "private reaction" });
+          }
+        } catch {}
       }
     }
 
