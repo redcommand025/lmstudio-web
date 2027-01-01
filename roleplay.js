@@ -437,6 +437,35 @@
     renderAll();
     L.jumpToBottom({ instant: true });
     updateSend();
+    if (chatId) resumeActiveRoleplayRun(chatId).catch(() => {});
+  }
+
+  // If this page reloads while the rig is still writing a reply, keep watching that run
+  // so the next send is queued instead of colliding with it.
+  async function resumeActiveRoleplayRun(chatId) {
+    if (!rigRunsUsable() || S.generating || S.currentChatId !== chatId) return;
+    let active = null;
+    try { active = await activeRoleplayRun(chatId); } catch { return; }
+    if (!active || S.generating || S.currentChatId !== chatId) return;
+    S.generating = true;
+    S.activeRunId = active.id;
+    renderBar();
+    updateSend();
+    try {
+      const grp = currentGroup();
+      if (grp) await consumeRoleplayTurnRun(active.id, currentChat());
+      else await consumeRoleplayRun(active.id, null);
+      const { data } = await sb.from("rp_messages").select("*").eq("chat_id", chatId).order("seq", { ascending: true }).order("created_at", { ascending: true }).limit(1000);
+      if (S.currentChatId === chatId && Array.isArray(data)) S.messages = data;
+    } catch (e) {
+      if (e.name !== "AbortError" && !e.rpConflict) console.warn("Couldn't resume the roleplay reply:", e.message || e);
+    } finally {
+      if (S.currentChatId === chatId) {
+        S.generating = false; S.activeRunId = null; S.abortCtrl = null;
+        renderMessages(); renderBar(); updateSend();
+        if (!S.drainingQueue && !S.stopFlag && S.queue.length) setTimeout(() => { drainQueue().catch(() => {}); }, 0);
+      }
+    }
   }
 
   async function startChatWithCharacter(charId) {
@@ -705,6 +734,48 @@
     return { text: cur.text, thought: cur.thought, empty: cur.empty, speaker: saveSp };
   }
 
+
+  // v2.10.1: a roleplay start can race the previous reply (stream dropped, page reloaded, or an older
+  // helper that still answers 409). Wait for that chat's active run and retry instead of showing a failure.
+  function isRunConflict(e) {
+    return e && (e.status === 409 || /already has a run in progress/i.test(String(e.message || "")));
+  }
+  async function activeRoleplayRun(convId) {
+    const { runs } = await rigApi("/api/runs", { timeout: 8000 });
+    return (runs || []).find((r) => r.convId === convId && (r.status === "running" || r.status === "waiting") && !String(r.id || "").endsWith("-bg")) || null;
+  }
+  async function startRoleplayRun(payload) {
+    const clientId = payload.clientId || (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random().toString(16).slice(2));
+    const body = JSON.stringify({ ...payload, clientId });
+    let delay = 400;
+    const deadline = Date.now() + 10 * 60 * 1000;
+    for (;;) {
+      try {
+        return await rigApi("/api/runs", { method: "POST", timeout: 20000, headers: vaultHeaders(), body });
+      } catch (e) {
+        if (!isRunConflict(e) || S.stopFlag || Date.now() > deadline) {
+          if (isRunConflict(e)) {
+            const quiet = new Error("Waiting for the previous reply to finish.");
+            quiet.rpConflict = true;
+            throw quiet;
+          }
+          throw e;
+        }
+        showTyping({ speakerId: null, speakerName: "", label: "Waiting for the previous reply…" });
+        const until = Date.now() + delay;
+        while (Date.now() < until && !S.stopFlag) await new Promise((res) => setTimeout(res, 150));
+        try {
+          const active = await activeRoleplayRun(payload.convId);
+          if (active && Date.now() < deadline) {
+            // Still busy: keep waiting. The retry below starts only once the chat is free,
+            // unless a newer helper queued this start itself (then POST succeeds).
+          }
+        } catch {}
+        delay = Math.min(2000, Math.round(delay * 1.5));
+      }
+    }
+  }
+
   async function runGeneration({ speakerChar = null, mode = "normal", swipeMsg = null, continueMsg = null, impersonateHint = "", whisperToId = null, allowProactive = false } = {}) {
     const optsWhisperToId = whisperToId;
     const c = currentChat();
@@ -802,13 +873,10 @@
           ...(swipeMsg ? { swipeMsgId: swipeMsg.id, prevSwipes: swipeMsg.swipes || [RP().activeSwipeText(swipeMsg)], prevExtra: swipeMsg.extra || {} } : {}),
           ...(continueMsg ? { continueMsgId: continueMsg.id, prevSwipes: continueMsg.swipes || [RP().activeSwipeText(continueMsg)], continueSwipeId: Number(continueMsg.swipe_id) || 0 } : {}),
         };
-        const started = await rigApi("/api/runs", {
-          method: "POST", timeout: 20000, headers: vaultHeaders(),
-          body: JSON.stringify({
+        const started = await startRoleplayRun({
             kind: "roleplay", convId: c.id, model, effort: state.effort || null,
             messages: built.messages, sampler: mergedSampler, rp: rpMeta,
             session: await sessionPayload(),
-          }),
         });
         const runId = started.run?.id || started.id;
         S.activeRunId = runId;
@@ -883,7 +951,7 @@
       if (sumCheck.needed) runRollingSummary(c, sumCheck.slice, sumCheck.upToId).catch(() => {});
       return true;
     } catch (e) {
-      if (e.name !== "AbortError") toast("Generation failed: " + (e.message || e), true);
+      if (e.name !== "AbortError" && !e.rpConflict) toast("Generation failed: " + (e.message || e), true);
       return false;
     } finally {
       S.generating = false; S.activeRunId = null; S.abortCtrl = null; S.speakingCharId = null;
@@ -938,13 +1006,10 @@
           allowProactive: !!S.autoRunning || !!optsAllowProactive,
           allowWorldEvent: !!optsAllowWorldEvent,
         };
-        const started = await rigApi("/api/runs", {
-          method: "POST", timeout: 20000, headers: vaultHeaders(),
-          body: JSON.stringify({
+        const started = await startRoleplayRun({
             kind: "roleplay", convId: c.id, model, effort: state.effort || null,
             sampler, rp: { turnPlan },
             session: await sessionPayload(),
-          }),
         });
         const runId = started.run?.id || started.id;
         S.activeRunId = runId;
@@ -968,7 +1033,7 @@
       if (sumCheck.needed) runRollingSummary(c, sumCheck.slice, sumCheck.upToId).catch(() => {});
       return !S.stopFlag;
     } catch (e) {
-      if (e.name !== "AbortError") toast("Generation failed: " + (e.message || e), true);
+      if (e.name !== "AbortError" && !e.rpConflict) toast("Generation failed: " + (e.message || e), true);
       return false;
     } finally {
       S.generating = false; S.activeRunId = null; S.abortCtrl = null; S.speakingCharId = null;
@@ -988,15 +1053,25 @@
   async function consumeRoleplayTurnRun(runId, chat) {
     const ctrl = new AbortController();
     S.abortCtrl = ctrl;
-    const res = await fetch(L.rigBase + "/api/runs/" + encodeURIComponent(runId) + "/events", {
-      headers: { Authorization: "Bearer " + helperToken(), ...vaultHeaders() },
-      signal: ctrl.signal,
-    });
-    if (!res.ok) throw new Error("Run stream HTTP " + res.status);
-    const reader = res.body.getReader();
-    const dec = new TextDecoder();
+    let afterSeq = 0, sawEnd = false;
     let buf = "", curContent = "", curReasoning = "", errMsg = null;
+    for (;;) {
+    let res;
+    try {
+      res = await fetch(L.rigBase + "/api/runs/" + encodeURIComponent(runId) + "/events?after=" + afterSeq, {
+        headers: { Authorization: "Bearer " + helperToken(), ...vaultHeaders() },
+        signal: ctrl.signal,
+      });
+    } catch (e) {
+      if (e.name === "AbortError" || S.stopFlag) throw e;
+      res = null;
+    }
+    if (res && !res.ok) throw new Error("Run stream HTTP " + res.status);
+    const reader = res && res.body ? res.body.getReader() : null;
+    const dec = new TextDecoder();
+    buf = "";
     while (true) {
+      if (!reader) break;
       const { value, done } = await reader.read();
       if (done) break;
       buf += dec.decode(value, { stream: true });
@@ -1009,6 +1084,7 @@
         }
         if (!evData) continue;
         let env = null; try { env = JSON.parse(evData); } catch { continue; }
+        if (Number.isFinite(env.seq)) afterSeq = Math.max(afterSeq, env.seq);
         const evType = env.type || "";
         const j = env.data || {};
         if (evType === "rpdecision") {
@@ -1075,12 +1151,23 @@
         } else if (evType === "error") {
           errMsg = j.message || "Generation error";
         } else if (evType === "end") {
+          sawEnd = true;
           if (errMsg) throw new Error(errMsg);
           return;
         }
       }
     }
+    if (sawEnd) { if (errMsg) throw new Error(errMsg); return; }
+    if (S.stopFlag) { if (errMsg) throw new Error(errMsg); return; }
+    let live = null;
+    try { live = (await rigApi("/api/runs/" + encodeURIComponent(runId), { timeout: 8000 })).run; } catch { live = null; }
+    if (live && (live.status === "running" || live.status === "waiting")) {
+      await new Promise((res) => setTimeout(res, 600));
+      continue;
+    }
     if (errMsg) throw new Error(errMsg);
+    return;
+    }
   }
 
   async function runGroupTurnDirect({ c, grp, nat, model, charsById, forceSpeaker, sampler, persona, userName, presentIds }) {
@@ -1234,15 +1321,25 @@
   async function consumeRoleplayRun(runId, streamRow) {
     const ctrl = new AbortController();
     S.abortCtrl = ctrl;
-    const res = await fetch(L.rigBase + "/api/runs/" + encodeURIComponent(runId) + "/events", {
-      headers: { Authorization: "Bearer " + helperToken(), ...vaultHeaders() },
-      signal: ctrl.signal,
-    });
-    if (!res.ok) throw new Error("Run stream HTTP " + res.status);
-    const reader = res.body.getReader();
-    const dec = new TextDecoder();
+    let afterSeq = 0, sawEnd = false;
     let buf = "", content = "", reasoning = "", rpmsg = null, errMsg = null;
+    for (;;) {
+    let res;
+    try {
+      res = await fetch(L.rigBase + "/api/runs/" + encodeURIComponent(runId) + "/events?after=" + afterSeq, {
+        headers: { Authorization: "Bearer " + helperToken(), ...vaultHeaders() },
+        signal: ctrl.signal,
+      });
+    } catch (e) {
+      if (e.name === "AbortError" || S.stopFlag) throw e;
+      res = null;
+    }
+    if (res && !res.ok) throw new Error("Run stream HTTP " + res.status);
+    const reader = res && res.body ? res.body.getReader() : null;
+    const dec = new TextDecoder();
+    buf = "";
     while (true) {
+      if (!reader) break;
       const { value, done } = await reader.read();
       if (done) break;
       buf += dec.decode(value, { stream: true });
@@ -1255,6 +1352,7 @@
         }
         if (!evData) continue;
         let env = null; try { env = JSON.parse(evData); } catch { continue; }
+        if (Number.isFinite(env.seq)) afterSeq = Math.max(afterSeq, env.seq);
         const evType = env.type || "";
         const j = env.data || {};
         if (evType === "delta") {
@@ -1273,11 +1371,24 @@
           renderBar();
         }
         else if (evType === "error") { errMsg = j.message || "Generation error"; }
-        else if (evType === "end") { if (errMsg) throw new Error(errMsg); return { content: (reasoning ? "<think>" + reasoning + "</think>\n\n" : "") + content, rpmsg }; }
+        else if (evType === "end") { sawEnd = true; if (errMsg) throw new Error(errMsg); return { content: (reasoning ? "<think>" + reasoning + "</think>\n\n" : "") + content, rpmsg }; }
+      }
+    }
+    if (sawEnd) {
+      if (errMsg) throw new Error(errMsg);
+      return { content: (reasoning ? "<think>" + reasoning + "</think>\n\n" : "") + content, rpmsg };
+    }
+    if (!S.stopFlag) {
+      let live = null;
+      try { live = (await rigApi("/api/runs/" + encodeURIComponent(runId), { timeout: 8000 })).run; } catch { live = null; }
+      if (live && (live.status === "running" || live.status === "waiting")) {
+        await new Promise((res) => setTimeout(res, 600));
+        continue;
       }
     }
     if (errMsg) throw new Error(errMsg);
     return { content: (reasoning ? "<think>" + reasoning + "</think>\n\n" : "") + content, rpmsg };
+    }
   }
 
   async function streamDirectLm(model, messages, sampler, streamRow, cleanerOpts = { enabled: false }) {

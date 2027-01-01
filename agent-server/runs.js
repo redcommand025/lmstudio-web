@@ -536,7 +536,13 @@ export class RunEngine {
     const cid = typeof body.clientId === "string" && /^[\w-]{8,64}$/.test(body.clientId) ? body.clientId : null;
     if (cid) { const dup = [...this.runs.values()].find((r) => r.opts?.clientId === cid && r.convId === body.convId); if (dup) return { ...this.summary(dup), deduped: true }; }
     const active = [...this.runs.values()].filter((r) => ACTIVE.has(r.status));
-    if (active.some((r) => r.convId === body.convId)) throw Object.assign(new Error("This conversation already has a run in progress."), { status: 409 });
+    // Roleplay replies for the same chat are serialized by _rpAcquire (one LM job at a time).
+    // A second roleplay start waits its turn instead of failing with 409. Chat/agent still reject a collision.
+    if (active.some((r) => r.convId === body.convId)) {
+      const blockers = active.filter((r) => r.convId === body.convId);
+      const roleplayQueue = kind === "roleplay" && blockers.every((b) => b.kind === "roleplay");
+      if (!roleplayQueue) throw Object.assign(new Error("This conversation already has a run in progress."), { status: 409 });
+    }
     if (active.length >= MAX_ACTIVE) throw Object.assign(new Error(`The rig is already running ${MAX_ACTIVE} prompts. Wait for one to finish or stop one.`), { status: 429 });
     let userId = null;
     if (body.session) { try { userId = this.setSession(body.session); } catch (e) { throw Object.assign(e, { status: 400 }); } }

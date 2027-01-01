@@ -31,6 +31,8 @@ A pure static site (HTML/CSS/JS) hosted on GitHub Pages. The multi-step work run
 
 ### Roleplay mode (v2.5.0 / v2.7.0)
 
+**New in v2.10.1 (Roleplay run collision):** Roleplay waits for a reply that is still running instead of showing “This conversation already has a run in progress.” A dropped event stream reconnects, and reopening the chat reattaches to a reply still running on the rig.
+
 **New in v2.10.0 (Living character personality & autonomy):** Roleplay characters now maintain a living private inner state (feeling + cause, immediate want, what they're hiding, and current read on others), automatically seed starting goals and a secret from their card when a scene begins (`seedStartingGoals`, ON by default), and use voice anchors, show-don't-tell rules, behavioral need cues, and automatic action-tic anti-repetition (`characterAutonomy`, ON by default). Also fixes Separate Character Chats so Story Prose Rules and needs always apply inside `<reply>`.
 
 **New in v2.9.0 (Separate character chats):** Roleplay groups have an opt-in **Separate character chats** mode where each character thinks and drafts inside their own isolated private perspective log before posting only their finished outward reply to the main chat. Author view adds private-chat tabs to inspect perceptions, whispers, private reasoning, discarded drafts, and rolling summaries; hidden in Character view and under Privacy Lock.

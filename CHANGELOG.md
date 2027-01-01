@@ -4,6 +4,12 @@ All notable changes to [LM Studio Web](README.md). Newest first.
 
 Entries from 1.6.1 to 1.7.42 are the detailed release notes that used to live in the README, kept word for word. Earlier versions had no separate release notes: the next part keeps the feature descriptions the old README carried for them (also word for word), and the last part lists every commit from the git history.
 
+## 2.10.1: Roleplay no longer fails with “already has a run in progress”
+
+- **Roleplay run collision:** a new Roleplay reply no longer fails with “This conversation already has a run in progress.” If the previous reply is still running on the rig (the page lost the event stream, or the page was reloaded), the helper queues the next Roleplay run for that chat and runs it after the current one. Older helpers that still answer 409 are retried with a short backoff, and that case is not shown as a generation failure.
+- **Dropped streams:** if the Roleplay event stream ends before the run’s end event, the page reconnects while the run is still active instead of unlocking the composer early.
+- **Reload:** opening a Roleplay chat reattaches to a reply that is still running on the rig.
+
 ## 2.10.0: Living character personality, inner state, and autonomy in Roleplay mode
 
 - **Per-character inner state:** each character's private space now tracks structured `inner` state — current feeling with cause, what they want right now, what they're hiding/holding back, and their current read on other characters. Updated automatically by the background story extractor (zero extra LLM calls), rendered into both shared-chat and Separate Character Chats prompts, and editable in the Character Mind inspector.
