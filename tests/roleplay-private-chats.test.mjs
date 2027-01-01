@@ -254,3 +254,44 @@ test("all private-chat prompts never emit non-initial system messages or consecu
   checkSeq(RP.buildPrivateDraftRevisePrompt({ character: jenny, draftReply: "Hi!", draftThought: "Nice" }), "buildPrivateDraftRevisePrompt");
   checkSeq(RP.buildPrivateSummaryMessages("Old", [{ kind: "perception", content: "[Scene] Boe: Hi" }], { charName: "Jenny" }), "buildPrivateSummaryMessages");
 });
+
+test("v2.10.0: buildPrivateChatPrompt injects prose rules, needsConfig, inner state, voice anchors, and autonomy rules", () => {
+  const pip = {
+    id: "c_pip",
+    name: "Pip",
+    description: "Restless street scavenger.",
+    personality: "Fast-talking, defensive, cocky on the surface.",
+    mes_example: '<START>\n{{user}}: Empty your pockets.\n{{char}}: "What, now I\'m on trial?"',
+  };
+  let st = RP.normalizeStoryState({
+    settings: {
+      characterSpaces: true,
+      proseRulesEnabled: true,
+      proseRulesPreset: "third_person",
+      proseRulesText: "Write in third-person past tense. Never switch to first person.",
+      characterAutonomy: true,
+    },
+  });
+  st = RP.applyCharacterSeedResult(st, pip.id, {
+    longTerm: ["Prove worth to the crew"],
+    shortTerm: ["Keep the stolen badge hidden"],
+    secret: "Pocketed a Watch sergeant badge",
+    inner: { mood: "nervous", cause: "Gideon is glaring", want: "change the subject", hiding: "the silver badge" },
+  }, { char: pip });
+
+  const built = RP.buildPrivateChatPrompt({
+    character: pip,
+    groupMembers: [pip],
+    persona: { name: "Rowan" },
+    privateEntries: [{ seq: 0, kind: "perception", content: "[Scene] Rowan: Tell me that isn't a badge." }],
+    storyState: st,
+    naturalSettings: { separateChats: true },
+  });
+  const sys = built.messages[0].content;
+  assert.equal(built.storyMeta.proseRulesApplied, true, "proseRulesApplied should be true");
+  assert.equal(built.storyMeta.goalsCount, 2, "goalsCount should reflect seeded goals");
+  assert.ok(sys.includes("Write in third-person past tense"), "prose rules injected in private chat");
+  assert.ok(sys.includes("Current feeling: nervous"), "inner state injected in private chat");
+  assert.ok(sys.includes("[Living Character Rules for Pip]"), "autonomy block injected in private chat");
+  assert.ok(sys.includes("[Voice anchor for Pip:"), "voice anchor injected in private chat");
+});

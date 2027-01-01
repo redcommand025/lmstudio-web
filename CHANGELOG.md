@@ -4,6 +4,14 @@ All notable changes to [LM Studio Web](README.md). Newest first.
 
 Entries from 1.6.1 to 1.7.42 are the detailed release notes that used to live in the README, kept word for word. Earlier versions had no separate release notes: the next part keeps the feature descriptions the old README carried for them (also word for word), and the last part lists every commit from the git history.
 
+## 2.10.0: Living character personality, inner state, and autonomy in Roleplay mode
+
+- **Per-character inner state:** each character's private space now tracks structured `inner` state — current feeling with cause, what they want right now, what they're hiding/holding back, and their current read on other characters. Updated automatically by the background story extractor (zero extra LLM calls), rendered into both shared-chat and Separate Character Chats prompts, and editable in the Character Mind inspector.
+- **Auto-seed starting goals & secret (`seedStartingGoals`, default ON):** when a chat starts or a character first joins with empty goals and secrets, the engine seeds 1–2 long-term goals, 1–2 immediate scene goals, a fitting secret (if implied by the card/scenario), and initial inner state so characters begin every scene with concrete wants and stakes.
+- **Living character autonomy & voice anchors (`characterAutonomy`, default ON):** injects concise voice anchors (temperament + dialogue samples from the character card), anti-assistant autonomy rules (permission to disagree, refuse, deflect, guard secrets, and act without polling the user), show-don't-tell emotional guidance, behavioral need cues, and automatic recent action-tic anti-repetition.
+- **Separate Character Chats prompt fix:** fixed a bug where Separate Character Chats (`buildPrivateChatPrompt`) did not inject Story Prose Rules or the story's `needsConfig`/relationships into the character space (which previously caused POV slips and thin 1-line summaries), and strengthened the `<thought>`/`<reply>` turn instructions.
+- **Background JSON calls on reasoning models:** disabled thinking (`reasoning_effort: "none"` + `/no_think` with fallback) and raised timeouts on helper-side Roleplay utility calls (story extraction, character seeding, speaker/follow-up checks) so reasoning models like Qwen3.8 no longer time out before saving extracted moods, needs, goals, and memories.
+- **New sampler preset:** added **Living Characters** (`temperature: 0.9`, `min_p: 0.06`, `repeat_penalty: 1.13`) for expressive, less-repetitive character replies.
 ## 2.9.0: Separate character chats in Roleplay mode
 
 - **Per-character private chats:** new opt-in per-group setting ("Separate character chats", OFF by default) in Group Settings and Section 8 of ✨ Natural, with help subtitles explaining the LM Studio prompt-cache speed tradeoff. When enabled, each character gets their own isolated private perspective log (`rp_private_chats` and `rp_private_messages` with per-user RLS).

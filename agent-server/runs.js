@@ -1005,7 +1005,7 @@ export class RunEngine {
     }
   }
 
-  async _lmSimpleCall(r, messages, { maxTokens = 140, temperature = 0.2, timeoutMs = 15000 } = {}) {
+  async _lmSimpleCall(r, messages, { maxTokens = 140, temperature = 0.2, timeoutMs = 35000, noThink = true } = {}) {
     const ctrl = new AbortController();
     if (r.bgJob) { r.bgJob.ctrl = ctrl; if (r.bgJob.cancelled) ctrl.abort(); }
     else r.ctrl = ctrl;
@@ -1014,11 +1014,22 @@ export class RunEngine {
     const headers = { "Content-Type": "application/json" };
     if (this.cfg.lmstudioToken) headers.Authorization = "Bearer " + this.cfg.lmstudioToken;
     try {
-      const body = { model: r.model, messages, stream: false, temperature, max_tokens: maxTokens };
+      const baseBody = { model: r.model, messages, stream: false, temperature, max_tokens: maxTokens };
+      const body = noThink ? applyEffort({ ...baseBody, messages: messages.map((m) => ({ ...m })) }, { reasoning_effort: "none", soft_off: true }) : baseBody;
       const send = (b) => longFetch(this.cfg.lmstudioUrl.replace(/\/+$/, "") + "/v1/chat/completions", {
         method: "POST", headers, body: JSON.stringify(b), signal: ctrl.signal,
       });
-      const res = await RP.fetchNormalizedChat(send, body, ctrl.signal);
+      let res = await RP.fetchNormalizedChat(send, body, ctrl.signal);
+      if (!res.ok && noThink && "reasoning_effort" in body) {
+        const errTxt = await res.text().catch(() => "");
+        if (isReasoningEffortRejection(res.status, errTxt)) {
+          const stripped = stripRejectedEffort(body, errTxt) || { ...body };
+          delete stripped.reasoning_effort;
+          res = await RP.fetchNormalizedChat(send, stripped, ctrl.signal);
+        } else {
+          throw new Error("LM HTTP " + res.status);
+        }
+      }
       if (!res.ok) throw new Error("LM HTTP " + res.status);
       const j = await res.json();
       return String(j?.choices?.[0]?.message?.content || "");
@@ -1385,6 +1396,21 @@ export class RunEngine {
         }
       : { enabled: false };
 
+    const singleMembersPre = Array.isArray(rp.storyPostTurn?.characters) ? rp.storyPostTurn.characters.map((c) => RP.normalizeCharacter(c)) : [];
+    if (rp.storyPostTurn?.storyState && singleMembersPre.length && rp.role !== "user" && !rp.ephemeral && !rp.swipeMsgId && !rp.continueMsgId) {
+      const targetCh = singleMembersPre.find((c) => c.id === rp.speakerId) || singleMembersPre[0];
+      const seeded = await this._rpMaybeSeedCharacterSpaces(r, rp.storyPostTurn.storyState, targetCh ? [targetCh] : singleMembersPre, { userName: rp.userName || "User" });
+      if (seeded.seededCount > 0) {
+        rp.storyPostTurn.storyState = seeded.storyState;
+        if (targetCh && msgs.length && msgs[0]?.role === "system" && typeof msgs[0].content === "string") {
+          const sp = RP.ensureCharacterSpace(seeded.storyState, targetCh.id, targetCh);
+          const fmt = RP.formatCharacterSpaceForPrompt({ char: targetCh, space: sp, needsConfig: seeded.storyState.settings.needsConfig, userName: rp.userName || "User", settings: seeded.storyState.settings });
+          if (fmt.text && !msgs[0].content.includes("[PRIVATE MIND OF " + targetCh.name.toUpperCase())) {
+            msgs[0] = { ...msgs[0], content: msgs[0].content + "\n\n" + fmt.text };
+          }
+        }
+      }
+    }
     let res = await this._streamRoleplayOnce(r, msgs, s, cleanerOpts);
     let rawContent = res.content;
     let thought = "";
@@ -1492,6 +1518,38 @@ export class RunEngine {
   }
 
   // ---------- roleplay Story Mode post-turn (v2.7.0): combined extraction, memories, NPCs, proactive & world events ----------
+  async _rpMaybeSeedCharacterSpaces(r, storyState, chars = [], { scenario = "", group = null, userName = "User" } = {}) {
+    if (!storyState || typeof storyState !== "object" || r.stopRequested) return { storyState, seededCount: 0 };
+    let st = RP.normalizeStoryState(storyState);
+    if (!st.settings.characterSpaces || !st.settings.seedStartingGoals) return { storyState: st, seededCount: 0 };
+    let seededCount = 0;
+    for (const rawCh of (Array.isArray(chars) ? chars : [])) {
+      if (r.stopRequested) break;
+      const ch = RP.normalizeCharacter(rawCh);
+      if (!ch.id) continue;
+      const sp = RP.ensureCharacterSpace(st, ch.id, ch);
+      if (sp.seeded || sp.goals.longTerm.length || sp.goals.shortTerm.length || sp.secrets.length) continue;
+      try {
+        const seedMsgs = RP.buildCharacterSeedPrompt({ character: ch, scenario: scenario || group?.scenario_override || ch.scenario || "", group, userName });
+        const raw = await this._lmSimpleCall(r, seedMsgs, { maxTokens: 320, temperature: 0.35, timeoutMs: 45000 });
+        const parsed = RP.parseCharacterSeedResult(raw);
+        if (parsed.ok) {
+          st = RP.applyCharacterSeedResult(st, ch.id, parsed, { char: ch });
+          seededCount++;
+        }
+      } catch (e) {
+        if (!r.stopRequested) this.log.warn?.(`[runs] character seed skipped (${ch.name}): ${e.message || e}`);
+      }
+    }
+    if (seededCount > 0 && r.userId && r.convId && !r.stopRequested) {
+      try {
+        await this._rest(r.userId, "PATCH", "rp_chats?id=eq." + encodeURIComponent(r.convId), { story_state: st, updated_at: new Date().toISOString() }, "return=minimal");
+        this._emit(r, "rpstory", { storyState: st, seededCount });
+      } catch (e) { this.log.warn?.(`[runs] seeded story_state save failed: ${e.message || e}`); }
+    }
+    return { storyState: st, seededCount };
+  }
+
   async _runStoryPostTurn(r, { storyState, turnMessages, allChars, presentIds, userName, whisperToId = null, allowProactive = false, allowWorldEvent = false, nextSeq = 0 } = {}) {
     if (!storyState || typeof storyState !== "object" || r.stopRequested) return { storyState, nextSeq };
     let st = RP.normalizeStoryState(storyState);
@@ -1522,7 +1580,7 @@ export class RunEngine {
           includeMemories,
           includeGoals,
         });
-        const raw = await this._lmSimpleCall(r, exMsgs, { maxTokens: 420, temperature: 0.15, timeoutMs: 18000 });
+        const raw = await this._lmSimpleCall(r, exMsgs, { maxTokens: 480, temperature: 0.15, timeoutMs: 45000 });
         const parsed = RP.parseExtractionResult(raw);
         if (parsed.ok) {
           const applied = RP.applyExtractionResult(st, parsed, {
@@ -1858,6 +1916,10 @@ export class RunEngine {
       const recalled = storyState?.settings?.characterSpaces
         ? RP.recallCharacterMemories(charMems, recentQuery, { currentTurn: storyState.scene?.turnCount || 0 }).recalled
         : [];
+      if (storyState?.settings?.characterSpaces && storyState?.settings?.seedStartingGoals) {
+        const seeded = await this._rpMaybeSeedCharacterSpaces(r, storyState, [sp], { scenario: group?.scenario_override || "", group, userName });
+        if (seeded.seededCount > 0) storyState = seeded.storyState;
+      }
       const privSlot = usePrivateChats ? privMap?.get(sp.id) : null;
       const buildForSpeaker = (antiRepeatPhrases = []) => usePrivateChats
         ? RP.buildPrivateChatPrompt({
@@ -2169,6 +2231,10 @@ export class RunEngine {
       const recalled = storyState?.settings?.characterSpaces
         ? RP.recallCharacterMemories(charMems, recentQuery, { currentTurn: storyState.scene?.turnCount || 0 }).recalled
         : [];
+      if (storyState?.settings?.characterSpaces && storyState?.settings?.seedStartingGoals) {
+        const seeded = await this._rpMaybeSeedCharacterSpaces(r, storyState, [sp], { scenario: group?.scenario_override || "", group, userName });
+        if (seeded.seededCount > 0) storyState = seeded.storyState;
+      }
       const privSlot = usePrivateChats ? privMap?.get(sp.id) : null;
       const buildForSpeaker = (antiRepeatPhrases = []) => usePrivateChats
         ? RP.buildPrivateChatPrompt({

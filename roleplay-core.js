@@ -733,7 +733,7 @@ export function pickNextSpeaker(group, charactersById, messages = [], opts = {})
 // 6. Templates, Sampler Presets & Prompt Builder
 // =============================================================================
 export const DEFAULT_SYSTEM_PROMPT =
-  "Write {{char}}'s next reply in a fictional roleplay between {{char}} and {{user}}. Stay in character, be descriptive, and advance the story naturally without writing dialogue or actions for {{user}}.";
+  "Write {{char}}'s next reply in a fictional roleplay with {{user}}. Act as {{char}} — a real, autonomous person with their own feelings, habits, limits, and agenda, not a helpful assistant. Stay strictly in character, show emotion through action and subtext, and move the scene forward without speaking or acting for {{user}}.";
 
 export const TEMPLATE_PRESETS = {
   chat_completion: {
@@ -784,6 +784,7 @@ export const SAMPLER_PRESETS = {
   creative: { id: "creative", name: "Creative / High Temp", temperature: 1.1, top_p: 0.95, top_k: 0, min_p: 0.08, repeat_penalty: 1.12, max_tokens: 768, stop: [], seed: -1 },
   focused: { id: "focused", name: "Focused / Consistent", temperature: 0.65, top_p: 0.9, top_k: 40, min_p: 0.05, repeat_penalty: 1.08, max_tokens: 512, stop: [], seed: -1 },
   midnight: { id: "midnight", name: "Midnight Enigma", temperature: 0.98, top_p: 0.92, top_k: 100, min_p: 0.05, repeat_penalty: 1.15, max_tokens: 640, stop: [], seed: -1 },
+  living: { id: "living", name: "Living Characters", temperature: 0.9, top_p: 0.93, top_k: 50, min_p: 0.06, repeat_penalty: 1.13, max_tokens: 512, stop: [], seed: -1 },
   deterministic: { id: "deterministic", name: "Deterministic", temperature: 0.2, top_p: 1.0, top_k: 20, min_p: 0.0, repeat_penalty: 1.05, max_tokens: 512, stop: [], seed: 42 },
 };
 
@@ -986,6 +987,98 @@ export async function fetchNormalizedChat(send, body, signal = null) {
   return send({ ...body, messages: normalizeChatMessages(body.messages, { strict: true }) });
 }
 
+export function extractVoiceAnchors(character = null) {
+  const ch = character && typeof character === "object" ? character : {};
+  const name = String(ch.name || "Character").trim();
+  const quotes = [];
+  const collectQuotes = (txt) => {
+    if (!txt) return;
+    const re = /"([^"\r\n]{8,95})"/g;
+    let m;
+    while ((m = re.exec(String(txt))) && quotes.length < 3) {
+      const q = m[1].trim();
+      if (q && !quotes.some((x) => x.toLowerCase() === q.toLowerCase())) quotes.push(q);
+    }
+  };
+  if (ch.mes_example) {
+    const lines = String(ch.mes_example).split(/\r?\n/);
+    for (const line of lines) {
+      if (/^\s*(?:\{\{char\}\}|char|assistant)/i.test(line) || (name && line.toLowerCase().includes(name.toLowerCase() + ":"))) {
+        collectQuotes(line);
+      }
+    }
+    if (!quotes.length) collectQuotes(ch.mes_example);
+  }
+  if (quotes.length < 2 && ch.first_mes) collectQuotes(ch.first_mes);
+  const pers = String(ch.personality || "").replace(/\s+/g, " ").trim();
+  if (!quotes.length && !pers) return "";
+  const parts = [];
+  if (pers) parts.push("Temperament & cadence: " + pers.slice(0, 140));
+  if (quotes.length) parts.push("Voice samples: " + quotes.slice(0, 2).map((q) => '"' + q + '"').join(" / "));
+  return "[Voice anchor for " + name + ": " + parts.join(" | ") + "]";
+}
+
+export function extractRecentActionTics(messages = [], activeChar = null, { limit = 4 } = {}) {
+  if (!Array.isArray(messages) || messages.length < 2) return [];
+  const own = [];
+  for (let i = messages.length - 1; i >= 0 && own.length < 4; i--) {
+    const m = messages[i];
+    if (!m || m.hidden) continue;
+    if (m.kind === "turn") {
+      own.push(String(m.content || ""));
+    } else if (m.role === "assistant" && !m.is_system && (!activeChar || isOwnHistoryMessage(m, activeChar))) {
+      own.push(extractThought(activeSwipeText(m)).publicText);
+    }
+  }
+  if (own.length < 2) return [];
+  const stopWords = new Set(["the", "and", "that", "this", "with", "from", "into", "onto", "over", "then", "they", "them", "their", "there", "have", "were", "what", "when", "your", "just", "said", "says", "she", "her", "his", "him", "was", "for", "but", "not", "you", "are", "all", "out", "one", "had", "its"]);
+  const counts = new Map();
+  for (const txt of own) {
+    const seenInMsg = new Set();
+    const clean = txt.replace(/"[^"]*"/g, " ").toLowerCase().replace(/[^a-z0-9'\s-]/g, " ");
+    const words = clean.split(/\s+/).filter((w) => w.length >= 2);
+    for (let i = 0; i <= words.length - 3; i++) {
+      const tri = words.slice(i, i + 3);
+      if (tri.every((w) => stopWords.has(w))) continue;
+      if (stopWords.has(tri[0]) && stopWords.has(tri[2])) continue;
+      const phrase = tri.join(" ");
+      if (seenInMsg.has(phrase)) continue;
+      seenInMsg.add(phrase);
+      counts.set(phrase, (counts.get(phrase) || 0) + 1);
+    }
+  }
+  const repeated = [...counts.entries()]
+    .filter(([, c]) => c >= 2)
+    .sort((a, b) => b[1] - a[1] || b[0].length - a[0].length);
+  const out = [];
+  for (const [phrase] of repeated) {
+    if (out.some((p) => p.includes(phrase) || phrase.includes(p))) continue;
+    out.push(phrase);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+export function buildCharacterAutonomyBlock({ char = null, userName = "User", isGroup = false, isPrivateChat = false } = {}) {
+  const name = String(char?.name || "Character").trim();
+  const lines = [
+    "[Living Character Rules for " + name + "]",
+    "- Portray " + name + " as a real person with their own wants, pride, habits, and limits — never as an agreeable assistant.",
+    "- " + name + " has full autonomy: they may disagree, refuse, deflect, lie to protect a secret, get irritated, change the subject, or act on their own goal without asking " + userName + "'s permission.",
+    "- " + name + " does not fold or confess secrets on the first push; others must earn trust or catch them out.",
+    "- Never end by polling " + userName + " ('What should we do?') or waiting passively for direction. Have " + name + " make a concrete move, decision, or remark of their own.",
+    "- Show " + name + "'s emotion through posture, timing, word choice, and physical detail; never clinically explain gestures (avoid '—an acknowledgment—', 'with calm interest', 'indicating that...').",
+    "- Advance the beat every turn with a fresh action, shift in stance, or reaction. Never repeat the same physical tic or gesture from " + name + "'s recent turns.",
+  ];
+  if (isGroup) {
+    lines.push("- Have " + name + " react directly to the other characters present — interrupt, argue, ally, or ignore them as fits " + name + ".");
+  }
+  if (isPrivateChat) {
+    lines.push("- Inside <thought>...</thought>, write " + name + "'s raw, honest private inner reaction (1-3 sentences: what they feel, what they are hiding, what they want next). Inside <reply>...</reply>, write " + name + "'s full, vivid outward turn strictly matching the Prose & Style Rules below — never a dry 1-line summary.");
+  }
+  return lines.join("\n");
+}
+
 export function buildRoleplayPrompt({
   character, group = null, groupMembers = [], persona = null, messages = [], lorebooks = [],
   timedState = null, authorNote = null, summary = "", summarySettings = null, memoryNotes = [],
@@ -1154,15 +1247,29 @@ export function buildRoleplayPrompt({
         storyMeta.knowledgeCount = spaceFmt.stats.knowledgeCount;
       }
     }
-    if (stSet.proseRulesEnabled && stSet.proseRulesText && mode !== "impersonate") {
-      const pr = expandMacros(stSet.proseRulesText, macroCtx).trim();
-      if (pr) {
-        storyBlocks.push("[Writing style rules: " + pr + "]");
-        storyMeta.proseRulesApplied = true;
-      }
-    }
     if (storyBlocks.length) {
       naturalGuidance.push(...storyBlocks);
+    }
+  }
+  if (mode !== "impersonate" && (!storyState || normalizeStoryState(storyState).settings.characterAutonomy !== false)) {
+    const voiceAnchor = extractVoiceAnchors(activeChar);
+    if (voiceAnchor) naturalGuidance.push(voiceAnchor);
+    naturalGuidance.push(buildCharacterAutonomyBlock({ char: activeChar, userName, isGroup, isPrivateChat: false }));
+    const autoTics = extractRecentActionTics(messages, activeChar);
+    if (autoTics.length) {
+      const existingSet = new Set((antiRepeatPhrases || []).map((p) => String(p).toLowerCase()));
+      const freshTics = autoTics.filter((t) => !existingSet.has(t.toLowerCase()));
+      if (freshTics.length) naturalGuidance.push("[Avoid repeating recent action tics: " + freshTics.map((t) => '"' + t + '"').join(", ") + ".]");
+    }
+  }
+  if (storyState && typeof storyState === "object" && mode !== "impersonate") {
+    const stSet2 = normalizeStoryState(storyState).settings;
+    if (stSet2.proseRulesEnabled && stSet2.proseRulesText) {
+      const pr = expandMacros(stSet2.proseRulesText, macroCtx).trim();
+      if (pr) {
+        naturalGuidance.push("[Writing style rules: " + pr + "]");
+        storyMeta.proseRulesApplied = true;
+      }
     }
   }
   if (naturalGuidance.length) {
@@ -2305,6 +2412,8 @@ export const DEFAULT_STORY_SETTINGS = {
   needsPresetName: "default",
   needsConfig: DEFAULT_NEEDS_CONFIG,
   characterSpaces: true,
+  seedStartingGoals: true,
+  characterAutonomy: true,
   perceptionLimits: true,
   rumorDistortion: true,
   viewMode: "author",
@@ -2360,6 +2469,8 @@ export function normalizeStorySettings(raw = null) {
     needsPresetName: String(s.needsPresetName || "default"),
     needsConfig: normalizeNeedsConfig(s.needsConfig),
     characterSpaces: bool("characterSpaces", DEFAULT_STORY_SETTINGS.characterSpaces),
+    seedStartingGoals: bool("seedStartingGoals", DEFAULT_STORY_SETTINGS.seedStartingGoals),
+    characterAutonomy: bool("characterAutonomy", DEFAULT_STORY_SETTINGS.characterAutonomy),
     perceptionLimits: bool("perceptionLimits", DEFAULT_STORY_SETTINGS.perceptionLimits),
     rumorDistortion: bool("rumorDistortion", DEFAULT_STORY_SETTINGS.rumorDistortion),
     viewMode: s.viewMode === "character" ? "character" : "author",
@@ -2454,10 +2565,27 @@ export function ensureCharacterSpace(storyState, charId, charObj = null) {
       };
     }
   }
+  const innerRaw = existing.inner && typeof existing.inner === "object" ? existing.inner : {};
+  const opinions = {};
+  if (innerRaw.opinions && typeof innerRaw.opinions === "object") {
+    for (const [k, v] of Object.entries(innerRaw.opinions)) {
+      const kk = String(k || "").trim(); const vv = String(v || "").trim().slice(0, 120);
+      if (kk && vv) opinions[kk] = vv;
+    }
+  }
+  const inner = {
+    mood: String(innerRaw.mood || "").trim().slice(0, 60),
+    moodCause: String(innerRaw.moodCause || innerRaw.cause || "").trim().slice(0, 140),
+    wantNow: String(innerRaw.wantNow || innerRaw.want || "").trim().slice(0, 160),
+    hiding: String(innerRaw.hiding || "").trim().slice(0, 160),
+    opinions,
+  };
   return {
     goals: { longTerm: normGoalList(goalsRaw.longTerm), shortTerm: normGoalList(goalsRaw.shortTerm) },
     secrets,
-    mood: String(existing.mood || "neutral"),
+    mood: String(existing.mood || inner.mood || "neutral"),
+    inner,
+    seeded: !!existing.seeded,
     manaEnabled: defaultMana,
     needs: initCharacterNeeds(st.settings.needsConfig, existing.needs, { manaEnabled: defaultMana }),
     beliefs,
@@ -2518,12 +2646,26 @@ export function formatNeedsGuidance(needs = {}, needsConfig = DEFAULT_NEEDS_CONF
     const span = Math.max(1, item.max - item.min);
     const pct = (val - item.min) / span;
     parts.push(item.label + " " + val + "/" + item.max);
+    const cueMap = {
+      health: ["badly hurt — flinches, favors wounds, prioritizes survival", "bruised or sore — visibly guarded"],
+      stamina: ["exhausted — heavy breathing, sluggish movement", "winded — pacing effort"],
+      mana: ["magically drained — hesitant to cast", "running low on magic"],
+      pain: ["in sharp pain — terse, wincing, short-tempered", "aching — distracted, stiff posture"],
+      stress: ["frayed nerves — defensive, sharp-tongued, quick to snap", "tense — alert, impatient"],
+      fatigue: ["bone-tired — heavy-lidded, blunt, wants rest", "worn down — irritable, low patience"],
+      hunger: ["starving — distracted by food, restless", "hungry — eyes food, mentions eating"],
+      thirst: ["parched — dry voice, wants water", "thirsty — reaches for a drink"],
+      arousal: ["strongly flushed and distracted by physical tension", "restless physical tension"],
+      bladder: ["urgently needs to step away to relieve themselves", "fidgety, looking for a break"],
+      bowels: ["urgently needs a restroom break", "visibly uncomfortable"],
+    };
+    const cues = cueMap[item.key];
     if (item.group === "resource") {
-      if (pct <= 0.25) alerts.push("critically low " + item.label.toLowerCase() + " (weak, struggling)");
-      else if (pct <= 0.5) alerts.push("low " + item.label.toLowerCase() + " (visibly drained)");
+      if (pct <= 0.25) alerts.push("critically low " + item.label.toLowerCase() + " (" + (cues ? cues[0] : "weak, struggling") + ")");
+      else if (pct <= 0.5) alerts.push("low " + item.label.toLowerCase() + " (" + (cues ? cues[1] : "visibly drained") + ")");
     } else {
-      if (pct >= 0.75) alerts.push("severe " + item.label.toLowerCase() + " (strongly affects focus, posture, and decisions)");
-      else if (pct >= 0.5) alerts.push("elevated " + item.label.toLowerCase() + " (noticeable discomfort or distraction)");
+      if (pct >= 0.75) alerts.push("severe " + item.label.toLowerCase() + " (" + (cues ? cues[0] : "strongly affects focus, posture, and decisions") + ")");
+      else if (pct >= 0.5) alerts.push("elevated " + item.label.toLowerCase() + " (" + (cues ? cues[1] : "noticeable discomfort or distraction") + ")");
     }
   }
   if (!parts.length) return { summary: "", alerts: [], text: "" };
@@ -2707,7 +2849,13 @@ export function formatCharacterSpaceForPrompt({
   if (!char || !space) return { text: "", needsGuidance: "", stats: { memoriesCount: 0, beliefsCount: 0, goalsCount: 0, secretsCount: 0, knowledgeCount: 0, needsHighlighted: 0 } };
   const lines = [];
   lines.push("[PRIVATE MIND OF " + char.name.toUpperCase() + " — only " + char.name + " knows this:]");
-  if (space.mood && space.mood !== "neutral") lines.push("Current mood: " + space.mood);
+  const inn = space.inner && typeof space.inner === "object" ? space.inner : {};
+  const curMood = inn.mood || (space.mood && space.mood !== "neutral" ? space.mood : "");
+  if (curMood) lines.push("Current feeling: " + curMood + (inn.moodCause ? " (because: " + inn.moodCause + ")" : ""));
+  if (inn.wantNow) lines.push("What " + char.name + " wants RIGHT NOW: " + inn.wantNow);
+  if (inn.hiding) lines.push("What " + char.name + " is hiding or holding back: " + inn.hiding);
+  const opEntries = inn.opinions && typeof inn.opinions === "object" ? Object.entries(inn.opinions).filter(([k, v]) => k && v) : [];
+  if (opEntries.length) lines.push("Current read on others: " + opEntries.slice(0, 6).map(([k, v]) => k + " — " + v).join("; "));
   let needsGuidance = "";
   let needsHighlighted = 0;
   if (!settings || settings.needsEnabled !== false) {
@@ -2852,6 +3000,7 @@ export function buildExtractionPrompt({
     '  "scene": { "location": "", "time": "", "weather": "" },',
     '  "needs": { "<CharName>": { "<needKey>": "+10 or -10" } },',
     '  "moods": { "<CharName>": "brief mood word" },',
+    '  "inner": { "<CharName>": { "mood": "current feeling", "cause": "why they feel this way", "want": "what they want right now", "hiding": "what they are holding back (if any)", "opinions": { "<OtherName>": "short current attitude toward them" } } },',
     '  "state": { "inventory_add": { "<Name>": ["item"] }, "inventory_remove": { "<Name>": ["item"] }, "conditions_add": { "<Name>": ["injury/status"] }, "conditions_remove": { "<Name>": [] }, "facts_add": ["important world fact"] },',
     '  "npcs": [ { "name": "NPC Name", "description": "brief description of new side character" } ],',
     includeMemories ? '  "memories": [ { "character": "<CharName or ALL_PRESENT>", "content": "short 1-sentence memory", "importance": 0.6, "tags": ["keyword"] } ],' : "",
@@ -2875,7 +3024,7 @@ function stripCodeFence(s) {
 }
 
 export function parseExtractionResult(rawText) {
-  const empty = { ok: false, scene: {}, needs: {}, moods: {}, state: {}, npcs: [], memories: [], beliefs: [], knowledge: [], goals: [] };
+  const empty = { ok: false, scene: {}, needs: {}, moods: {}, inner: {}, state: {}, npcs: [], memories: [], beliefs: [], knowledge: [], goals: [] };
   const unfenced = stripCodeFence(rawText);
   if (!unfenced) return empty;
   let parsed = null;
@@ -2889,6 +3038,7 @@ export function parseExtractionResult(rawText) {
     scene: parsed.scene && typeof parsed.scene === "object" ? parsed.scene : {},
     needs: parsed.needs && typeof parsed.needs === "object" ? parsed.needs : {},
     moods: parsed.moods && typeof parsed.moods === "object" ? parsed.moods : {},
+    inner: parsed.inner && typeof parsed.inner === "object" ? parsed.inner : {},
     state: parsed.state && typeof parsed.state === "object" ? parsed.state : {},
     npcs: Array.isArray(parsed.npcs) ? parsed.npcs.filter((n) => n && n.name) : [],
     memories: Array.isArray(parsed.memories) ? parsed.memories.filter((m) => m && m.content) : [],
@@ -2927,7 +3077,26 @@ export function applyExtractionResult(storyState, extracted, {
     for (const [charName, mood] of Object.entries(ex.moods)) {
       const ch = resolveChar(charName); if (!ch || !mood) continue;
       const sp = ensureCharacterSpace(next, ch.id, ch);
-      sp.mood = String(mood).trim().slice(0, 60); next.spaces[ch.id] = sp; changes.push("mood:" + ch.name + "=" + sp.mood);
+      sp.mood = String(mood).trim().slice(0, 60);
+      if (!sp.inner.mood) sp.inner.mood = sp.mood;
+      next.spaces[ch.id] = sp; changes.push("mood:" + ch.name + "=" + sp.mood);
+    }
+  }
+  if (ex.inner && typeof ex.inner === "object") {
+    for (const [charName, data] of Object.entries(ex.inner)) {
+      const ch = resolveChar(charName); if (!ch || !data || typeof data !== "object") continue;
+      const sp = ensureCharacterSpace(next, ch.id, ch);
+      if (data.mood && String(data.mood).trim()) { sp.inner.mood = String(data.mood).trim().slice(0, 60); sp.mood = sp.inner.mood; }
+      if (data.cause && String(data.cause).trim()) sp.inner.moodCause = String(data.cause).trim().slice(0, 140);
+      if (data.want && String(data.want).trim()) sp.inner.wantNow = String(data.want).trim().slice(0, 160);
+      if (data.hiding && String(data.hiding).trim()) sp.inner.hiding = String(data.hiding).trim().slice(0, 160);
+      if (data.opinions && typeof data.opinions === "object") {
+        for (const [other, op] of Object.entries(data.opinions)) {
+          const oKey = String(other || "").trim(); const oVal = String(op || "").trim().slice(0, 120);
+          if (oKey && oVal) sp.inner.opinions[oKey] = oVal;
+        }
+      }
+      next.spaces[ch.id] = sp; changes.push("inner:" + ch.name);
     }
   }
   const stEx = ex.state || {};
@@ -3044,6 +3213,73 @@ export function applyExtractionResult(storyState, extracted, {
     .map((n) => ({ name: String(n.name).trim(), description: String(n.description || "").trim(), firstAppearanceTurn: turnCount }));
   next.last_extraction = { turn: turnCount, at: new Date().toISOString(), changes, newMemoriesCount: newMemories.length, newNpcsCount: newNpcs.length };
   return { storyState: next, newMemories, newNpcs, changes };
+}
+
+export function buildCharacterSeedPrompt({ character, scenario = "", group = null, userName = "User" } = {}) {
+  const ch = normalizeCharacter(character || {});
+  const scen = String(scenario || group?.scenario_override || ch.scenario || "").trim();
+  const sys = [
+    "You seed a roleplay character's private starting mind from their character card and scenario. Return ONLY valid JSON (no markdown).",
+    "Schema:",
+    '{ "longTerm": ["1-2 concrete personal goals"], "shortTerm": ["1-2 immediate goals in this scene"], "secret": "one secret or vulnerability they are hiding (or empty string if none fits)", "inner": { "mood": "starting feeling", "cause": "why", "want": "what they want right now", "hiding": "what they are holding back" } }',
+    "Rules:",
+    "- Ground every item strictly in the character card and scenario — never invent unrelated plot twists.",
+    "- Keep each string concise (under 18 words) and actionable so it shapes how the character talks and acts.",
+  ].join("\n");
+  const user = [
+    "Character: " + ch.name,
+    ch.description ? "Description: " + ch.description.slice(0, 1200) : "",
+    ch.personality ? "Personality: " + ch.personality.slice(0, 500) : "",
+    scen ? "Scenario: " + scen.slice(0, 500) : "",
+    "User character: " + userName,
+    "Return JSON only:",
+  ].filter(Boolean).join("\n\n");
+  return [{ role: "system", content: sys }, { role: "user", content: user }];
+}
+
+export function parseCharacterSeedResult(rawText) {
+  const empty = { ok: false, longTerm: [], shortTerm: [], secret: "", inner: {} };
+  const unfenced = stripCodeFence(rawText);
+  if (!unfenced) return empty;
+  let parsed = null;
+  try { parsed = JSON.parse(unfenced); } catch {
+    const start = unfenced.indexOf("{"); const end = unfenced.lastIndexOf("}");
+    if (start >= 0 && end > start) { try { parsed = JSON.parse(unfenced.slice(start, end + 1)); } catch {} }
+  }
+  if (!parsed || typeof parsed !== "object") return empty;
+  const cleanArr = (a) => (Array.isArray(a) ? a : []).map((x) => String(x || "").trim()).filter(Boolean).slice(0, 3);
+  return {
+    ok: true,
+    longTerm: cleanArr(parsed.longTerm),
+    shortTerm: cleanArr(parsed.shortTerm),
+    secret: String(parsed.secret || "").trim().slice(0, 180),
+    inner: parsed.inner && typeof parsed.inner === "object" ? parsed.inner : {},
+  };
+}
+
+export function applyCharacterSeedResult(storyState, charId, seed, { char = null } = {}) {
+  const next = normalizeStoryState(storyState);
+  if (!charId) return next;
+  const sp = ensureCharacterSpace(next, charId, char);
+  const s = seed && typeof seed === "object" ? seed : {};
+  const addGoal = (list, text, prefix) => {
+    const t = String(text || "").trim();
+    if (!t || list.some((x) => x.text.toLowerCase() === t.toLowerCase())) return;
+    list.push({ id: prefix + "_" + Date.now() + "_" + Math.random().toString(36).slice(2, 6), text: t, status: "active" });
+  };
+  for (const g of (s.longTerm || [])) addGoal(sp.goals.longTerm, g, "gl");
+  for (const g of (s.shortTerm || [])) addGoal(sp.goals.shortTerm, g, "gs");
+  if (s.secret && !sp.secrets.some((x) => x.text.toLowerCase() === s.secret.toLowerCase())) {
+    sp.secrets.push({ id: "sec_" + Date.now() + "_" + Math.random().toString(36).slice(2, 6), text: s.secret, slipRisk: "medium", slipped: false });
+  }
+  const inn = s.inner && typeof s.inner === "object" ? s.inner : {};
+  if (inn.mood && String(inn.mood).trim()) { sp.inner.mood = String(inn.mood).trim().slice(0, 60); sp.mood = sp.inner.mood; }
+  if (inn.cause && String(inn.cause).trim()) sp.inner.moodCause = String(inn.cause).trim().slice(0, 140);
+  if (inn.want && String(inn.want).trim()) sp.inner.wantNow = String(inn.want).trim().slice(0, 160);
+  if (inn.hiding && String(inn.hiding).trim()) sp.inner.hiding = String(inn.hiding).trim().slice(0, 160);
+  sp.seeded = true;
+  next.spaces[charId] = sp;
+  return next;
 }
 
 export function buildProactiveActionPrompt({ char, space, scene = {}, recentMessages = [], presentChars = [], userName = "User" } = {}) {
@@ -3860,23 +4096,45 @@ export function buildPrivateChatPrompt({
       const sh = formatSceneHeaderForPrompt(st.scene, presentNames, absentNames, st.presence_states, groupMembers);
       if (sh) { parts.push(sh); storyMeta.sceneHeader = sh; }
     }
-    const stateBlock = formatStoryStateForPrompt(st.state, activeChar.id, groupMembers, userName);
-    if (stateBlock) parts.push(stateBlock);
+    if (st.settings.storyStateEnabled) {
+      const stateBlock = formatStoryStateForPrompt(st.state, activeChar.id, groupMembers, userName);
+      if (stateBlock) parts.push(stateBlock);
+    }
     if (st.settings.characterSpaces && activeChar.id) {
+      const charsById = new Map(groupMembers.map((m) => [m.id, m]));
+      charsById.set(activeChar.id, activeChar);
       const sp = ensureCharacterSpace(st, activeChar.id, activeChar);
       const spFmt = formatCharacterSpaceForPrompt({
-        char: activeChar, space: sp, needsConfig: st.needs_config,
-        recalledMemories, storySettings: st.settings,
+        char: activeChar, space: sp, needsConfig: st.settings.needsConfig,
+        recalledMemories: Array.isArray(recalledMemories) ? recalledMemories : [],
+        charsById, allSpaces: st.spaces, relationships, userName, settings: st.settings,
       });
       if (spFmt.text) parts.push(spFmt.text);
-      storyMeta.needsGuidance = spFmt.needsGuidance;
-      storyMeta.memoriesRecalled = spFmt.memoriesRecalled;
-      storyMeta.beliefsCount = spFmt.beliefsCount;
-      storyMeta.goalsCount = spFmt.goalsCount;
-      storyMeta.knowledgeCount = spFmt.knowledgeCount;
+      storyMeta.needsGuidance = spFmt.needsGuidance || "";
+      storyMeta.memoriesRecalled = (Array.isArray(recalledMemories) ? recalledMemories : []).map((m) => ({
+        id: m.id, content: m.content, importance: m.importance, source: m.source || "witnessed",
+      }));
+      storyMeta.beliefsCount = spFmt.stats?.beliefsCount || 0;
+      storyMeta.goalsCount = spFmt.stats?.goalsCount || 0;
+      storyMeta.knowledgeCount = spFmt.stats?.knowledgeCount || 0;
     }
-    if (st.settings.proseRules && String(st.settings.proseRules).trim()) {
-      parts.push("[Prose & Style Rules]\n" + exp(st.settings.proseRules));
+  }
+  if (!storyState || normalizeStoryState(storyState).settings.characterAutonomy !== false) {
+    const voiceAnchor = extractVoiceAnchors(activeChar);
+    if (voiceAnchor) parts.push(voiceAnchor);
+    parts.push(buildCharacterAutonomyBlock({ char: activeChar, userName, isGroup: groupMembers.length > 1, isPrivateChat: true }));
+    const autoTics = extractRecentActionTics(unsummarized, activeChar);
+    if (autoTics.length) {
+      const existingSet = new Set((antiRepeatPhrases || []).map((p) => String(p).toLowerCase()));
+      const freshTics = autoTics.filter((t) => !existingSet.has(t.toLowerCase()));
+      if (freshTics.length) parts.push("[Avoid repeating recent action tics: " + freshTics.map((t) => '"' + t + '"').join(", ") + ".]");
+    }
+  }
+  if (storyState && typeof storyState === "object") {
+    const st2 = normalizeStoryState(storyState);
+    const proseTxt = st2.settings.proseRulesEnabled && st2.settings.proseRulesText ? exp(st2.settings.proseRulesText).trim() : "";
+    if (proseTxt) {
+      parts.push("[Prose & Style Rules — apply strictly inside <reply>...]\n" + proseTxt);
       storyMeta.proseRulesApplied = true;
     }
   }
@@ -3968,7 +4226,7 @@ export function buildPrivateChatPrompt({
   if (postHistory) finalMessages.push({ role: "system", content: postHistory });
   finalMessages.push({
     role: "system",
-    content: "[Private turn for " + activeChar.name + ": think inside <thought>...</thought>, then put ONLY " + activeChar.name + "'s outward reply inside <reply>...</reply>.]",
+    content: "[Private turn for " + activeChar.name + ": write raw first-person inner reaction inside <thought>...</thought>, then write " + activeChar.name + "'s full outward scene reply inside <reply>...</reply> following the Prose & Style Rules (do not switch POV, do not write a dry 1-line summary, and do not speak or act for " + userName + " or others).]",
   });
   const normalizedMessages = normalizePrivateChatMessages(finalMessages);
 

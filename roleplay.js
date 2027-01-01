@@ -3304,6 +3304,8 @@
       '    <label class="rp-check-card"><input id="rp-sm-narrator" type="checkbox"' + (set.narratorMode ? " checked" : "") + ' /><div><strong>📖 Narrator mode (off by default)</strong><div class="muted small">Single narrator voice writes each turn as story prose weaving setting, actions &amp; dialogue.</div></div></label>',
       '    <label class="rp-check-card"><input id="rp-sm-header" type="checkbox"' + (set.sceneHeader ? " checked" : "") + ' /><div><strong>📍 Scene header bar</strong><div class="muted small">Track location, time, weather &amp; presence with /skip and /scene transitions.</div></div></label>',
       '    <label class="rp-check-card"><input id="rp-sm-spaces" type="checkbox"' + (set.characterSpaces ? " checked" : "") + ' /><div><strong>🧠 Private Character Spaces</strong><div class="muted small">Each character keeps isolated memories, needs, goals, secrets, beliefs &amp; knowledge files.</div></div></label>',
+      '    <label class="rp-check-card"><input id="rp-sm-seed" type="checkbox"' + (set.seedStartingGoals !== false ? " checked" : "") + ' /><div><strong>🎯 Auto-seed starting goals &amp; secret</strong><div class="muted small">When a chat starts or a character joins, seed their initial goals, secret, and inner state from their card.</div></div></label>',
+      '    <label class="rp-check-card"><input id="rp-sm-autonomy" type="checkbox"' + (set.characterAutonomy !== false ? " checked" : "") + ' /><div><strong>🎭 Living character autonomy</strong><div class="muted small">Keep characters grounded, emotional, and autonomous — able to disagree, deflect, and act on their own wants.</div></div></label>',
       '    <label class="rp-check-card"><input id="rp-sm-extract" type="checkbox"' + (set.autoExtract ? " checked" : "") + ' /><div><strong>🔄 Auto-extract story updates</strong><div class="muted small">One cheap background call updates scene, needs, story state, NPCs, beliefs &amp; memories.</div></div></label>',
       '    <div class="rp-grid3" style="margin:2px 0 6px">',
       '      <label>Extract / N turns<input id="rp-sm-exn" type="number" min="0" max="20" value="' + set.extractEvery + '" /></label>',
@@ -3376,7 +3378,7 @@
     $("#rp-sm-cancel").addEventListener("click", close);
     $("#rp-sm-save").addEventListener("click", async () => {
       const nextSettings = RP().normalizeStorySettings({
-        narratorMode: $("#rp-sm-narrator").checked, sceneHeader: $("#rp-sm-header").checked, characterSpaces: $("#rp-sm-spaces").checked,
+        narratorMode: $("#rp-sm-narrator").checked, sceneHeader: $("#rp-sm-header").checked, characterSpaces: $("#rp-sm-spaces").checked, seedStartingGoals: $("#rp-sm-seed").checked, characterAutonomy: $("#rp-sm-autonomy").checked,
         autoExtract: $("#rp-sm-extract").checked, extractEvery: Number($("#rp-sm-exn").value), memoryEvery: Number($("#rp-sm-memn").value), goalEvolveEvery: Number($("#rp-sm-goaln").value),
         proactiveActions: $("#rp-sm-proact").checked, proactiveChance: Number($("#rp-sm-pchance").value), worldEvents: $("#rp-sm-wevents").checked, worldEventChance: Number($("#rp-sm-wchance").value),
         autoNpcs: $("#rp-sm-npcs").checked, storyStateEnabled: $("#rp-sm-sstate").checked, perceptionLimits: $("#rp-sm-perc").checked, rumorDistortion: $("#rp-sm-rumor").checked,
@@ -3436,12 +3438,20 @@
           '  <label><span>Mood</span><input id="rp-mind-mood" value="' + esc(sp.mood || "neutral") + '" /></label>',
           '  <label><span>Perception</span><select id="rp-mind-perc">' + RP().PERCEPTION_STATES.map((p) => '<option value="' + p + '"' + (perc === p ? " selected" : "") + '>' + p + '</option>').join("") + '</select></label>',
           '</div>',
+          '<div class="rp-grid2" style="margin-bottom:8px">',
+          '  <label><span>Why they feel this way</span><input id="rp-mind-cause" placeholder="Cause of current mood…" value="' + esc(sp.inner?.moodCause || "") + '" /></label>',
+          '  <label><span>Wants right now</span><input id="rp-mind-want" placeholder="Immediate want…" value="' + esc(sp.inner?.wantNow || "") + '" /></label>',
+          '</div>',
+          '<label style="margin-bottom:8px"><span>Holding back / hiding</span><input id="rp-mind-hiding" placeholder="What they are guarding right now…" value="' + esc(sp.inner?.hiding || "") + '" /></label>',
           '<label class="rp-check-inline" style="margin-bottom:8px"><input id="rp-mind-mana" type="checkbox"' + (sp.manaEnabled ? " checked" : "") + ' /><span>Mana applicable to ' + esc(ch.name) + '</span></label>',
           '<div class="rp-needs-group" data-group="resource"><div class="rp-need-grp-hdr">Resources (higher = better)</div>' + resCfg.map(barHtml).join("") + '</div>',
           '<div class="rp-need-sep"></div>',
           '<div class="rp-needs-group" data-group="need"><div class="rp-need-grp-hdr">Needs (higher = worse)</div>' + needCfg.map(barHtml).join("") + '</div>',
         ].join("");
-        $("#rp-mind-mood")?.addEventListener("change", async (e) => { sp.mood = e.target.value.trim() || "neutral"; await saveStoryState(c.id, (s) => ({ ...s, spaces: { ...s.spaces, [ch.id]: sp } })); });
+        $("#rp-mind-mood")?.addEventListener("change", async (e) => { sp.mood = e.target.value.trim() || "neutral"; sp.inner = { ...(sp.inner || {}), mood: sp.mood }; await saveStoryState(c.id, (s) => ({ ...s, spaces: { ...s.spaces, [ch.id]: sp } })); });
+        $("#rp-mind-cause")?.addEventListener("change", async (e) => { sp.inner = { ...(sp.inner || {}), moodCause: e.target.value.trim() }; await saveStoryState(c.id, (s) => ({ ...s, spaces: { ...s.spaces, [ch.id]: sp } })); });
+        $("#rp-mind-want")?.addEventListener("change", async (e) => { sp.inner = { ...(sp.inner || {}), wantNow: e.target.value.trim() }; await saveStoryState(c.id, (s) => ({ ...s, spaces: { ...s.spaces, [ch.id]: sp } })); });
+        $("#rp-mind-hiding")?.addEventListener("change", async (e) => { sp.inner = { ...(sp.inner || {}), hiding: e.target.value.trim() }; await saveStoryState(c.id, (s) => ({ ...s, spaces: { ...s.spaces, [ch.id]: sp } })); });
         $("#rp-mind-perc")?.addEventListener("change", async (e) => { await setCharacterPerception(ch.id, e.target.value); toast(ch.name + " perception: " + e.target.value); });
         $("#rp-mind-mana")?.addEventListener("change", async (e) => { sp.manaEnabled = e.target.checked; sp.needs = RP().initCharacterNeeds(curSt.settings.needsConfig, sp.needs, { manaEnabled: sp.manaEnabled }); await saveStoryState(c.id, (s) => ({ ...s, spaces: { ...s.spaces, [ch.id]: sp } })); renderMindBody(); });
         box.querySelectorAll(".rp-need-row").forEach((row) => { const k = row.dataset.need; row.querySelector(".rp-need-slider")?.addEventListener("change", async (e) => { sp.needs[k] = Number(e.target.value); await saveStoryState(c.id, (s) => ({ ...s, spaces: { ...s.spaces, [ch.id]: sp } })); renderMindBody(); }); });
@@ -3733,6 +3743,8 @@
     "#rp-sm-narrator": "Write each turn as one narrator's prose, weaving together setting, actions, and dialogue.",
     "#rp-sm-header": "Show location, time, weather, and presence; use /skip or /scene to change scenes.",
     "#rp-sm-spaces": "Give each character private memories, needs, goals, secrets, and beliefs.",
+    "#rp-sm-seed": "Automatically generate starting goals, a secret, and initial inner feelings from the character card.",
+    "#rp-sm-autonomy": "Encourage autonomous behavior, voice consistency, show-don't-tell emotions, and less repetition.",
     "#rp-sm-extract": "Run a background model call to update the story from recent messages.",
     "#rp-sm-exn": "Update story state every this many turns; 0 disables automatic extraction.",
     "#rp-sm-memn": "Save character memories every this many turns during extraction; 0 stops saving them.",
@@ -3758,6 +3770,9 @@
   const HELP_MINDS = {
     "after=>#rp-mind-chars": "Choose a character to view or edit their private mind in this story.",
     "#rp-mind-mood": "This character's current feeling, e.g. uneasy; saved when you leave the field.",
+    "#rp-mind-cause": "Short reason why this character feels their current mood.",
+    "#rp-mind-want": "What this character wants right now in the current beat.",
+    "#rp-mind-hiding": "What this character is guarding or holding back right now.",
     "#rp-mind-perc": "Choose present, absent, asleep, unconscious, or distant to control what they notice.",
     "#rp-mind-mana": "Turn on if this character uses mana in this story.",
     "after=>#rp-mind-body .rp-needs-group[data-group=resource] > .rp-need-grp-hdr~~~~#rp-mind-body .rp-needs-group[data-group=resource] input": "Drag a slider to change a resource; changes save automatically.",

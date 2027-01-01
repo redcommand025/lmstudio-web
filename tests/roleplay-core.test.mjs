@@ -681,3 +681,79 @@ test("Story 5: Narrator prompt never leaks private thoughts, prose rules inject,
   assert.deepEqual(RP.parseSlashCommand("/state Cora asleep"), { cmd: "state", target: "Cora", state: "asleep", arg: "Cora asleep" });
   assert.deepEqual(RP.parseSlashCommand("/event a sudden storm"), { cmd: "event", arg: "a sudden storm" });
 });
+
+test("v2.10.0: inner state, voice anchors, autonomy rules, action-tic anti-repeat, and character seeding", () => {
+  const mara = {
+    id: "c_mara",
+    name: "Mara",
+    description: "Unlicensed alchemist-mechanic hiding a stolen Iron Guild regulator under her workbench.",
+    personality: "Blunt, practical, prickly when cornered, dryly sarcastic.",
+    scenario: "Midnight rainstorm in Mara's cramped repair shop.",
+    first_mes: 'Mara squinted through the smoke. "Door sticks if you don\'t lift the latch."',
+    mes_example: '<START>\n{{user}}: Are you okay?\n{{char}}: "Save the bedside manner," Mara snapped.\n<START>\n{{user}}: What is under the bench?\n{{char}}: "Rat traps. Touch them and lose a finger."',
+  };
+
+  const anchor = RP.extractVoiceAnchors(mara);
+  assert.ok(anchor.includes("[Voice anchor for Mara:"), "voice anchor header");
+  assert.ok(anchor.includes("Blunt, practical"), "voice anchor temperament");
+  assert.ok(anchor.includes("Save the bedside manner"), "voice anchor example quote");
+
+  const repMsgs = [
+    { role: "assistant", speaker_id: "c_mara", speaker_name: "Mara", swipes: ["Mara kept stroking the brass valve in slow circles while staring at the door."], swipe_id: 0 },
+    { role: "user", speaker_name: "Rowan", swipes: ["Hello?"], swipe_id: 0 },
+    { role: "assistant", speaker_id: "c_mara", speaker_name: "Mara", swipes: ["Still stroking the brass valve in slow circles, Mara muttered something under her breath."], swipe_id: 0 },
+  ];
+  const tics = RP.extractRecentActionTics(repMsgs, mara);
+  assert.ok(tics.some((t) => t.includes("slow circles") || t.includes("brass valve")), "detects repeated action tic: " + JSON.stringify(tics));
+
+  let st = RP.normalizeStoryState({ settings: { characterSpaces: true, seedStartingGoals: true, characterAutonomy: true } });
+  assert.equal(st.settings.seedStartingGoals, true);
+  assert.equal(st.settings.characterAutonomy, true);
+  const seedMsgs = RP.buildCharacterSeedPrompt({ character: mara, scenario: mara.scenario, userName: "Rowan" });
+  assert.equal(seedMsgs.length, 2);
+  assert.ok(seedMsgs[1].content.includes("Mara"));
+  const parsedSeed = RP.parseCharacterSeedResult(JSON.stringify({ longTerm: ["Keep her shop independent"], shortTerm: ["Get Rowan out before he sees the loose plank"], secret: "Hiding a stolen Iron Guild regulator", inner: { mood: "on edge", cause: "Rowan arrived unannounced", want: "finish soldering and send him away", hiding: "the regulator under the floorboards" } }));
+  assert.equal(parsedSeed.ok, true);
+  st = RP.applyCharacterSeedResult(st, mara.id, parsedSeed, { char: mara });
+  const sp = RP.ensureCharacterSpace(st, mara.id, mara);
+  assert.equal(sp.seeded, true);
+  assert.equal(sp.goals.longTerm.length, 1);
+  assert.equal(sp.goals.shortTerm.length, 1);
+  assert.equal(sp.secrets.length, 1);
+  assert.equal(sp.inner.mood, "on edge");
+  assert.equal(sp.inner.wantNow, "finish soldering and send him away");
+
+  const exParsed = RP.parseExtractionResult(JSON.stringify({
+    inner: {
+      Mara: { mood: "defensive", cause: "Rowan spotted the sagging plank", want: "deflect him without admitting anything", hiding: "stolen regulator", opinions: { Rowan: "nosy and dangerous" } },
+    },
+  }));
+  assert.equal(exParsed.ok, true);
+  const applied = RP.applyExtractionResult(st, exParsed, { presentIds: [mara.id], chars: [mara], userName: "Rowan", turnCount: 2 });
+  const sp2 = RP.ensureCharacterSpace(applied.storyState, mara.id, mara);
+  assert.equal(sp2.inner.mood, "defensive");
+  assert.equal(sp2.inner.opinions.Rowan, "nosy and dangerous");
+
+  const built = RP.buildRoleplayPrompt({
+    character: mara,
+    persona: { name: "Rowan", description: "Courier" },
+    messages: repMsgs,
+    storyState: applied.storyState,
+  });
+  const sys = built.messages[0].content;
+  assert.ok(sys.includes("Current feeling: defensive (because: Rowan spotted the sagging plank)"), "inner feeling");
+  assert.ok(sys.includes("What Mara wants RIGHT NOW: deflect him without admitting anything"), "inner want");
+  assert.ok(sys.includes("Current read on others: Rowan — nosy and dangerous"), "inner opinions");
+  assert.ok(sys.includes("[Living Character Rules for Mara]"), "autonomy block");
+  assert.ok(sys.includes("[Voice anchor for Mara:"), "voice anchor");
+  assert.ok(sys.includes("Avoid repeating recent action tics"), "action tics");
+
+  const noAuto = RP.buildRoleplayPrompt({
+    character: mara,
+    persona: { name: "Rowan" },
+    messages: repMsgs,
+    storyState: { ...applied.storyState, settings: { ...applied.storyState.settings, characterAutonomy: false } },
+  });
+  assert.ok(!noAuto.messages[0].content.includes("[Living Character Rules for Mara]"), "autonomy omitted when off");
+  assert.ok(RP.SAMPLER_PRESETS.living && RP.SAMPLER_PRESETS.living.repeat_penalty >= 1.12);
+});
