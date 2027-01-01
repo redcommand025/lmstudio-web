@@ -469,6 +469,13 @@ function matchKey(key, text, { regex = false, caseSensitive = false, wholeWords 
   if (!k) return false;
   const slashRx = /^\/(.+)\/([gimsuy]*)$/.exec(k);
   if (slashRx || regex) {
+    // v2.11.1: a plain-word key marked as regex still honors "match whole words" (SillyTavern does the same).
+    if (!slashRx && wholeWords && /^[\w\s'-]+$/.test(k)) {
+      const esc0 = escapeRegex(k);
+      const l0 = /^\w/.test(k) ? "\\b" : "";
+      const r0 = /\w$/.test(k) ? "\\b" : "";
+      return new RegExp(l0 + esc0 + r0, caseSensitive ? "" : "i").test(text);
+    }
     try {
       const pat = slashRx ? slashRx[1] : k;
       let flags = slashRx ? slashRx[2] : (caseSensitive ? "" : "i");
@@ -532,9 +539,9 @@ export function evaluateLorebooks(books = [], messages = [], opts = {}) {
       const keyId = e.id || (String(book.id || book.name || "b") + ":" + e.uid);
       allEntries.push({
         entry: e, keyId, bookName: book.name || "Lorebook", bookScope: book.scope || "global",
-        scanDepth: e.scan_depth != null ? e.scan_depth : (Number(book.scan_depth) || 4),
+        scanDepth: e.scan_depth != null && Number(e.scan_depth) > 0 ? Number(e.scan_depth) : (Number(book.scan_depth) > 0 ? Number(book.scan_depth) : (Number(opts.scanDepth) > 0 ? Number(opts.scanDepth) : 4)),
         caseSensitive: e.case_sensitive != null ? !!e.case_sensitive : !!book.case_sensitive,
-        matchWholeWords: e.match_whole_words != null ? !!e.match_whole_words : !!book.match_whole_words,
+        matchWholeWords: e.match_whole_words != null ? !!e.match_whole_words : (book.match_whole_words != null ? !!book.match_whole_words : true),
         recursive: book.recursive !== false && globalRecursive,
       });
     }
@@ -605,7 +612,8 @@ export function evaluateLorebooks(books = [], messages = [], opts = {}) {
   if (globalRecursive && globalMaxRec > 0) {
     let lastAdded = [...activatedMap.values()].filter((it) => !it.entry.prevent_recursion);
     for (let pass = 1; pass <= globalMaxRec && lastAdded.length > 0; pass++) {
-      const recText = lastAdded.map((it) => expandMacros(it.entry.content, macroCtx)).join("\n");
+      const recText = lastAdded.filter((it) => opts.recurseConstants === true || !it.entry.constant).map((it) => expandMacros(it.entry.content, macroCtx)).join("\n");
+      if (!recText.trim()) break;
       const newlyAdded = [];
       for (const item of allEntries) {
         if (!item.recursive) continue;
@@ -817,7 +825,7 @@ function isOwnHistoryMessage(m, activeChar) {
 // Visible story text: reasoning (<think>) and private <thought> blocks are not the reply.
 export function visibleReplyText(text) {
   let s = String(text || "");
-  s = s.replace(/<think>[\s\S]*?(<\/think>|$)/gi, "");
+  s = s.replace(/<think>[\s\S]*?((?:<\/think>|$))/gi, "");
   s = s.replace(/<(thought|private)>[\s\S]*?(<\/\1>|$)/gi, "");
   s = s.replace(/<\/?(think|thought|private)>/gi, "");
   return s.trim();
@@ -1181,7 +1189,8 @@ export function buildRoleplayPrompt({
     messages, rng, now,
   };
 
-  const extraScanText = [activeChar.description, activeChar.personality, macroCtx.scenario, persona?.description || ""].filter(Boolean).join("\n");
+  // v2.11.1: scan only recent chat messages (SillyTavern default); the card, persona and scenario are not scanned.
+  const extraScanText = "";
   const lorebookResult = evaluateLorebooks(lorebooks, messages, { timedState, macroCtx, extraScanText, rng, speakerCharId: activeChar.id || null });
   const wiByPos = (pos) => lorebookResult.activated.filter((a) => a.entry.position === pos).map((a) => a.content).join("\n");
 
@@ -1912,7 +1921,7 @@ export function parseSpeakerDecision(rawText, {
   forceAtLeastOne = false, multiReply = true, autoDetectPresence = true,
 } = {}) {
   const cleaned = String(rawText || "")
-    .replace(/<think>[\s\S]*?<\/think>/gi, "")
+    .replace(/<think>[\s\S]*?(<\/think>|$)/gi, "")
     .replace(/```(?:json)?/gi, "")
     .replace(/```/g, "")
     .trim();
@@ -2105,6 +2114,63 @@ export function filterMessagesForWitness(messages = [], charId, { enabled = true
   return { messages: out, filteredCount };
 }
 
+// v2.11.1: keep the Relationships tab in sync with each character's evolving inner opinions.
+const REL_POS = /\b(love|loves|loving|affection\w*|ador\w*|fond\w*|trust\w*|warm\w*|devot\w*|caring|care|close|partner|sweet|supportive|friend\w*|attract\w*|desire\w*|loyal\w*|grateful|protective)\b/i;
+const REL_NEG = /\b(hate\w*|dislike\w*|distrust\w*|mistrust\w*|resent\w*|angry|anger|furious|hostile|rival\w*|enem\w*|jealous\w*|annoy\w*|wary|suspicious|suspicio\w*|cold|bitter\w*|fear\w*|afraid)\b/i;
+export function inferAffinityFromOpinion(text) {
+  const t = String(text || "");
+  const pos = REL_POS.test(t), neg = REL_NEG.test(t);
+  if (pos && !neg) return 40;
+  if (neg && !pos) return -40;
+  return 0;
+}
+export function syncRelationshipsFromOpinions(relationships = [], storyState = null, characters = [], { userName = "User" } = {}) {
+  const rels = (Array.isArray(relationships) ? relationships : []).map((r) => ({ ...r }));
+  const st = storyState && typeof storyState === "object" ? storyState : {};
+  const spaces = st.spaces && typeof st.spaces === "object" ? st.spaces : {};
+  const byName = new Map();
+  for (const c of characters || []) if (c && c.id) byName.set(String(c.name || "").trim().toLowerCase(), c.id);
+  const uname = String(userName || "User").trim().toLowerCase();
+  let changed = 0;
+  for (const c of characters || []) {
+    const ops = spaces[c?.id]?.inner?.opinions;
+    if (!ops || typeof ops !== "object") continue;
+    for (const [other, opRaw] of Object.entries(ops)) {
+      const op = String(opRaw || "").trim();
+      const key = String(other || "").trim().toLowerCase();
+      if (!op || !key || /^(neutral|none|unknown|n\/a)$/i.test(op)) continue;
+      const toId = (key === uname || key === "user" || key === "{{user}}") ? "user" : byName.get(key);
+      if (!toId || toId === c.id) continue;
+      const label = op.length > 40 ? op.slice(0, 40).replace(/\s+\S*$/, "") : op;
+      const existing = rels.find((r) => r && r.from_id === c.id && r.to_id === toId);
+      if (!existing) {
+        rels.push({ from_id: c.id, to_id: toId, label, affinity: inferAffinityFromOpinion(op), note: op, source: "auto", updated_at: new Date().toISOString() });
+        changed++;
+      } else if (existing.source === "auto" && String(existing.note || "") !== op) {
+        existing.label = label;
+        existing.note = op;
+        const inf = inferAffinityFromOpinion(op);
+        if (inf !== 0) existing.affinity = inf;
+        existing.updated_at = new Date().toISOString();
+        changed++;
+      }
+    }
+  }
+  return { relationships: rels, changed };
+}
+export function opinionsFromRelationships(relationships = [], characters = [], { userName = "User" } = {}) {
+  const names = new Map((characters || []).map((c) => [c.id, c.name]));
+  const out = {};
+  for (const r of Array.isArray(relationships) ? relationships : []) {
+    if (!r || !r.from_id || !r.to_id) continue;
+    const to = r.to_id === "user" ? userName : names.get(r.to_id);
+    const txt = String(r.note || r.label || "").trim();
+    if (!to || !txt) continue;
+    (out[r.from_id] ||= {})[to] = txt.slice(0, 120);
+  }
+  return out;
+}
+
 export function formatRelationshipsForChar(relationships = [], charId, charsById, userName = "User") {
   if (!charId || !Array.isArray(relationships) || !relationships.length) return { text: "", count: 0 };
   const mine = relationships.filter((r) => r && r.from_id === charId && (r.note || r.label || Number.isFinite(Number(r.affinity))));
@@ -2142,7 +2208,7 @@ export function buildRelationshipSuggestPrompt({ groupMembers = [], messages = [
 }
 
 export function parseRelationshipSuggestions(rawText, groupMembers = [], userName = "User") {
-  const cleaned = String(rawText || "").replace(/<think>[\s\S]*?<\/think>/gi, "").replace(/```(?:json)?|```/gi, "").trim();
+  const cleaned = String(rawText || "").replace(/<think>[\s\S]*?(?:<\/think>|$)/gi, "").replace(/```(?:json)?|```/gi, "").trim();
   const a = cleaned.indexOf("{"), b = cleaned.lastIndexOf("}");
   if (a < 0 || b <= a) return [];
   try {
@@ -2531,6 +2597,15 @@ export function normalizeNeedsConfig(list) {
   return out.length ? out : DEFAULT_NEEDS_CONFIG.map((x) => ({ ...x }));
 }
 
+// v2.11.1: effective Roleplay context size. Auto (override 0) uses the model's LOADED context
+// length; an override is capped by the loaded length. Falls back to 8192 only when unknown.
+export function resolveRoleplayContext({ loadedContext = 0, override = 0, fallback = 8192 } = {}) {
+  const loaded = Math.max(0, Math.floor(Number(loadedContext) || 0));
+  const ov = Math.max(0, Math.floor(Number(override) || 0));
+  if (ov > 0) return loaded > 0 ? Math.min(ov, loaded) : ov;
+  return loaded > 0 ? loaded : fallback;
+}
+
 export function normalizeStorySettings(raw = null) {
   const s = raw && typeof raw === "object" ? raw : {};
   const bool = (k, def) => (s[k] === undefined ? def : !!s[k]);
@@ -2561,6 +2636,7 @@ export function normalizeStorySettings(raw = null) {
     perceptionLimits: bool("perceptionLimits", DEFAULT_STORY_SETTINGS.perceptionLimits),
     rumorDistortion: bool("rumorDistortion", DEFAULT_STORY_SETTINGS.rumorDistortion),
     viewMode: s.viewMode === "character" ? "character" : "author",
+    contextSize: Math.round(num("contextSize", 0, 0, 2000000)),
   };
 }
 
@@ -4313,6 +4389,7 @@ export function buildPrivateChatPrompt({
   maxContext = 8192, maxResponseTokens = 512,
   naturalSettings = null, presentIds = null, relationships = [], antiRepeatPhrases = [],
   storyState = null, recalledMemories = [],
+  scanMessages = null,
   rng = Math.random, now = new Date(),
 } = {}) {
   const nat = naturalSettings ? normalizeNaturalSettings(naturalSettings) : normalizeNaturalSettings({ separateChats: true });
@@ -4356,7 +4433,9 @@ export function buildPrivateChatPrompt({
   const mesEx = exp(activeChar.mes_example);
 
   // Evaluate lorebooks strictly with speakerCharId = activeChar.id and ONLY this character's witnessed entries
-  const lorebookResult = evaluateLorebooks(lorebooks, pseudoMsgs, { timedState, rng, macroCtx, speakerCharId: activeChar.id || null });
+  // v2.11.1: scan depth counts real chat turns (the main chat), not private perception entries.
+  const loreScanMsgs = Array.isArray(scanMessages) && scanMessages.length ? scanMessages : pseudoMsgs;
+  const lorebookResult = evaluateLorebooks(lorebooks, loreScanMsgs, { timedState, rng, macroCtx, speakerCharId: activeChar.id || null });
   const byPos = (p) => lorebookResult.activated.filter((a) => a.position === p);
 
   const parts = [];

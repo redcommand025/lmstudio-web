@@ -589,6 +589,24 @@
     }).map((b) => ({ ...b, entries: S.entriesByBook.get(b.id) || [] }));
   }
 
+  // v2.11.1: use the model's LOADED context length (app.js stores it as contextLength), not a fixed 8192.
+  function loreReasonText(x) {
+    const keys = (x.matchedKeys || []).filter((k) => k && k !== "(sticky)");
+    const r = String(x.reason || "");
+    if (r === "constant") return "always on (constant)";
+    if (r === "sticky") return "still active from an earlier trigger (sticky)";
+    if (r.startsWith("recursion:")) return 'mentioned in another active entry\'s text' + (keys.length ? ': "' + keys.join('", "') + '"' : "") + " (recursion step " + r.split(":")[1] + ")";
+    return "key " + (keys.length ? '"' + keys.join('", "') + '"' : "") + " found in recent chat messages";
+  }
+  function loadedContextLength() {
+    const m = L.currentModel;
+    return Number(m?.contextLength) || Number(m?.loaded_context_length) || Number(m?.loadConfig?.context_length) || 0;
+  }
+  function roleplayContextLength(chat) {
+    let override = 0;
+    try { override = Number(getStorySettings(chat)?.contextSize) || 0; } catch { override = 0; }
+    return RP().resolveRoleplayContext({ loadedContext: loadedContextLength(), override });
+  }
   function getSamplerConfig(chat) {
     const base = RP().SAMPLER_PRESETS[chat?.sampler_preset || "default"] || RP().SAMPLER_PRESETS.default;
     return { ...base, ...(chat?.sampler_override || {}) };
@@ -605,7 +623,7 @@
     const books = getActiveLorebooks();
     const sampler = getSamplerConfig(c);
     const msgs = opts.messagesOverride || S.messages;
-    const maxCtx = Number(L.currentModel?.max_context_length) || 8192;
+    const maxCtx = roleplayContextLength(c);
     const recalled = (speakerChar && getStorySettings(c).characterSpaces)
       ? RP().recallCharacterMemories(getCharMemories(speakerChar.id), msgs.slice(-4).map((m) => RP().activeSwipeText(m)).join(" "), { currentTurn: getStoryState(c).scene.turnCount }).recalled
       : [];
@@ -618,6 +636,7 @@
       ? RP().buildPrivateChatPrompt({
           character: speakerChar, group: grp, groupMembers, persona,
           privateEntries: privEntries,
+          scanMessages: msgs,
           privateSummary: privSlot?.meta?.summary || "",
           privateSummaryUpToSeq: privSlot?.meta?.summary_up_to_seq ?? -1,
           lorebooks: books, timedState: c?.timed_state || null, authorNote: c?.author_note || null,
@@ -651,17 +670,29 @@
     });
   }
 
-  async function callSimpleLm(model, messages, { maxTokens = 140, temperature = 0.2 } = {}) {
+  async function callSimpleLm(model, messages, { maxTokens = 140, temperature = 0.2, noThink = false, timeoutMs = 0 } = {}) {
     const ctrl = new AbortController();
     S.sideCtrls.add(ctrl);
     S.abortCtrl = S.abortCtrl || null;
-    const body = { model, messages, stream: false, temperature, max_tokens: maxTokens };
+    let body = { model, messages, stream: false, temperature, max_tokens: maxTokens };
+    // v2.11.1: JSON utility calls ask reasoning models not to think, so the answer isn't lost in <think>.
+    if (noThink) body = { ...body, reasoning_effort: "none", messages: messages.map((m, i) => (i === messages.length - 1 && m.role === "user" ? { ...m, content: String(m.content || "") + "\n/no_think" } : m)) };
+    const timer = timeoutMs > 0 ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
     let res;
-    try { res = await RP().fetchNormalizedChat((b) => rigFetch("/v1/chat/completions", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(b), signal: ctrl.signal }), body, ctrl.signal); }
-    finally { S.sideCtrls.delete(ctrl); }
+    try {
+      const send = (b) => rigFetch("/v1/chat/completions", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(b), signal: ctrl.signal });
+      res = await RP().fetchNormalizedChat(send, body, ctrl.signal);
+      if (!res.ok && noThink && (res.status === 400 || res.status === 422)) {
+        const { reasoning_effort, ...plain } = body;
+        res = await RP().fetchNormalizedChat(send, plain, ctrl.signal);
+      }
+    }
+    finally { if (timer) clearTimeout(timer); S.sideCtrls.delete(ctrl); }
     if (!res.ok) throw new Error("LM HTTP " + res.status);
     const j = await res.json();
-    return String(j?.choices?.[0]?.message?.content || "");
+    const msg = j?.choices?.[0]?.message || {};
+    const content = String(msg.content || "");
+    return content.trim() ? content : String(msg.reasoning || msg.reasoning_content || "");
   }
 
 
@@ -818,7 +849,7 @@
           character: speaker || currentChar(), persona, messages: messagesOverride, lorebooks: getActiveLorebooks(),
           timedState: c?.timed_state || null, authorNote: c?.author_note || null,
           summary: c?.summary || "", memoryNotes: Array.isArray(c?.memory_notes) ? c.memory_notes : [],
-          storyState: stNowGen, maxContext: Number(L.currentModel?.max_context_length) || 8192,
+          storyState: stNowGen, maxContext: roleplayContextLength(c),
           maxResponseTokens: sampler.max_tokens || 700,
         })
       : charBuilt;
@@ -974,7 +1005,7 @@
     const persona = activePersona();
     const userName = persona?.name || "User";
     const sampler = getSamplerConfig(c);
-    const maxCtx = Number(L.currentModel?.max_context_length) || 8192;
+    const maxCtx = roleplayContextLength(c);
     const books = getActiveLorebooks();
     const presentIds = [...getPresentIds(grp, c)];
     const relationships = getRelationships(c);
@@ -1000,6 +1031,7 @@
           authorNote: c.author_note || null, summary: c.summary || "", summarySettings: c.summary_settings || null,
           memoryNotes: Array.isArray(c.memory_notes) ? c.memory_notes : [], relationships,
           templatePreset: c.template_preset || "chat_completion", maxContext: maxCtx, nextSeq,
+          loadedContext: loadedContextLength(), contextOverride: Number(getStorySettings(c)?.contextSize) || 0,
           forceSpeakerId: forceSpeaker?.id || null,
           storyState: getStoryState(c),
           memoriesByChar: getMemoriesByCharMap(),
@@ -1139,6 +1171,7 @@
             chat.story_state = j.storyState;
             if (localView && chat.story_state.settings) chat.story_state = { ...chat.story_state, settings: { ...chat.story_state.settings, viewMode: localView } };
           }
+          if (Array.isArray(j.relationships) && chat) chat.natural_state = { ...(chat.natural_state || {}), relationships: j.relationships };
           if (Array.isArray(j.newMemories) && j.newMemories.length && chat) loadChatMemories(chat.id).catch(() => {});
           if (Array.isArray(j.createdNpcs) && j.createdNpcs.length) {
             reloadChatLorebooks().catch(() => {});
@@ -1368,6 +1401,7 @@
         else if (evType === "rpstory") {
           const curC = currentChat();
           if (curC && j.storyState) curC.story_state = j.storyState;
+          if (Array.isArray(j.relationships) && curC) curC.natural_state = { ...(curC.natural_state || {}), relationships: j.relationships };
           if (Array.isArray(j.newMemories) && j.newMemories.length && curC) loadChatMemories(curC.id).catch(() => {});
           if (Array.isArray(j.createdNpcs) && j.createdNpcs.length) {
             reloadChatLorebooks().catch(() => {});
@@ -3047,9 +3081,10 @@
     const nat = getNaturalSettings(c, grp);
     const presentSet = grp ? getPresentIds(grp, c) : new Set();
     const members = grp ? (grp.members || []).map((m) => byId(S.characters, m.character_id)).filter(Boolean) : (currentChar() ? [currentChar()] : []);
-    let rels = getRelationships(c).map((r) => ({ ...r }));
+    // v2.11.1: show relationships derived from each character's current opinions, even before the next story update saves them.
     const persona = activePersona();
     const userName = persona?.name || "User";
+    let rels = RP().syncRelationshipsFromOpinions(getRelationships(c), getStoryState(c), members, { userName }).relationships.map((r) => ({ ...r }));
     const chk = (id, label, on, hint = "") =>
       '<label class="rp-chk-row"><input type="checkbox" id="' + id + '" ' + (on ? "checked" : "") + ' /><span><strong>' + esc(label) + '</strong>' + (hint ? '<small class="muted"> — ' + esc(hint) + '</small>' : "") + '</span></label>';
     const presenceChips = grp ? members.map((m) =>
@@ -3115,6 +3150,7 @@
       '</div>',
       '<div id="rp-nat-pane-relationships"' + (initialTab === "relationships" ? "" : " hidden") + '>',
       '  <div class="row-btns" style="margin-bottom:8px"><button type="button" class="btn" id="rp-rel-add">＋ Add Note</button><button type="button" class="btn" id="rp-rel-suggest">✨ Suggest from Chat</button></div>',
+      '  <div id="rp-rel-status" class="muted" role="status" aria-live="polite" style="font-size:12px;margin-bottom:6px"></div>',
       '  <div id="rp-rel-list" class="rp-list-box" style="max-height:340px"></div>',
       '</div>',
     ].join("");
@@ -3141,9 +3177,9 @@
         row.querySelector(".r-to").value = rels[i].to_id || "user";
         row.querySelector(".r-from").addEventListener("change", (e) => { rels[i].from_id = e.target.value; });
         row.querySelector(".r-to").addEventListener("change", (e) => { rels[i].to_id = e.target.value; });
-        row.querySelector(".r-label").addEventListener("input", (e) => { rels[i].label = e.target.value; });
-        row.querySelector(".r-aff").addEventListener("input", (e) => { rels[i].affinity = Number(e.target.value) || 0; });
-        row.querySelector(".r-note").addEventListener("input", (e) => { rels[i].note = e.target.value; });
+        row.querySelector(".r-label").addEventListener("input", (e) => { rels[i].label = e.target.value; rels[i].source = "manual"; });
+        row.querySelector(".r-aff").addEventListener("input", (e) => { rels[i].affinity = Number(e.target.value) || 0; rels[i].source = "manual"; });
+        row.querySelector(".r-note").addEventListener("input", (e) => { rels[i].note = e.target.value; rels[i].source = "manual"; });
         row.querySelector(".r-del").addEventListener("click", () => { rels.splice(i, 1); renderRels(); });
       });
     }
@@ -3159,25 +3195,30 @@
       renderRels();
     });
     $("#rp-rel-suggest").addEventListener("click", async () => {
+      const status = $("#rp-rel-status");
+      const setStatus = (text, isErr = false) => { if (status) { status.textContent = text; status.style.color = isErr ? "var(--red)" : ""; } };
       const model = state.model || c.model;
-      if (!model || !baseUrl()) { toast("Connect rig & pick a model first.", true); return; }
+      if (!model || !baseUrl()) { setStatus("Connect your rig and pick a model first.", true); return; }
+      if (!S.messages.length) { setStatus("There are no chat messages to analyze yet."); return; }
       const btn = $("#rp-rel-suggest");
       btn.disabled = true; btn.textContent = "Analyzing…";
+      setStatus("Reading the recent chat for relationship changes…");
       try {
         const prompt = RP().buildRelationshipSuggestPrompt({ groupMembers: members, messages: S.messages, relationships: rels, persona });
-        const raw = await callSimpleLm(model, prompt.messages, { maxTokens: 240, temperature: 0.2 });
+        const raw = await callSimpleLm(model, prompt.messages, { maxTokens: 700, temperature: 0.2, noThink: true, timeoutMs: 90000 });
         const sugg = RP().parseRelationshipSuggestions(raw, members, userName);
-        if (!sugg.length) { toast("No relationship changes suggested."); }
+        if (!String(raw || "").trim()) { setStatus("The model returned no answer. Try again in a moment.", true); }
+        else if (!sugg.length) { setStatus("No relationship changes found in the recent chat."); }
         else {
           for (const s of sugg) {
             const existing = rels.find((r) => r.from_id === s.from_id && r.to_id === s.to_id);
-            if (existing) Object.assign(existing, s);
-            else rels.push(s);
+            if (existing) Object.assign(existing, s, { source: "manual" });
+            else rels.push({ ...s, source: "manual" });
           }
           renderRels();
-          toast("Added " + sugg.length + " relationship suggestion(s). Review and Save.");
+          setStatus("Added " + sugg.length + " relationship suggestion(s). Review them, then press Save.");
         }
-      } catch (e) { toast("Suggestion failed: " + (e.message || e), true); }
+      } catch (e) { setStatus("Suggestion failed: " + (e?.name === "AbortError" ? "timed out" : (e.message || e)), true); }
       finally { btn.disabled = false; btn.textContent = "✨ Suggest from Chat"; }
     });
     $("#rp-nat-cancel").addEventListener("click", close);
@@ -3234,6 +3275,21 @@
         grp.natural_settings = nextSettings;
       }
       await saveNaturalState(c.id, patch);
+      // v2.11.1: relationships the user edited or accepted become that character's opinion too.
+      try {
+        const manual = patch.relationships.filter((r) => r.source !== "auto");
+        const ops = RP().opinionsFromRelationships(manual, members, { userName });
+        if (Object.keys(ops).length) {
+          const st = getStoryState(c);
+          for (const [cid, m] of Object.entries(ops)) {
+            const sp = RP().ensureCharacterSpace(st, cid, members.find((x) => x.id === cid));
+            sp.inner.opinions = { ...(sp.inner.opinions || {}), ...m };
+            st.spaces[cid] = sp;
+          }
+          await patchChat(c.id, { story_state: st });
+          c.story_state = st;
+        }
+      } catch {}
       if (nextSettings.separateChats && grp) await seedPrivateChatsForCurrentChat(c, grp);
       close();
       renderBar();
@@ -3376,6 +3432,7 @@
       (built.pinnedKept ? '<span class="rp-tag ok">Pinned kept: ' + built.pinnedKept + '</span>' : ""),
       (skippedCount ? '<span class="rp-tag">Skipped WI: ' + skippedCount + '</span>' : ""),
       '</div>',
+      (wi.activated.length ? '<details class="rp-wi-why" style="flex-basis:100%;font-size:11px;margin-top:4px"><summary style="cursor:pointer" class="muted">Why lorebook entries fired</summary>' + wi.activated.map((x) => '<div class="muted">' + esc(x.entry.comment || "(untitled)") + ' — ' + esc(loreReasonText(x)) + '</div>').join("") + '</details>' : ""),
       (() => {
         const st = getStoryState(c);
         const sm = built.storyMeta || {};
@@ -3429,6 +3486,7 @@
       '    <label class="rp-check-card"><input id="rp-sm-spaces" type="checkbox"' + (set.characterSpaces ? " checked" : "") + ' /><div><strong>🧠 Private Character Spaces</strong><div class="muted small">Each character keeps isolated memories, needs, goals, secrets, beliefs &amp; knowledge files.</div></div></label>',
       '    <label class="rp-check-card"><input id="rp-sm-seed" type="checkbox"' + (set.seedStartingGoals !== false ? " checked" : "") + ' /><div><strong>🎯 Auto-seed starting goals &amp; secret</strong><div class="muted small">When a chat starts or a character joins, seed their initial goals, secret, and inner state from their card.</div></div></label>',
       '    <label class="rp-check-card"><input id="rp-sm-autonomy" type="checkbox"' + (set.characterAutonomy !== false ? " checked" : "") + ' /><div><strong>🎭 Living character autonomy</strong><div class="muted small">Keep characters grounded, emotional, and autonomous — able to disagree, deflect, and act on their own wants.</div></div></label>',
+      '    <label class="rp-field"><span>Context size (tokens)</span><input id="rp-sm-ctx" type="number" min="0" step="512" placeholder="Auto" value="' + esc(set.contextSize ? String(set.contextSize) : "") + '" /><div class="muted small">Auto uses the context length the model is loaded with' + (loadedContextLength() ? ' (' + loadedContextLength().toLocaleString() + ' now)' : '') + '. Enter a smaller size to limit prompts; values above the loaded length are capped.</div></label>',
       '    <label class="rp-check-card"><input id="rp-sm-extract" type="checkbox"' + (set.autoExtract ? " checked" : "") + ' /><div><strong>🔄 Auto-extract story updates</strong><div class="muted small">One cheap background call updates scene, needs, story state, NPCs, beliefs &amp; memories.</div></div></label>',
       '    <div class="rp-grid3" style="margin:2px 0 6px">',
       '      <label>Extract / N turns<input id="rp-sm-exn" type="number" min="0" max="20" value="' + set.extractEvery + '" /></label>',
@@ -3505,6 +3563,7 @@
         autoExtract: $("#rp-sm-extract").checked, extractEvery: Number($("#rp-sm-exn").value), memoryEvery: Number($("#rp-sm-memn").value), goalEvolveEvery: Number($("#rp-sm-goaln").value),
         proactiveActions: $("#rp-sm-proact").checked, proactiveChance: Number($("#rp-sm-pchance").value), worldEvents: $("#rp-sm-wevents").checked, worldEventChance: Number($("#rp-sm-wchance").value),
         autoNpcs: $("#rp-sm-npcs").checked, storyStateEnabled: $("#rp-sm-sstate").checked, perceptionLimits: $("#rp-sm-perc").checked, rumorDistortion: $("#rp-sm-rumor").checked,
+        contextSize: Math.max(0, Number($("#rp-sm-ctx")?.value) || 0),
         viewMode: $("#rp-sm-view").value, proseRulesEnabled: $("#rp-sm-prose-on").checked, proseRulesPreset: $("#rp-sm-prose-preset").value, proseRulesText: $("#rp-sm-prose-txt").value,
         needsEnabled: $("#rp-sm-needs-on").checked, needsPresetName: $("#rp-sm-needs-preset").value, needsConfig: draftNeeds,
       });
@@ -3900,6 +3959,7 @@
     "#rp-sm-spaces": "Give each character private memories, needs, goals, secrets, and beliefs.",
     "#rp-sm-seed": "Automatically generate starting goals, a secret, and initial inner feelings from the character card.",
     "#rp-sm-autonomy": "Encourage autonomous behavior, voice consistency, show-don't-tell emotions, and less repetition.",
+    "#rp-sm-ctx": "Prompt context size for this chat. Empty or 0 = Auto: the context length the model is loaded with in LM Studio. A smaller value limits how much history is sent; it can never exceed the loaded length.",
     "#rp-sm-extract": "Run a background model call to update the story from recent messages.",
     "#rp-sm-exn": "Update story state every this many turns; 0 disables automatic extraction.",
     "#rp-sm-memn": "Save character memories every this many turns during extraction; 0 stops saving them.",

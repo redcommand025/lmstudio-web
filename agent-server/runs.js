@@ -705,6 +705,32 @@ export class RunEngine {
     }
     return null;
   }
+  // v2.11.1: the context length the model is actually LOADED with (prefer loaded over max).
+  async _loadedContextLength(model) {
+    if (!model) return 0;
+    this._ctxLenCache = this._ctxLenCache || new Map();
+    const hit = this._ctxLenCache.get(model);
+    if (hit && Date.now() - hit.at < 60000) return hit.len;
+    const base = this.cfg.lmstudioUrl.replace(/\/+$/, ""), headers = {};
+    if (this.cfg.lmstudioToken) headers.Authorization = "Bearer " + this.cfg.lmstudioToken;
+    let len = 0;
+    for (const p of ["/api/v1/models", "/api/v0/models"]) {
+      try {
+        const res = await longFetch(base + p, { headers, signal: AbortSignal.timeout(3000) });
+        if (!res.ok) continue;
+        const j = await res.json();
+        const list = j.models || j.data || [];
+        const m = list.find((x) => (x.key || x.id) === model) || list.find((x) => (x.loaded_instances || []).some((i) => i.id === model));
+        if (!m) continue;
+        const inst = (m.loaded_instances || []).find((i) => i.id === model) || (m.loaded_instances || [])[0];
+        len = Number(inst?.config?.context_length) || Number(m.loaded_context_length) || 0;
+        if (!len && m.state !== "not-loaded") len = Number(m.max_context_length) || 0;
+        if (len) break;
+      } catch {}
+    }
+    if (len) this._ctxLenCache.set(model, { len, at: Date.now() });
+    return len;
+  }
   // Called as a model request goes out: Loading model (when LM Studio doesn't have it in memory yet) or Processing prompt.
   async _announceCall(r, body) {
     if (r.stopRequested) return;
@@ -1801,8 +1827,26 @@ export class RunEngine {
     if (latestUi && latestUi.settings && typeof latestUi.settings === "object") {
       st.settings = { ...(st.settings || {}), viewMode: latestUi.settings.viewMode || st.settings?.viewMode };
     }
+    // v2.11.1: mirror each character's evolving inner opinions into the Relationships tab.
+    let syncedRelationships = null;
+    if (r.userId && r.convId && !r.stopRequested) {
+      try {
+        const nsRes = await this._rest(r.userId, "GET", "rp_chats?id=eq." + encodeURIComponent(r.convId) + "&select=natural_state");
+        const nsRows = await nsRes.json();
+        const ns = nsRows?.[0]?.natural_state && typeof nsRows[0].natural_state === "object" ? nsRows[0].natural_state : {};
+        if (ns.settings?.relationships !== false) {
+          const sync = RP.syncRelationshipsFromOpinions(Array.isArray(ns.relationships) ? ns.relationships : [], st, allChars, { userName });
+          if (sync.changed > 0) {
+            await this._patchConv(r, { natural_state: { ...ns, relationships: sync.relationships } });
+            syncedRelationships = sync.relationships;
+          }
+        }
+      } catch (e) {
+        if (!r.stopRequested) this.log.warn?.("[runs] relationship sync skipped: " + (e.message || e));
+      }
+    }
     await this._patchConv(r, { story_state: st, updated_at: new Date().toISOString() });
-    this._emit(r, "rpstory", { storyState: st, newMemories, createdNpcs });
+    this._emit(r, "rpstory", { storyState: st, newMemories, createdNpcs, ...(syncedRelationships ? { relationships: syncedRelationships } : {}) });
     return { storyState: st, nextSeq };
   }
 
@@ -1822,6 +1866,12 @@ export class RunEngine {
     const relationships = Array.isArray(plan.relationships) ? plan.relationships : [];
     let nextSeq = Number.isFinite(Number(plan.nextSeq)) ? Number(plan.nextSeq) : turnMessages.length;
     let storyState = plan.storyState ? RP.normalizeStoryState(plan.storyState) : null;
+    // v2.11.1: trust the rig's loaded context over whatever the page sent (older pages sent 8192).
+    {
+      const loadedCtx = Number(plan.loadedContext) || await this._loadedContextLength(r.model);
+      const override = plan.contextOverride !== undefined ? Number(plan.contextOverride) || 0 : Number(storyState?.settings?.contextSize) || 0;
+      plan = { ...plan, maxContext: RP.resolveRoleplayContext({ loadedContext: loadedCtx, override, fallback: Number(plan.maxContext) || 8192 }) };
+    }
     const memoriesByChar = plan.memoriesByChar && typeof plan.memoriesByChar === "object" ? plan.memoriesByChar : {};
     const presenceStates = storyState?.presence_states || {};
     const effectiveWitnesses = RP.computeWitnessesForMessage({ presentIds, presenceStates, allMemberIds });
@@ -1996,6 +2046,7 @@ export class RunEngine {
         ? RP.buildPrivateChatPrompt({
             character: sp, group, groupMembers: activeGroupMembers, persona,
             privateEntries: privSlot?.entries || [],
+            scanMessages: turnMessages,
             privateSummary: privSlot?.meta?.summary || "",
             privateSummaryUpToSeq: privSlot?.meta?.summary_up_to_seq ?? -1,
             lorebooks, timedState, authorNote: plan.authorNote || null,
@@ -2347,6 +2398,7 @@ export class RunEngine {
         ? RP.buildPrivateChatPrompt({
             character: sp, group, groupMembers: activeGroupMembers, persona,
             privateEntries: privSlot?.entries || [],
+            scanMessages: turnMessages,
             privateSummary: privSlot?.meta?.summary || "",
             privateSummaryUpToSeq: privSlot?.meta?.summary_up_to_seq ?? -1,
             lorebooks: Array.isArray(plan.lorebooks) ? plan.lorebooks : [], timedState, authorNote: plan.authorNote || null,
