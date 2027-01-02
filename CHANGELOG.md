@@ -4,6 +4,11 @@ All notable changes to [LM Studio Web](README.md). Newest first.
 
 Entries from 1.6.1 to 1.7.42 are the detailed release notes that used to live in the README, kept word for word. Earlier versions had no separate release notes: the next part keeps the feature descriptions the old README carried for them (also word for word), and the last part lists every commit from the git history.
 
+## 2.12.2: Narrator reliability on reasoning models
+
+- Raised the narrator minimum token budget to 1,200 tokens so reasoning models have room for both thinking and prose.
+- If a narrator turn still burns its budget inside `<think>` with no visible prose, the helper retries once with reasoning disabled (`noThink`) and a higher budget, and falls back to extracting clean prose from an unclosed `<think>` instead of returning an empty reply.
+- Needs a helper restart and a page refresh.
 ## 2.12.1: Faster turns with optional Background model
 
 - New per-story **Background model** setting in 📜 Story settings. Default is **Same as chat**, or pick any model from LM Studio on your rig (listed via LM Studio native API with Loaded / Not loaded status).

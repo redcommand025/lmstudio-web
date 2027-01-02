@@ -1083,7 +1083,7 @@ export class RunEngine {
     return { content, reasoning: "" };
   }
 
-  async _streamRoleplayOnce(r, msgs, sampler, cleanerOpts, emitExtra = {}) {
+  async _streamRoleplayOnce(r, msgs, sampler, cleanerOpts, emitExtra = {}, { noThink = false } = {}) {
     const s = sampler && typeof sampler === "object" ? sampler : {};
     const buildBody = (strict) => {
       const b = { model: r.model, messages: msgs, stream: true, stream_options: { include_usage: true } };
@@ -1097,7 +1097,7 @@ export class RunEngine {
         if (Number.isFinite(Number(s.min_p)) && Number(s.min_p) > 0) b.min_p = Number(s.min_p);
         if (Number.isFinite(Number(s.repeat_penalty)) && Number(s.repeat_penalty) > 0) b.repeat_penalty = Number(s.repeat_penalty);
       }
-      const applied = applyEffort(b, r.effort);
+      const applied = applyEffort(b, noThink ? { reasoning_effort: "none", soft_off: true } : r.effort);
       return { ...applied, _rpTemplate: { original: applied.messages, retried: false } };
     };
     let content = "", reasoning = "", usage = null, err = null;
@@ -1891,16 +1891,17 @@ export class RunEngine {
     // Step 0 (v2.7.0): Narrator mode — single story-prose voice weaving setting, actions & dialogue
     if (storyState?.settings?.narratorMode && !plan.forceSpeakerId) {
       const activeGroupMembers = allMemberIds.map((id) => charsById.get(id)).filter(Boolean);
+      const narrSampler = RP.resolveNarratorSampler(sampler);
       const built = RP.buildNarratorPrompt({
         group, groupMembers: activeGroupMembers, persona, messages: turnMessages,
         lorebooks, timedState: plan.timedState || null, authorNote: plan.authorNote || null,
         summary: plan.summary || "", memoryNotes: Array.isArray(plan.memoryNotes) ? plan.memoryNotes : [],
         storyState, presentIds: nat.scenePresence ? presentIds : allMemberIds,
-        maxContext: Number(plan.maxContext) || 8192, maxResponseTokens: Number(sampler?.max_tokens) || 700,
+        maxContext: Number(plan.maxContext) || 8192, maxResponseTokens: narrSampler.max_tokens,
       });
       this._emit(r, "rpturn", { index: 0, total: 1, speakerId: null, speakerName: "Narrator", avatar: "", promptTokens: built.promptTokens, storyMeta: built.storyMeta });
       this._emit(r, "rptyping", { speakerId: null, speakerName: "Narrator", label: "Narrator is writing…", delayMs: 0, index: 0, total: 1 });
-      const res = await this._streamRoleplayOnce(r, built.messages, sampler, { enabled: false }, { speakerId: null, turnIndex: 0 });
+      let res = await this._streamRoleplayOnce(r, built.messages, narrSampler, { enabled: false }, { speakerId: null, turnIndex: 0 });
       if (r.stopRequested) return this._finish(r, "stopped");
       if (res.err) {
         const why = res.err.friendly ? res.err.message : (describeUpstreamError(res.err) || res.err.message || String(res.err));
@@ -1908,9 +1909,23 @@ export class RunEngine {
         this._stage(r, "error", { message: why });
         return this._finish(r, "error");
       }
-      const cleanProse = RP.extractThought(res.content).publicText.trim();
-      const full = (res.reasoning ? "<think>" + res.reasoning + "</think>\n\n" : "") + cleanProse;
-      if (full.trim()) {
+      let parsed = RP.extractNarratorText(res.content, res.reasoning);
+      if (parsed.empty && !r.stopRequested) {
+        // v2.12.2: reasoning model burned max_tokens inside <think>; retry once with noThink and higher budget.
+        const retrySampler = { ...narrSampler, max_tokens: Math.max(narrSampler.max_tokens, 1400) };
+        const retryRes = await this._streamRoleplayOnce(r, built.messages, retrySampler, { enabled: false }, { speakerId: null, turnIndex: 0 }, { noThink: true });
+        if (r.stopRequested) return this._finish(r, "stopped");
+        if (!retryRes.err) {
+          const p2 = RP.extractNarratorText(retryRes.content, retryRes.reasoning, { allowThinkFallback: true });
+          if (!p2.empty) { res = retryRes; parsed = p2; }
+          else parsed = RP.extractNarratorText(res.content, res.reasoning, { allowThinkFallback: true });
+        } else {
+          parsed = RP.extractNarratorText(res.content, res.reasoning, { allowThinkFallback: true });
+        }
+      }
+      const cleanProse = parsed.prose;
+      const full = cleanProse ? ((parsed.reasoning && !parsed.usedFallback ? "<think>" + parsed.reasoning + "</think>\n\n" : "") + cleanProse) : "";
+      if (cleanProse) {
         const nowIso = new Date().toISOString();
         const msgId = crypto.randomUUID();
         const extra = { model: r.model, narrator: true, witnesses: effectiveWitnesses.slice() };

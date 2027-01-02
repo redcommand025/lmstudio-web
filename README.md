@@ -31,6 +31,8 @@ A pure static site (HTML/CSS/JS) hosted on GitHub Pages. The multi-step work run
 
 ### Roleplay mode (v2.5.0 / v2.7.0)
 
+**New in v2.12.2 (Narrator reliability):** Narrator turns now use a 1,200-token minimum budget, retry once with reasoning off if a reasoning model spends its budget inside `<think>`, and fall back cleanly on an unclosed `<think>` instead of returning empty replies.
+
 **New in v2.12.1 (Faster turns):** 📜 Story settings adds a per-story **Background model** option (default: Same as chat) for extraction, memories, goals, seeding, relationships, speaker picks, follow-ups, summaries, and world events, with live Loaded / Not loaded status and an in-page VRAM warning for unloaded models, plus leaner background prompts and token budgets.
 
 **New in v2.12.0 (Mature content):** 📜 Story settings has a per-story **Mature content** option: Off, When it fits the scene (default), or Explicit. When it fits the scene and Explicit let characters be explicit and graphic, including sex, violence, and crude language, when the scene and their personality lead there, described vividly with no fade-to-black, while each character keeps their own temperament, boundaries, pacing, and voice. Off keeps things non-explicit. In every mode, sexual content only ever involves adults (18+); child characters in non-sexual roles, such as family members or kids in a town, still exist, talk, and act normally.

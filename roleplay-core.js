@@ -3242,6 +3242,51 @@ export function formatCharacterSpaceForPrompt({
   };
 }
 
+// v2.12.2: Narrator reliability — minimum token budget, unclosed <think> handling, and fallback extraction.
+export const NARRATOR_MIN_TOKENS = 1200;
+export function resolveNarratorSampler(sampler = null) {
+  const s = sampler && typeof sampler === "object" ? { ...sampler } : {};
+  const cur = Number(s.max_tokens) || 0;
+  s.max_tokens = Math.max(NARRATOR_MIN_TOKENS, cur);
+  return s;
+}
+export function extractNarratorText(rawContent = "", rawReasoning = "", { allowThinkFallback = false } = {}) {
+  let s = String(rawContent || "");
+  const thinkParts = [];
+  if (String(rawReasoning || "").trim()) thinkParts.push(String(rawReasoning).trim());
+  // Strip closed <think>...</think> blocks
+  s = s.replace(/<think>([\s\S]*?)<\/think>/gi, (_, inner) => {
+    const t = String(inner || "").trim();
+    if (t) thinkParts.push(t);
+    return "";
+  });
+  // Detect unclosed <think>
+  let hadUnclosedThink = false;
+  let unclosedBody = "";
+  const openIdx = s.search(/<think>/i);
+  if (openIdx >= 0) {
+    hadUnclosedThink = true;
+    unclosedBody = s.slice(openIdx).replace(/^<think>/i, "").trim();
+    if (unclosedBody) thinkParts.push(unclosedBody);
+    s = s.slice(0, openIdx);
+  }
+  let prose = extractThought(s).publicText.trim();
+  let usedFallback = false;
+  if (!prose && allowThinkFallback) {
+    const candidate = unclosedBody || thinkParts[thinkParts.length - 1] || "";
+    if (candidate) {
+      // Prefer the last substantive paragraph that looks like prose rather than meta-planning.
+      const paras = candidate.split(/\n\s*\n+/).map((p) => p.replace(/^\s*[-*•]+\s*/, "").trim()).filter(Boolean);
+      const metaRe = /^(okay|alright|let'?s|i need to|the user|thinking|plan:|draft:|step \d|first,|next,|wait,|hmm)/i;
+      const good = paras.filter((p) => p.length >= 20 && !metaRe.test(p));
+      prose = (good.length ? good[good.length - 1] : (paras[paras.length - 1] || candidate)).trim();
+      usedFallback = !!prose;
+    }
+  }
+  const reasoning = thinkParts.join("\n\n").trim();
+  return { prose, reasoning, hadUnclosedThink, usedFallback, empty: !prose };
+}
+
 export function buildNarratorPrompt({
   group = null, groupMembers = [], character = null, persona = null, messages = [],
   lorebooks = [], timedState = null, authorNote = null, summary = "", memoryNotes = [],

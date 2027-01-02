@@ -862,19 +862,20 @@
     const stNowGen = getStoryState(c);
     const useSingleNarrator = !grp && stNowGen.settings.narratorMode && mode === "normal" && !swipeMsg && !continueMsg && !optsWhisperToId;
     const { built: charBuilt, sampler, groupMembers, presentIds } = buildPromptForSpeaker(speaker || currentChar(), { mode, impersonateHint, messagesOverride });
+    const effectiveSampler = useSingleNarrator ? RP().resolveNarratorSampler(sampler) : sampler;
     const built = useSingleNarrator
       ? RP().buildNarratorPrompt({
           character: speaker || currentChar(), persona, messages: messagesOverride, lorebooks: getActiveLorebooks(),
           timedState: c?.timed_state || null, authorNote: c?.author_note || null,
           summary: c?.summary || "", memoryNotes: Array.isArray(c?.memory_notes) ? c.memory_notes : [],
           storyState: stNowGen, maxContext: roleplayContextLength(c),
-          maxResponseTokens: sampler.max_tokens || 700,
+          maxResponseTokens: effectiveSampler.max_tokens,
         })
       : charBuilt;
     const userName = persona?.name || "User";
     const otherNames = grp ? groupMembers.filter((m) => m.id !== speaker?.id).map((m) => m.name) : [];
     const mergedSampler = {
-      ...sampler,
+      ...effectiveSampler,
       stop: [...(Array.isArray(sampler.stop) ? sampler.stop : []), ...(built.naturalMeta?.stopStrings || [])].slice(0, 8),
     };
 
