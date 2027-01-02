@@ -941,20 +941,29 @@ export class RunEngine {
     r.rpSlot = s;
     if (s.bgRunning) {
       // Let a running story update finish quickly; if it doesn't, cancel only that job and reschedule it.
+      // A parallel background-model job is left running: the next reply must not wait on a slow CPU extraction,
+      // and cancelling it would throw the update away.
       const bg = s.bgRunning;
-      this._emit(r, "rpqueue", { ...this._rpQueueState(s), waitingFor: "story update" });
-      const finished = await Promise.race([bg.done.then(() => true), new Promise((res) => setTimeout(() => res(false), this.rpBgGraceMs ?? 6000))]);
-      if (!finished && s.bgRunning === bg) {
-        bg.cancelled = true;
-        try { bg.ctrl?.abort(); } catch {}
-        await Promise.race([bg.done, new Promise((res) => setTimeout(res, 2000))]);
-        if (!s.bg) s.bg = bg.payload;
+      if (!bg.parallel) {
+        this._emit(r, "rpqueue", { ...this._rpQueueState(s), waitingFor: "story update" });
+        const finished = await Promise.race([bg.done.then(() => true), new Promise((res) => setTimeout(() => res(false), this.rpBgGraceMs ?? 6000))]);
+        if (!finished && s.bgRunning === bg) {
+          bg.cancelled = true;
+          try { bg.ctrl?.abort(); } catch {}
+          await Promise.race([bg.done, new Promise((res) => setTimeout(res, 2000))]);
+          if (!s.bg) s.bg = bg.payload;
+        }
       }
     }
     if (s.bg && !s.bgRunning && !(s.activeRun && s.activeRun !== r)) {
       // A deferred story update is due: run it before this new reply or queued user message.
       if (s.bgTimer) { clearTimeout(s.bgTimer); s.bgTimer = null; }
-      await this._rpRunBg(s).catch(() => {});
+      const pendingStory = s.bg.args?.storyState || null;
+      const pendingDefault = s.bg.r?.bgDefault || await this._rpGlobalBackgroundModel(s.bg.r || r);
+      const pendingBg = RP.resolveBackgroundModel(pendingStory, (s.bg.r || r).model, pendingDefault);
+      const pendingParallel = !!(pendingBg && (s.bg.r || r).model && pendingBg !== (s.bg.r || r).model);
+      if (pendingParallel) this._rpRunBg(s).catch(() => {});
+      else await this._rpRunBg(s).catch(() => {});
     }
     if (s.activeRun && s.activeRun !== r) {
       await new Promise((resolve) => { s.waiters.push({ r, resolve, label }); this._emit(r, "rpqueue", this._rpQueueState(s)); });
@@ -999,13 +1008,20 @@ export class RunEngine {
     // A stand-in run so the story update never touches the reply run's controller or stop flag.
     const jr = {
       id: base.id + "-bg", kind: "roleplay", convId: base.convId, userId: base.userId, model: base.model,
+      bgModel: base.bgModel || "", bgDefault: base.bgDefault || "",
+      
       stopRequested: false, ctrl: null, bgJob: job, pendingRpSave: [], pendingSave: [], subs: new Set(), seq: 0, events: [], bytes: 0,
       vaultSecret: base.vaultSecret,
     };
-    const timer = setTimeout(() => { job.cancelled = true; ctrl.abort(); }, this.rpBgTimeoutMs ?? 60000);
+    job.parallel = !!(base.bgModel && base.model && base.bgModel !== base.model);
+    const timer = setTimeout(() => { job.cancelled = true; ctrl.abort(); }, this.rpBgParallelTimeoutMs ?? 180000);
     try {
       const fresh = await this._rpLoadStoryState(base);
-      await this._runStoryPostTurn(jr, { ...payload.args, storyState: fresh || payload.args.storyState });
+      const storyForBg = fresh || payload.args?.storyState || null;
+      if (!jr.bgDefault) jr.bgDefault = await this._rpGlobalBackgroundModel(base);
+      jr.bgModel = RP.resolveBackgroundModel(storyForBg, base.model, jr.bgDefault || base.bgDefault || "");
+      job.parallel = !!(jr.bgModel && base.model && jr.bgModel !== base.model);
+      await this._runStoryPostTurn(jr, { ...payload.args, storyState: storyForBg });
       if (job.cancelled) throw Object.assign(new Error("story update cancelled"), { cancelled: true });
       s.log.push({ job: "story update", ok: true, at: Date.now() });
     } catch (e) {
@@ -1018,6 +1034,23 @@ export class RunEngine {
       resolveDone();
       this._rpScheduleBg(s, 500);
     }
+  }
+
+  async _rpGlobalBackgroundModel(r) {
+    const uid = r && r.userId;
+    if (!uid) return "";
+    if (!this._rpBgDefaultCache) this._rpBgDefaultCache = new Map();
+    const hit = this._rpBgDefaultCache.get(uid);
+    if (hit && Date.now() - hit.at < 15000) return hit.model;
+    let model = "";
+    try {
+      const res = await this._rest(uid, "GET", "user_settings?user_id=eq." + encodeURIComponent(uid) + "&select=agent_prefs");
+      const rows = await res.json();
+      const prefs = rows?.[0]?.agent_prefs;
+      model = prefs && typeof prefs === "object" ? String(prefs.rpBackgroundModel || "").trim() : "";
+    } catch { model = hit?.model || ""; }
+    this._rpBgDefaultCache.set(uid, { model, at: Date.now() });
+    return model;
   }
 
   async _rpLoadStoryState(r) {
@@ -1479,6 +1512,10 @@ export class RunEngine {
       return this._runRoleplayTurnPlan(r, rp.turnPlan, s);
     }
 
+    // Single-speaker background calls (seeding, summaries) use the same background model as group turns.
+    r.bgDefault = await this._rpGlobalBackgroundModel(r);
+    r.bgModel = RP.resolveBackgroundModel(rp.storyPostTurn?.storyState || null, r.model, r.bgDefault);
+
     // --- Single-speaker mode (1:1, swipe, continue, impersonate, manual tap, ephemeral) ---
     const msgs = Array.isArray(o.messages) ? o.messages : [];
     const nat = rp.naturalSettings ? RP.normalizeNaturalSettings(rp.naturalSettings) : null;
@@ -1685,7 +1722,7 @@ export class RunEngine {
           includeMemories,
           includeGoals,
         });
-        const raw = await this._lmSimpleCall(r, exMsgs, { maxTokens: 420, temperature: 0.15, timeoutMs: 45000 });
+        const raw = await this._lmSimpleCall(r, exMsgs, { maxTokens: 1100, temperature: 0.15, timeoutMs: 120000 });
         const parsed = RP.parseExtractionResult(raw);
         if (parsed.ok) {
           const applied = RP.applyExtractionResult(st, parsed, {
@@ -1891,7 +1928,8 @@ export class RunEngine {
     const relationships = Array.isArray(plan.relationships) ? plan.relationships : [];
     let nextSeq = Number.isFinite(Number(plan.nextSeq)) ? Number(plan.nextSeq) : turnMessages.length;
     let storyState = plan.storyState ? RP.normalizeStoryState(plan.storyState) : null;
-    r.bgModel = RP.resolveBackgroundModel(storyState, r.model);
+    r.bgDefault = await this._rpGlobalBackgroundModel(r);
+    r.bgModel = RP.resolveBackgroundModel(storyState, r.model, r.bgDefault);
     // v2.11.1: trust the rig's loaded context over whatever the page sent (older pages sent 8192).
     {
       const loadedCtx = Number(plan.loadedContext) || await this._loadedContextLength(r.model);
@@ -2269,7 +2307,8 @@ export class RunEngine {
   async _rpStorySlot(r, args) {
     if (!args || !args.storyState || r.stopRequested) return null;
     const s = r.convId ? this._rpSched(r.convId) : null;
-    const bgModel = RP.resolveBackgroundModel(args.storyState, r.model);
+    if (r.bgDefault == null) r.bgDefault = await this._rpGlobalBackgroundModel(r);
+    const bgModel = RP.resolveBackgroundModel(args.storyState, r.model, r.bgDefault || "");
     const parallel = !!(bgModel && r.model && bgModel !== r.model);
     // v2.12.3: if a parallel CPU background job is already in flight, defer this one instead of piling up.
     if (parallel && s && s.bgRunning) {
@@ -2290,7 +2329,7 @@ export class RunEngine {
       this._emit(r, "rpqueue", { busy: "story update", next: ["Updating story…"], storyUpdatePending: true });
       this._emit(r, "rptyping", { speakerId: null, speakerName: "", label: "Updating story…", delayMs: 0 });
     }
-    const timeoutMs = this.rpBgTimeoutMs ?? 60000;
+    const timeoutMs = parallel ? (this.rpBgParallelTimeoutMs ?? 180000) : (this.rpBgTimeoutMs ?? 60000);
     const execJob = async () => {
       let timedOut = false;
       const timer = setTimeout(() => { timedOut = true; job.cancelled = true; try { ctrl.abort(); } catch {} }, timeoutMs);

@@ -2729,12 +2729,17 @@ export function recallPastMoments({
 }
 
 // v2.12.1: per-story Background model helper + LM Studio model list parser.
-export function resolveBackgroundModel(storyStateOrSettings = null, chatModel = "") {
+export function resolveBackgroundModel(storyStateOrSettings = null, chatModel = "", globalDefault = "") {
   const raw = storyStateOrSettings && typeof storyStateOrSettings === "object"
     ? (storyStateOrSettings.settings && typeof storyStateOrSettings.settings === "object" ? storyStateOrSettings.settings : storyStateOrSettings)
     : {};
   const bg = String(raw.backgroundModel || "").trim();
-  return bg || String(chatModel || "").trim();
+  // "__same__" is an explicit per-story override: keep using the chat model even if a global default is set.
+  if (bg === "__same__") return String(chatModel || "").trim();
+  if (bg) return bg;
+  const g = String(globalDefault || "").trim();
+  if (g && g !== "__same__") return g;
+  return String(chatModel || "").trim();
 }
 export function parseLmStudioModels(payload, { includeEmbeddings = false } = {}) {
   const src = Array.isArray(payload?.models) ? payload.models
@@ -3842,6 +3847,45 @@ function stripCodeFence(s) {
   return String(s || '').trim().replace(new RegExp('^\\x60{3}(?:json)?\\s*', 'i'), '').replace(new RegExp('\\s*\\x60{3}$', 'i'), '').trim();
 }
 
+function repairExtractionJson(text) {
+  let s = String(text || "");
+  const start = s.indexOf("{");
+  if (start < 0) return null;
+  s = s.slice(start);
+  // Small models sometimes emit a broken key quote: 'thinking': or them":
+  s = s.replace(/'([^'\n]{1,40})'\s*:/g, '"$1":');
+  s = s.replace(/([\{,]\s*)([A-Za-z_][A-Za-z0-9_]*)"\s*:/g, '$1"$2":');
+  const tryParse = (src) => { try { return JSON.parse(src); } catch { return null; } };
+  let parsed = tryParse(s);
+  if (parsed && typeof parsed === "object") return parsed;
+  // Close a response that was cut off by the token limit.
+  let inStr = false, esc = false;
+  const stack = [];
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (inStr) {
+      if (esc) esc = false;
+      else if (ch === "\\") esc = true;
+      else if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') inStr = true;
+    else if (ch === "{") stack.push("}");
+    else if (ch === "[") stack.push("]");
+    else if (ch === "}" || ch === "]") stack.pop();
+  }
+  let closed = s;
+  if (inStr) closed += '"';
+  closed = closed.replace(/,\s*$/, "");
+  while (stack.length) closed += stack.pop();
+  parsed = tryParse(closed);
+  if (parsed && typeof parsed === "object") return parsed;
+  // Drop a trailing partial key/value and close again.
+  const cut = closed.replace(/,\s*"[^"]*"\s*:\s*("[^"]*)?$/, "");
+  parsed = tryParse(cut);
+  return parsed && typeof parsed === "object" ? parsed : null;
+}
+
 export function parseExtractionResult(rawText) {
   const empty = { ok: false, scene: {}, needs: {}, moods: {}, inner: {}, state: {}, npcs: [], memories: [], beliefs: [], knowledge: [], goals: [] };
   const unfenced = stripCodeFence(rawText);
@@ -3851,6 +3895,7 @@ export function parseExtractionResult(rawText) {
     const start = unfenced.indexOf("{"); const end = unfenced.lastIndexOf("}");
     if (start >= 0 && end > start) { try { parsed = JSON.parse(unfenced.slice(start, end + 1)); } catch {} }
   }
+  if (!parsed || typeof parsed !== "object") parsed = repairExtractionJson(unfenced);
   if (!parsed || typeof parsed !== "object") return empty;
   return {
     ok: true,

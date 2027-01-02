@@ -825,9 +825,13 @@
     });
   }
 
+  function globalBackgroundModel() {
+    return String((state.settings?.agent_prefs || {}).rpBackgroundModel || "").trim();
+  }
+
   function bgModelFor(chat, fallbackModel = "") {
     const c = chat || currentChat();
-    return RP().resolveBackgroundModel(c ? getStoryState(c) : null, fallbackModel || state.model || c?.model || "");
+    return RP().resolveBackgroundModel(c ? getStoryState(c) : null, fallbackModel || state.model || c?.model || "", globalBackgroundModel());
   }
 
   async function fetchRigModelsForPicker() {
@@ -3534,7 +3538,7 @@
       setStatus("Reading the recent chat for relationship changes…");
       try {
         const prompt = RP().buildRelationshipSuggestPrompt({ groupMembers: members, messages: S.messages, relationships: rels, persona });
-        const raw = await callSimpleLm(bgModelFor(c, model), prompt.messages, { maxTokens: 560, temperature: 0.2, noThink: true, timeoutMs: 90000 });
+        const raw = await callSimpleLm(bgModelFor(c, model), prompt.messages, { maxTokens: 1100, temperature: 0.2, noThink: true, timeoutMs: 120000 });
         const sugg = RP().parseRelationshipSuggestions(raw, members, userName);
         if (!String(raw || "").trim()) { setStatus("The model returned no answer. Try again in a moment.", true); }
         else if (!sugg.length) { setStatus("No relationship changes found in the recent chat."); }
@@ -3817,7 +3821,8 @@
       '    <label class="rp-check-card"><input id="rp-sm-autonomy" type="checkbox"' + (set.characterAutonomy !== false ? " checked" : "") + ' /><div><strong>🎭 Living character autonomy</strong><div class="muted small">Keep characters grounded, emotional, and autonomous — able to disagree, deflect, and act on their own wants.</div></div></label>',
       '    <label class="rp-check-card"><input id="rp-sm-ltrecall" type="checkbox"' + (set.longTermRecall !== false ? " checked" : "") + ' /><div><strong>🔎 Long-term memory recall</strong><div class="muted small">Recall specific past moments trimmed out of long chats using lightweight keyword/entity matching, respecting each character\'s witnessed space.</div></div></label>',
       '    <label class="rp-field"><span>Mature content</span><select id="rp-sm-mature">' + [["off", "Off"], ["fits", "When it fits the scene"], ["explicit", "Explicit"]].map(([v, l]) => '<option value="' + v + '"' + ((set.matureContent || "fits") === v ? " selected" : "") + ">' + l + '</option>").join("") + '</select><div class="muted small">How openly characters handle sex, violence, and crude language. They always stay true to their card, and sexual content only ever involves adults (18+).</div></label>',
-      '    <label class="rp-field"><span>Background model</span><select id="rp-sm-bgmodel"><option value="">Same as chat (default)</option></select><div id="rp-sm-bgmodel-warn" class="muted small" style="display:none;color:#f5c26b">Heads up: this model is not loaded right now. Picking an unloaded model makes LM Studio load it into VRAM on the next background call.</div><div class="muted small">Used for story extraction, memories, goals, seeding, relationships, speaker picks, follow-ups, summaries, and world events. Tip: a small model like Qwen3-4B can run CPU-only (GPU offload 0 in LM Studio) so it runs in parallel without competing with your main model on the GPU.</div></label>',
+      '    <label class="rp-field"><span>Default background model (all stories)</span><select id="rp-sm-bgdefault"><option value="">Same as chat (default)</option></select><div class="muted small">Used by every story whose Background model is "Use default". Saved to your account, so loading a small model is not enough by itself: pick it here once.</div></label>',
+      '    <label class="rp-field"><span>Background model (this story)</span><select id="rp-sm-bgmodel"><option value="">Use default</option><option value="__same__">Same as chat</option></select><div id="rp-sm-bgmodel-warn" class="muted small" style="display:none;color:#f5c26b">Heads up: this model is not loaded right now. Picking an unloaded model makes LM Studio load it into VRAM on the next background call.</div><div class="muted small">Used for story extraction, memories, goals, seeding, relationships, speaker picks, follow-ups, summaries, and world events. Tip: a small model like Qwen3-4B can run CPU-only (GPU offload 0 in LM Studio) so it runs in parallel without competing with your main model on the GPU.</div></label>',
       '    <div class="rp-grid2" style="margin:2px 0 6px">',
       '      <label class="rp-field"><span>🎬 Plot director</span><select id="rp-sm-director">' + [["off", "Off"], ["subtle", "Subtle (default)"], ["active", "Active"]].map(([v, l]) => '<option value="' + v + '"' + ((set.plotDirector || "subtle") === v ? " selected" : "") + '>' + l + '</option>').join("") + '</select></label>',
       '      <label class="rp-field"><span>Director every N turns</span><input id="rp-sm-direv" type="number" min="2" max="20" value="' + esc(String(set.plotDirectorEvery || 4)) + '" /></label>',
@@ -3920,7 +3925,7 @@
       };
       const renderBgOpts = (selectedVal) => {
         if (!bgSel) return;
-        const opts = ['<option value="">Same as chat (default)</option>'];
+        const opts = ['<option value="">Use default</option>', '<option value="__same__">Same as chat</option>'];
         const keys = new Set();
         for (const m of bgList) {
           keys.add(m.key);
@@ -3934,12 +3939,28 @@
         updateBgWarn();
       };
       renderBgOpts(set.backgroundModel || "");
+      const bgDef = $("#rp-sm-bgdefault");
+      const renderBgDefault = (selectedVal) => {
+        if (!bgDef) return;
+        const opts = ['<option value="">Same as chat (default)</option>'];
+        const keys = new Set();
+        for (const m of bgList) {
+          keys.add(m.key);
+          opts.push('<option value="' + esc(m.key) + '"' + (selectedVal === m.key ? " selected" : "") + ">" + esc(fmtBgOpt(m)) + "</option>");
+        }
+        if (selectedVal && !keys.has(selectedVal)) opts.push('<option value="' + esc(selectedVal) + '" selected>' + esc(selectedVal + " (not in current list)") + "</option>");
+        bgDef.innerHTML = opts.join("");
+        bgDef.value = selectedVal || "";
+      };
+      renderBgDefault(globalBackgroundModel());
       bgSel?.addEventListener("change", () => { userTouched = true; updateBgWarn(); });
       fetchRigModelsForPicker().then((fresh) => {
         if (!document.body.contains(bgSel) || !fresh.length) return;
         bgList = fresh;
         renderBgOpts(userTouched ? bgSel.value : (set.backgroundModel || ""));
+        renderBgDefault(bgDef && bgDef.dataset.touched ? bgDef.value : globalBackgroundModel());
       }).catch(() => {});
+      bgDef?.addEventListener("change", () => { bgDef.dataset.touched = "1"; });
     }
     {
       const vSt = $("#rp-sm-vinst-st");
@@ -3979,6 +4000,12 @@
         needsEnabled: $("#rp-sm-needs-on").checked, needsPresetName: $("#rp-sm-needs-preset").value, needsConfig: draftNeeds,
       });
       await saveStoryState(c.id, (cur) => ({ ...cur, settings: nextSettings }));
+      const nextDefault = ($("#rp-sm-bgdefault")?.value || "").trim();
+      if (nextDefault !== globalBackgroundModel()) {
+        const prefs = { ...(state.settings.agent_prefs || {}), rpBackgroundModel: nextDefault };
+        state.settings.agent_prefs = prefs;
+        try { await L.saveSettings({ agent_prefs: prefs }); } catch (e) { toast("Could not save the default background model: " + (e.message || e), true); }
+      }
       close(); renderBar(); renderMessages(); toast("Story Mode settings saved.");
     });
   }
@@ -4372,7 +4399,8 @@
     "#rp-sm-autonomy": "Encourage autonomous behavior, voice consistency, show-don't-tell emotions, and less repetition.",
     "#rp-sm-ltrecall": "In long chats where older messages are trimmed out of the prompt, recall the top matching past moments that the speaking character actually witnessed, using lightweight keyword, entity, recency, and importance scoring.",
     "#rp-sm-mature": "Off keeps intimacy and violence non-explicit. When it fits the scene (default) lets characters be explicit and graphic when the scene and their personality lead there. Explicit encourages vivid, direct description in intimate or intense scenes. Characters keep their own temperament, boundaries, and voice in every mode, and sexual content only ever involves adults (18+).",
-    "#rp-sm-bgmodel": "Optional model for background tasks (story extraction, memories, goals, seeding, relationships, speaker decisions, follow-up checks, summaries, and world events). Same as chat (default) reuses the active model with no extra VRAM. Picking an unloaded model makes LM Studio load it into VRAM.",
+    "#rp-sm-bgdefault": "Account-wide default model for background tasks (story extraction, memories, goals, seeding, relationships, speaker decisions, follow-ups, summaries, and world events). Every story set to Use default follows this. Loading a model does not select it here.",
+    "#rp-sm-bgmodel": "Background model for this story only. Use default follows the account-wide default. Same as chat keeps this story on the chat model even if a default is set. Picking an unloaded model makes LM Studio load it into VRAM.",
     "#rp-sm-director": "Optional behind-the-scenes Plot Director (default Subtle). Every N turns, a light background pass plans tension, pacing beats, and setup/payoff threads as a hidden note without ever overriding character agency. Visible in Author View.",
     "#rp-sm-direv": "How many turns between Plot Director background passes (2–20, default 4).",
     "#rp-sm-veng": "Default TTS voice engine for this story: Built-in (free offline browser speechSynthesis, also used as automatic fallback), Rig voices (lightweight Kokoro-82M on your rig), or Custom voice clone (opt-in F5-TTS).",

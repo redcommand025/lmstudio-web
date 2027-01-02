@@ -4,6 +4,17 @@ All notable changes to [LM Studio Web](README.md). Newest first.
 
 Entries from 1.6.1 to 1.7.42 are the detailed release notes that used to live in the README, kept word for word. Earlier versions had no separate release notes: the next part keeps the feature descriptions the old README carried for them (also word for word), and the last part lists every commit from the git history.
 
+## 2.13.2: Background model default and small-model extraction
+
+- Added **Default background model (all stories)** in 📜 Story Mode settings. It is saved on the account and applies to every story whose own Background model is **Use default**. A story can still pick a specific model, or **Same as chat** to opt out.
+- Loading a second model does not change background work by itself. Existing stories had no Background model saved, so they kept using the chat model.
+- Fixed deferred background story updates that dropped the background model and ran on the chat model.
+- Fixed the next reply cancelling a still-running parallel background update after the short grace period, and stopped a deferred parallel update from blocking the next reply.
+- Single-character background calls now use the background model too.
+- Raised the story-extraction output budget from 420 to 1100 tokens and gave parallel background updates a longer timeout. Qwen3 4B extraction was being cut off at 420 tokens, so later turns failed to save needs, moods, and inner state.
+- The extraction parser now repairs truncated JSON and a few broken key quotes from small models.
+- Needs a helper restart and a page refresh.
+
 ## 2.13.1: Roleplay Voices (Kokoro-82M rig voices, Built-in fallback & opt-in Voice Clone)
 
 - Added three voice engines selectable globally in 📜 Story settings or per character in the Character Editor:
