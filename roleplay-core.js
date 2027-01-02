@@ -1449,10 +1449,16 @@ export function buildRoleplayPrompt({
     else break;
   }
   const keptHistory = formattedHistory.filter((fm) => keepSet.has(fm.idx));
-  const trimmedCount = formattedHistory.length - keptHistory.length;
+  const trimmedHistory = formattedHistory.filter((fm) => !keepSet.has(fm.idx));
+  const trimmedCount = trimmedHistory.length;
   const pinnedKept = keptHistory.filter((fm) => fm.pinned).length;
 
+  const recallOn = !storyState || normalizeStoryState(storyState).settings.longTermRecall !== false;
+  const recalledMoments = (recallOn && mode !== "impersonate" && (trimmedCount > 0 || (Array.isArray(recalledMemories) && recalledMemories.length > 0)))
+    ? recallPastMoments({ trimmedHistory, memories: trimmedCount > 0 ? recalledMemories : [], recentMessages: keptHistory.slice(-4), charId: activeChar.id, charName: activeChar.name })
+    : { items: [], block: "", tokens: 0 };
   const chatSeq = keptHistory.map((m) => ({ role: m.role, content: m.content }));
+  if (recalledMoments.block) chatSeq.unshift({ role: "system", content: recalledMoments.block });
   if (sumPos === "before_chat" && summaryBlock) chatSeq.unshift({ role: "system", content: summaryBlock });
   const sortedDepth = [...depthInjections].sort((a, b) => b.depth - a.depth);
   for (const inj of sortedDepth) {
@@ -2572,6 +2578,7 @@ export const DEFAULT_STORY_SETTINGS = {
   rumorDistortion: true,
   viewMode: "author",
   backgroundModel: "",
+  longTermRecall: true,
 };
 
 export function normalizeNeedsConfig(list) {
@@ -2606,6 +2613,108 @@ export function resolveRoleplayContext({ loadedContext = 0, override = 0, fallba
   const ov = Math.max(0, Math.floor(Number(override) || 0));
   if (ov > 0) return loaded > 0 ? Math.min(ov, loaded) : ov;
   return loaded > 0 ? loaded : fallback;
+}
+
+// v2.12.4: Lightweight long-term memory recall over trimmed witnessed messages + character memories.
+// Pure in-memory scoring (no plaintext on disk); optional cosine boost if embeddings are supplied.
+const RECALL_STOPWORDS = new Set(["the","and","for","that","this","with","from","have","were","been","they","them","their","what","when","where","which","while","about","into","onto","over","under","just","like","then","than","there","here","your","you","are","was","but","not","all","can","had","her","his","she","him","its","our","out","who","why","how","did","does","done","will","would","could","should","very","more","some","only","also","back","down","still","even","much","many","well","really","going","know","think","said","says","look","looked","looks","make","made","take","took","come","came","want","wanted"]);
+function extractRecallTerms(text) {
+  const s = String(text || "");
+  const words = new Set();
+  const entities = new Set();
+  for (const m of s.matchAll(/\b([A-Za-z][A-Za-z0-9'_-]{2,})\b/g)) {
+    const raw = m[1];
+    const low = raw.toLowerCase();
+    if (RECALL_STOPWORDS.has(low)) continue;
+    words.add(low);
+    if (/^[A-Z][a-z]{2,}/.test(raw)) entities.add(low);
+  }
+  return { words, entities };
+}
+function cosineSim(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || !a.length || a.length !== b.length) return 0;
+  let dot = 0, na = 0, nb = 0;
+  for (let i = 0; i < a.length; i++) { dot += a[i] * b[i]; na += a[i] * a[i]; nb += b[i] * b[i]; }
+  return na > 0 && nb > 0 ? dot / (Math.sqrt(na) * Math.sqrt(nb)) : 0;
+}
+export function recallPastMoments({
+  trimmedHistory = [], memories = [], recentMessages = [], charId = "", charName = "",
+  maxItems = 3, maxCharsPerItem = 170, maxTokens = 260, queryEmbedding = null, itemEmbeddings = null,
+} = {}) {
+  const recentText = (Array.isArray(recentMessages) ? recentMessages : []).slice(-4).map((m) => {
+    const raw = typeof m?.content === "string" ? m.content : activeSwipeText(m);
+    return extractThought(raw).publicText;
+  }).join(" ");
+  const q = extractRecallTerms(recentText);
+  if (!q.words.size && !queryEmbedding) return { items: [], block: "", tokens: 0 };
+  const candidates = [];
+  const totalTrimmed = Array.isArray(trimmedHistory) ? trimmedHistory.length : 0;
+  for (let i = 0; i < totalTrimmed; i++) {
+    const fm = trimmedHistory[i];
+    if (!fm || fm._gapMarker || fm.role === "system") continue;
+    const clean = extractThought(String(fm.content || "")).publicText.replace(/<\/?reply>/gi, "").replace(/\s+/g, " ").trim();
+    if (clean.length < 12) continue;
+    const recency = totalTrimmed > 1 ? (i / (totalTrimmed - 1)) : 1;
+    candidates.push({
+      key: "msg:" + (fm.id || fm.idx || i),
+      kind: "message",
+      text: clean,
+      importance: fm.pinned ? 0.9 : 0.5,
+      recency,
+      tags: [],
+    });
+  }
+  const memList = Array.isArray(memories) ? memories : [];
+  for (let i = 0; i < memList.length; i++) {
+    const m = memList[i];
+    if (!m || !m.content) continue;
+    if (charId && m.character_id && m.character_id !== charId) continue;
+    const clean = String(m.content || "").replace(/\s+/g, " ").trim();
+    if (clean.length < 8) continue;
+    candidates.push({
+      key: "mem:" + (m.id || i),
+      kind: "memory",
+      text: clean,
+      importance: Math.max(0.1, Math.min(1, Number(m.importance ?? 0.55))),
+      recency: memList.length > 1 ? (i / (memList.length - 1)) : 1,
+      tags: Array.isArray(m.tags) ? m.tags.map((t) => String(t).toLowerCase()) : [],
+    });
+  }
+  const scored = [];
+  for (const c of candidates) {
+    const t = extractRecallTerms(c.text);
+    let kwScore = 0;
+    let hits = 0;
+    for (const w of q.words) {
+      if (t.words.has(w) || c.tags.includes(w)) {
+        hits++;
+        kwScore += q.entities.has(w) || t.entities.has(w) ? 1.8 : 1.0;
+      }
+    }
+    const emb = queryEmbedding && itemEmbeddings && itemEmbeddings[c.key] ? Math.max(0, cosineSim(queryEmbedding, itemEmbeddings[c.key])) * 3.0 : 0;
+    if (hits === 0 && emb < 1.2) continue;
+    const score = kwScore + emb + c.importance * 0.6 + c.recency * 0.35;
+    if (score >= 1.45) scored.push({ ...c, score, hits });
+  }
+  scored.sort((a, b) => b.score - a.score);
+  const picked = [];
+  const seenSnip = new Set();
+  let usedTok = 18;
+  for (const item of scored) {
+    if (picked.length >= maxItems) break;
+    const snip = item.text.length > maxCharsPerItem ? (item.text.slice(0, maxCharsPerItem - 1).trimEnd() + "…") : item.text;
+    const normKey = snip.toLowerCase().slice(0, 60);
+    if (seenSnip.has(normKey)) continue;
+    const tok = estTokens(snip) + 3;
+    if (picked.length > 0 && usedTok + tok > maxTokens) break;
+    seenSnip.add(normKey);
+    usedTok += tok;
+    picked.push({ kind: item.kind, text: snip, score: Number(item.score.toFixed(2)) });
+  }
+  if (!picked.length) return { items: [], block: "", tokens: 0 };
+  const who = charName ? ("things " + charName + " witnessed") : "earlier witnessed events";
+  const block = "[Remembered moments from earlier in this story (" + who + "):\n" + picked.map((p) => "- " + p.text).join("\n") + "]";
+  return { items: picked, block, tokens: estTokens(block) };
 }
 
 // v2.12.1: per-story Background model helper + LM Studio model list parser.
@@ -2709,6 +2818,7 @@ export function normalizeStorySettings(raw = null) {
     contextSize: Math.round(num("contextSize", 0, 0, 2000000)),
     matureContent: normalizeMatureContent(s.matureContent),
     backgroundModel: String(s.backgroundModel || "").trim(),
+    longTermRecall: bool("longTermRecall", DEFAULT_STORY_SETTINGS.longTermRecall),
   };
 }
 
@@ -4790,9 +4900,15 @@ export function buildPrivateChatPrompt({
     } else break;
   }
   const keptHistory = formattedHistory.filter((fm) => keepSet.has(fm.idx));
-  const trimmedCount = formattedHistory.length - keptHistory.length;
+  const trimmedHistory = formattedHistory.filter((fm) => !keepSet.has(fm.idx));
+  const trimmedCount = trimmedHistory.length;
 
+  const recallOn = !storyState || normalizeStoryState(storyState).settings.longTermRecall !== false;
+  const recalledMoments = (recallOn && trimmedCount > 0)
+    ? recallPastMoments({ trimmedHistory, memories: recalledMemories, recentMessages: keptHistory.slice(-4), charId: activeChar.id, charName: activeChar.name })
+    : { items: [], block: "", tokens: 0 };
   const chatSeq = keptHistory.map((m) => ({ role: m.role, content: m.content }));
+  if (recalledMoments.block) chatSeq.unshift({ role: "system", content: recalledMoments.block });
   const sortedDepth = [...depthInjections].sort((a, b) => b.depth - a.depth);
   for (const inj of sortedDepth) {
     const pos = Math.max(0, chatSeq.length - inj.depth);

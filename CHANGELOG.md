@@ -4,6 +4,12 @@ All notable changes to [LM Studio Web](README.md). Newest first.
 
 Entries from 1.6.1 to 1.7.42 are the detailed release notes that used to live in the README, kept word for word. Earlier versions had no separate release notes: the next part keeps the feature descriptions the old README carried for them (also word for word), and the last part lists every commit from the git history.
 
+## 2.12.4: Long-term memory recall for long chats
+
+- New per-story **Long-term memory recall** toggle in 📜 Story settings (default ON).
+- When older messages are trimmed out of the prompt in a long chat, Roleplay scores trimmed witnessed messages and character memories in memory using lightweight keyword, entity, recency, and importance scoring (with optional cosine similarity when embeddings are supplied) and injects the top few as a compact `[Remembered moments]` block.
+- Strictly respects each character's private witnessed space (characters never recall whispers or scenes they were absent from) and honors Privacy Lock with zero plaintext written to disk.
+- Needs a helper restart and a page refresh.
 ## 2.12.3: Goal retirement and parallel CPU background model
 
 - **Goal retirement:** Story extraction now nudges the model to mark fulfilled or obsolete scene goals `done`/`failed` (including on scene shifts). Stale short-term/scene goals automatically expire after 8 turns without progress (or 4 turns after a scene shift), and active goals are capped at 3 short-term and 3 long-term per character.

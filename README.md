@@ -31,6 +31,8 @@ A pure static site (HTML/CSS/JS) hosted on GitHub Pages. The multi-step work run
 
 ### Roleplay mode (v2.5.0 / v2.7.0)
 
+**New in v2.12.4 (Long-term memory recall):** Long chats now recall specific past moments trimmed out of the prompt using lightweight keyword, entity, recency, and importance scoring over witnessed messages and memories — respecting per-character private space and Privacy Lock with zero plaintext on disk.
+
 **New in v2.12.3 (Goal retirement & parallel CPU background model):** Short-term scene goals now retire cleanly when fulfilled or when the scene shifts, auto-expire after 8 turns without progress, and stay capped at 3 active goals per scope. Separate Background models (such as a CPU-only 4B model with GPU offload 0) run story updates in parallel with the next reply without blocking.
 
 **New in v2.12.2 (Narrator reliability):** Narrator turns now use a 1,200-token minimum budget, retry once with reasoning off if a reasoning model spends its budget inside `<think>`, and fall back cleanly on an unclosed `<think>` instead of returning empty replies.
