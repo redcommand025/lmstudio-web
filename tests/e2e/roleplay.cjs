@@ -673,7 +673,7 @@ async function signIn(p, email, pw) {
     await sleep(300);
     await p.type("#input", "/time 8:00 PM");
     await p.click("#send");
-    await sleep(300);
+    await p.waitForFunction(() => document.getElementById("rp-sc-time")?.textContent?.includes("8:00 PM"), { timeout: 6000 });
     const beforeSkipHunger = await p.evaluate(() => {
       const c = window.LMWRoleplay.state.chats.find((x) => x.id === window.LMWRoleplay.state.currentChatId);
       const bram = window.LMWRoleplay.state.characters.find((x) => x.name.includes("Bram"));

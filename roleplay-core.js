@@ -1331,7 +1331,11 @@ export function buildRoleplayPrompt({
       naturalGuidance.push(...storyBlocks);
     }
   }
-  if (mode !== "impersonate") naturalGuidance.push(buildMatureContentBlock(storyState, { name: activeChar.name }));
+  if (mode !== "impersonate") {
+    naturalGuidance.push(buildMatureContentBlock(storyState, { name: activeChar.name }));
+    const dirBlock = buildPlotDirectorBlock(storyState);
+    if (dirBlock) naturalGuidance.push(dirBlock);
+  }
   if (mode !== "impersonate" && (!storyState || normalizeStoryState(storyState).settings.characterAutonomy !== false)) {
     const voiceAnchor = extractVoiceAnchors(activeChar);
     if (voiceAnchor) naturalGuidance.push(voiceAnchor);
@@ -2579,6 +2583,8 @@ export const DEFAULT_STORY_SETTINGS = {
   viewMode: "author",
   backgroundModel: "",
   longTermRecall: true,
+  plotDirector: "subtle",
+  plotDirectorEvery: 4,
 };
 
 export function normalizeNeedsConfig(list) {
@@ -2759,6 +2765,84 @@ export function parseLmStudioModels(payload, { includeEmbeddings = false } = {})
   return out;
 }
 
+// v2.12.5: Plot director (Off / Subtle / Active, default Subtle) — plans tension/twists/setups without overriding agency.
+export const PLOT_DIRECTOR_MODES = ["off", "subtle", "active"];
+export function normalizePlotDirector(v) {
+  const s = String(v ?? "").trim().toLowerCase();
+  return PLOT_DIRECTOR_MODES.includes(s) ? s : "subtle";
+}
+export function shouldRunPlotDirector(storyState, turnCount = 0) {
+  const st = normalizeStoryState(storyState);
+  if (st.settings.plotDirector === "off") return false;
+  const tc = Math.max(0, Math.round(Number(turnCount) || 0));
+  if (tc < 2) return false;
+  const every = Math.max(2, Math.round(Number(st.settings.plotDirectorEvery) || 4));
+  const last = Math.max(0, Math.round(Number(st.director?.turn) || 0));
+  return (tc - last) >= every;
+}
+export function buildPlotDirectorPrompt({ storyState = null, characters = [], recentMessages = [], userName = "User" } = {}) {
+  const st = normalizeStoryState(storyState);
+  const strength = st.settings.plotDirector;
+  const transcript = (Array.isArray(recentMessages) ? recentMessages : []).slice(-4).map((m) => {
+    const who = m.role === "user" ? userName : (m.speaker_name || "Narrator");
+    return who + ": " + extractThought(activeSwipeText(m)).publicText.replace(/\s+/g, " ").trim().slice(0, 240);
+  }).join("\n");
+  const goals = characters.map((c) => {
+    const sp = ensureCharacterSpace(st, c.id, c);
+    const gs = [...(sp.goals?.shortTerm || []), ...(sp.goals?.longTerm || [])].filter((g) => g.status === "active").map((g) => g.text);
+    return gs.length ? (c.name + ": " + gs.slice(0, 2).join("; ")) : "";
+  }).filter(Boolean).join(" | ");
+  const sys = [
+    "You are a compact behind-the-scenes Plot Director for a roleplay story (" + strength + " strength). Return ONLY valid JSON (no markdown).",
+    "Schema: {\"note\":\"1-2 sentence hidden scene direction for the next turn\",\"tension\":\"low|rising|high|release\",\"beat\":\"brief pacing beat\",\"setup\":\"optional setup or payoff thread\"}",
+    strength === "active"
+      ? "Suggest a concrete hook, tension beat, complication, or payoff thread that fits naturally right now."
+      : "Suggest a light, atmospheric pacing nudge, subtle tension shift, or quiet setup/payoff thread.",
+    "Hard rule: NEVER force a character to act out of character or override their agency, personality, desires, or boundaries.",
+  ].join("\n");
+  const user = [
+    "Scene: " + JSON.stringify(st.scene),
+    st.state.facts.length ? ("Key facts: " + st.state.facts.slice(-5).join("; ")) : "",
+    goals ? ("Active goals: " + goals) : "",
+    st.director?.setup ? ("Earlier setup thread: " + st.director.setup) : "",
+    "Recent exchange:\n" + (transcript || "(opening)"),
+    "Return JSON only:",
+  ].filter(Boolean).join("\n\n");
+  return [{ role: "system", content: sys }, { role: "user", content: user }];
+}
+export function parsePlotDirectorResult(rawText) {
+  const empty = { ok: false, note: "", tension: "", beat: "", setup: "" };
+  const unfenced = stripCodeFence(rawText);
+  if (!unfenced) return empty;
+  let parsed = null;
+  try { parsed = JSON.parse(unfenced); } catch {
+    const start = unfenced.indexOf("{"); const end = unfenced.lastIndexOf("}");
+    if (start >= 0 && end > start) { try { parsed = JSON.parse(unfenced.slice(start, end + 1)); } catch {} }
+  }
+  if (!parsed || typeof parsed !== "object") return empty;
+  const note = String(parsed.note || parsed.direction || "").replace(/\s+/g, " ").trim().slice(0, 240);
+  if (!note) return empty;
+  return {
+    ok: true,
+    note,
+    tension: String(parsed.tension || "").trim().toLowerCase().slice(0, 32),
+    beat: String(parsed.beat || "").replace(/\s+/g, " ").trim().slice(0, 90),
+    setup: String(parsed.setup || "").replace(/\s+/g, " ").trim().slice(0, 120),
+  };
+}
+export function buildPlotDirectorBlock(storyState = null) {
+  if (!storyState || typeof storyState !== "object") return "";
+  const st = normalizeStoryState(storyState);
+  const mode = st.settings.plotDirector;
+  const note = String(st.director?.note || "").trim();
+  if (mode === "off" || !note) return "";
+  const meta = [st.director?.tension ? "tension: " + st.director.tension : "", st.director?.setup ? "thread: " + st.director.setup : ""].filter(Boolean).join("; ");
+  const framing = mode === "active"
+    ? "[Plot direction (active, hidden from characters — weave this tension or beat naturally if it fits, while NEVER overriding character agency, personality, or boundaries): "
+    : "[Plot direction (subtle, hidden from characters — light optional atmospheric nudge, NEVER override character agency, personality, or boundaries): ";
+  return framing + note + (meta ? " (" + meta + ")" : "") + "]";
+}
+
 // v2.12.0: per-story Mature content setting. Unset = "fits" (When it fits the scene).
 export const MATURE_CONTENT_MODES = ["off", "fits", "explicit"];
 export function normalizeMatureContent(v) {
@@ -2819,6 +2903,8 @@ export function normalizeStorySettings(raw = null) {
     matureContent: normalizeMatureContent(s.matureContent),
     backgroundModel: String(s.backgroundModel || "").trim(),
     longTermRecall: bool("longTermRecall", DEFAULT_STORY_SETTINGS.longTermRecall),
+    plotDirector: normalizePlotDirector(s.plotDirector),
+    plotDirectorEvery: Math.round(num("plotDirectorEvery", DEFAULT_STORY_SETTINGS.plotDirectorEvery, 2, 20)),
   };
 }
 
@@ -2851,6 +2937,14 @@ export function normalizeStoryState(raw = null) {
     settings, scene, presence_states, state, spaces,
     npc_lorebook_id: r.npc_lorebook_id || null,
     last_extraction: r.last_extraction && typeof r.last_extraction === "object" ? r.last_extraction : null,
+    director: r.director && typeof r.director === "object" ? {
+      note: String(r.director.note || "").trim().slice(0, 240),
+      tension: String(r.director.tension || "").trim().slice(0, 32),
+      beat: String(r.director.beat || "").trim().slice(0, 90),
+      setup: String(r.director.setup || "").trim().slice(0, 120),
+      turn: Math.max(0, Math.round(Number(r.director.turn) || 0)),
+      updatedAt: String(r.director.updatedAt || ""),
+    } : { note: "", tension: "", beat: "", setup: "", turn: 0, updatedAt: "" },
   };
 }
 
@@ -3427,6 +3521,8 @@ export function buildNarratorPrompt({
   ];
   if (stSet.proseRulesEnabled && stSet.proseRulesText) sysLines.push("Writing rules: " + expandMacros(stSet.proseRulesText, macroCtx));
   sysLines.push(buildMatureContentBlock(stSet, { narrator: true }));
+  const dirBlock = buildPlotDirectorBlock(storyState);
+  if (dirBlock) sysLines.push(dirBlock);
   const sh = formatSceneHeaderForPrompt(stNorm.scene, presentNames, absentNames, stNorm.presence_states, allChars);
   if (sh) sysLines.push(sh);
   const ss = formatStoryStateForPrompt(stNorm.state, null, allChars, userName);
@@ -4808,6 +4904,8 @@ export function buildPrivateChatPrompt({
     }
   }
   parts.push(buildMatureContentBlock(storyState, { name: activeChar.name }));
+  const dirBlock = buildPlotDirectorBlock(storyState);
+  if (dirBlock) parts.push(dirBlock);
   if (!storyState || normalizeStoryState(storyState).settings.characterAutonomy !== false) {
     const voiceAnchor = extractVoiceAnchors(activeChar);
     if (voiceAnchor) parts.push(voiceAnchor);

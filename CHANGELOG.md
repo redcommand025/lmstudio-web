@@ -4,6 +4,12 @@ All notable changes to [LM Studio Web](README.md). Newest first.
 
 Entries from 1.6.1 to 1.7.42 are the detailed release notes that used to live in the README, kept word for word. Earlier versions had no separate release notes: the next part keeps the feature descriptions the old README carried for them (also word for word), and the last part lists every commit from the git history.
 
+## 2.12.5: Plot director (subtle pacing & setup/payoff)
+
+- New per-story **Plot director** setting in 📜 Story settings with Off / **Subtle** (default) / Active strength and configurable cadence (default every 4 turns).
+- Runs a lightweight background pass (using Background model when set) that plans tension, pacing beats, and setup/payoff threads from story state and feeds a short hidden direction note to the next speaker or narrator without ever overriding character agency.
+- Shows the current Plot Director note in the scene header in **Author View** (hidden in Character View and under Privacy Lock).
+- Needs a helper restart and a page refresh.
 ## 2.12.4: Long-term memory recall for long chats
 
 - New per-story **Long-term memory recall** toggle in 📜 Story settings (default ON).

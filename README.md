@@ -31,6 +31,8 @@ A pure static site (HTML/CSS/JS) hosted on GitHub Pages. The multi-step work run
 
 ### Roleplay mode (v2.5.0 / v2.7.0)
 
+**New in v2.12.5 (Plot director):** Optional per-story **Plot director** (default ON at Subtle, every 4 turns) runs a cheap background pass to plan tension, beats, and setup/payoff threads as a short hidden note for the next speaker or narrator without overriding character agency, visible in Author View.
+
 **New in v2.12.4 (Long-term memory recall):** Long chats now recall specific past moments trimmed out of the prompt using lightweight keyword, entity, recency, and importance scoring over witnessed messages and memories — respecting per-character private space and Privacy Lock with zero plaintext on disk.
 
 **New in v2.12.3 (Goal retirement & parallel CPU background model):** Short-term scene goals now retire cleanly when fulfilled or when the scene shifts, auto-expire after 8 turns without progress, and stay capped at 3 active goals per scope. Separate Background models (such as a CPU-only 4B model with GPU offload 0) run story updates in parallel with the next reply without blocking.

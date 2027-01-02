@@ -1705,6 +1705,20 @@ export class RunEngine {
       }
     }
 
+    // 1b (v2.12.5): Plot director background pass every N turns (uses backgroundModel when set)
+    if (RP.shouldRunPlotDirector(st, turnCount) && !r.stopRequested) {
+      try {
+        const pdMsgs = RP.buildPlotDirectorPrompt({ storyState: st, characters: allChars, recentMessages: turnMessages, userName });
+        const rawPd = await this._lmSimpleCall(r, pdMsgs, { maxTokens: 160, temperature: 0.45, timeoutMs: 25000 });
+        const pd = RP.parsePlotDirectorResult(rawPd);
+        if (pd.ok && pd.note) {
+          st = { ...st, director: { ...pd, turn: turnCount, updatedAt: new Date().toISOString() } };
+        }
+      } catch (e) {
+        if (!r.stopRequested) this.log.warn?.(`[runs] plot director skipped: ${e.message || e}`);
+      }
+    }
+
     // 2. Persist new per-character memories to rp_character_memories (sealed/RLS per-user)
     if (newMemories.length && r.userId && r.convId && !r.stopRequested) {
       try {
