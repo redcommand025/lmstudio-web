@@ -4754,3 +4754,12 @@ summary > .help-sub { display: block; margin-top: 2px; }
   background: rgba(16,185,129,.08);
   border-left: 3px solid rgba(16,185,129,.55);
 }
+
+/* v2.13.3: labeled segmented controls in Story settings */
+.rp-seg { display: flex; flex-wrap: wrap; gap: 6px; width: 100%; }
+.rp-seg-btn { flex: 1 1 8rem; min-width: 0; min-height: 40px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 9px; background: var(--panel-2); color: var(--text); font: inherit; font-size: 13px; font-weight: 600; line-height: 1.25; cursor: pointer; white-space: normal; text-align: center; }
+.rp-seg-btn.active, .rp-seg-btn[aria-checked="true"] { color: #fff; background: var(--accent, #6d5efc); border-color: var(--accent-2, #8b7eff); }
+.rp-seg-native, select.rp-seg-native { display: none !important; }
+@media (max-width: 520px) {
+  .rp-seg-btn { flex: 1 1 100%; }
+}

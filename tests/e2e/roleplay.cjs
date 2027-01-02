@@ -734,6 +734,19 @@ async function signIn(p, email, pw) {
     await p.evaluate(() => { const el = document.getElementById("rp-btn-storymode"); el?.scrollIntoView(); el?.click(); });
     await p.waitForSelector("#rp-sm-memn", { visible: true });
     if (!MOBILE) await p.screenshot({ path: path.join(SHOT_DIR, "story-drawer-settings.png") });
+    const segLabels = await p.evaluate(() => {
+      const labels = (id) => [...document.querySelectorAll("#" + id + "-seg .rp-seg-btn")].map((b) => (b.textContent || "").trim());
+      const active = (id) => [...document.querySelectorAll("#" + id + "-seg .rp-seg-btn.active")].map((b) => (b.textContent || "").trim());
+      return {
+        mature: labels("rp-sm-mature"),
+        matureActive: active("rp-sm-mature"),
+        director: labels("rp-sm-director"),
+        voiceMode: labels("rp-sm-vmode"),
+        voiceEngine: labels("rp-sm-veng"),
+      };
+    });
+    check("v2.13.3 Mature content segmented buttons show Off, When it fits the scene, Explicit", JSON.stringify(segLabels.mature) === JSON.stringify(["Off", "When it fits the scene", "Explicit"]) && segLabels.matureActive.length === 1, JSON.stringify(segLabels));
+    check("v2.13.3 Plot director and voice segmented buttons keep their labels", segLabels.director.join("|") === "Off|Subtle (default)|Active" && segLabels.voiceMode.join("|") === "Read everything|Dialogue only|Dialogue + narrator voice" && segLabels.voiceEngine.join("|") === "Built-in (browser)|Rig voices (Kokoro-82M)|Custom voice (clone)", JSON.stringify(segLabels));
     const narrDefaultOff = await p.evaluate(() => !document.getElementById("rp-sm-narrator").checked);
     check("Narrator mode is OFF by default", narrDefaultOff);
     await p.evaluate(() => {

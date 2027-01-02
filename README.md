@@ -31,6 +31,8 @@ A pure static site (HTML/CSS/JS) hosted on GitHub Pages. The multi-step work run
 
 ### Roleplay mode (v2.5.0 / v2.7.0)
 
+**New in v2.13.3:** Rig voice install uses uv and Python 3.12 when the system Python cannot install Kokoro. Story settings Mature content, Plot director, and voice options are labeled buttons.
+
 **New in v2.13.2 (Background model):** Set **Default background model (all stories)** in 📜 Story Mode settings so a small loaded model such as Qwen3 4B is used for background updates on every story that stays on **Use default**. Loading the model alone does not switch background work. A story can override the default, or choose **Same as chat**.
 
 **New in v2.13.1 (Voices):** Play character replies aloud with a **▶** button on every message or optional Auto-read, choosing per character between **Built-in** browser voices (free offline automatic fallback), **Rig voices** (on-demand Kokoro-82M with 54 presets, speed & pitch), and opt-in **Custom voice clone** (F5-TTS, with Privacy Lock encrypted reference clips). Supports dialogue-only or split character/narrator reading and skips private thoughts by default.

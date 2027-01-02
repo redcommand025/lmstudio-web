@@ -4,6 +4,14 @@ All notable changes to [LM Studio Web](README.md). Newest first.
 
 Entries from 1.6.1 to 1.7.42 are the detailed release notes that used to live in the README, kept word for word. Earlier versions had no separate release notes: the next part keeps the feature descriptions the old README carried for them (also word for word), and the last part lists every commit from the git history.
 
+## 2.13.3: Kokoro install on unsupported Python, and labeled Story setting buttons
+
+- Rig voice and voice-clone installs no longer depend on the system `python`. The helper creates a Python 3.12 environment with uv, and rebuilds an existing voice environment when its Python is outside 64-bit 3.10–3.13. That was the Windows failure: pip could not install kokoro-onnx because the system Python had no matching wheels.
+- If `python` is missing or unusable, the helper tries the `py` launcher and `python3`, then a PATH `uv`, then the official standalone uv release.
+- Install logs are split into lines and keep the end of long error text, so package names are not cut off.
+- Story settings Mature content, Plot director, voice engine, and voice reading mode are labeled segmented buttons. The selected option is highlighted, and the buttons wrap on mobile.
+- Needs a helper restart and a page refresh.
+
 ## 2.13.2: Background model default and small-model extraction
 
 - Added **Default background model (all stories)** in 📜 Story Mode settings. It is saved on the account and applies to every story whose own Background model is **Use default**. A story can still pick a specific model, or **Same as chat** to opt out.

@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
 import * as RP from "../roleplay-core.js";
-import { makeTts } from "../agent-server/tts.js";
+import { makeTts, pythonSupportedForTts, shouldRebuildTtsVenv } from "../agent-server/tts.js";
 
 test("v2.13.1 voice settings normalize cleanly and Kokoro exposes 50+ preset voices", () => {
   assert.ok(RP.KOKORO_VOICES.length >= 50, "has 50+ Kokoro preset voices: " + RP.KOKORO_VOICES.length);
@@ -72,4 +72,21 @@ test("v2.13.1 helper makeTts reports models, never auto-installs, and yields low
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("v2.13.3 pythonSupportedForTts accepts 64-bit CPython 3.10-3.13 only", () => {
+  assert.equal(pythonSupportedForTts({ major: 3, minor: 10, bits: 64 }), true);
+  assert.equal(pythonSupportedForTts({ major: 3, minor: 12, bits: 64 }), true);
+  assert.equal(pythonSupportedForTts({ major: 3, minor: 13, bits: 64 }), true);
+  assert.equal(pythonSupportedForTts({ major: 3, minor: 9, bits: 64 }), false);
+  assert.equal(pythonSupportedForTts({ major: 3, minor: 14, bits: 64 }), false);
+  assert.equal(pythonSupportedForTts({ major: 3, minor: 12, bits: 32 }), false);
+  assert.equal(pythonSupportedForTts(null), false);
+});
+
+test("v2.13.3 shouldRebuildTtsVenv rebuilds unsupported or unknown Python", () => {
+  assert.equal(shouldRebuildTtsVenv({ major: 3, minor: 12, bits: 64 }), false);
+  assert.equal(shouldRebuildTtsVenv({ major: 3, minor: 14, bits: 64 }), true);
+  assert.equal(shouldRebuildTtsVenv({ major: 3, minor: 11, bits: 32 }), true);
+  assert.equal(shouldRebuildTtsVenv(null), true);
 });

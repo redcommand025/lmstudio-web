@@ -2645,6 +2645,34 @@
   }
 
   // ---------- Modal Helper ----------
+
+  function segControl(id, options, selected) {
+    return '<div class="rp-seg" id="' + id + '-seg" role="radiogroup">' + options.map(([v, l]) => {
+      const on = String(selected) === String(v);
+      return '<button type="button" class="rp-seg-btn' + (on ? " active" : "") + '" role="radio" aria-checked="' + (on ? "true" : "false") + '" data-seg="' + esc(id) + '" data-value="' + esc(v) + '">' + esc(l) + '</button>';
+    }).join("") + '</div>';
+  }
+  function bindSegControls(root) {
+    (root || document).querySelectorAll(".rp-seg-btn").forEach((btn) => {
+      if (btn.dataset.bound) return;
+      btn.dataset.bound = "1";
+      btn.addEventListener("click", () => {
+        const id = btn.dataset.seg;
+        const sel = document.getElementById(id);
+        if (sel) {
+          sel.value = btn.dataset.value;
+          sel.dispatchEvent(new Event("change", { bubbles: true }));
+        }
+        const group = btn.parentElement;
+        group?.querySelectorAll(".rp-seg-btn").forEach((b) => {
+          const on = b === btn;
+          b.classList.toggle("active", on);
+          b.setAttribute("aria-checked", on ? "true" : "false");
+        });
+      });
+    });
+  }
+
   function showModal(title, bodyHtml, footHtml) {
     const root = $("#rp-modal-root");
     root.innerHTML = '<div class="rp-modal" role="dialog" aria-modal="true"><div class="rp-modal-card">' +
@@ -3820,16 +3848,16 @@
       '    <label class="rp-check-card"><input id="rp-sm-seed" type="checkbox"' + (set.seedStartingGoals !== false ? " checked" : "") + ' /><div><strong>🎯 Auto-seed starting goals &amp; secret</strong><div class="muted small">When a chat starts or a character joins, seed their initial goals, secret, and inner state from their card.</div></div></label>',
       '    <label class="rp-check-card"><input id="rp-sm-autonomy" type="checkbox"' + (set.characterAutonomy !== false ? " checked" : "") + ' /><div><strong>🎭 Living character autonomy</strong><div class="muted small">Keep characters grounded, emotional, and autonomous — able to disagree, deflect, and act on their own wants.</div></div></label>',
       '    <label class="rp-check-card"><input id="rp-sm-ltrecall" type="checkbox"' + (set.longTermRecall !== false ? " checked" : "") + ' /><div><strong>🔎 Long-term memory recall</strong><div class="muted small">Recall specific past moments trimmed out of long chats using lightweight keyword/entity matching, respecting each character\'s witnessed space.</div></div></label>',
-      '    <label class="rp-field"><span>Mature content</span><select id="rp-sm-mature">' + [["off", "Off"], ["fits", "When it fits the scene"], ["explicit", "Explicit"]].map(([v, l]) => '<option value="' + v + '"' + ((set.matureContent || "fits") === v ? " selected" : "") + ">' + l + '</option>").join("") + '</select><div class="muted small">How openly characters handle sex, violence, and crude language. They always stay true to their card, and sexual content only ever involves adults (18+).</div></label>',
+      '    <label class="rp-field"><span>Mature content</span>' + segControl("rp-sm-mature", [["off", "Off"], ["fits", "When it fits the scene"], ["explicit", "Explicit"]], set.matureContent || "fits") + '<select id="rp-sm-mature" class="rp-seg-native" hidden>' + [["off", "Off"], ["fits", "When it fits the scene"], ["explicit", "Explicit"]].map(([v, l]) => '<option value="' + v + '"' + ((set.matureContent || "fits") === v ? " selected" : "") + ">" + l + "</option>").join("") + '</select><div class="muted small">How openly characters handle sex, violence, and crude language. They always stay true to their card, and sexual content only ever involves adults (18+).</div></label>',
       '    <label class="rp-field"><span>Default background model (all stories)</span><select id="rp-sm-bgdefault"><option value="">Same as chat (default)</option></select><div class="muted small">Used by every story whose Background model is "Use default". Saved to your account, so loading a small model is not enough by itself: pick it here once.</div></label>',
       '    <label class="rp-field"><span>Background model (this story)</span><select id="rp-sm-bgmodel"><option value="">Use default</option><option value="__same__">Same as chat</option></select><div id="rp-sm-bgmodel-warn" class="muted small" style="display:none;color:#f5c26b">Heads up: this model is not loaded right now. Picking an unloaded model makes LM Studio load it into VRAM on the next background call.</div><div class="muted small">Used for story extraction, memories, goals, seeding, relationships, speaker picks, follow-ups, summaries, and world events. Tip: a small model like Qwen3-4B can run CPU-only (GPU offload 0 in LM Studio) so it runs in parallel without competing with your main model on the GPU.</div></label>',
       '    <div class="rp-grid2" style="margin:2px 0 6px">',
-      '      <label class="rp-field"><span>🎬 Plot director</span><select id="rp-sm-director">' + [["off", "Off"], ["subtle", "Subtle (default)"], ["active", "Active"]].map(([v, l]) => '<option value="' + v + '"' + ((set.plotDirector || "subtle") === v ? " selected" : "") + '>' + l + '</option>').join("") + '</select></label>',
+      '      <label class="rp-field"><span>🎬 Plot director</span>' + segControl("rp-sm-director", [["off", "Off"], ["subtle", "Subtle (default)"], ["active", "Active"]], set.plotDirector || "subtle") + '<select id="rp-sm-director" class="rp-seg-native" hidden>' + [["off", "Off"], ["subtle", "Subtle (default)"], ["active", "Active"]].map(([v, l]) => '<option value="' + v + '"' + ((set.plotDirector || "subtle") === v ? " selected" : "") + ">" + l + "</option>").join("") + '</select></label>',
       '      <label class="rp-field"><span>Director every N turns</span><input id="rp-sm-direv" type="number" min="2" max="20" value="' + esc(String(set.plotDirectorEvery || 4)) + '" /></label>',
       '    </div>',
       '    <div class="rp-grid2" style="margin:4px 0 6px">',
-      '      <label class="rp-field"><span>🔊 Default voice engine</span><select id="rp-sm-veng">' + [["builtin", "Built-in (browser)"], ["rig", "Rig voices (Kokoro-82M)"], ["clone", "Custom voice (clone)"]].map(([v, l]) => '<option value="' + v + '"' + ((set.voiceEngine || "builtin") === v ? " selected" : "") + '>' + l + '</option>').join("") + '</select></label>',
-      '      <label class="rp-field"><span>Voice reading mode</span><select id="rp-sm-vmode">' + [["all", "Read everything"], ["dialogue", "Dialogue only"], ["split", "Dialogue + narrator voice"]].map(([v, l]) => '<option value="' + v + '"' + ((set.voiceReadMode || "all") === v ? " selected" : "") + '>' + l + '</option>').join("") + '</select></label>',
+      '      <label class="rp-field"><span>🔊 Default voice engine</span>' + segControl("rp-sm-veng", [["builtin", "Built-in (browser)"], ["rig", "Rig voices (Kokoro-82M)"], ["clone", "Custom voice (clone)"]], set.voiceEngine || "builtin") + '<select id="rp-sm-veng" class="rp-seg-native" hidden>' + [["builtin", "Built-in (browser)"], ["rig", "Rig voices (Kokoro-82M)"], ["clone", "Custom voice (clone)"]].map(([v, l]) => '<option value="' + v + '"' + ((set.voiceEngine || "builtin") === v ? " selected" : "") + ">" + l + "</option>").join("") + '</select></label>',
+      '      <label class="rp-field"><span>Voice reading mode</span>' + segControl("rp-sm-vmode", [["all", "Read everything"], ["dialogue", "Dialogue only"], ["split", "Dialogue + narrator voice"]], set.voiceReadMode || "all") + '<select id="rp-sm-vmode" class="rp-seg-native" hidden>' + [["all", "Read everything"], ["dialogue", "Dialogue only"], ["split", "Dialogue + narrator voice"]].map(([v, l]) => '<option value="' + v + '"' + ((set.voiceReadMode || "all") === v ? " selected" : "") + ">" + l + "</option>").join("") + '</select></label>',
       '    </div>',
       '    <div class="rp-grid2" style="margin:2px 0 6px">',
       '      <label class="rp-field"><span>Narrator voice (split mode)</span><select id="rp-sm-vnarr">' + RP().KOKORO_VOICES.map((v) => '<option value="' + v + '"' + ((set.voiceNarratorVoice || "bm_george") === v ? " selected" : "") + '>' + v + '</option>').join("") + '</select></label>',
@@ -3978,6 +4006,7 @@
       bindInst("#rp-sm-vinst-rig", "rig", "Kokoro-82M");
       bindInst("#rp-sm-vinst-clone", "clone", "F5-TTS");
     }
+    bindSegControls(document.getElementById("rp-modal-root"));
     $("#rp-sm-cancel").addEventListener("click", close);
     $("#rp-sm-save").addEventListener("click", async () => {
       const nextSettings = RP().normalizeStorySettings({
