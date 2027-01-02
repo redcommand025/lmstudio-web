@@ -234,7 +234,7 @@
     const st = getStoryState(c);
     try {
       const wMsgs = RP().buildWorldEventPrompt({ scene: st.scene, state: st.state, recentMessages: S.messages, hint });
-      const text = (await callSimpleLm(model, wMsgs, { maxTokens: 180, temperature: 0.75 })).trim();
+      const text = (await callSimpleLm(bgModelFor(c, model), wMsgs, { maxTokens: 150, temperature: 0.75, noThink: true })).trim();
       if (!text) { toast("No world event generated.", true); return; }
       const grp = currentGroup();
       const witnesses = grp ? RP().computeWitnessesForMessage({ presentIds: [...getPresentIds(grp, c)], presenceStates: st.presence_states, allMemberIds: getChatCharacters(c, grp).map((x) => x.id) }) : [];
@@ -668,6 +668,24 @@
     await new Promise((resolve) => {
       S.pacingTimer = setTimeout(() => { S.pacingTimer = null; resolve(); }, ms);
     });
+  }
+
+  function bgModelFor(chat, fallbackModel = "") {
+    const c = chat || currentChat();
+    return RP().resolveBackgroundModel(c ? getStoryState(c) : null, fallbackModel || state.model || c?.model || "");
+  }
+
+  async function fetchRigModelsForPicker() {
+    for (const pth of ["/api/v1/models", "/api/v0/models", "/v1/models"]) {
+      try {
+        const res = await rigFetch(pth, { timeout: 8000 });
+        if (res && res.ok) {
+          const parsed = RP().parseLmStudioModels(await res.json());
+          if (parsed.length) return parsed;
+        }
+      } catch {}
+    }
+    return RP().parseLmStudioModels(Array.isArray(state.models) ? state.models : []);
   }
 
   async function callSimpleLm(model, messages, { maxTokens = 140, temperature = 0.2, noThink = false, timeoutMs = 0 } = {}) {
@@ -1224,7 +1242,7 @@
       const decPrompt = RP().buildSpeakerDecisionPrompt({ group: grp, charactersById: charsById, presentIds: curPresent, messages: S.messages, persona, settings: nat });
       let parsed = null;
       try {
-        const raw = await callSimpleLm(model, decPrompt.messages, { maxTokens: 140, temperature: 0.2 });
+        const raw = await callSimpleLm(bgModelFor(c, model), decPrompt.messages, { maxTokens: 110, temperature: 0.2, noThink: true });
         parsed = RP().parseSpeakerDecision(raw, {
           presentChars: decPrompt.presentChars, allChars: decPrompt.allChars, maxSpeakers: decPrompt.cap,
           allowNoReply: nat.allowNoReply, forceAtLeastOne: decPrompt.mustReply, multiReply: nat.multiReply,
@@ -1542,18 +1560,13 @@
   // ---------- Rolling Summarization ----------
   async function runRollingSummary(chat, slice, upToId) {
     if (!chat || !slice.length) return;
-    const model = state.model || chat.model; if (!model) return;
+    const model = bgModelFor(chat, state.model || chat.model); if (!model) return;
     const persona = activePersona();
     const ch = currentChar();
     const sumMsgs = RP().buildSummaryMessages(chat.summary || "", slice, { userName: persona?.name || "User", charName: ch?.name || "Character" });
     try {
-      const res = await RP().fetchNormalizedChat((b) => rigFetch("/v1/chat/completions", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(b),
-      }), { model, messages: sumMsgs, stream: false, temperature: 0.3, max_tokens: 350 });
-      if (!res.ok) return;
-      const j = await res.json();
-      const text = stripThink(j.choices?.[0]?.message?.content || "").trim();
+      const raw = await callSimpleLm(model, sumMsgs, { maxTokens: 260, temperature: 0.25, noThink: true, timeoutMs: 60000 });
+      const text = stripThink(raw || "").trim();
       if (text) {
         await patchChat(chat.id, { summary: text, summary_up_to_id: upToId || chat.summary_up_to_id });
         toast("Story summary updated");
@@ -1658,7 +1671,7 @@
         if (nat.typingAndPacing) showTyping({ label: "Seeing who responds…" });
         const fp = RP().buildFollowUpPrompt({ candidates, messages: S.messages, persona, lastSpeakerName: byId(S.characters, lastSpeakerId)?.name || "", counts, round });
         try {
-          const raw = await callSimpleLm(model, fp.messages, { maxTokens: 120, temperature: 0.3 });
+          const raw = await callSimpleLm(bgModelFor(c, model), fp.messages, { maxTokens: 100, temperature: 0.3, noThink: true });
           judgment = RP().parseFollowUpJudgment(raw, candidates);
         } catch { judgment = null; }
         if (S.stopFlag) break;
@@ -3205,7 +3218,7 @@
       setStatus("Reading the recent chat for relationship changes…");
       try {
         const prompt = RP().buildRelationshipSuggestPrompt({ groupMembers: members, messages: S.messages, relationships: rels, persona });
-        const raw = await callSimpleLm(model, prompt.messages, { maxTokens: 700, temperature: 0.2, noThink: true, timeoutMs: 90000 });
+        const raw = await callSimpleLm(bgModelFor(c, model), prompt.messages, { maxTokens: 560, temperature: 0.2, noThink: true, timeoutMs: 90000 });
         const sugg = RP().parseRelationshipSuggestions(raw, members, userName);
         if (!String(raw || "").trim()) { setStatus("The model returned no answer. Try again in a moment.", true); }
         else if (!sugg.length) { setStatus("No relationship changes found in the recent chat."); }
@@ -3487,6 +3500,7 @@
       '    <label class="rp-check-card"><input id="rp-sm-seed" type="checkbox"' + (set.seedStartingGoals !== false ? " checked" : "") + ' /><div><strong>🎯 Auto-seed starting goals &amp; secret</strong><div class="muted small">When a chat starts or a character joins, seed their initial goals, secret, and inner state from their card.</div></div></label>',
       '    <label class="rp-check-card"><input id="rp-sm-autonomy" type="checkbox"' + (set.characterAutonomy !== false ? " checked" : "") + ' /><div><strong>🎭 Living character autonomy</strong><div class="muted small">Keep characters grounded, emotional, and autonomous — able to disagree, deflect, and act on their own wants.</div></div></label>',
       '    <label class="rp-field"><span>Mature content</span><select id="rp-sm-mature">' + [["off", "Off"], ["fits", "When it fits the scene"], ["explicit", "Explicit"]].map(([v, l]) => '<option value="' + v + '"' + ((set.matureContent || "fits") === v ? " selected" : "") + ">' + l + '</option>").join("") + '</select><div class="muted small">How openly characters handle sex, violence, and crude language. They always stay true to their card, and sexual content only ever involves adults (18+).</div></label>',
+      '    <label class="rp-field"><span>Background model</span><select id="rp-sm-bgmodel"><option value="">Same as chat (default)</option></select><div id="rp-sm-bgmodel-warn" class="muted small" style="display:none;color:#f5c26b">Heads up: this model is not loaded right now. Picking an unloaded model makes LM Studio load it into VRAM on the next background call.</div><div class="muted small">Used for story extraction, memories, goals, seeding, relationships, speaker picks, follow-ups, summaries, and world events.</div></label>',
       '    <label class="rp-field"><span>Context size (tokens)</span><input id="rp-sm-ctx" type="number" min="0" step="512" placeholder="Auto" value="' + esc(set.contextSize ? String(set.contextSize) : "") + '" /><div class="muted small">Auto uses the context length the model is loaded with' + (loadedContextLength() ? ' (' + loadedContextLength().toLocaleString() + ' now)' : '') + '. Enter a smaller size to limit prompts; values above the loaded length are capped.</div></label>',
       '    <label class="rp-check-card"><input id="rp-sm-extract" type="checkbox"' + (set.autoExtract ? " checked" : "") + ' /><div><strong>🔄 Auto-extract story updates</strong><div class="muted small">One cheap background call updates scene, needs, story state, NPCs, beliefs &amp; memories.</div></div></label>',
       '    <div class="rp-grid3" style="margin:2px 0 6px">',
@@ -3557,6 +3571,46 @@
     renderNeedsEditor();
     $("#rp-sm-needs-load")?.addEventListener("click", () => { const k = $("#rp-sm-needs-preset").value; const p = RP().NEEDS_PRESETS[k]; if (p) { draftNeeds = p.items.map((x) => ({ ...x })); renderNeedsEditor(); toast("Loaded preset: " + p.name); } });
     $("#rp-sm-needs-add")?.addEventListener("click", () => { draftNeeds.push({ key: "custom_" + Date.now(), label: "Custom", group: "need", min: 0, max: 100, defaultValue: 0, decayPerHour: 2, optional: false, description: "" }); renderNeedsEditor(); });
+    {
+      const bgSel = $("#rp-sm-bgmodel");
+      const bgWarn = $("#rp-sm-bgmodel-warn");
+      let bgList = RP().parseLmStudioModels(Array.isArray(state.models) ? state.models : []);
+      let userTouched = false;
+      const fmtBgOpt = (m) => {
+        const gb = m.sizeBytes ? (m.sizeBytes / 1e9).toFixed(1) + " GB" : "";
+        const tag = m.loaded ? "● Loaded" : "○ Not loaded";
+        const info = [m.params, gb, tag].filter(Boolean).join(" · ");
+        return m.key + (info ? " (" + info + ")" : "");
+      };
+      const updateBgWarn = () => {
+        if (!bgSel || !bgWarn) return;
+        const val = bgSel.value;
+        const m = bgList.find((x) => x.key === val);
+        bgWarn.style.display = val && (!m || !m.loaded) ? "" : "none";
+      };
+      const renderBgOpts = (selectedVal) => {
+        if (!bgSel) return;
+        const opts = ['<option value="">Same as chat (default)</option>'];
+        const keys = new Set();
+        for (const m of bgList) {
+          keys.add(m.key);
+          opts.push('<option value="' + esc(m.key) + '"' + (selectedVal === m.key ? " selected" : "") + ">" + esc(fmtBgOpt(m)) + "</option>");
+        }
+        if (selectedVal && !keys.has(selectedVal)) {
+          opts.push('<option value="' + esc(selectedVal) + '" selected>' + esc(selectedVal + " (not in current list)") + "</option>");
+        }
+        bgSel.innerHTML = opts.join("");
+        bgSel.value = selectedVal || "";
+        updateBgWarn();
+      };
+      renderBgOpts(set.backgroundModel || "");
+      bgSel?.addEventListener("change", () => { userTouched = true; updateBgWarn(); });
+      fetchRigModelsForPicker().then((fresh) => {
+        if (!document.body.contains(bgSel) || !fresh.length) return;
+        bgList = fresh;
+        renderBgOpts(userTouched ? bgSel.value : (set.backgroundModel || ""));
+      }).catch(() => {});
+    }
     $("#rp-sm-cancel").addEventListener("click", close);
     $("#rp-sm-save").addEventListener("click", async () => {
       const nextSettings = RP().normalizeStorySettings({
@@ -3566,6 +3620,7 @@
         autoNpcs: $("#rp-sm-npcs").checked, storyStateEnabled: $("#rp-sm-sstate").checked, perceptionLimits: $("#rp-sm-perc").checked, rumorDistortion: $("#rp-sm-rumor").checked,
         contextSize: Math.max(0, Number($("#rp-sm-ctx")?.value) || 0),
         matureContent: $("#rp-sm-mature")?.value || "fits",
+        backgroundModel: ($("#rp-sm-bgmodel")?.value || "").trim(),
         viewMode: $("#rp-sm-view").value, proseRulesEnabled: $("#rp-sm-prose-on").checked, proseRulesPreset: $("#rp-sm-prose-preset").value, proseRulesText: $("#rp-sm-prose-txt").value,
         needsEnabled: $("#rp-sm-needs-on").checked, needsPresetName: $("#rp-sm-needs-preset").value, needsConfig: draftNeeds,
       });
@@ -3962,6 +4017,7 @@
     "#rp-sm-seed": "Automatically generate starting goals, a secret, and initial inner feelings from the character card.",
     "#rp-sm-autonomy": "Encourage autonomous behavior, voice consistency, show-don't-tell emotions, and less repetition.",
     "#rp-sm-mature": "Off keeps intimacy and violence non-explicit. When it fits the scene (default) lets characters be explicit and graphic when the scene and their personality lead there. Explicit encourages vivid, direct description in intimate or intense scenes. Characters keep their own temperament, boundaries, and voice in every mode, and sexual content only ever involves adults (18+).",
+    "#rp-sm-bgmodel": "Optional model for background tasks (story extraction, memories, goals, seeding, relationships, speaker decisions, follow-up checks, summaries, and world events). Same as chat (default) reuses the active model with no extra VRAM. Picking an unloaded model makes LM Studio load it into VRAM.",
     "#rp-sm-ctx": "Prompt context size for this chat. Empty or 0 = Auto: the context length the model is loaded with in LM Studio. A smaller value limits how much history is sent; it can never exceed the loaded length.",
     "#rp-sm-extract": "Run a background model call to update the story from recent messages.",
     "#rp-sm-exn": "Update story state every this many turns; 0 disables automatic extraction.",

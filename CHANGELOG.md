@@ -4,6 +4,13 @@ All notable changes to [LM Studio Web](README.md). Newest first.
 
 Entries from 1.6.1 to 1.7.42 are the detailed release notes that used to live in the README, kept word for word. Earlier versions had no separate release notes: the next part keeps the feature descriptions the old README carried for them (also word for word), and the last part lists every commit from the git history.
 
+## 2.12.1: Faster turns with optional Background model
+
+- New per-story **Background model** setting in 📜 Story settings. Default is **Same as chat**, or pick any model from LM Studio on your rig (listed via LM Studio native API with Loaded / Not loaded status).
+- Selecting an unloaded model shows an in-page warning that LM Studio will load it into VRAM on the next background call.
+- Background tasks (story extraction, memories, goals, seeding, relationships, speaker decisions, follow-up checks, summaries, and world events) route to the Background model while main replies, narrator turns, silent thoughts, and draft revisions stay on the chat model.
+- Trimmed background prompt windows and token budgets and enabled no-think mode on direct utility calls so turns finish faster.
+- Needs a helper restart and a page refresh.
 ## 2.12.0: Mature content setting for Roleplay
 
 - New per-story **Mature content** setting in 📜 Story settings, with three options: Off, When it fits the scene, and Explicit. The default is **When it fits the scene**, for new and existing stories alike (a story with no saved value uses the default).

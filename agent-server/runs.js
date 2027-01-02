@@ -1037,7 +1037,7 @@ export class RunEngine {
     }
   }
 
-  async _lmSimpleCall(r, messages, { maxTokens = 140, temperature = 0.2, timeoutMs = 35000, noThink = true } = {}) {
+  async _lmSimpleCall(r, messages, { maxTokens = 140, temperature = 0.2, timeoutMs = 35000, noThink = true, model = null } = {}) {
     const ctrl = new AbortController();
     if (r.bgJob) { r.bgJob.ctrl = ctrl; if (r.bgJob.cancelled) ctrl.abort(); }
     else r.ctrl = ctrl;
@@ -1046,7 +1046,7 @@ export class RunEngine {
     const headers = { "Content-Type": "application/json" };
     if (this.cfg.lmstudioToken) headers.Authorization = "Bearer " + this.cfg.lmstudioToken;
     try {
-      const baseBody = { model: r.model, messages, stream: false, temperature, max_tokens: maxTokens };
+      const baseBody = { model: model || r.bgModel || r.model, messages, stream: false, temperature, max_tokens: maxTokens };
       const body = noThink ? applyEffort({ ...baseBody, messages: messages.map((m) => ({ ...m })) }, { reasoning_effort: "none", soft_off: true }) : baseBody;
       const send = (b) => longFetch(this.cfg.lmstudioUrl.replace(/\/+$/, "") + "/v1/chat/completions", {
         method: "POST", headers, body: JSON.stringify(b), signal: ctrl.signal,
@@ -1074,11 +1074,11 @@ export class RunEngine {
 
   // Short non-streaming completion used by private-chat summaries and draft revisions.
   // Returns { content, reasoning } with reasoning disabled so reasoning models don't burn the budget.
-  async _lmCompleteShort(r, messages, { max_tokens = 280, temperature = 0.3, timeoutMs = 90000 } = {}) {
+  async _lmCompleteShort(r, messages, { max_tokens = 280, temperature = 0.3, timeoutMs = 90000, model = null } = {}) {
     const content = await this._lmSimpleCall(r, messages, {
       maxTokens: Math.max(64, Math.round(Number(max_tokens) || 280)),
       temperature: Number.isFinite(Number(temperature)) ? Number(temperature) : 0.3,
-      timeoutMs, noThink: true,
+      timeoutMs, noThink: true, model,
     });
     return { content, reasoning: "" };
   }
@@ -1399,7 +1399,7 @@ export class RunEngine {
     if (!chk.needed || !chk.slice.length) return;
     try {
       const sumMsgs = RP.buildPrivateSummaryMessages(slot.meta.summary || "", chk.slice, { charName: speaker.name });
-      const res = await this._lmCompleteShort(r, sumMsgs, { max_tokens: 280, temperature: 0.25 });
+      const res = await this._lmCompleteShort(r, sumMsgs, { max_tokens: 220, temperature: 0.25 });
       const summary = RP.visibleReplyText(res?.content || "").trim();
       if (!summary) return;
       slot.meta.summary = summary;
@@ -1636,7 +1636,7 @@ export class RunEngine {
       if (sp.seeded || sp.goals.longTerm.length || sp.goals.shortTerm.length || sp.secrets.length) continue;
       try {
         const seedMsgs = RP.buildCharacterSeedPrompt({ character: ch, scenario: scenario || group?.scenario_override || ch.scenario || "", group, userName });
-        const raw = await this._lmSimpleCall(r, seedMsgs, { maxTokens: 320, temperature: 0.35, timeoutMs: 45000 });
+        const raw = await this._lmSimpleCall(r, seedMsgs, { maxTokens: 280, temperature: 0.35, timeoutMs: 45000 });
         const parsed = RP.parseCharacterSeedResult(raw);
         if (parsed.ok) {
           st = RP.applyCharacterSeedResult(st, ch.id, parsed, { char: ch });
@@ -1685,7 +1685,7 @@ export class RunEngine {
           includeMemories,
           includeGoals,
         });
-        const raw = await this._lmSimpleCall(r, exMsgs, { maxTokens: 480, temperature: 0.15, timeoutMs: 45000 });
+        const raw = await this._lmSimpleCall(r, exMsgs, { maxTokens: 420, temperature: 0.15, timeoutMs: 45000 });
         const parsed = RP.parseExtractionResult(raw);
         if (parsed.ok) {
           const applied = RP.applyExtractionResult(st, parsed, {
@@ -1810,7 +1810,7 @@ export class RunEngine {
     if (allowWorldEvent && set.worldEvents && set.worldEventChance > 0 && Math.random() <= set.worldEventChance && !r.stopRequested) {
       try {
         const wMsgs = RP.buildWorldEventPrompt({ scene: st.scene, state: st.state, recentMessages: turnMessages });
-        const evText = (await this._lmSimpleCall(r, wMsgs, { maxTokens: 180, temperature: 0.75, timeoutMs: 15000 })).trim();
+        const evText = (await this._lmSimpleCall(r, wMsgs, { maxTokens: 150, temperature: 0.75, timeoutMs: 15000 })).trim();
         if (evText) {
           const nowIso = new Date().toISOString();
           const msgId = crypto.randomUUID();
@@ -1877,6 +1877,7 @@ export class RunEngine {
     const relationships = Array.isArray(plan.relationships) ? plan.relationships : [];
     let nextSeq = Number.isFinite(Number(plan.nextSeq)) ? Number(plan.nextSeq) : turnMessages.length;
     let storyState = plan.storyState ? RP.normalizeStoryState(plan.storyState) : null;
+    r.bgModel = RP.resolveBackgroundModel(storyState, r.model);
     // v2.11.1: trust the rig's loaded context over whatever the page sent (older pages sent 8192).
     {
       const loadedCtx = Number(plan.loadedContext) || await this._loadedContextLength(r.model);
@@ -1955,7 +1956,7 @@ export class RunEngine {
       });
       let parsed = null;
       try {
-        const raw = await this._lmSimpleCall(r, decPrompt.messages, { maxTokens: 140, temperature: 0.2, timeoutMs: 15000 });
+        const raw = await this._lmSimpleCall(r, decPrompt.messages, { maxTokens: 110, temperature: 0.2, timeoutMs: 15000 });
         parsed = RP.parseSpeakerDecision(raw, {
           presentChars: decPrompt.presentChars, allChars: decPrompt.allChars,
           maxSpeakers: decPrompt.cap, allowNoReply: nat.allowNoReply,
@@ -2141,7 +2142,7 @@ export class RunEngine {
           recentPerceptions: (privSlot?.entries || []).filter((e) => e.kind === "perception"),
           userName,
         });
-        const revRes = await this._lmCompleteShort(r, revMsgs, { max_tokens: Number(sampler?.max_tokens) || 512, temperature: Number(sampler?.temperature ?? 0.7) });
+        const revRes = await this._lmCompleteShort(r, revMsgs, { max_tokens: Number(sampler?.max_tokens) || 512, temperature: Number(sampler?.temperature ?? 0.7), model: r.model });
         if (!r.stopRequested && revRes?.content) {
           const parsedRev = RP.parsePrivateChatReply(revRes.content, { reasoning: revRes.reasoning || "" });
           if (parsedRev.reply && !RP.isEmptyVisibleReply(parsedRev.reply)) {
@@ -2204,7 +2205,7 @@ export class RunEngine {
             character: thChar, groupMembers: activeGroupMembers, persona, messages: turnMessages,
             storyState, recalledMemories: recalled, privateEntries: privSlot?.entries || [], privateSummary: privSlot?.meta?.summary || "",
           });
-          const rawTh = await this._lmSimpleCall(r, thMsgs, { maxTokens: 180, temperature: 0.75, timeoutMs: 25000, noThink: true });
+          const rawTh = await this._lmSimpleCall(r, thMsgs, { maxTokens: 180, temperature: 0.75, timeoutMs: 25000, noThink: true, model: r.model });
           const ex = RP.extractThought(rawTh);
           const cleanTh = (ex.thought || ex.publicText || "").replace(/<\/?(?:thought|think|silent|pass)\s*\/?>/gi, "").trim();
           if (cleanTh) {
@@ -2244,7 +2245,7 @@ export class RunEngine {
     job.done = new Promise((res) => { job.finish = res; });
     r.bgSlotJob = job;
     const jr = {
-      id: r.id + "-bg", kind: "roleplay", convId: r.convId, userId: r.userId, model: r.model,
+      id: r.id + "-bg", kind: "roleplay", convId: r.convId, userId: r.userId, model: r.model, bgModel: RP.resolveBackgroundModel(args.storyState, r.model),
       stopRequested: false, ctrl: null, bgJob: job, pendingRpSave: [], pendingSave: [], subs: new Set(), seq: 0, events: [], bytes: 0,
       vaultSecret: r.vaultSecret,
     };
@@ -2346,7 +2347,7 @@ export class RunEngine {
         const fp = RP.buildFollowUpPrompt({ candidates, messages: turnMessages, persona, lastSpeakerName: charsById.get(lastSpeakerId)?.name || "", counts, round });
         this._emit(r, "rptyping", { speakerId: null, speakerName: "", label: "Seeing who responds…", delayMs: 0 });
         try {
-          const raw = await this._lmSimpleCall(r, fp.messages, { maxTokens: 120, temperature: 0.3, timeoutMs: 15000 });
+          const raw = await this._lmSimpleCall(r, fp.messages, { maxTokens: 100, temperature: 0.3, timeoutMs: 15000 });
           judgment = RP.parseFollowUpJudgment(raw, candidates);
         } catch { judgment = null; }
         if (r.stopRequested) break;
@@ -2484,7 +2485,7 @@ export class RunEngine {
           recentPerceptions: (privSlot?.entries || []).filter((e) => e.kind === "perception"),
           userName,
         });
-        const revRes = await this._lmCompleteShort(r, revMsgs, { max_tokens: Number(sampler?.max_tokens) || 512, temperature: Number(sampler?.temperature ?? 0.7) });
+        const revRes = await this._lmCompleteShort(r, revMsgs, { max_tokens: Number(sampler?.max_tokens) || 512, temperature: Number(sampler?.temperature ?? 0.7), model: r.model });
         if (!r.stopRequested && revRes?.content) {
           const parsedRev = RP.parsePrivateChatReply(revRes.content, { reasoning: revRes.reasoning || "" });
           if (parsedRev.reply && !RP.isEmptyVisibleReply(parsedRev.reply)) {

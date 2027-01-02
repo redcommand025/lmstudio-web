@@ -31,6 +31,8 @@ A pure static site (HTML/CSS/JS) hosted on GitHub Pages. The multi-step work run
 
 ### Roleplay mode (v2.5.0 / v2.7.0)
 
+**New in v2.12.1 (Faster turns):** 📜 Story settings adds a per-story **Background model** option (default: Same as chat) for extraction, memories, goals, seeding, relationships, speaker picks, follow-ups, summaries, and world events, with live Loaded / Not loaded status and an in-page VRAM warning for unloaded models, plus leaner background prompts and token budgets.
+
 **New in v2.12.0 (Mature content):** 📜 Story settings has a per-story **Mature content** option: Off, When it fits the scene (default), or Explicit. When it fits the scene and Explicit let characters be explicit and graphic, including sex, violence, and crude language, when the scene and their personality lead there, described vividly with no fade-to-black, while each character keeps their own temperament, boundaries, pacing, and voice. Off keeps things non-explicit. In every mode, sexual content only ever involves adults (18+); child characters in non-sexual roles, such as family members or kids in a town, still exist, talk, and act normally.
 
 **New in v2.11.1 (Context size, lorebook triggers & Relationships):** Roleplay now budgets prompts with the context length the model is loaded with, plus a per-chat Context size setting (Auto by default) in Story Mode settings. Lorebook entries no longer fire from constant-entry recursion, substring matches on regex keys, or character-card text, and the Prompt Inspector explains why each entry fired. The Relationships tab now fills in from each character's evolving opinions, and Suggest from Chat works on reasoning models with status messages shown inside the tab.

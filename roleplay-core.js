@@ -1846,7 +1846,7 @@ export function isDirectQuestion(text, presentChars = []) {
 
 export function buildSpeakerDecisionPrompt({
   group, charactersById, presentIds = null, messages = [], persona = null,
-  settings = null, maxSpeakers = null, recentCount = 8,
+  settings = null, maxSpeakers = null, recentCount = 6,
 } = {}) {
   const nat = normalizeNaturalSettings(settings, group?.natural_settings);
   const allMembers = (Array.isArray(group?.members) ? group.members : [])
@@ -1875,7 +1875,7 @@ export function buildSpeakerDecisionPrompt({
 
   const transcript = visible.map((m) => {
     const sp = m.role === "user" ? userName : (m.speaker_name || (m.is_system ? "Narrator" : "Character"));
-    const pub = extractThought(activeSwipeText(m)).publicText.replace(/\s+/g, " ").trim().slice(0, 260);
+    const pub = extractThought(activeSwipeText(m)).publicText.replace(/\s+/g, " ").trim().slice(0, 220);
     return sp + ": " + pub;
   }).join("\n");
 
@@ -2571,6 +2571,7 @@ export const DEFAULT_STORY_SETTINGS = {
   perceptionLimits: true,
   rumorDistortion: true,
   viewMode: "author",
+  backgroundModel: "",
 };
 
 export function normalizeNeedsConfig(list) {
@@ -2605,6 +2606,48 @@ export function resolveRoleplayContext({ loadedContext = 0, override = 0, fallba
   const ov = Math.max(0, Math.floor(Number(override) || 0));
   if (ov > 0) return loaded > 0 ? Math.min(ov, loaded) : ov;
   return loaded > 0 ? loaded : fallback;
+}
+
+// v2.12.1: per-story Background model helper + LM Studio model list parser.
+export function resolveBackgroundModel(storyStateOrSettings = null, chatModel = "") {
+  const raw = storyStateOrSettings && typeof storyStateOrSettings === "object"
+    ? (storyStateOrSettings.settings && typeof storyStateOrSettings.settings === "object" ? storyStateOrSettings.settings : storyStateOrSettings)
+    : {};
+  const bg = String(raw.backgroundModel || "").trim();
+  return bg || String(chatModel || "").trim();
+}
+export function parseLmStudioModels(payload, { includeEmbeddings = false } = {}) {
+  const src = Array.isArray(payload?.models) ? payload.models
+    : Array.isArray(payload?.data) ? payload.data
+    : Array.isArray(payload) ? payload : [];
+  const out = [];
+  const seen = new Set();
+  for (const m of src) {
+    if (!m || typeof m !== "object") continue;
+    const key = String(m.key || m.id || "").trim();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    const type = String(m.type || "llm").toLowerCase();
+    const isEmbedding = type === "embedding" || /embed/i.test(type);
+    if (!includeEmbeddings && isEmbedding) continue;
+    const loaded = Array.isArray(m.loaded_instances) ? m.loaded_instances.length > 0
+      : m.state !== undefined ? String(m.state).toLowerCase() === "loaded"
+      : m.loaded !== undefined ? !!m.loaded : true;
+    const quant = typeof m.quantization === "string" ? m.quantization : (m.quantization?.name || "");
+    out.push({
+      key,
+      name: String(m.display_name || m.name || key),
+      type,
+      isEmbedding,
+      loaded,
+      params: String(m.params_string || m.params || ""),
+      sizeBytes: Number(m.size_bytes || m.sizeBytes || 0) || 0,
+      quant: String(quant || ""),
+      contextLength: Number(m.loaded_instances?.[0]?.config?.context_length || m.loaded_context_length || m.max_context_length || m.contextLength || 0) || 0,
+    });
+  }
+  out.sort((a, b) => (a.loaded === b.loaded ? a.key.localeCompare(b.key) : a.loaded ? -1 : 1));
+  return out;
 }
 
 // v2.12.0: per-story Mature content setting. Unset = "fits" (When it fits the scene).
@@ -2665,6 +2708,7 @@ export function normalizeStorySettings(raw = null) {
     viewMode: s.viewMode === "character" ? "character" : "author",
     contextSize: Math.round(num("contextSize", 0, 0, 2000000)),
     matureContent: normalizeMatureContent(s.matureContent),
+    backgroundModel: String(s.backgroundModel || "").trim(),
   };
 }
 
@@ -3275,9 +3319,9 @@ export function buildExtractionPrompt({
     return c.name + (sp.inner.baseline ? " (baseline: " + sp.inner.baseline + ")" : "");
   }).join(", ");
   const needKeys = st.settings.needsConfig.map((n) => n.key).join(", ");
-  const transcript = recentMessages.slice(-6).map((m) => {
+  const transcript = recentMessages.slice(-5).map((m) => {
     const who = m.role === "user" ? userName : (m.speaker_name || "Narrator");
-    const txt = extractThought(activeSwipeText(m)).publicText.slice(0, 420);
+    const txt = extractThought(activeSwipeText(m)).publicText.slice(0, 340);
     const wTag = m.extra?.whisper_to ? " [whispered privately]" : "";
     return who + wTag + ": " + txt;
   }).join("\n");
@@ -3894,10 +3938,10 @@ const normStake = (s) => {
 
 export function buildFollowUpPrompt({ candidates = [], messages = [], persona = null, lastSpeakerName = "", counts = {}, round = 1 } = {}) {
   const userName = persona?.name || "User";
-  const visible = messages.filter((m) => !m.hidden).slice(-10);
+  const visible = messages.filter((m) => !m.hidden).slice(-7);
   const transcript = visible.map((m) => {
     const sp = m.role === "user" ? userName : (m.speaker_name || (m.is_system ? "Narrator" : "Character"));
-    return sp + ": " + extractThought(activeSwipeText(m)).publicText.replace(/\s+/g, " ").trim().slice(0, 300);
+    return sp + ": " + extractThought(activeSwipeText(m)).publicText.replace(/\s+/g, " ").trim().slice(0, 240);
   }).join("\n");
   const lines = candidates.map((c) => "- " + c.name + " (talkativeness " + Number(c.talkativeness ?? 0.5).toFixed(2) + ", replied " + (counts[c.id] || 0) + "x since " + userName + " last spoke)");
   const sys = [
