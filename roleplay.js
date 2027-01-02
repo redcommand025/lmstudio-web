@@ -3486,6 +3486,7 @@
       '    <label class="rp-check-card"><input id="rp-sm-spaces" type="checkbox"' + (set.characterSpaces ? " checked" : "") + ' /><div><strong>🧠 Private Character Spaces</strong><div class="muted small">Each character keeps isolated memories, needs, goals, secrets, beliefs &amp; knowledge files.</div></div></label>',
       '    <label class="rp-check-card"><input id="rp-sm-seed" type="checkbox"' + (set.seedStartingGoals !== false ? " checked" : "") + ' /><div><strong>🎯 Auto-seed starting goals &amp; secret</strong><div class="muted small">When a chat starts or a character joins, seed their initial goals, secret, and inner state from their card.</div></div></label>',
       '    <label class="rp-check-card"><input id="rp-sm-autonomy" type="checkbox"' + (set.characterAutonomy !== false ? " checked" : "") + ' /><div><strong>🎭 Living character autonomy</strong><div class="muted small">Keep characters grounded, emotional, and autonomous — able to disagree, deflect, and act on their own wants.</div></div></label>',
+      '    <label class="rp-field"><span>Mature content</span><select id="rp-sm-mature">' + [["off", "Off"], ["fits", "When it fits the scene"], ["explicit", "Explicit"]].map(([v, l]) => '<option value="' + v + '"' + ((set.matureContent || "fits") === v ? " selected" : "") + ">' + l + '</option>").join("") + '</select><div class="muted small">How openly characters handle sex, violence, and crude language. They always stay true to their card, and sexual content only ever involves adults (18+).</div></label>',
       '    <label class="rp-field"><span>Context size (tokens)</span><input id="rp-sm-ctx" type="number" min="0" step="512" placeholder="Auto" value="' + esc(set.contextSize ? String(set.contextSize) : "") + '" /><div class="muted small">Auto uses the context length the model is loaded with' + (loadedContextLength() ? ' (' + loadedContextLength().toLocaleString() + ' now)' : '') + '. Enter a smaller size to limit prompts; values above the loaded length are capped.</div></label>',
       '    <label class="rp-check-card"><input id="rp-sm-extract" type="checkbox"' + (set.autoExtract ? " checked" : "") + ' /><div><strong>🔄 Auto-extract story updates</strong><div class="muted small">One cheap background call updates scene, needs, story state, NPCs, beliefs &amp; memories.</div></div></label>',
       '    <div class="rp-grid3" style="margin:2px 0 6px">',
@@ -3564,6 +3565,7 @@
         proactiveActions: $("#rp-sm-proact").checked, proactiveChance: Number($("#rp-sm-pchance").value), worldEvents: $("#rp-sm-wevents").checked, worldEventChance: Number($("#rp-sm-wchance").value),
         autoNpcs: $("#rp-sm-npcs").checked, storyStateEnabled: $("#rp-sm-sstate").checked, perceptionLimits: $("#rp-sm-perc").checked, rumorDistortion: $("#rp-sm-rumor").checked,
         contextSize: Math.max(0, Number($("#rp-sm-ctx")?.value) || 0),
+        matureContent: $("#rp-sm-mature")?.value || "fits",
         viewMode: $("#rp-sm-view").value, proseRulesEnabled: $("#rp-sm-prose-on").checked, proseRulesPreset: $("#rp-sm-prose-preset").value, proseRulesText: $("#rp-sm-prose-txt").value,
         needsEnabled: $("#rp-sm-needs-on").checked, needsPresetName: $("#rp-sm-needs-preset").value, needsConfig: draftNeeds,
       });
@@ -3959,6 +3961,7 @@
     "#rp-sm-spaces": "Give each character private memories, needs, goals, secrets, and beliefs.",
     "#rp-sm-seed": "Automatically generate starting goals, a secret, and initial inner feelings from the character card.",
     "#rp-sm-autonomy": "Encourage autonomous behavior, voice consistency, show-don't-tell emotions, and less repetition.",
+    "#rp-sm-mature": "Off keeps intimacy and violence non-explicit. When it fits the scene (default) lets characters be explicit and graphic when the scene and their personality lead there. Explicit encourages vivid, direct description in intimate or intense scenes. Characters keep their own temperament, boundaries, and voice in every mode, and sexual content only ever involves adults (18+).",
     "#rp-sm-ctx": "Prompt context size for this chat. Empty or 0 = Auto: the context length the model is loaded with in LM Studio. A smaller value limits how much history is sent; it can never exceed the loaded length.",
     "#rp-sm-extract": "Run a background model call to update the story from recent messages.",
     "#rp-sm-exn": "Update story state every this many turns; 0 disables automatic extraction.",

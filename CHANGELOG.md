@@ -4,6 +4,15 @@ All notable changes to [LM Studio Web](README.md). Newest first.
 
 Entries from 1.6.1 to 1.7.42 are the detailed release notes that used to live in the README, kept word for word. Earlier versions had no separate release notes: the next part keeps the feature descriptions the old README carried for them (also word for word), and the last part lists every commit from the git history.
 
+## 2.12.0: Mature content setting for Roleplay
+
+- New per-story **Mature content** setting in 📜 Story settings, with three options: Off, When it fits the scene, and Explicit. The default is **When it fits the scene**, for new and existing stories alike (a story with no saved value uses the default).
+- When it fits the scene and Explicit let characters be explicit and graphic, including sex, violence, and crude language, when the scene and their personality lead there. Scenes are described vividly and directly, with no euphemism and no fade-to-black. Each character stays true to their card: temperament, desires, boundaries, pacing, and voice. A shy character stays shy and a dominant one stays dominant, and characters may want, initiate, hesitate, or refuse as a real person with that personality would. Sexual content is never forced where it does not fit, and consent and relationship dynamics stay consistent with the characters.
+- Off keeps intimacy, violence, and language non-explicit and fades out of sexual scenes.
+- The guidance is added to the main roleplay prompt, group turns, Separate Character Chats, and narrator turns.
+- Hard rule in every mode, for sexual content only: sexual content only ever involves adults (18+). Minors and childlike characters are never put in sexual content or sexualized, and adult characters' sexual or explicit moments happen apart from them. Child characters, such as family members or kids in a town, still exist, talk, and act normally in non-sexual roles; they are never refused, removed, aged up, or sanitized. If a card's age is ambiguous and the scene is sexual, the characters involved in that sexual content are treated as adults.
+- Image generation and the locked banned tags are unchanged.
+- Needs a helper restart (the helper builds group, private-chat, and narrator prompts) and a page refresh.
 ## 2.11.2
 
 - Fix: private character chat summaries and private-chat draft revisions failed with `this._lmCompleteShort is not a function` (the helper method was never defined since 2.9.0). Added it, with reasoning disabled so reasoning models return text. Needs a helper restart.

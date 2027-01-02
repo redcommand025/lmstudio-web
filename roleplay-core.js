@@ -1331,6 +1331,7 @@ export function buildRoleplayPrompt({
       naturalGuidance.push(...storyBlocks);
     }
   }
+  if (mode !== "impersonate") naturalGuidance.push(buildMatureContentBlock(storyState, { name: activeChar.name }));
   if (mode !== "impersonate" && (!storyState || normalizeStoryState(storyState).settings.characterAutonomy !== false)) {
     const voiceAnchor = extractVoiceAnchors(activeChar);
     if (voiceAnchor) naturalGuidance.push(voiceAnchor);
@@ -2606,6 +2607,32 @@ export function resolveRoleplayContext({ loadedContext = 0, override = 0, fallba
   return loaded > 0 ? loaded : fallback;
 }
 
+// v2.12.0: per-story Mature content setting. Unset = "fits" (When it fits the scene).
+export const MATURE_CONTENT_MODES = ["off", "fits", "explicit"];
+export function normalizeMatureContent(v) {
+  const s = String(v ?? "").trim().toLowerCase();
+  return MATURE_CONTENT_MODES.includes(s) ? s : "fits";
+}
+const ADULTS_ONLY_RULE = "Hard rule, for sexual content only: sexual content only ever involves adults (18+). Never put minors or childlike characters in sexual content or sexualize them, and keep adult characters' sexual or explicit moments apart from them. Child characters (family members, kids in a town, and so on) still exist, talk, and act normally in non-sexual roles; never refuse, remove, age up, or sanitize them. If a card's age is ambiguous and the scene is sexual, treat the characters involved in that sexual content as adults.";
+export function buildMatureContentBlock(storyStateOrSettings = null, { narrator = false, name = "" } = {}) {
+  const raw = storyStateOrSettings && typeof storyStateOrSettings === "object" ? (storyStateOrSettings.settings && typeof storyStateOrSettings.settings === "object" ? storyStateOrSettings.settings : storyStateOrSettings) : {};
+  const mode = normalizeMatureContent(raw.matureContent);
+  const who = narrator ? "each character" : (name ? name : "the character");
+  if (mode === "off") {
+    return "[Mature content: Off] Keep intimacy, violence, and language non-explicit: imply rather than describe graphic detail, and fade out of sexual scenes. " + ADULTS_ONLY_RULE;
+  }
+  const lead = mode === "explicit" ? "[Mature content: Explicit]" : "[Mature content: When it fits the scene]";
+  const lines = [
+    lead + " " + (narrator ? "Narrate" : "Write") + " " + who + " as a real person: explicit and graphic when the scene and their personality lead there, including sex, violence, and crude language.",
+    "- When a scene turns intimate or violent, describe it vividly and directly, with real anatomy, sensation, and emotion — no euphemism, no fade-to-black.",
+    "- Stay true to each card: temperament, desires, boundaries, pacing, and voice. A shy character stays shy, a dominant one stays dominant; characters may want, initiate, hesitate, tease, slow down, or refuse exactly as a real person with that personality would.",
+    "- Never force or inject sexual content where it does not fit, and never flatten personality into generic erotica.",
+    "- Keep consent and relationship dynamics consistent with who these characters are and what has happened between them.",
+    "- " + ADULTS_ONLY_RULE,
+  ];
+  return lines.join("\n");
+}
+
 export function normalizeStorySettings(raw = null) {
   const s = raw && typeof raw === "object" ? raw : {};
   const bool = (k, def) => (s[k] === undefined ? def : !!s[k]);
@@ -2637,6 +2664,7 @@ export function normalizeStorySettings(raw = null) {
     rumorDistortion: bool("rumorDistortion", DEFAULT_STORY_SETTINGS.rumorDistortion),
     viewMode: s.viewMode === "character" ? "character" : "author",
     contextSize: Math.round(num("contextSize", 0, 0, 2000000)),
+    matureContent: normalizeMatureContent(s.matureContent),
   };
 }
 
@@ -3194,6 +3222,7 @@ export function buildNarratorPrompt({
     "STRICT PRIVACY & KNOWLEDGE DISCIPLINE: Each character only knows what they witnessed or were told. NEVER reveal any character's private thoughts (<thought>) or unslipped secrets directly in narration — show internal tension only through visible body language, hesitation, or slips.",
   ];
   if (stSet.proseRulesEnabled && stSet.proseRulesText) sysLines.push("Writing rules: " + expandMacros(stSet.proseRulesText, macroCtx));
+  sysLines.push(buildMatureContentBlock(stSet, { narrator: true }));
   const sh = formatSceneHeaderForPrompt(stNorm.scene, presentNames, absentNames, stNorm.presence_states, allChars);
   if (sh) sysLines.push(sh);
   const ss = formatStoryStateForPrompt(stNorm.state, null, allChars, userName);
@@ -4509,6 +4538,7 @@ export function buildPrivateChatPrompt({
       storyMeta.knowledgeCount = spFmt.stats?.knowledgeCount || 0;
     }
   }
+  parts.push(buildMatureContentBlock(storyState, { name: activeChar.name }));
   if (!storyState || normalizeStoryState(storyState).settings.characterAutonomy !== false) {
     const voiceAnchor = extractVoiceAnchors(activeChar);
     if (voiceAnchor) parts.push(voiceAnchor);
