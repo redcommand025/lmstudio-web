@@ -31,6 +31,8 @@ A pure static site (HTML/CSS/JS) hosted on GitHub Pages. The multi-step work run
 
 ### Roleplay mode (v2.5.0 / v2.7.0)
 
+**New in v2.12.3 (Goal retirement & parallel CPU background model):** Short-term scene goals now retire cleanly when fulfilled or when the scene shifts, auto-expire after 8 turns without progress, and stay capped at 3 active goals per scope. Separate Background models (such as a CPU-only 4B model with GPU offload 0) run story updates in parallel with the next reply without blocking.
+
 **New in v2.12.2 (Narrator reliability):** Narrator turns now use a 1,200-token minimum budget, retry once with reasoning off if a reasoning model spends its budget inside `<think>`, and fall back cleanly on an unclosed `<think>` instead of returning empty replies.
 
 **New in v2.12.1 (Faster turns):** 📜 Story settings adds a per-story **Background model** option (default: Same as chat) for extraction, memories, goals, seeding, relationships, speaker picks, follow-ups, summaries, and world events, with live Loaded / Not loaded status and an in-page VRAM warning for unloaded models, plus leaner background prompts and token budgets.

@@ -4,6 +4,12 @@ All notable changes to [LM Studio Web](README.md). Newest first.
 
 Entries from 1.6.1 to 1.7.42 are the detailed release notes that used to live in the README, kept word for word. Earlier versions had no separate release notes: the next part keeps the feature descriptions the old README carried for them (also word for word), and the last part lists every commit from the git history.
 
+## 2.12.3: Goal retirement and parallel CPU background model
+
+- **Goal retirement:** Story extraction now nudges the model to mark fulfilled or obsolete scene goals `done`/`failed` (including on scene shifts). Stale short-term/scene goals automatically expire after 8 turns without progress (or 4 turns after a scene shift), and active goals are capped at 3 short-term and 3 long-term per character.
+- **Parallel CPU background model:** When Background model is set to a different model than the chat model (for example, Qwen3-4B running CPU-only with GPU offload 0 in LM Studio), background story updates now run in parallel instead of blocking the next reply beyond a short grace window. Same-model chats keep the serialized order.
+- Trimmed extraction and seeding character snippets further for faster CPU prompt processing, and added an in-page CPU-only tip under the Background model setting.
+- Needs a helper restart and a page refresh.
 ## 2.12.2: Narrator reliability on reasoning models
 
 - Raised the narrator minimum token budget to 1,200 tokens so reasoning models have room for both thinking and prose.

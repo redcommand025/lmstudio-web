@@ -2255,46 +2255,66 @@ export class RunEngine {
   async _rpStorySlot(r, args) {
     if (!args || !args.storyState || r.stopRequested) return null;
     const s = r.convId ? this._rpSched(r.convId) : null;
+    const bgModel = RP.resolveBackgroundModel(args.storyState, r.model);
+    const parallel = !!(bgModel && r.model && bgModel !== r.model);
+    // v2.12.3: if a parallel CPU background job is already in flight, defer this one instead of piling up.
+    if (parallel && s && s.bgRunning) {
+      s.bg = { args, r, queuedAt: Date.now(), tries: (s.bg?.tries || 0) };
+      return args.storyState;
+    }
     const ctrl = new AbortController();
-    const job = { ctrl, cancelled: false, payload: { args, r } };
+    const job = { ctrl, cancelled: false, parallel, payload: { args, r } };
     job.done = new Promise((res) => { job.finish = res; });
     r.bgSlotJob = job;
     const jr = {
-      id: r.id + "-bg", kind: "roleplay", convId: r.convId, userId: r.userId, model: r.model, bgModel: RP.resolveBackgroundModel(args.storyState, r.model),
+      id: r.id + "-bg", kind: "roleplay", convId: r.convId, userId: r.userId, model: r.model, bgModel,
       stopRequested: false, ctrl: null, bgJob: job, pendingRpSave: [], pendingSave: [], subs: new Set(), seq: 0, events: [], bytes: 0,
       vaultSecret: r.vaultSecret,
     };
     if (s) { s.bgRunning = job; s.bgPhase = "running"; }
-    this._emit(r, "rpqueue", { busy: "story update", next: ["Updating story…"], storyUpdatePending: true });
-    this._emit(r, "rptyping", { speakerId: null, speakerName: "", label: "Updating story…", delayMs: 0 });
-    const timeoutMs = this.rpBgTimeoutMs ?? 60000;
-    let timedOut = false;
-    const timer = setTimeout(() => { timedOut = true; job.cancelled = true; try { ctrl.abort(); } catch {} }, timeoutMs);
-    let result = null;
-    try {
-      const fresh = await this._rpLoadStoryState(r);
-      const base = fresh ? RP.normalizeStoryState(fresh) : args.storyState;
-      result = await this._runStoryPostTurn(jr, { ...args, storyState: base });
-      if (timedOut) throw new Error("story update timed out");
-      // Forward saved rows (proactive actions, world events) and the new state to the watching browser.
-      for (const ev of jr.events) {
-        if (ev.type === "rpmsg" || ev.type === "rpstory") this._emit(r, ev.type, ev.data);
-      }
-      if (s) { s.bg = null; s.log.push({ job: "story update", ok: true, at: Date.now() }); }
-    } catch (e) {
-      if (s) {
-        s.bg = { args, r, queuedAt: Date.now(), tries: (s.bg?.tries || 0) };
-        s.log.push({ job: "story update", ok: false, why: String(e.message || e), at: Date.now() });
-      }
-      this.log.warn?.(`[runs] story update deferred: ${e.message || e}`);
-    } finally {
-      clearTimeout(timer);
-      if (s) { s.bgRunning = null; s.bgPhase = null; }
-      if (r.bgSlotJob === job) r.bgSlotJob = null;
-      job.finish();
-      this._emit(r, "rpqueue", s ? this._rpQueueState(s) : { busy: null, next: [] });
+    if (!parallel) {
+      this._emit(r, "rpqueue", { busy: "story update", next: ["Updating story…"], storyUpdatePending: true });
+      this._emit(r, "rptyping", { speakerId: null, speakerName: "", label: "Updating story…", delayMs: 0 });
     }
-    return result;
+    const timeoutMs = this.rpBgTimeoutMs ?? 60000;
+    const execJob = async () => {
+      let timedOut = false;
+      const timer = setTimeout(() => { timedOut = true; job.cancelled = true; try { ctrl.abort(); } catch {} }, timeoutMs);
+      let result = null;
+      try {
+        const fresh = await this._rpLoadStoryState(r);
+        const base = fresh ? RP.normalizeStoryState(fresh) : args.storyState;
+        result = await this._runStoryPostTurn(jr, { ...args, storyState: base });
+        if (timedOut) throw new Error("story update timed out");
+        // Forward saved rows (proactive actions, world events) and the new state to the watching browser.
+        for (const ev of jr.events) {
+          if (ev.type === "rpmsg" || ev.type === "rpstory") this._emit(r, ev.type, ev.data);
+        }
+        if (s) { s.bg = null; s.log.push({ job: "story update", ok: true, parallel, at: Date.now() }); }
+      } catch (e) {
+        if (s) {
+          s.bg = { args, r, queuedAt: Date.now(), tries: (s.bg?.tries || 0) };
+          s.log.push({ job: "story update", ok: false, parallel, why: String(e.message || e), at: Date.now() });
+        }
+        this.log.warn?.(`[runs] story update deferred: ${e.message || e}`);
+      } finally {
+        clearTimeout(timer);
+        if (s && s.bgRunning === job) { s.bgRunning = null; s.bgPhase = null; }
+        if (r.bgSlotJob === job) r.bgSlotJob = null;
+        job.finish();
+        this._emit(r, "rpqueue", s ? this._rpQueueState(s) : { busy: null, next: [] });
+      }
+      return result;
+    };
+    const runPromise = execJob();
+    if (!parallel) return await runPromise;
+    // Separate background model (e.g. CPU-only Qwen3-4B): wait only a short grace period so the next reply is never blocked.
+    const graceMs = Math.max(0, Number(this.rpBgParallelGraceMs ?? 450));
+    const raced = await Promise.race([
+      runPromise.then((res) => ({ done: true, res })),
+      new Promise((resolve) => setTimeout(() => resolve({ done: false, res: null }), graceMs)),
+    ]);
+    return raced.done ? raced.res : args.storyState;
   }
 
   // ---------- v2.8.0: follow-up replies (characters keep talking, momentum-driven) ----------

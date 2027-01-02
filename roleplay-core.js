@@ -2764,11 +2764,16 @@ export function ensureCharacterSpace(storyState, charId, charObj = null) {
     : /\b(mage|wizard|sorcerer|witch|warlock|mana|magic|spellcaster|arcane|enchanter|cleric|druid)\b/i.test(descText);
   const goalsRaw = existing.goals && typeof existing.goals === "object" ? existing.goals : {};
   const normGoalList = (arr) => (Array.isArray(arr) ? arr : []).map((g, idx) => {
-    if (typeof g === "string") return { id: "g_" + idx, text: g, status: "active" };
+    if (typeof g === "string") return { id: "g_" + idx, text: g, status: "active", createdTurn: 0, lastProgressTurn: 0 };
+    const ct = Number.isFinite(Number(g?.createdTurn)) ? Math.max(0, Math.round(Number(g.createdTurn))) : 0;
+    const lpt = Number.isFinite(Number(g?.lastProgressTurn)) ? Math.max(0, Math.round(Number(g.lastProgressTurn))) : ct;
     return {
       id: String(g?.id || ("g_" + idx)),
       text: String(g?.text || "").trim(),
-      status: ["active", "done", "failed", "changed"].includes(g?.status) ? g.status : "active",
+      status: ["active", "done", "failed", "changed", "expired"].includes(g?.status) ? g.status : "active",
+      createdTurn: ct,
+      lastProgressTurn: lpt,
+      ...(Number.isFinite(Number(g?.resolvedTurn)) ? { resolvedTurn: Math.max(0, Math.round(Number(g.resolvedTurn))) } : {}),
     };
   }).filter((g) => g.text);
   const secrets = (Array.isArray(existing.secrets) ? existing.secrets : []).map((s, idx) => {
@@ -3354,6 +3359,50 @@ export function buildNarratorPrompt({
   };
 }
 
+// v2.12.3: Goal retirement — auto-expire stale short-term/scene goals and cap active goals.
+export const SHORT_TERM_GOAL_EXPIRE_TURNS = 8;
+export const MAX_ACTIVE_SHORT_TERM_GOALS = 3;
+export const MAX_ACTIVE_LONG_TERM_GOALS = 3;
+export function retireAndCapGoals(space, { turnCount = 0, sceneShifted = false, expireTurns = SHORT_TERM_GOAL_EXPIRE_TURNS, maxShort = MAX_ACTIVE_SHORT_TERM_GOALS, maxLong = MAX_ACTIVE_LONG_TERM_GOALS } = {}) {
+  const changes = [];
+  if (!space || !space.goals) return changes;
+  const curTurn = Math.max(0, Math.round(Number(turnCount) || 0));
+  const effExpire = Math.max(2, Math.round(Number(expireTurns) || SHORT_TERM_GOAL_EXPIRE_TURNS));
+  const shiftExpire = Math.max(3, Math.floor(effExpire / 2));
+  for (const g of (space.goals.shortTerm || [])) {
+    if (g.status !== "active") continue;
+    const anchor = Number.isFinite(Number(g.lastProgressTurn)) ? Number(g.lastProgressTurn) : (Number(g.createdTurn) || 0);
+    const age = curTurn - anchor;
+    if (age >= effExpire || (sceneShifted && age >= shiftExpire)) {
+      g.status = "expired";
+      g.resolvedTurn = curTurn;
+      changes.push("expired:" + g.text.slice(0, 24));
+    }
+  }
+  const capScope = (list, maxActive, tag) => {
+    if (!Array.isArray(list)) return;
+    const active = list.filter((g) => g.status === "active");
+    if (active.length > maxActive) {
+      // Retire oldest active goals first (lowest lastProgressTurn / createdTurn)
+      const sorted = active.slice().sort((a, b) => (a.lastProgressTurn || a.createdTurn || 0) - (b.lastProgressTurn || b.createdTurn || 0));
+      const toRetire = sorted.slice(0, active.length - maxActive);
+      for (const g of toRetire) {
+        g.status = "expired";
+        g.resolvedTurn = curTurn;
+        changes.push("capped:" + tag + ":" + g.text.slice(0, 24));
+      }
+    }
+    // Trim old resolved history to keep story_state compact
+    const keepActive = list.filter((g) => g.status === "active");
+    const resolved = list.filter((g) => g.status !== "active").slice(-8);
+    list.length = 0;
+    list.push(...resolved, ...keepActive);
+  };
+  capScope(space.goals.shortTerm, Math.max(1, Number(maxShort) || MAX_ACTIVE_SHORT_TERM_GOALS), "short");
+  capScope(space.goals.longTerm, Math.max(1, Number(maxLong) || MAX_ACTIVE_LONG_TERM_GOALS), "long");
+  return changes;
+}
+
 export function buildExtractionPrompt({
   recentMessages = [], characters = [], storyState = null, userName = "User",
   includeMemories = true, includeGoals = false,
@@ -3361,12 +3410,14 @@ export function buildExtractionPrompt({
   const st = normalizeStoryState(storyState);
   const charList = characters.map((c) => {
     const sp = ensureCharacterSpace(st, c.id, c);
-    return c.name + (sp.inner.baseline ? " (baseline: " + sp.inner.baseline + ")" : "");
+    const shortCard = String(c.personality || c.description || "").replace(/\s+/g, " ").trim().slice(0, 60);
+    const bits = [sp.inner.baseline ? "baseline: " + sp.inner.baseline : "", shortCard].filter(Boolean).join("; ");
+    return c.name + (bits ? " (" + bits + ")" : "");
   }).join(", ");
   const needKeys = st.settings.needsConfig.map((n) => n.key).join(", ");
-  const transcript = recentMessages.slice(-5).map((m) => {
+  const transcript = recentMessages.slice(-4).map((m) => {
     const who = m.role === "user" ? userName : (m.speaker_name || "Narrator");
-    const txt = extractThought(activeSwipeText(m)).publicText.slice(0, 340);
+    const txt = extractThought(activeSwipeText(m)).publicText.slice(0, 260);
     const wTag = m.extra?.whisper_to ? " [whispered privately]" : "";
     return who + wTag + ": " + txt;
   }).join("\n");
@@ -3384,14 +3435,16 @@ export function buildExtractionPrompt({
     includeMemories ? '  "memories": [ { "character": "<CharName or ALL_PRESENT>", "content": "short 1-sentence memory", "importance": 0.6, "tags": ["keyword"] } ],' : "",
     '  "beliefs": [ { "character": "<CharName>", "text": "what they now believe", "possiblyFalse": false, "source": "witnessed|told|rumor" } ],',
     '  "knowledge": [ { "observer": "<CharName>", "subject": "<OtherName>", "name": "", "appearance": "", "secret": "", "history": "" } ],',
-    includeGoals ? '  "goals": [ { "character": "<CharName>", "scope": "shortTerm|longTerm", "action": "add|done|failed", "text": "goal text" } ]' : "",
+    includeGoals ? '  "goals": [ { "character": "<CharName>", "scope": "shortTerm|longTerm", "action": "add|done|failed|progress", "text": "goal text" } ]' : "",
     "}",
   ].filter(Boolean).join("\n");
   const user = [
     "Characters: " + (charList || "none") + " (User: " + userName + ")",
-    includeGoals ? ("Active goals (mark fulfilled ones action:'done' and add fresh next goals): " + characters.map((c) => {
+    includeGoals ? ("Active goals (retire shortTerm/scene goals as action:'done' once fulfilled or action:'failed' if abandoned or if the scene shifted to a new location/time/topic; keep active goals tight and only add genuinely new goals): " + characters.map((c) => {
       const sp = ensureCharacterSpace(st, c.id, c);
-      const gs = [...(sp.goals?.shortTerm || []), ...(sp.goals?.longTerm || [])].filter((g) => g.status === "active").map((g) => g.text);
+      const stG = (sp.goals?.shortTerm || []).filter((g) => g.status === "active").map((g) => "[scene] " + g.text);
+      const ltG = (sp.goals?.longTerm || []).filter((g) => g.status === "active").map((g) => "[long] " + g.text);
+      const gs = [...stG, ...ltG];
       return gs.length ? (c.name + ": " + gs.join("; ")) : "";
     }).filter(Boolean).join(" | ") || "none") : "",
     "Available need keys: " + needKeys,
@@ -3442,8 +3495,14 @@ export function applyExtractionResult(storyState, extracted, {
     presentIds, presenceStates: { ...next.presence_states, ...presenceStates }, whisperToId, allMemberIds: chars.map((c) => c.id),
   });
   const witnessSet = new Set(witnesses);
+  let sceneShifted = false;
   if (ex.scene && typeof ex.scene === "object") {
-    if (ex.scene.location && String(ex.scene.location).trim()) { next.scene.location = String(ex.scene.location).trim(); changes.push("location:" + next.scene.location); }
+    const prevLoc = String(next.scene.location || "").trim().toLowerCase();
+    const newLoc = String(ex.scene.location || "").trim();
+    if (newLoc) {
+      if (prevLoc && newLoc.toLowerCase() !== prevLoc) sceneShifted = true;
+      next.scene.location = newLoc; changes.push("location:" + next.scene.location);
+    }
     if (ex.scene.time && String(ex.scene.time).trim()) { next.scene.time = String(ex.scene.time).trim(); changes.push("time:" + next.scene.time); }
     if (ex.scene.weather && String(ex.scene.weather).trim()) { next.scene.weather = String(ex.scene.weather).trim(); changes.push("weather:" + next.scene.weather); }
   }
@@ -3630,13 +3689,24 @@ export function applyExtractionResult(storyState, extracted, {
     const scope = g.scope === "longTerm" ? "longTerm" : "shortTerm";
     const list = sp.goals[scope];
     const txt = String(g.text || "").trim(); if (!txt) continue;
+    const findHit = () => list.find((x) => x.status === "active" && (x.text.toLowerCase().includes(txt.toLowerCase().slice(0, 18)) || txt.toLowerCase().includes(x.text.toLowerCase().slice(0, 18))));
     if (g.action === "done" || g.action === "failed") {
-      const hit = list.find((x) => x.text.toLowerCase().includes(txt.toLowerCase().slice(0, 18)) || txt.toLowerCase().includes(x.text.toLowerCase().slice(0, 18)));
-      if (hit) { hit.status = g.action; changes.push("goal:" + ch.name + ":" + g.action); }
-    } else if (!list.some((x) => x.text.toLowerCase() === txt.toLowerCase())) {
-      list.push({ id: "g_" + Date.now() + "_" + Math.random().toString(36).slice(2, 6), text: txt, status: "active" });
+      const hit = findHit();
+      if (hit) { hit.status = g.action; hit.resolvedTurn = turnCount; changes.push("goal:" + ch.name + ":" + g.action); }
+    } else if (g.action === "progress") {
+      const hit = findHit();
+      if (hit) { hit.lastProgressTurn = turnCount; changes.push("goal:" + ch.name + ":progress"); }
+    } else if (!list.some((x) => x.status === "active" && x.text.toLowerCase() === txt.toLowerCase())) {
+      list.push({ id: "g_" + Date.now() + "_" + Math.random().toString(36).slice(2, 6), text: txt, status: "active", createdTurn: turnCount, lastProgressTurn: turnCount });
       changes.push("+goal:" + ch.name);
     }
+    next.spaces[ch.id] = sp;
+  }
+  // v2.12.3: auto-expire stale short-term/scene goals and enforce active goal caps
+  for (const ch of chars) {
+    const sp = ensureCharacterSpace(next, ch.id, ch);
+    const gc = retireAndCapGoals(sp, { turnCount, sceneShifted });
+    if (gc.length) changes.push(...gc.map((x) => "goal:" + ch.name + ":" + x));
     next.spaces[ch.id] = sp;
   }
   const newMemories = [];
@@ -3679,9 +3749,9 @@ export function buildCharacterSeedPrompt({ character, scenario = "", group = nul
   ].join("\n");
   const user = [
     "Character: " + ch.name,
-    ch.description ? "Description: " + ch.description.slice(0, 1200) : "",
-    ch.personality ? "Personality: " + ch.personality.slice(0, 500) : "",
-    scen ? "Scenario: " + scen.slice(0, 500) : "",
+    ch.description ? "Description: " + ch.description.slice(0, 520) : "",
+    ch.personality ? "Personality: " + ch.personality.slice(0, 240) : "",
+    scen ? "Scenario: " + scen.slice(0, 280) : "",
     "User character: " + userName,
     "Return JSON only:",
   ].filter(Boolean).join("\n\n");

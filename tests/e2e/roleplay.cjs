@@ -615,7 +615,8 @@ async function signIn(p, email, pw) {
       const note = row.querySelector(".r-note"); note.value = "Cora relies on Bram in emergencies."; note.dispatchEvent(new Event("input"));
     });
     await p.click("#rp-nat-save");
-    await sleep(400);
+    await p.waitForFunction(() => !document.getElementById("rp-nat-save"), { timeout: 8000 });
+    await sleep(150);
     check("Naturalness drawer & relationship note saved", true);
 
     // 12. Inspector: Speaker Decision + per-character filtering (Cora cannot see Bram's thought OR unwitnessed 8841)
