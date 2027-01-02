@@ -31,6 +31,8 @@ A pure static site (HTML/CSS/JS) hosted on GitHub Pages. The multi-step work run
 
 ### Roleplay mode (v2.5.0 / v2.7.0)
 
+**New in v2.13.0 (Character expressions):** Upload per-emotion portraits or import a SillyTavern sprite ZIP in the Character Editor so character portraits shift automatically with their current inner-state mood, with optional opt-in ComfyUI expression generation through the locked banned-tag path, AES-GCM Privacy Lock encryption, and lightweight lazy-loaded thumbnails.
+
 **New in v2.12.5 (Plot director):** Optional per-story **Plot director** (default ON at Subtle, every 4 turns) runs a cheap background pass to plan tension, beats, and setup/payoff threads as a short hidden note for the next speaker or narrator without overriding character agency, visible in Author View.
 
 **New in v2.12.4 (Long-term memory recall):** Long chats now recall specific past moments trimmed out of the prompt using lightweight keyword, entity, recency, and importance scoring over witnessed messages and memories — respecting per-character private space and Privacy Lock with zero plaintext on disk.

@@ -4,6 +4,13 @@ All notable changes to [LM Studio Web](README.md). Newest first.
 
 Entries from 1.6.1 to 1.7.42 are the detailed release notes that used to live in the README, kept word for word. Earlier versions had no separate release notes: the next part keeps the feature descriptions the old README carried for them (also word for word), and the last part lists every commit from the git history.
 
+## 2.13.0: Character expressions (mood-mapped portraits)
+
+- Added SillyTavern-style **Character Expressions** in the Character Editor: upload portraits per emotion (neutral, joy, sadness, anger, surprise, fear, love, and more) or import a SillyTavern expression sprite `.zip` pack.
+- Automatically maps each character's current inner-state mood to the closest available expression sprite and displays it on their messages with lazy-loaded 256px thumbnails for fast mobile/slow-connection loading.
+- Optional opt-in **Generate missing (ComfyUI)** action inside the Character Editor (never automatic) routed through the existing locked ComfyUI banned-tag path.
+- When Privacy Lock is active, expression sprites are stored AES-GCM encrypted (never plaintext) and decrypted in memory only while unlocked.
+- Needs a page refresh.
 ## 2.12.5: Plot director (subtle pacing & setup/payoff)
 
 - New per-story **Plot director** setting in 📜 Story settings with Off / **Subtle** (default) / Active strength and configurable cadence (default every 4 turns).

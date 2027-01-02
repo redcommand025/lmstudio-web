@@ -2765,6 +2765,121 @@ export function parseLmStudioModels(payload, { includeEmbeddings = false } = {})
   return out;
 }
 
+// v2.13.0: Character expressions — SillyTavern-compatible emotions, mood-to-sprite mapping, and lightweight ZIP reader.
+export const CORE_EXPRESSION_EMOTIONS = ["neutral", "joy", "sadness", "anger", "surprise", "fear", "love"];
+export const EXPRESSION_EMOTIONS = ["neutral", "joy", "sadness", "anger", "surprise", "fear", "love", "amusement", "annoyance", "curiosity", "desire", "disgust", "embarrassment", "excitement", "nervousness", "pride", "relief", "admiration"];
+const EMOTION_SYNONYMS = {
+  neutral: ["neutral", "calm", "idle", "default", "normal", "serene", "composed", "stoic", "focused", "thoughtful", "pensive", "steady", "quiet"],
+  joy: ["joy", "happy", "happiness", "cheerful", "glad", "smiling", "smile", "grin", "delighted", "warm", "bright", "playful", "content", "elated", "upbeat", "optimism", "optimistic"],
+  sadness: ["sadness", "sad", "grief", "cry", "crying", "tears", "melancholy", "heartbroken", "lonely", "gloomy", "down", "sorrow", "remorse", "guilt", "disappointment", "disappointed", "hurt"],
+  anger: ["anger", "angry", "mad", "furious", "rage", "enraged", "hostile", "glare", "snarl", "irate", "livid", "bitter", "resentful"],
+  surprise: ["surprise", "surprised", "shock", "shocked", "startled", "astonished", "amazed", "wide_eyed", "stunned", "gasp", "realization", "confusion", "confused", "bewildered"],
+  fear: ["fear", "afraid", "scared", "terrified", "frightened", "panic", "panicked", "dread", "horrified", "anxious", "uneasy", "wary"],
+  love: ["love", "loving", "affection", "affectionate", "adoring", "tender", "romantic", "smitten", "devoted", "fond", "caring", "in_love", "heart", "sweet"],
+  amusement: ["amusement", "amused", "laugh", "laughing", "smirk", "teasing", "wicked", "mischievous", "chuckling", "giggle", "wry"],
+  annoyance: ["annoyance", "annoyed", "irritated", "frustrated", "grumpy", "exasperated", "impatient", "disapproval", "skeptical", "scowl"],
+  curiosity: ["curiosity", "curious", "intrigued", "interested", "inquisitive", "wondering", "attentive"],
+  desire: ["desire", "flirty", "flirtatious", "seductive", "aroused", "lust", "passionate", "longing", "yearning", "sultry", "hungry"],
+  disgust: ["disgust", "disgusted", "repulsed", "grossed", "revolted", "contempt", "sneer"],
+  embarrassment: ["embarrassment", "embarrassed", "blush", "blushing", "flustered", "shy", "bashful", "sheepish", "awkward"],
+  excitement: ["excitement", "excited", "eager", "thrilled", "enthusiastic", "pumped", "energetic"],
+  nervousness: ["nervousness", "nervous", "hesitant", "tense", "jittery", "worried", "apprehensive", "uncertain"],
+  pride: ["pride", "proud", "confident", "smug", "triumphant", "bold", "cocky"],
+  relief: ["relief", "relieved", "exhale", "grateful", "gratitude", "reassured"],
+  admiration: ["admiration", "admiring", "impressed", "awed", "respectful", "approval"],
+};
+const EMOTION_FALLBACKS = {
+  amusement: ["joy", "neutral"], annoyance: ["anger", "neutral"], curiosity: ["surprise", "joy", "neutral"],
+  desire: ["love", "joy", "neutral"], disgust: ["anger", "neutral"], embarrassment: ["love", "fear", "neutral"],
+  excitement: ["joy", "surprise", "neutral"], nervousness: ["fear", "sadness", "neutral"],
+  pride: ["joy", "neutral"], relief: ["joy", "neutral"], admiration: ["love", "joy", "neutral"],
+};
+export function normalizeEmotionKey(raw = "") {
+  const base = String(raw || "").split(/[\\/]/).pop().replace(/\.[a-z0-9]+$/i, "").toLowerCase().replace(/[\s-]+/g, "_").replace(/_?\d+$/, "").replace(/^_+|_+$/g, "");
+  if (!base) return "";
+  if (EMOTION_SYNONYMS[base]) return base;
+  for (const [canon, syns] of Object.entries(EMOTION_SYNONYMS)) {
+    if (syns.includes(base)) return canon;
+  }
+  for (const [canon, syns] of Object.entries(EMOTION_SYNONYMS)) {
+    if (syns.some((s) => s.length >= 4 && base.includes(s))) return canon;
+  }
+  return "";
+}
+export function mapMoodToExpression(moodText = "", availableEmotions = []) {
+  const avail = new Set((Array.isArray(availableEmotions) ? availableEmotions : []).map((e) => String(e || "").toLowerCase()).filter(Boolean));
+  if (!avail.size) return null;
+  const s = String(moodText || "").toLowerCase().replace(/[^a-z0-9_\s-]+/g, " ");
+  const tokens = s.split(/[\s-]+/).filter(Boolean);
+  let bestCanon = "";
+  let bestScore = 0;
+  for (const [canon, syns] of Object.entries(EMOTION_SYNONYMS)) {
+    let sc = 0;
+    for (const syn of syns) {
+      const clean = syn.replace(/_/g, " ");
+      if (tokens.includes(syn) || (clean.includes(" ") && s.includes(clean))) sc += syn === canon ? 3 : 2;
+      else if (syn.length >= 5 && tokens.some((t) => t.startsWith(syn.slice(0, 5)))) sc += 1;
+    }
+    if (sc > 0 && avail.has(canon)) sc += 1.5;
+    if (sc > bestScore) { bestScore = sc; bestCanon = canon; }
+  }
+  if (bestCanon && avail.has(bestCanon)) return bestCanon;
+  if (bestCanon && EMOTION_FALLBACKS[bestCanon]) {
+    for (const fb of EMOTION_FALLBACKS[bestCanon]) if (avail.has(fb)) return fb;
+  }
+  if (avail.has("neutral")) return "neutral";
+  return null;
+}
+export function resolveCharacterExpression(character, storyState = null, { moodOverride = "" } = {}) {
+  const exprs = character?.card_meta?.expressions;
+  if (!exprs || typeof exprs !== "object") return { emotion: null, entry: null, isEncrypted: false };
+  const keys = Object.keys(exprs).filter((k) => exprs[k]);
+  if (!keys.length) return { emotion: null, entry: null, isEncrypted: false };
+  const sp = storyState?.spaces?.[character?.id];
+  const moodText = String(moodOverride || sp?.inner?.mood || sp?.mood || sp?.inner?.baseline || "").trim();
+  const emotion = mapMoodToExpression(moodText, keys);
+  if (!emotion) return { emotion: null, entry: null, isEncrypted: false };
+  const entry = exprs[emotion];
+  const isEncrypted = !!(entry && typeof entry === "object" && entry.enc && entry.ct);
+  return { emotion, entry, isEncrypted };
+}
+// Lightweight pure-JS ZIP Central Directory parser (supports Stored=0 and Deflate=8; caller inflates method 8).
+export function parseZipDirectory(bytes) {
+  const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || 0);
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  const entries = [];
+  if (u8.byteLength < 22) return entries;
+  let eocd = -1;
+  const minOff = Math.max(0, u8.byteLength - 65557);
+  for (let i = u8.byteLength - 22; i >= minOff; i--) {
+    if (dv.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+  }
+  if (eocd < 0) return entries;
+  const count = dv.getUint16(eocd + 10, true);
+  let off = dv.getUint32(eocd + 16, true);
+  const dec = new TextDecoder();
+  for (let i = 0; i < count && off + 46 <= u8.byteLength; i++) {
+    if (dv.getUint32(off, true) !== 0x02014b50) break;
+    const method = dv.getUint16(off + 10, true);
+    const compSize = dv.getUint32(off + 20, true);
+    const uncompSize = dv.getUint32(off + 24, true);
+    const nameLen = dv.getUint16(off + 28, true);
+    const extraLen = dv.getUint16(off + 30, true);
+    const commLen = dv.getUint16(off + 32, true);
+    const localOff = dv.getUint32(off + 42, true);
+    const name = dec.decode(u8.subarray(off + 46, off + 46 + nameLen));
+    off += 46 + nameLen + extraLen + commLen;
+    if (name.endsWith("/") || localOff + 30 > u8.byteLength) continue;
+    if (dv.getUint32(localOff, true) !== 0x04034b50) continue;
+    const lNameLen = dv.getUint16(localOff + 26, true);
+    const lExtraLen = dv.getUint16(localOff + 28, true);
+    const dataStart = localOff + 30 + lNameLen + lExtraLen;
+    if (dataStart + compSize > u8.byteLength) continue;
+    entries.push({ name, method, compSize, uncompSize, compData: u8.subarray(dataStart, dataStart + compSize) });
+  }
+  return entries;
+}
+
 // v2.12.5: Plot director (Off / Subtle / Active, default Subtle) — plans tension/twists/setups without overriding agency.
 export const PLOT_DIRECTOR_MODES = ["off", "subtle", "active"];
 export function normalizePlotDirector(v) {

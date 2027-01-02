@@ -295,6 +295,49 @@
     const parts = String(name || "?").trim().split(/\s+/);
     return ((parts[0]?.[0] || "") + (parts[1]?.[0] || parts[0]?.[1] || "")).toUpperCase() || "?";
   }
+  // v2.13.0: Character expression sprite encryption (Privacy Lock) & ZIP inflation (mobile-light, memory cache only)
+  const spriteUrlCache = new Map();
+  function clearSpriteCache() { spriteUrlCache.clear(); }
+  async function spriteAesKey(secret) {
+    const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode("lmw-expr-v1:" + secret));
+    return crypto.subtle.importKey("raw", hash, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+  }
+  async function sealSpriteDataUrl(dataUrl) {
+    const secret = window.LMWComfy?.vaultSecret?.() || "";
+    if (!secret || !dataUrl || !crypto?.subtle) return dataUrl;
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const key = await spriteAesKey(secret);
+    const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, new TextEncoder().encode(dataUrl)));
+    const toB64 = (u8) => { let s = ""; for (let i = 0; i < u8.length; i++) s += String.fromCharCode(u8[i]); return btoa(s); };
+    return { enc: 1, iv: toB64(iv), ct: toB64(ct) };
+  }
+  async function unsealSpriteEntry(entry, cacheKey = "") {
+    if (!entry || isLocked()) return "";
+    if (typeof entry === "string") return entry;
+    if (!entry.enc || !entry.ct || !entry.iv) return "";
+    const ck = cacheKey || (entry.iv + ":" + entry.ct.slice(0, 24));
+    if (spriteUrlCache.has(ck)) return spriteUrlCache.get(ck);
+    const secret = window.LMWComfy?.vaultSecret?.() || "";
+    if (!secret || !crypto?.subtle) return "";
+    try {
+      const fromB64 = (b) => Uint8Array.from(atob(b), (c) => c.charCodeAt(0));
+      const key = await spriteAesKey(secret);
+      const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: fromB64(entry.iv) }, key, fromB64(entry.ct));
+      const url = new TextDecoder().decode(pt);
+      spriteUrlCache.set(ck, url);
+      return url;
+    } catch { return ""; }
+  }
+  async function inflateZipEntry(entry) {
+    if (entry.method === 0) return entry.compData;
+    if (entry.method === 8 && typeof DecompressionStream === "function") {
+      const ds = new DecompressionStream("deflate-raw");
+      const w = ds.writable.getWriter(); w.write(entry.compData); w.close();
+      return new Uint8Array(await new Response(ds.readable).arrayBuffer());
+    }
+    return null;
+  }
+
   function avHtml(avatar, name, sealed = false) {
     if (isLocked() && sealed) return "🔒";
     if (avatar && !isLocked()) return '<img src="' + esc(avatar) + '" alt="' + esc(name || "") + '" loading="lazy" />';
@@ -2355,6 +2398,7 @@
       return;
     }
     if (isLocked()) {
+      clearSpriteCache();
       hideTyping();
       const m = $("#rp-modal"); if (m) m.hidden = true;
       box.innerHTML = '<div class="rp-lock-banner"><h2>🔒 Roleplay hidden by Privacy Lock</h2><p class="muted">Unlock Privacy Lock to view messages, character portraits, and scene images.</p><button type="button" class="btn primary" id="rp-unlock-btn">Unlock Privacy Lock</button></div>';
@@ -2386,7 +2430,11 @@
       const scenes = Array.isArray(m.extra?.scenes) ? m.extra.scenes : [];
       const scenesHtml = scenes.length ? '<div class="rp-scene-wrap">' + scenes.map((sc) => '<img class="rp-scene-img" src="' + esc(sc.url) + '" alt="Scene" loading="lazy" />').join("") + '</div>' : "";
       const swipeHtml = m.role === "assistant" ? '<span class="rp-swipes"><button type="button" data-act="prev" ' + (sIdx <= 0 ? "disabled" : "") + '>‹</button><span>' + (sIdx + 1) + "/" + swipes.length + '</span><button type="button" data-act="next" ' + (sIdx >= swipes.length - 1 ? "disabled" : "") + '>›</button><button type="button" data-act="regen" title="Generate new swipe">↻</button></span>' : "";
-      row.innerHTML = '<div class="rp-msg-av">' + avHtml(av, name, spChar?.sealed) + '</div>' +
+      const exprRes = (spChar && m.role === "assistant" && !isLocked()) ? RP().resolveCharacterExpression(spChar, getStoryState(c), { moodOverride: m.extra?.mood || "" }) : { emotion: null, entry: null, isEncrypted: false };
+      const syncExprUrl = exprRes.entry && typeof exprRes.entry === "string" ? exprRes.entry : "";
+      const avToShow = syncExprUrl || av;
+      const avTitle = exprRes.emotion ? (name + " (" + exprRes.emotion + ")") : name;
+      row.innerHTML = '<div class="rp-msg-av" title="' + esc(avTitle) + '">' + avHtml(avToShow, avTitle, spChar?.sealed) + '</div>' +
         '<div class="rp-msg-main">' +
         '  <div class="rp-msg-head"><span class="rp-msg-name">' + esc(name) + '</span>' +
         (m.extra?.whisper_to ? '<span class="rp-msg-badge whisper">🤫 Whisper' + (m.extra.whisper_to_name ? " → " + esc(m.extra.whisper_to_name) : "") + '</span>' : "") +
@@ -2417,6 +2465,12 @@
         }
         handleMsgAction(m, btn.dataset.act);
       });
+      if (exprRes.isEncrypted && exprRes.entry) {
+        const avBox = row.querySelector(".rp-msg-av");
+        unsealSpriteEntry(exprRes.entry, (spChar?.id || "") + ":" + exprRes.emotion).then((url) => {
+          if (url && avBox && document.body.contains(avBox) && !isLocked()) avBox.innerHTML = avHtml(url, avTitle, spChar?.sealed);
+        }).catch(() => {});
+      }
       box.appendChild(row);
     }
     if (S.typingInfo) renderTyping();
@@ -2504,6 +2558,7 @@
 
     chHeader: "Define a character the AI will play, or import one from a SillyTavern card.",
     chAvatar: "Picture shown beside their messages; upload any image and it will be resized automatically.",
+    chExpressions: "Optional mood portraits per emotion (or SillyTavern sprite ZIP). Portraits switch with inner mood and are encrypted under Privacy Lock.",
     chTransferNew: "Import a PNG or JSON card to create a separate character and open a new chat.",
     chTransferEdit: "Import creates a separate character; exports and Duplicate use your last saved version.",
     chName: "Displayed name that replaces {{char}} in text and lets others call on them in groups.",
@@ -2561,12 +2616,21 @@
     const isNew = !ch;
     const c = RP().normalizeCharacter(ch || {});
     let avatarData = c.avatar || "";
+    const draftExpressions = { ...(c.card_meta?.expressions && typeof c.card_meta.expressions === "object" ? c.card_meta.expressions : {}) };
     const body = [
       '<div class="rp-av-row"><div class="rp-av-preview" id="rp-ch-avprev">' + avHtml(avatarData, c.name) + '</div>',
       '  <div class="rp-editor-section"><strong>Avatar</strong>' + edHint("chAvatar") + '<div class="rp-editor-buttons"><label class="btn sm" style="margin:0;cursor:pointer">Upload Avatar<input id="rp-ch-avfile" type="file" accept="image/*" class="hidden" aria-describedby="rp-hint-chAvatar" /></label></div></div></div>',
       '<div class="rp-editor-section" role="group" aria-labelledby="rp-title-chTransfer" aria-describedby="rp-hint-' + (isNew ? "chTransferNew" : "chTransferEdit") + '"><strong id="rp-title-chTransfer">' + (isNew ? "Import Character Card" : "Import, Export & Duplicate") + '</strong>' + edHint(isNew ? "chTransferNew" : "chTransferEdit") + '<div class="rp-editor-buttons"><button type="button" class="btn sm" aria-describedby="rp-hint-' + (isNew ? "chTransferNew" : "chTransferEdit") + '" id="rp-ch-imp">⤒ Import PNG/JSON</button>',
       (!isNew ? '<button type="button" class="btn sm" aria-describedby="rp-hint-chTransferEdit" id="rp-ch-exppng">⤓ Export PNG</button><button type="button" class="btn sm" aria-describedby="rp-hint-chTransferEdit" id="rp-ch-expjson">⤓ Export V3 JSON</button><button type="button" class="btn sm" aria-describedby="rp-hint-chTransferEdit" id="rp-ch-dup">Duplicate</button>' : ""),
       '  </div></div>',
+      '<details class="rp-expr-details" id="rp-ch-expr-box" style="margin:8px 0;border:1px solid var(--border);border-radius:10px;padding:8px 10px"><summary style="cursor:pointer;font-weight:600">🎭 Character Expressions (mood portraits)</summary><div class="rp-editor-section" style="margin-top:6px"><strong>Expressions</strong>' + edHint("chExpressions") +
+      '  <div class="rp-editor-buttons" style="margin:6px 0;flex-wrap:wrap">',
+      '    <label class="btn sm" style="margin:0;cursor:pointer">⤒ Import ST Sprite ZIP<input id="rp-ch-expr-zip" type="file" accept=".zip,application/zip" class="hidden" aria-describedby="rp-hint-chExpressions" /></label>',
+      '    <button type="button" class="btn sm" id="rp-ch-expr-gen" aria-describedby="rp-hint-chExpressions">🎨 Generate missing (ComfyUI)</button>',
+      '  </div>',
+      '  <div id="rp-ch-expr-status" class="muted small" style="margin:4px 0"></div>',
+      '  <div id="rp-ch-expr-grid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(108px,1fr));gap:8px;margin-top:6px"></div>',
+      '</div></details>',
       '<div class="rp-grid-2">',
       '  <label class="rp-field">' + edTitle("chName", "Name") + '<input id="rp-ch-name"' + edAria("chName") + ' type="text" value="' + esc(c.name) + '" /></label>',
       '  <label class="rp-field">' + edTitle("chTags", "Tags (comma-separated)") + '<input id="rp-ch-tags"' + edAria("chTags") + ' type="text" value="' + esc((c.tags || []).join(", ")) + '" /></label>',
@@ -2618,6 +2682,98 @@
       const { data, error } = await sb.from("rp_characters").insert(copy).select().single();
       if (!error && data) { S.characters.unshift(data); close(); renderSidebar(); toast("Character duplicated"); }
     });
+    {
+      const exprGrid = $("#rp-ch-expr-grid");
+      const exprStatus = $("#rp-ch-expr-status");
+      const renderExprGrid = () => {
+        if (!exprGrid) return;
+        const keys = [...new Set([...RP().CORE_EXPRESSION_EMOTIONS, ...Object.keys(draftExpressions)])];
+        exprGrid.innerHTML = keys.map((em) => {
+          const has = !!draftExpressions[em];
+          const syncSrc = typeof draftExpressions[em] === "string" ? draftExpressions[em] : "";
+          return '<div class="rp-expr-slot" data-em="' + esc(em) + '" style="border:1px solid var(--border);border-radius:8px;padding:6px;text-align:center">' +
+            '<div class="rp-expr-thumb" style="width:56px;height:56px;margin:0 auto 4px;border-radius:8px;overflow:hidden;background:var(--bg2);display:flex;align-items:center;justify-content:center">' +
+            (syncSrc ? '<img src="' + esc(syncSrc) + '" alt="' + esc(em) + '" loading="lazy" style="width:100%;height:100%;object-fit:cover" />' : (has ? '🔒' : '·')) + '</div>' +
+            '<div class="small" style="margin-bottom:4px">' + esc(em) + '</div>' +
+            '<div style="display:flex;gap:4px;justify-content:center"><label class="btn sm" style="margin:0;padding:2px 6px;font-size:11px;cursor:pointer">Upload<input id="rp-expr-up-' + esc(em) + '" type="file" accept="image/*" class="hidden rp-expr-up" data-em="' + esc(em) + '" aria-describedby="rp-hint-chExpressions" /></label>' +
+            (has ? '<button type="button" class="btn sm rp-expr-del" data-em="' + esc(em) + '" style="padding:2px 6px;font-size:11px">✕</button>' : '') + '</div></div>';
+        }).join("");
+        for (const em of keys) {
+          const ent = draftExpressions[em];
+          if (ent && typeof ent === "object" && ent.enc) {
+            const thumb = exprGrid.querySelector('.rp-expr-slot[data-em="' + em + '"] .rp-expr-thumb');
+            unsealSpriteEntry(ent, (c.id || "new") + ":" + em).then((url) => {
+              if (url && thumb && document.body.contains(thumb) && !isLocked()) thumb.innerHTML = '<img src="' + esc(url) + '" alt="' + esc(em) + '" loading="lazy" style="width:100%;height:100%;object-fit:cover" />';
+            }).catch(() => {});
+          }
+        }
+        exprGrid.querySelectorAll(".rp-expr-up").forEach((inp) => inp.addEventListener("change", async (ev) => {
+          const f = ev.target.files?.[0]; const em = inp.dataset.em; if (!f || !em) return;
+          const dataUrl = await compressAvatar(f, 256);
+          draftExpressions[em] = await sealSpriteDataUrl(dataUrl);
+          renderExprGrid();
+        }));
+        exprGrid.querySelectorAll(".rp-expr-del").forEach((btn) => btn.addEventListener("click", () => {
+          delete draftExpressions[btn.dataset.em];
+          renderExprGrid();
+        }));
+      };
+      renderExprGrid();
+      $("#rp-ch-expr-zip")?.addEventListener("change", async (ev) => {
+        const f = ev.target.files?.[0]; if (!f) return;
+        if (exprStatus) exprStatus.textContent = "Reading sprite ZIP…";
+        try {
+          const entries = RP().parseZipDirectory(new Uint8Array(await f.arrayBuffer()));
+          let imported = 0;
+          for (const ent of entries) {
+            if (!/\.(png|jpe?g|webp|gif)$/i.test(ent.name) || ent.name.includes("__MACOSX")) continue;
+            const em = RP().normalizeEmotionKey(ent.name);
+            if (!em) continue;
+            const raw = await inflateZipEntry(ent);
+            if (!raw) continue;
+            const mime = /\.webp$/i.test(ent.name) ? "image/webp" : /\.jpe?g$/i.test(ent.name) ? "image/jpeg" : "image/png";
+            const dataUrl = await compressAvatar(new Blob([raw], { type: mime }), 256);
+            draftExpressions[em] = await sealSpriteDataUrl(dataUrl);
+            imported++;
+          }
+          renderExprGrid();
+          if (exprStatus) exprStatus.textContent = imported ? ("Imported " + imported + " expression sprite" + (imported === 1 ? "" : "s") + ".") : "No matching emotion images found in ZIP.";
+        } catch (err) { if (exprStatus) exprStatus.textContent = "ZIP import failed: " + (err.message || err); }
+      });
+      $("#rp-ch-expr-gen")?.addEventListener("click", async () => {
+        if (isLocked()) { toast("Unlock Privacy Lock first.", true); return; }
+        const missing = RP().CORE_EXPRESSION_EMOTIONS.filter((em) => !draftExpressions[em]);
+        if (!missing.length) { toast("All core expressions already have sprites."); return; }
+        const ok = await lmwAsk("Generate " + missing.length + " missing expression portraits via ComfyUI?", "Uses your rig's locked ComfyUI image path for: " + missing.join(", ") + ".", "Generate", "Cancel");
+        if (!ok) return;
+        const chName = $("#rp-ch-name")?.value.trim() || c.name || "Character";
+        const chDesc = ($("#rp-ch-desc")?.value || c.description || "").slice(0, 220);
+        let done = 0;
+        for (const em of missing) {
+          if (exprStatus) exprStatus.textContent = "Generating " + em + " (" + (done + 1) + "/" + missing.length + ")…";
+          try {
+            const prompt = "portrait headshot of " + chName + ", " + em + " facial expression, " + chDesc;
+            const res = await fetch(L.rigBase + "/api/images/generate", {
+              method: "POST",
+              headers: { "Content-Type": "application/json", Authorization: "Bearer " + helperToken(), ...vaultHeaders() },
+              body: JSON.stringify({ args: { prompt, width: 512, height: 512 }, convId: S.currentChatId || "expr" }),
+            });
+            if (!res.ok) throw new Error("HTTP " + res.status);
+            const txt = await res.text();
+            let result = null;
+            for (const line of txt.split("\n").filter(Boolean)) { try { const j = JSON.parse(line); if (j.type === "result") result = j; } catch {} }
+            if (!result || !result.ok || !result.image?.filename) continue;
+            const vRes = await fetch(L.rigBase + "/api/comfyui/view?filename=" + encodeURIComponent(result.image.filename) + "&subfolder=" + encodeURIComponent(result.image.subfolder || "") + "&type=" + encodeURIComponent(result.image.type || "output"), { headers: { Authorization: "Bearer " + helperToken(), ...vaultHeaders() } });
+            if (!vRes.ok) continue;
+            const dataUrl = await compressAvatar(await vRes.blob(), 256);
+            draftExpressions[em] = await sealSpriteDataUrl(dataUrl);
+            done++;
+            renderExprGrid();
+          } catch {}
+        }
+        if (exprStatus) exprStatus.textContent = done ? ("Generated " + done + " expression portrait" + (done === 1 ? "" : "s") + ".") : "Could not generate expressions (is ComfyUI ready?).";
+      });
+    }
     $("#rp-ch-save").addEventListener("click", async () => {
       const now = new Date().toISOString();
       const payload = {
@@ -2630,6 +2786,7 @@
         tags: $("#rp-ch-tags").value.split(",").map((x) => x.trim()).filter(Boolean),
         depth_prompt: { prompt: $("#rp-ch-dp").value, depth: Number($("#rp-ch-dpd").value) || 4, role: "system" },
         talkativeness: Math.max(0, Math.min(1, Number($("#rp-ch-talk").value) || 0.5)),
+        card_meta: { ...(c.card_meta || {}), expressions: draftExpressions },
         updated_at: now,
       };
       if (isNew) {
