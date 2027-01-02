@@ -2585,6 +2585,11 @@ export const DEFAULT_STORY_SETTINGS = {
   longTermRecall: true,
   plotDirector: "subtle",
   plotDirectorEvery: 4,
+  voiceEngine: "builtin",
+  voiceReadMode: "all",
+  voiceAutoRead: false,
+  voiceSkipThoughts: true,
+  voiceNarratorVoice: "bm_george",
 };
 
 export function normalizeNeedsConfig(list) {
@@ -2763,6 +2768,58 @@ export function parseLmStudioModels(payload, { includeEmbeddings = false } = {})
   }
   out.sort((a, b) => (a.loaded === b.loaded ? a.key.localeCompare(b.key) : a.loaded ? -1 : 1));
   return out;
+}
+
+// v2.13.1: Roleplay Voices — three engines (rig Kokoro-82M, builtin speechSynthesis, opt-in clone) + dialogue/narration segmentation.
+export const VOICE_ENGINES = ["builtin", "rig", "clone"];
+export const VOICE_READ_MODES = ["all", "dialogue", "split"];
+export const KOKORO_VOICES = [
+  "af_heart","af_bella","af_nicole","af_sarah","af_sky","af_nova","af_alloy","af_aoede","af_jessica","af_kore","af_river",
+  "am_adam","am_michael","am_echo","am_eric","am_fenrir","am_liam","am_onyx","am_puck","am_santa",
+  "bf_emma","bf_isabella","bf_alice","bf_lily","bm_george","bm_lewis","bm_daniel","bm_fable",
+  "ef_dora","em_alex","em_santa","ff_siwis","hf_alpha","hf_beta","hm_omega","hm_psi",
+  "if_sara","im_nicola","jf_alpha","jf_gongitsune","jf_nezumi","jf_tebukuro","jm_kumo",
+  "pf_dora","pm_alex","pm_santa","zf_xiaobei","zf_xiaoni","zf_xiaoxiao","zf_xiaoyi","zm_yunjian","zm_yunxi","zm_yunxia","zm_yunyang",
+];
+export function normalizeVoiceConfig(raw = null) {
+  const v = raw && typeof raw === "object" ? raw : {};
+  const eng = String(v.engine || "").trim().toLowerCase();
+  return {
+    engine: VOICE_ENGINES.includes(eng) ? eng : "",
+    voice: String(v.voice || "af_heart").trim().slice(0, 64),
+    builtinVoice: String(v.builtinVoice || "").trim().slice(0, 120),
+    speed: Math.max(0.5, Math.min(2.0, Number.isFinite(Number(v.speed)) ? Number(v.speed) : 1.0)),
+    pitch: Math.max(0.5, Math.min(1.5, Number.isFinite(Number(v.pitch)) ? Number(v.pitch) : 1.0)),
+    cloneClip: v.cloneClip || null,
+    cloneTranscript: String(v.cloneTranscript || "").trim().slice(0, 240),
+  };
+}
+export function segmentTextForSpeech(rawText = "", { readMode = "all", skipThoughts = true } = {}) {
+  let s = String(rawText || "");
+  if (skipThoughts) {
+    s = s.replace(/<(think|thought|private)>[\s\S]*?<\/\1>/gi, "");
+    const openIdx = s.search(/<(think|thought|private)>/i);
+    if (openIdx >= 0) s = s.slice(0, openIdx);
+  }
+  s = s.replace(/<\/?reply>/gi, "").replace(/```[\s\S]*?```/g, "").replace(/[*_~`#>]+/g, "").replace(/\s+/g, " ").trim();
+  if (!s) return [];
+  const mode = VOICE_READ_MODES.includes(readMode) ? readMode : "all";
+  if (mode === "all") return [{ kind: "character", text: s }];
+  const segs = [];
+  const re = /"([^"]+)"|“([^”]+)”/g;
+  let last = 0;
+  let m;
+  while ((m = re.exec(s)) !== null) {
+    const before = s.slice(last, m.index).replace(/\s+/g, " ").trim();
+    if (mode === "split" && before) segs.push({ kind: "narration", text: before });
+    const spoken = String(m[1] || m[2] || "").replace(/\s+/g, " ").trim();
+    if (spoken) segs.push({ kind: "character", text: spoken });
+    last = re.lastIndex;
+  }
+  const tail = s.slice(last).replace(/\s+/g, " ").trim();
+  if (mode === "split" && tail) segs.push({ kind: "narration", text: tail });
+  if (!segs.length && mode === "dialogue") return [];
+  return segs;
 }
 
 // v2.13.0: Character expressions — SillyTavern-compatible emotions, mood-to-sprite mapping, and lightweight ZIP reader.
@@ -3020,6 +3077,11 @@ export function normalizeStorySettings(raw = null) {
     longTermRecall: bool("longTermRecall", DEFAULT_STORY_SETTINGS.longTermRecall),
     plotDirector: normalizePlotDirector(s.plotDirector),
     plotDirectorEvery: Math.round(num("plotDirectorEvery", DEFAULT_STORY_SETTINGS.plotDirectorEvery, 2, 20)),
+    voiceEngine: VOICE_ENGINES.includes(String(s.voiceEngine || "").toLowerCase()) ? String(s.voiceEngine).toLowerCase() : DEFAULT_STORY_SETTINGS.voiceEngine,
+    voiceReadMode: VOICE_READ_MODES.includes(String(s.voiceReadMode || "").toLowerCase()) ? String(s.voiceReadMode).toLowerCase() : DEFAULT_STORY_SETTINGS.voiceReadMode,
+    voiceAutoRead: bool("voiceAutoRead", DEFAULT_STORY_SETTINGS.voiceAutoRead),
+    voiceSkipThoughts: bool("voiceSkipThoughts", DEFAULT_STORY_SETTINGS.voiceSkipThoughts),
+    voiceNarratorVoice: String(s.voiceNarratorVoice || DEFAULT_STORY_SETTINGS.voiceNarratorVoice).trim().slice(0, 64),
   };
 }
 

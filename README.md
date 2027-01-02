@@ -31,6 +31,8 @@ A pure static site (HTML/CSS/JS) hosted on GitHub Pages. The multi-step work run
 
 ### Roleplay mode (v2.5.0 / v2.7.0)
 
+**New in v2.13.1 (Voices):** Play character replies aloud with a **▶** button on every message or optional Auto-read, choosing per character between **Built-in** browser voices (free offline automatic fallback), **Rig voices** (on-demand Kokoro-82M with 54 presets, speed & pitch), and opt-in **Custom voice clone** (F5-TTS, with Privacy Lock encrypted reference clips). Supports dialogue-only or split character/narrator reading and skips private thoughts by default.
+
 **New in v2.13.0 (Character expressions):** Upload per-emotion portraits or import a SillyTavern sprite ZIP in the Character Editor so character portraits shift automatically with their current inner-state mood, with optional opt-in ComfyUI expression generation through the locked banned-tag path, AES-GCM Privacy Lock encryption, and lightweight lazy-loaded thumbnails.
 
 **New in v2.12.5 (Plot director):** Optional per-story **Plot director** (default ON at Subtle, every 4 turns) runs a cheap background pass to plan tension, beats, and setup/payoff threads as a short hidden note for the next speaker or narrator without overriding character agency, visible in Author View.

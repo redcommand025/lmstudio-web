@@ -24,6 +24,7 @@ import { makeComfyGpu } from "./comfygpu.js";
 import { makeComfyProc } from "./comfyproc.js";
 import { makeGpuMeter, fixtureRunner } from "./gpumem.js";
 import { makeVault } from "./vault.js";
+import { makeTts } from "./tts.js";
 import { makeLoras } from "./loras.js";
 import { makeImageGen, packResult } from "./imagegen.js";
 import { makePreviewStore, makePreview, previewWidth, previewQuality, isProgressiveFmt } from "./previews.js";
@@ -42,7 +43,7 @@ import { makeLoraCreate } from "./loracreate.js";
 import * as DS from "./dataset-core.js";
 import { makeKeepAwake } from "./keepawake.js";
 
-const VERSION = "2.13.0";
+const VERSION = "2.13.1";
 // 1.6.3: which code is this? A stale npx cache can keep running an older helper. npx github:… unpacks the repo tarball,
 // whose package.json has no commit, so the commit is stamped here on each release (and read from git when run from a clone).
 const RELEASE_COMMIT = "";
@@ -298,6 +299,7 @@ loras.onChange(() => comfy.invalidateObjectInfo?.());
 const tailscaleCheck = makeTailscaleCheck({ ...tailscaleOptionsFromArgs(), helperPort: cfg.port, stGatewayPort: cfg.sillytavern?.gatewayPort || 8766, stPublicPort: cfg.sillytavern?.publicPort || 8443 });
 const sillyTavern = makeSillyTavern({ cfg, save, configDir: path.dirname(CONFIG_FILE), corsHeaders, keepAwake, log: { info: (m) => console.log(m), warn: (m) => console.warn(m) } });
 const stVault = makeStVault({ vault, stDir: () => sillyTavern.dir(), log: { info: (m) => console.log(m), warn: (m) => console.warn(m) } });
+const tts = makeTts({ isLmBusy: () => lmInflight > 0, log: { info: (m) => console.log(m), warn: (m) => console.warn(m) } });
 sillyTavern.setVault(stVault);
 
 // ---------- GPU sharing (1.5.0): ComfyUI load/unload, auto-free, make room with LM Studio, helper-managed ComfyUI ----------
@@ -657,7 +659,7 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://x");
   const p = url.pathname.replace(/\/+$/, "") || "/";
   try {
-    if (p === "/health" || p === "/") return send(res, 200, { ok: true, name: "lmstudio-web-agent", version: VERSION, commit: COMMIT, runs: true, stages: true, phases: true, modelJobs: true, effort: true, recover: true, longchat: true, comfyui: true, comfyVault: true, comfyGpu: true, previews: true, sillytavern: true, loras: true, checkpoints: true, modelscope: true, dedupe: true, serverLoops: true, aiImage: true, loraDownloads: true, createLora: true, keepAwake: true, chatWebRefs: true, galleryInput: true, aiImageReady: (imagegen.ready().catch(() => {}), imagegen.lastReady()), tailscale: tailscaleCheck.health() }, cors);
+    if (p === "/health" || p === "/") return send(res, 200, { ok: true, name: "lmstudio-web-agent", version: VERSION, commit: COMMIT, runs: true, stages: true, phases: true, modelJobs: true, effort: true, recover: true, longchat: true, comfyui: true, comfyVault: true, comfyGpu: true, previews: true, sillytavern: true, loras: true, checkpoints: true, modelscope: true, dedupe: true, serverLoops: true, aiImage: true, tts: true, loraDownloads: true, createLora: true, keepAwake: true, chatWebRefs: true, galleryInput: true, aiImageReady: (imagegen.ready().catch(() => {}), imagegen.lastReady()), tailscale: tailscaleCheck.health() }, cors);
     if (p === "/oauth/callback" && req.method === "GET") {
       // Browser redirect from an OAuth provider. Validated by the one-time "state" value, not the helper token.
       const code = url.searchParams.get("code"), state = url.searchParams.get("state"), err = url.searchParams.get("error");
@@ -923,6 +925,24 @@ const server = http.createServer(async (req, res) => {
     if (p === "/api/tools" && req.method === "GET") return send(res, 200, { tools: toolList() }, cors);
     if (p === "/api/tools/call" && req.method === "POST") return await handleToolCall(req, res, cors);
     if (p === "/api/images/generate" && req.method === "POST") return await handleImageGenerate(req, res, cors);
+    if (p === "/api/tts/status" && req.method === "GET") return send(res, 200, tts.status(), cors);
+    if (p === "/api/tts/logs" && req.method === "GET") return send(res, 200, { ok: true, logs: tts.logs() }, cors);
+    if (p === "/api/tts/install" && req.method === "POST") {
+      const b = await readJson(req, 64 * 1024).catch(() => ({}));
+      const out = await tts.install(b?.engine === "clone" ? "clone" : "rig");
+      return send(res, out.ok ? 200 : 500, out, cors);
+    }
+    if (p === "/api/tts/speak" && req.method === "POST") {
+      const b = await readJson(req, 8 * 1024 * 1024).catch(() => null);
+      if (!b || !b.text) return send(res, 400, { error: "Missing text" }, cors);
+      try {
+        const out = await tts.speak(b);
+        res.writeHead(200, { ...cors, "Content-Type": out.contentType || "audio/mpeg", "Cache-Control": "no-store" });
+        return res.end(out.buffer);
+      } catch (e) {
+        return send(res, 503, { error: String(e.message || e) }, cors);
+      }
+    }
     // 1.6.6: the compact LoRA list (one entry per character, with trigger words) for chats that run in the tab.
     if (p === "/api/images/loras" && req.method === "GET") { const q = Object.fromEntries(url.searchParams); const filtered = q.list === "1" || ["query", "q", "search", "category", "base", "limit", "offset"].some((k) => q[k] != null && q[k] !== ""); // 2.3.3: list=1 → the full list_loras list
       return send(res, 200, { ok: true, text: filtered ? await imagegen.listLoras(q, q.ckpt || "") : await imagegen.catalog(q.ckpt || "") }, cors); }

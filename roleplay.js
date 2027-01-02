@@ -338,6 +338,118 @@
     return null;
   }
 
+  // v2.13.1: Roleplay Voices — in-memory per-message audio cache, rig Kokoro/Clone TTS + Built-in speechSynthesis fallback
+  const ttsAudioCache = new Map(); // msgId -> { urls: string[], key: string }
+  let activeTtsAudio = null;
+  let activeTtsMsgId = null;
+  let ttsFallbackNotified = false;
+  function clearTtsCache() {
+    stopSpeaking();
+    for (const v of ttsAudioCache.values()) { for (const u of (v.urls || [])) { try { URL.revokeObjectURL(u); } catch {} } }
+    ttsAudioCache.clear();
+  }
+  function stopSpeaking() {
+    activeTtsMsgId = null;
+    if (activeTtsAudio) { try { activeTtsAudio.pause(); activeTtsAudio.src = ""; } catch {} activeTtsAudio = null; }
+    try { window.speechSynthesis?.cancel(); } catch {}
+    document.querySelectorAll('.rp-act[data-act="speak"].on').forEach((b) => { b.classList.remove("on"); b.textContent = "▶"; });
+  }
+  function speakWithBuiltin(text, { builtinVoice = "", speed = 1.0, pitch = 1.0 } = {}) {
+    return new Promise((resolve) => {
+      if (typeof window === "undefined" || !window.speechSynthesis || !text) return resolve();
+      const u = new SpeechSynthesisUtterance(text);
+      u.rate = Math.max(0.5, Math.min(2.0, Number(speed) || 1.0));
+      u.pitch = Math.max(0.5, Math.min(1.5, Number(pitch) || 1.0));
+      if (builtinVoice) {
+        const v = (window.speechSynthesis.getVoices() || []).find((x) => x.name === builtinVoice || x.voiceURI === builtinVoice);
+        if (v) u.voice = v;
+      }
+      u.onend = () => resolve();
+      u.onerror = () => resolve();
+      window.speechSynthesis.speak(u);
+    });
+  }
+  async function fetchRigTtsBlobUrl({ engine, text, voice, speed, pitch, refAudioBase64, refText }) {
+    if (!L.rigBase || !helperToken()) throw new Error("Helper not connected");
+    const res = await fetch(L.rigBase + "/api/tts/speak", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer " + helperToken(), ...vaultHeaders() },
+      body: JSON.stringify({ engine, text, voice, speed, pitch, format: "mp3", refAudioBase64: refAudioBase64 || "", refText: refText || "" }),
+    });
+    if (!res.ok) throw new Error("TTS HTTP " + res.status);
+    const blob = await res.blob();
+    return URL.createObjectURL(blob);
+  }
+  function playBlobUrl(url) {
+    return new Promise((resolve) => {
+      const a = new Audio(url);
+      activeTtsAudio = a;
+      a.onended = () => { if (activeTtsAudio === a) activeTtsAudio = null; resolve(); };
+      a.onerror = () => { if (activeTtsAudio === a) activeTtsAudio = null; resolve(); };
+      a.play().catch(() => resolve());
+    });
+  }
+  async function speakTextWithVoice(rawText, { char = null, storyState = null, msgId = "", btnEl = null } = {}) {
+    if (isLocked()) { toast("Unlock Privacy Lock to play voices.", true); return; }
+    if (msgId && activeTtsMsgId === msgId) { stopSpeaking(); return; }
+    stopSpeaking();
+    const st = RP().normalizeStoryState(storyState || (currentChat() ? getStoryState(currentChat()) : {}));
+    const set = st.settings;
+    const vc = RP().normalizeVoiceConfig(char?.card_meta?.voice);
+    const engine = vc.engine || set.voiceEngine || "builtin";
+    const segs = RP().segmentTextForSpeech(rawText, { readMode: set.voiceReadMode, skipThoughts: set.voiceSkipThoughts !== false });
+    if (!segs.length) { toast("Nothing to read in this message."); return; }
+    activeTtsMsgId = msgId || "preview";
+    if (btnEl) { btnEl.classList.add("on"); btnEl.textContent = "⏹"; }
+    const myId = activeTtsMsgId;
+    const cacheKey = engine + "|" + vc.voice + "|" + vc.speed + "|" + set.voiceReadMode + "|" + set.voiceNarratorVoice;
+    try {
+      if (msgId && ttsAudioCache.has(msgId) && ttsAudioCache.get(msgId).key === cacheKey) {
+        for (const u of ttsAudioCache.get(msgId).urls) {
+          if (activeTtsMsgId !== myId) break;
+          await playBlobUrl(u);
+        }
+        return;
+      }
+      const cachedUrls = [];
+      let refAudio = "";
+      if (engine === "clone" && vc.cloneClip) {
+        refAudio = await unsealSpriteEntry(vc.cloneClip, "vclip:" + (char?.id || "tmp"));
+      }
+      for (const seg of segs) {
+        if (activeTtsMsgId !== myId) break;
+        const segEngine = seg.kind === "narration" && engine === "clone" ? "rig" : engine;
+        const segVoice = seg.kind === "narration" ? (set.voiceNarratorVoice || "bm_george") : (vc.voice || "af_heart");
+        if (segEngine === "rig" || segEngine === "clone") {
+          try {
+            const url = await fetchRigTtsBlobUrl({
+              engine: segEngine, text: seg.text, voice: segVoice, speed: vc.speed, pitch: vc.pitch,
+              refAudioBase64: segEngine === "clone" ? refAudio : "", refText: vc.cloneTranscript,
+            });
+            cachedUrls.push(url);
+            if (activeTtsMsgId !== myId) break;
+            await playBlobUrl(url);
+            continue;
+          } catch {
+            if (!ttsFallbackNotified) { ttsFallbackNotified = true; toast("Rig TTS unavailable — using built-in browser voice."); }
+          }
+        }
+        await speakWithBuiltin(seg.text, { builtinVoice: vc.builtinVoice, speed: vc.speed, pitch: vc.pitch });
+      }
+      if (msgId && cachedUrls.length) {
+        if (ttsAudioCache.size >= 24) {
+          const oldest = ttsAudioCache.keys().next().value;
+          const oldVal = ttsAudioCache.get(oldest);
+          for (const u of (oldVal?.urls || [])) { try { URL.revokeObjectURL(u); } catch {} }
+          ttsAudioCache.delete(oldest);
+        }
+        ttsAudioCache.set(msgId, { key: cacheKey, urls: cachedUrls });
+      }
+    } finally {
+      if (activeTtsMsgId === myId) stopSpeaking();
+    }
+  }
+
   function avHtml(avatar, name, sealed = false) {
     if (isLocked() && sealed) return "🔒";
     if (avatar && !isLocked()) return '<img src="' + esc(avatar) + '" alt="' + esc(name || "") + '" loading="lazy" />';
@@ -2399,6 +2511,7 @@
     }
     if (isLocked()) {
       clearSpriteCache();
+      clearTtsCache();
       hideTyping();
       const m = $("#rp-modal"); if (m) m.hidden = true;
       box.innerHTML = '<div class="rp-lock-banner"><h2>🔒 Roleplay hidden by Privacy Lock</h2><p class="muted">Unlock Privacy Lock to view messages, character portraits, and scene images.</p><button type="button" class="btn primary" id="rp-unlock-btn">Unlock Privacy Lock</button></div>';
@@ -2451,6 +2564,7 @@
         (m.role === "assistant" ? '<button type="button" class="rp-act" data-act="cont">Continue</button>' : "") +
         '    <button type="button" class="rp-act' + (m.pinned ? " on" : "") + '" data-act="pin">' + (m.pinned ? "Unpin" : "Pin") + '</button>' +
         '    <button type="button" class="rp-act" data-act="hide">' + (m.hidden ? "Unhide" : "Hide") + '</button>' +
+        (m.role === "assistant" ? '<button type="button" class="rp-act" data-act="speak" title="Play voice">▶</button>' : "") +
         '    <button type="button" class="rp-act" data-act="scene" title="Generate scene image">🎨</button>' +
         '    <button type="button" class="rp-act" data-act="del" title="Delete message">🗑</button>' +
         '    <button type="button" class="rp-act rp-msg-more" data-act="more" aria-label="Message actions" aria-expanded="false" title="Message actions">⋯</button>' +
@@ -2493,6 +2607,11 @@
     }
     if (act === "pin") { await patchRpMessage(m.id, { pinned: !m.pinned }); renderMessages(); return; }
     if (act === "hide") { await patchRpMessage(m.id, { hidden: !m.hidden }); renderMessages(); return; }
+    if (act === "speak") {
+      const sp = byId(S.characters, m.speaker_id) || currentChar();
+      const btnEl = document.querySelector('.rp-msg[data-id="' + m.id + '"] .rp-act[data-act="speak"]');
+      return speakTextWithVoice(RP().activeSwipeText(m), { char: sp, storyState: getStoryState(c), msgId: m.id, btnEl });
+    }
     if (act === "scene") { return generateSceneImage(RP().activeSwipeText(m).slice(0, 400), m); }
     if (act === "edit") { openEditMessageModal(m); return; }
     if (act === "branch") {
@@ -2559,6 +2678,11 @@
     chHeader: "Define a character the AI will play, or import one from a SillyTavern card.",
     chAvatar: "Picture shown beside their messages; upload any image and it will be resized automatically.",
     chExpressions: "Optional mood portraits per emotion (or SillyTavern sprite ZIP). Portraits switch with inner mood and are encrypted under Privacy Lock.",
+    chVoice: "Optional voice clip and preview for this character. Reference clips are stored encrypted when Privacy Lock is on.",
+    chVoiceEngine: "Pick Built-in (browser), Rig voices (Kokoro-82M), Custom voice clone (F5-TTS), or Story default.",
+    chVoicePreset: "Preset Kokoro-82M voice used when Rig voices is active.",
+    chVoiceSpeed: "Playback speed multiplier (0.5 slower to 2.0 faster; 1.0 is normal).",
+    chVoicePitch: "Voice pitch adjustment (0.5 lower to 1.5 higher; 1.0 is normal).",
     chTransferNew: "Import a PNG or JSON card to create a separate character and open a new chat.",
     chTransferEdit: "Import creates a separate character; exports and Duplicate use your last saved version.",
     chName: "Displayed name that replaces {{char}} in text and lets others call on them in groups.",
@@ -2617,6 +2741,7 @@
     const c = RP().normalizeCharacter(ch || {});
     let avatarData = c.avatar || "";
     const draftExpressions = { ...(c.card_meta?.expressions && typeof c.card_meta.expressions === "object" ? c.card_meta.expressions : {}) };
+    const draftVoice = RP().normalizeVoiceConfig(c.card_meta?.voice);
     const body = [
       '<div class="rp-av-row"><div class="rp-av-preview" id="rp-ch-avprev">' + avHtml(avatarData, c.name) + '</div>',
       '  <div class="rp-editor-section"><strong>Avatar</strong>' + edHint("chAvatar") + '<div class="rp-editor-buttons"><label class="btn sm" style="margin:0;cursor:pointer">Upload Avatar<input id="rp-ch-avfile" type="file" accept="image/*" class="hidden" aria-describedby="rp-hint-chAvatar" /></label></div></div></div>',
@@ -2630,6 +2755,21 @@
       '  </div>',
       '  <div id="rp-ch-expr-status" class="muted small" style="margin:4px 0"></div>',
       '  <div id="rp-ch-expr-grid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(108px,1fr));gap:8px;margin-top:6px"></div>',
+      '</div></details>',
+      '<details class="rp-voice-details" id="rp-ch-voice-box" style="margin:8px 0;border:1px solid var(--border);border-radius:10px;padding:8px 10px"><summary style="cursor:pointer;font-weight:600">🔊 Character Voice</summary><div class="rp-editor-section" style="margin-top:6px"><strong>Voice</strong>' + edHint("chVoice") +
+      '  <div class="rp-grid-2" style="margin-top:6px">',
+      '    <label class="rp-field">' + edTitle("chVoiceEngine", "Engine") + '<select id="rp-ch-veng"' + edAria("chVoiceEngine") + '>' + [["", "Story default"], ["builtin", "Built-in (browser)"], ["rig", "Rig voices (Kokoro-82M)"], ["clone", "Custom voice (clone)"]].map(([v, l]) => '<option value="' + v + '"' + (draftVoice.engine === v ? " selected" : "") + '>' + l + '</option>').join("") + '</select></label>',
+      '    <label class="rp-field">' + edTitle("chVoicePreset", "Kokoro preset voice") + '<select id="rp-ch-vpreset"' + edAria("chVoicePreset") + '>' + RP().KOKORO_VOICES.map((v) => '<option value="' + v + '"' + (draftVoice.voice === v ? " selected" : "") + '>' + v + '</option>').join("") + '</select></label>',
+      '  </div>',
+      '  <div class="rp-grid-2">',
+      '    <label class="rp-field">' + edTitle("chVoiceSpeed", "Speed (0.5–2.0)") + '<input id="rp-ch-vspeed"' + edAria("chVoiceSpeed") + ' type="number" min="0.5" max="2" step="0.05" value="' + esc(String(draftVoice.speed)) + '" /></label>',
+      '    <label class="rp-field">' + edTitle("chVoicePitch", "Pitch (0.5–1.5)") + '<input id="rp-ch-vpitch"' + edAria("chVoicePitch") + ' type="number" min="0.5" max="1.5" step="0.05" value="' + esc(String(draftVoice.pitch)) + '" /></label>',
+      '  </div>',
+      '  <div class="rp-editor-buttons" style="margin-top:6px;flex-wrap:wrap">',
+      '    <label class="btn sm" style="margin:0;cursor:pointer">🎙 Upload clone clip (5–15s)<input id="rp-ch-vclip" type="file" accept="audio/*" class="hidden" aria-describedby="rp-hint-chVoice" /></label>',
+      '    <button type="button" class="btn sm" id="rp-ch-vprev" aria-describedby="rp-hint-chVoice">▶ Preview voice</button>',
+      '  </div>',
+      '  <div id="rp-ch-vstatus" class="muted small" style="margin-top:4px">' + (draftVoice.cloneClip ? "Clone reference clip attached." : "") + '</div>',
       '</div></details>',
       '<div class="rp-grid-2">',
       '  <label class="rp-field">' + edTitle("chName", "Name") + '<input id="rp-ch-name"' + edAria("chName") + ' type="text" value="' + esc(c.name) + '" /></label>',
@@ -2774,6 +2914,23 @@
         if (exprStatus) exprStatus.textContent = done ? ("Generated " + done + " expression portrait" + (done === 1 ? "" : "s") + ".") : "Could not generate expressions (is ComfyUI ready?).";
       });
     }
+    $("#rp-ch-vclip")?.addEventListener("change", async (ev) => {
+      const f = ev.target.files?.[0]; if (!f) return;
+      if (f.size > 4 * 1024 * 1024) { toast("Voice clip must be under 4 MB (5–15s).", true); return; }
+      const u8 = new Uint8Array(await f.arrayBuffer());
+      let b = ""; for (let i = 0; i < u8.length; i++) b += String.fromCharCode(u8[i]);
+      const dataUrl = "data:" + (f.type || "audio/wav") + ";base64," + btoa(b);
+      draftVoice.cloneClip = await sealSpriteDataUrl(dataUrl);
+      const stEl = $("#rp-ch-vstatus");
+      if (stEl) stEl.textContent = "Clone clip saved" + (window.LMWComfy?.vaultSecret?.() ? " (encrypted)." : ".");
+    });
+    $("#rp-ch-vprev")?.addEventListener("click", () => {
+      const previewChar = {
+        id: c.id || "preview", name: $("#rp-ch-name")?.value.trim() || c.name || "Character",
+        card_meta: { voice: { ...draftVoice, engine: $("#rp-ch-veng")?.value || "", voice: $("#rp-ch-vpreset")?.value || "af_heart", speed: Number($("#rp-ch-vspeed")?.value) || 1.0, pitch: Number($("#rp-ch-vpitch")?.value) || 1.0 } },
+      };
+      speakTextWithVoice('"Hello! This is how ' + previewChar.name + ' sounds."', { char: previewChar });
+    });
     $("#rp-ch-save").addEventListener("click", async () => {
       const now = new Date().toISOString();
       const payload = {
@@ -2786,7 +2943,7 @@
         tags: $("#rp-ch-tags").value.split(",").map((x) => x.trim()).filter(Boolean),
         depth_prompt: { prompt: $("#rp-ch-dp").value, depth: Number($("#rp-ch-dpd").value) || 4, role: "system" },
         talkativeness: Math.max(0, Math.min(1, Number($("#rp-ch-talk").value) || 0.5)),
-        card_meta: { ...(c.card_meta || {}), expressions: draftExpressions },
+        card_meta: { ...(c.card_meta || {}), expressions: draftExpressions, voice: { ...draftVoice, engine: $("#rp-ch-veng")?.value || "", voice: $("#rp-ch-vpreset")?.value || "af_heart", speed: Number($("#rp-ch-vspeed")?.value) || 1.0, pitch: Number($("#rp-ch-vpitch")?.value) || 1.0 } },
         updated_at: now,
       };
       if (isNew) {
@@ -3665,6 +3822,15 @@
       '      <label class="rp-field"><span>🎬 Plot director</span><select id="rp-sm-director">' + [["off", "Off"], ["subtle", "Subtle (default)"], ["active", "Active"]].map(([v, l]) => '<option value="' + v + '"' + ((set.plotDirector || "subtle") === v ? " selected" : "") + '>' + l + '</option>').join("") + '</select></label>',
       '      <label class="rp-field"><span>Director every N turns</span><input id="rp-sm-direv" type="number" min="2" max="20" value="' + esc(String(set.plotDirectorEvery || 4)) + '" /></label>',
       '    </div>',
+      '    <div class="rp-grid2" style="margin:4px 0 6px">',
+      '      <label class="rp-field"><span>🔊 Default voice engine</span><select id="rp-sm-veng">' + [["builtin", "Built-in (browser)"], ["rig", "Rig voices (Kokoro-82M)"], ["clone", "Custom voice (clone)"]].map(([v, l]) => '<option value="' + v + '"' + ((set.voiceEngine || "builtin") === v ? " selected" : "") + '>' + l + '</option>').join("") + '</select></label>',
+      '      <label class="rp-field"><span>Voice reading mode</span><select id="rp-sm-vmode">' + [["all", "Read everything"], ["dialogue", "Dialogue only"], ["split", "Dialogue + narrator voice"]].map(([v, l]) => '<option value="' + v + '"' + ((set.voiceReadMode || "all") === v ? " selected" : "") + '>' + l + '</option>').join("") + '</select></label>',
+      '    </div>',
+      '    <div class="rp-grid2" style="margin:2px 0 6px">',
+      '      <label class="rp-field"><span>Narrator voice (split mode)</span><select id="rp-sm-vnarr">' + RP().KOKORO_VOICES.map((v) => '<option value="' + v + '"' + ((set.voiceNarratorVoice || "bm_george") === v ? " selected" : "") + '>' + v + '</option>').join("") + '</select></label>',
+      '      <div style="display:flex;flex-direction:column;gap:4px;justify-content:center"><label class="small"><input id="rp-sm-vauto" type="checkbox"' + (set.voiceAutoRead ? " checked" : "") + ' /> Auto-read new replies</label><label class="small"><input id="rp-sm-vthoughts" type="checkbox"' + (set.voiceSkipThoughts !== false ? " checked" : "") + ' /> Skip private thoughts</label></div>',
+      '    </div>',
+      '    <div class="row-btns" style="margin:2px 0 6px;flex-wrap:wrap"><button type="button" class="btn sm" id="rp-sm-vinst-rig">⬇ Install Rig Voices (Kokoro-82M, ~330 MB)</button><button type="button" class="btn sm" id="rp-sm-vinst-clone">⬇ Install Voice Clone (F5-TTS, ~1.2 GB)</button><span id="rp-sm-vinst-st" class="muted small"></span></div>',
       '    <label class="rp-field"><span>Context size (tokens)</span><input id="rp-sm-ctx" type="number" min="0" step="512" placeholder="Auto" value="' + esc(set.contextSize ? String(set.contextSize) : "") + '" /><div class="muted small">Auto uses the context length the model is loaded with' + (loadedContextLength() ? ' (' + loadedContextLength().toLocaleString() + ' now)' : '') + '. Enter a smaller size to limit prompts; values above the loaded length are capped.</div></label>',
       '    <label class="rp-check-card"><input id="rp-sm-extract" type="checkbox"' + (set.autoExtract ? " checked" : "") + ' /><div><strong>🔄 Auto-extract story updates</strong><div class="muted small">One cheap background call updates scene, needs, story state, NPCs, beliefs &amp; memories.</div></div></label>',
       '    <div class="rp-grid3" style="margin:2px 0 6px">',
@@ -3775,6 +3941,22 @@
         renderBgOpts(userTouched ? bgSel.value : (set.backgroundModel || ""));
       }).catch(() => {});
     }
+    {
+      const vSt = $("#rp-sm-vinst-st");
+      const bindInst = (btnId, eng, label) => {
+        $(btnId)?.addEventListener("click", async () => {
+          const ok = await lmwAsk("Install " + label + " on your rig?", "Downloads and installs into ~/.lmstudio-agent/tts on your PC via the helper.", "Install", "Cancel");
+          if (!ok) return;
+          if (vSt) vSt.textContent = "Installing " + label + "…";
+          try {
+            const r = await rigApi("/api/tts/install", { method: "POST", body: { engine: eng }, timeout: 600000 });
+            if (vSt) vSt.textContent = r?.ok ? (label + " installed.") : ("Install error: " + (r?.error || "failed"));
+          } catch (e) { if (vSt) vSt.textContent = "Install error: " + (e.message || e); }
+        });
+      };
+      bindInst("#rp-sm-vinst-rig", "rig", "Kokoro-82M");
+      bindInst("#rp-sm-vinst-clone", "clone", "F5-TTS");
+    }
     $("#rp-sm-cancel").addEventListener("click", close);
     $("#rp-sm-save").addEventListener("click", async () => {
       const nextSettings = RP().normalizeStorySettings({
@@ -3788,6 +3970,11 @@
         longTermRecall: $("#rp-sm-ltrecall") ? $("#rp-sm-ltrecall").checked : true,
         plotDirector: $("#rp-sm-director")?.value || "subtle",
         plotDirectorEvery: Number($("#rp-sm-direv")?.value) || 4,
+        voiceEngine: $("#rp-sm-veng")?.value || "builtin",
+        voiceReadMode: $("#rp-sm-vmode")?.value || "all",
+        voiceNarratorVoice: $("#rp-sm-vnarr")?.value || "bm_george",
+        voiceAutoRead: !!$("#rp-sm-vauto")?.checked,
+        voiceSkipThoughts: $("#rp-sm-vthoughts") ? $("#rp-sm-vthoughts").checked : true,
         viewMode: $("#rp-sm-view").value, proseRulesEnabled: $("#rp-sm-prose-on").checked, proseRulesPreset: $("#rp-sm-prose-preset").value, proseRulesText: $("#rp-sm-prose-txt").value,
         needsEnabled: $("#rp-sm-needs-on").checked, needsPresetName: $("#rp-sm-needs-preset").value, needsConfig: draftNeeds,
       });
@@ -4188,6 +4375,11 @@
     "#rp-sm-bgmodel": "Optional model for background tasks (story extraction, memories, goals, seeding, relationships, speaker decisions, follow-up checks, summaries, and world events). Same as chat (default) reuses the active model with no extra VRAM. Picking an unloaded model makes LM Studio load it into VRAM.",
     "#rp-sm-director": "Optional behind-the-scenes Plot Director (default Subtle). Every N turns, a light background pass plans tension, pacing beats, and setup/payoff threads as a hidden note without ever overriding character agency. Visible in Author View.",
     "#rp-sm-direv": "How many turns between Plot Director background passes (2–20, default 4).",
+    "#rp-sm-veng": "Default TTS voice engine for this story: Built-in (free offline browser speechSynthesis, also used as automatic fallback), Rig voices (lightweight Kokoro-82M on your rig), or Custom voice clone (opt-in F5-TTS).",
+    "#rp-sm-vmode": "Choose whether ▶ Play reads the full reply, quoted dialogue only, or splits dialogue (character voice) and narration/actions (narrator voice).",
+    "#rp-sm-vnarr": "Kokoro preset voice used for narration and actions when reading mode is set to Dialogue + narrator voice.",
+    "#rp-sm-vauto": "Automatically play each new character reply aloud when it finishes.",
+    "#rp-sm-vthoughts": "Skip private <thought> monologues when reading replies aloud (on by default).",
     "#rp-sm-ctx": "Prompt context size for this chat. Empty or 0 = Auto: the context length the model is loaded with in LM Studio. A smaller value limits how much history is sent; it can never exceed the loaded length.",
     "#rp-sm-extract": "Run a background model call to update the story from recent messages.",
     "#rp-sm-exn": "Update story state every this many turns; 0 disables automatic extraction.",

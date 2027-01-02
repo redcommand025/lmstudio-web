@@ -4,6 +4,16 @@ All notable changes to [LM Studio Web](README.md). Newest first.
 
 Entries from 1.6.1 to 1.7.42 are the detailed release notes that used to live in the README, kept word for word. Earlier versions had no separate release notes: the next part keeps the feature descriptions the old README carried for them (also word for word), and the last part lists every commit from the git history.
 
+## 2.13.1: Roleplay Voices (Kokoro-82M rig voices, Built-in fallback & opt-in Voice Clone)
+
+- Added three voice engines selectable globally in 📜 Story settings or per character in the Character Editor:
+  - **Rig voices (Kokoro-82M ONNX):** 54 preset voices with speed & pitch controls, installed on demand from the UI (~330 MB disk, ~0.5 GB RAM/VRAM).
+  - **Built-in (`speechSynthesis`):** free, instant, offline browser voices; automatic fallback whenever the rig or rig TTS is unavailable.
+  - **Custom voice (clone, F5-TTS):** optional heavier rig model (~1.2 GB disk, ~3 GB VRAM or CPU fallback), installed only when the user opts in; uploaded reference clips are stored AES-GCM encrypted under Privacy Lock and ephemeral temp files are wiped immediately.
+- Added a **▶ Play / ⏹ Stop** button on each character message, optional **Auto-read** mode, reading modes (**Read everything**, **Dialogue only**, or **Dialogue + narrator voice**), and **Skip private thoughts** (on by default).
+- Added a per-character Voice Picker with live **▶ Preview voice** in the Character Editor.
+- Helper exposes `/api/tts/status`, `/api/tts/install`, `/api/tts/speak`, and `/api/tts/logs` behind the helper token with a low-priority FIFO queue that yields during active LM generation and returns compact MP3/Opus audio cached in memory only.
+- Needs a helper restart and a page refresh.
 ## 2.13.0: Character expressions (mood-mapped portraits)
 
 - Added SillyTavern-style **Character Expressions** in the Character Editor: upload portraits per emotion (neutral, joy, sadness, anger, surprise, fear, love, and more) or import a SillyTavern expression sprite `.zip` pack.
