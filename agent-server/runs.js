@@ -1072,6 +1072,17 @@ export class RunEngine {
     }
   }
 
+  // Short non-streaming completion used by private-chat summaries and draft revisions.
+  // Returns { content, reasoning } with reasoning disabled so reasoning models don't burn the budget.
+  async _lmCompleteShort(r, messages, { max_tokens = 280, temperature = 0.3, timeoutMs = 90000 } = {}) {
+    const content = await this._lmSimpleCall(r, messages, {
+      maxTokens: Math.max(64, Math.round(Number(max_tokens) || 280)),
+      temperature: Number.isFinite(Number(temperature)) ? Number(temperature) : 0.3,
+      timeoutMs, noThink: true,
+    });
+    return { content, reasoning: "" };
+  }
+
   async _streamRoleplayOnce(r, msgs, sampler, cleanerOpts, emitExtra = {}) {
     const s = sampler && typeof sampler === "object" ? sampler : {};
     const buildBody = (strict) => {

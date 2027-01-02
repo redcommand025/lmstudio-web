@@ -1,0 +1,13 @@
+import { createRequire } from "module";
+import assert from "assert";
+const require = createRequire(import.meta.url);
+const runsMod = require("../agent-server/runs.js");
+const Cls = runsMod.RunManager || runsMod.Runs || runsMod.default || Object.values(runsMod).find((v) => typeof v === "function" && v.prototype && v.prototype._lmSimpleCall);
+assert.ok(Cls, "runs class found");
+assert.strictEqual(typeof Cls.prototype._lmCompleteShort, "function", "_lmCompleteShort exists");
+const fake = { calls: [], async _lmSimpleCall(r, m, o) { this.calls.push(o); return "summary text"; } };
+const res = await Cls.prototype._lmCompleteShort.call(fake, {}, [{ role: "user", content: "x" }], { max_tokens: 280, temperature: 0.25 });
+assert.deepStrictEqual(res, { content: "summary text", reasoning: "" });
+assert.strictEqual(fake.calls[0].noThink, true);
+assert.strictEqual(fake.calls[0].maxTokens, 280);
+console.log("lm-complete-short: ok");

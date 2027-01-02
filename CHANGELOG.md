@@ -4,6 +4,10 @@ All notable changes to [LM Studio Web](README.md). Newest first.
 
 Entries from 1.6.1 to 1.7.42 are the detailed release notes that used to live in the README, kept word for word. Earlier versions had no separate release notes: the next part keeps the feature descriptions the old README carried for them (also word for word), and the last part lists every commit from the git history.
 
+## 2.11.2
+
+- Fix: private character chat summaries and private-chat draft revisions failed with `this._lmCompleteShort is not a function` (the helper method was never defined since 2.9.0). Added it, with reasoning disabled so reasoning models return text. Needs a helper restart.
+
 ## 2.11.1: Roleplay uses the model's loaded context, lorebook entries stop firing unprompted, and Relationships update from chat
 
 - **Context size:** Roleplay read a model field that does not exist (`max_context_length` on the page's model list), so every prompt was budgeted at 8192 tokens even when the model was loaded with a much larger context. The page and the rig helper now use the context length the model is actually loaded with (LM Studio's native model info, loaded length preferred over the maximum). A new per-chat **Context size** setting in Story Mode settings defaults to Auto (the loaded length); a smaller value limits prompts and is capped by the loaded length. The helper re-checks the loaded length itself, so older pages that still send 8192 are corrected too.
